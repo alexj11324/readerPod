@@ -2,19 +2,19 @@ import Foundation
 
 /// A Files selection is not ownership. Its original stays temporary until the
 /// signed account's Library write commits. Dropped/cancelled selections clean up.
-final class LocalPDFOriginal: Sendable, Equatable {
+final class LocalDocumentOriginal: Sendable, Equatable {
     enum Failure: Error { case invalidLocation }
 
     private let staged: URL
 
     init(_ data: Data, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws {
-        staged = temporaryDirectory.appendingPathComponent("readerpod-pdf-" + UUID().uuidString)
+        staged = temporaryDirectory.appendingPathComponent("readerpod-original-" + UUID().uuidString)
         try data.write(to: staged, options: .atomic)
     }
 
     deinit { try? FileManager.default.removeItem(at: staged) }
 
-    static func == (lhs: LocalPDFOriginal, rhs: LocalPDFOriginal) -> Bool { lhs.staged == rhs.staged }
+    static func == (lhs: LocalDocumentOriginal, rhs: LocalDocumentOriginal) -> Bool { lhs.staged == rhs.staged }
 
     private static func directory(owner: String, root: URL) throws -> URL {
         // The signed ReadingProjection owner key, never a filename-derived owner.
@@ -27,12 +27,17 @@ final class LocalPDFOriginal: Sendable, Equatable {
 
     static func url(for canonicalURL: String, owner: String, root: URL) throws -> URL {
         guard let url = URL(string: canonicalURL, encodingInvalidCharacters: false),
-              url.scheme == "readerpod", url.host == "local-pdf",
+              url.scheme == "readerpod",
               url.user == nil, url.password == nil, url.port == nil,
-              url.query == nil, url.fragment == nil,
-              url.pathComponents.count == 2 else { throw Failure.invalidLocation }
+              url.query == nil, url.fragment == nil else { throw Failure.invalidLocation }
         let name = url.lastPathComponent
-        guard !name.hasPrefix("."), name.hasSuffix(".pdf"), !name.contains("/"), !name.contains("\\")
+        let expectedPath: String
+        switch (url.host ?? "", url.pathExtension) {
+        case ("local-pdf", "pdf"): expectedPath = "/" + name
+        case ("local", "epub"): expectedPath = "/epub/" + name
+        default: throw Failure.invalidLocation
+        }
+        guard url.path == expectedPath, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\")
         else { throw Failure.invalidLocation }
         return try directory(owner: owner, root: root).appendingPathComponent(name)
     }

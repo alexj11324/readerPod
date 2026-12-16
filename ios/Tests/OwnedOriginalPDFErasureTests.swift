@@ -6,7 +6,7 @@ import XCTest
 final class OwnedOriginalPDFErasureTests: XCTestCase {
     enum FixtureFailure: Error { case storageUnavailable }
 
-    func testVerifiedErasureRemovesOnlyTheCurrentOwnersOriginalPDF() throws {
+    func testVerifiedErasureRemovesOnlyTheCurrentOwnersOriginalDocuments() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? files.removeItem(at: root) }
@@ -17,10 +17,18 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         let contents = Data("%PDF-1.4 synthetic owner fixture".utf8)
         let legacy = root.appendingPathComponent("same-file.pdf")
         try contents.write(to: legacy)
-        try LocalPDFOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: a, root: root)
-        try LocalPDFOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: b, root: root)
-        let aURL = try LocalPDFOriginal.url(for: source, owner: a, root: root)
-        let bURL = try LocalPDFOriginal.url(for: source, owner: b, root: root)
+        try LocalDocumentOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: a, root: root)
+        try LocalDocumentOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: b, root: root)
+        let aURL = try LocalDocumentOriginal.url(for: source, owner: a, root: root)
+        let bURL = try LocalDocumentOriginal.url(for: source, owner: b, root: root)
+        let book = "readerpod://local/epub/book.epub"
+        let bookBytes = Data("synthetic original EPUB bytes".utf8)
+        try LocalDocumentOriginal(bookBytes, temporaryDirectory: root).commit(canonicalURL: book, owner: a, root: root)
+        try LocalDocumentOriginal(bookBytes, temporaryDirectory: root).commit(canonicalURL: book, owner: b, root: root)
+        let aBook = try LocalDocumentOriginal.url(for: book, owner: a, root: root)
+        let bBook = try LocalDocumentOriginal.url(for: book, owner: b, root: root)
+        XCTAssertEqual(try Data(contentsOf: aBook), bookBytes)
+        XCTAssertEqual(try Data(contentsOf: bBook), bookBytes)
         XCTAssertNotEqual(aURL, bURL)
         XCTAssertEqual(try Data(contentsOf: aURL), contents)
         XCTAssertEqual(try Data(contentsOf: bURL), contents)
@@ -35,7 +43,7 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         XCTAssertThrowsError(try ErasureResponse.validated(response, statusCode: 503, expectedJob: job))
         XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: b) {
             XCTFail("A's active lease must not authorize B's PDF removal")
-            try LocalPDFOriginal.erase(owner: b, root: root)
+            try LocalDocumentOriginal.erase(owner: b, root: root)
         })
         XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
             throw FixtureFailure.storageUnavailable
@@ -49,7 +57,7 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
         defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
         XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
-            try LocalPDFOriginal.erase(owner: a, root: root)
+            try LocalDocumentOriginal.erase(owner: a, root: root)
         })
         XCTAssertEqual(try Data(contentsOf: aURL), contents)
         XCTAssertEqual(try Data(contentsOf: bURL), contents)
@@ -62,7 +70,7 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ownerDirectory.path)
         defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pending.path) }
         XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
-            try LocalPDFOriginal.erase(owner: a, root: root)
+            try LocalDocumentOriginal.erase(owner: a, root: root)
         })
         XCTAssertTrue(files.fileExists(atPath: pending.path))
         XCTAssertFalse(files.fileExists(atPath: aURL.path))
@@ -74,13 +82,18 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         let receipt = try ErasureResponse.validated(response, statusCode: 200, expectedJob: job)
         XCTAssertEqual(receipt.status, .completed)
         try db.eraseVerifiedLibrary(owner: a) {
-            try LocalPDFOriginal.erase(owner: a, root: root)
+            try LocalDocumentOriginal.erase(owner: a, root: root)
         }
         XCTAssertFalse(files.fileExists(atPath: aURL.path))
         XCTAssertEqual(try Data(contentsOf: bURL), contents)
         XCTAssertEqual(try Data(contentsOf: legacy), contents)
-        XCTAssertNoThrow(try LocalPDFOriginal.erase(owner: a, root: root))
-        XCTAssertThrowsError(try LocalPDFOriginal.erase(owner: "../invalid", root: root))
+        XCTAssertFalse(files.fileExists(atPath: aBook.path))
+        XCTAssertEqual(try Data(contentsOf: bBook), bookBytes)
+        XCTAssertThrowsError(try LocalDocumentOriginal.url(
+            for: "readerpod://local/epub/book.pdf", owner: a, root: root
+        ))
+        XCTAssertNoThrow(try LocalDocumentOriginal.erase(owner: a, root: root))
+        XCTAssertThrowsError(try LocalDocumentOriginal.erase(owner: "../invalid", root: root))
         XCTAssertEqual(try Data(contentsOf: bURL), contents)
     }
 
@@ -90,7 +103,7 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         defer { try? files.removeItem(at: dir) }
         try files.createDirectory(at: dir, withIntermediateDirectories: true)
         do {
-            let selection = try LocalPDFOriginal(Data("synthetic abandoned PDF".utf8), temporaryDirectory: dir)
+            let selection = try LocalDocumentOriginal(Data("synthetic abandoned PDF".utf8), temporaryDirectory: dir)
             try withExtendedLifetime(selection) {
                 XCTAssertEqual(try files.contentsOfDirectory(atPath: dir.path).count, 1)
             }

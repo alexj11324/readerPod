@@ -111,6 +111,10 @@ As a reader who occasionally imports DRM-free EPUB e-books alongside articles, I
 
 ---
 
+### Native Files original custody (#337)
+
+A successful verified-owner Files import retains the already-validated PDF or DRM-free EPUB original in that owner's existing local archive, alongside its typed private Library entry. The file is staged until that owner's Library write commits and shares the existing owner-only erasure path. A preview, rejection, or abandoned selection must not create an archived original. A local Files import does not grant or trigger cloud transmission, and the PDFKit byte-reopen test does not substitute for an actual Original Layout interaction on the signed candidate.
+
 ### Edge Cases
 
 - **Gmail OAuth Scope / Verification Delay or Revocation**: Google restricted-scope (`gmail.readonly`) verification/CASA audit may take weeks. Newsletter Forwarding (Cloudflare Email Routing) ships independently and does NOT block on Gmail OAuth approval. If Gmail OAuth is revoked, all previously imported newsletters remain intact in Zone B/C.

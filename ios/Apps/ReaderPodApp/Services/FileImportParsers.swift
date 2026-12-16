@@ -45,7 +45,7 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
     public let epubLocatorBridge: EPUBLocatorBridge?
     public let pdfOCRReport: PDFOCRDocumentReport?
     var fileSourceType: SourceType? = nil
-    var stagedPDFOriginal: LocalPDFOriginal? = nil
+    var stagedOriginal: LocalDocumentOriginal? = nil
 
     public init(
         id: String = UUID().uuidString,
@@ -1577,8 +1577,8 @@ public enum JSONBookmarkParser {
 // MARK: - Local Document Parser (PDF, TXT, Markdown, HTML, EPUB)
 
 public enum LocalDocumentParser {
-    /// Directory where imported local PDF binaries are preserved for native viewing.
-    public static func storedPDFDirectory() -> URL? {
+    /// One existing archive for verified owners' original Files imports.
+    public static func storedOriginalDirectory() -> URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
@@ -1587,10 +1587,10 @@ public enum LocalDocumentParser {
             .appendingPathComponent("PDFs", isDirectory: true)
     }
 
-    /// Resolves the archived original only for the explicitly supplied signed owner.
-    public static func localPDFURL(forCanonicalURL canonicalURL: String, owner: String) -> URL? {
-        guard let root = storedPDFDirectory() else { return nil }
-        return try? LocalPDFOriginal.url(for: canonicalURL, owner: owner, root: root)
+    /// Resolves a PDF or EPUB original only for the explicitly supplied signed owner.
+    public static func localOriginalURL(forCanonicalURL canonicalURL: String, owner: String) -> URL? {
+        guard let root = storedOriginalDirectory() else { return nil }
+        return try? LocalDocumentOriginal.url(for: canonicalURL, owner: owner, root: root)
     }
 
     /// Extracts selectable text from a local PDF via `PDFKit.PDFDocument` + `PDFTextLayerPolicy`
@@ -1668,7 +1668,7 @@ public enum LocalDocumentParser {
             pdfOCRReport: report
         )
         entry.fileSourceType = .pdf
-        entry.stagedPDFOriginal = try rawData.map { try LocalPDFOriginal($0) }
+        entry.stagedOriginal = try rawData.map { try LocalDocumentOriginal($0) }
         return entry
     }
 
@@ -1725,7 +1725,7 @@ public enum LocalDocumentParser {
             pdfOCRReport: extracted.report
         )
         entry.fileSourceType = .pdf
-        entry.stagedPDFOriginal = try LocalPDFOriginal(rawData)
+        entry.stagedOriginal = try LocalDocumentOriginal(rawData)
         return entry
     }
 
@@ -1898,12 +1898,15 @@ public enum LocalDocumentParser {
             throw FileImportError.emptyFile(url.lastPathComponent)
         }
 
-        return try parseEPUB(
+        var entry = try parseEPUB(
             data: archiveData,
             filename: url.lastPathComponent,
             publishedAt: resourceValues?.contentModificationDate,
             limits: limits
         )
+        // Stage only a validated Files original, not an in-memory parser preview.
+        entry.stagedOriginal = try LocalDocumentOriginal(archiveData)
+        return entry
     }
 
     /// Parses an in-memory `.epub` archive via `ZIPFoundation` + `EPUBImportSecurityPolicy`
@@ -2105,11 +2108,13 @@ public enum LocalDocumentParser {
             )
 
             let slug = makeSlug(from: baseFilename)
+            let fingerprint = SHA256.hash(data: archiveData).prefix(8)
+                .map { String(format: "%02x", $0) }.joined()
             var entry = ImportedLibraryEntry(
                 title: projection.title,
                 author: projection.author,
                 domain: "local.epub",
-                sourceURL: "readerpod://local/epub/\(slug).epub",
+                sourceURL: "readerpod://local/epub/\(slug)-\(fingerprint).epub",
                 tags: ["epub", "imported"],
                 note: "",
                 blocks: projection.blocks,
@@ -2519,10 +2524,10 @@ public extension ReaderPodAppStore {
                     highlightsNotSaved += entry.highlights.count
                     continue
                 }
-                if let original = entry.stagedPDFOriginal, let owner = scope.owner {
+                if let original = entry.stagedOriginal, let owner = scope.owner {
                     do {
-                        guard let root = LocalDocumentParser.storedPDFDirectory() else {
-                            throw LocalPDFOriginal.Failure.invalidLocation
+                        guard let root = LocalDocumentParser.storedOriginalDirectory() else {
+                            throw LocalDocumentOriginal.Failure.invalidLocation
                         }
                         try original.commit(canonicalURL: source.key, owner: owner, root: root)
                     } catch {

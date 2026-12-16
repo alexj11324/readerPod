@@ -787,10 +787,10 @@ public final class ReaderPodAppStore {
         guard localLibraryScope == .account(owner), signedReadingOwner == owner,
               let database else { throw LibrarySyncError.staleCommit }
         try database.eraseVerifiedLibrary(owner: owner) {
-            guard let root = LocalDocumentParser.storedPDFDirectory() else {
-                throw LocalPDFOriginal.Failure.invalidLocation
+            guard let root = LocalDocumentParser.storedOriginalDirectory() else {
+                throw LocalDocumentOriginal.Failure.invalidLocation
             }
-            try LocalPDFOriginal.erase(owner: owner, root: root)
+            try LocalDocumentOriginal.erase(owner: owner, root: root)
         }
         closeConnections(in: .account(owner))
         clearLibraryPresentation()

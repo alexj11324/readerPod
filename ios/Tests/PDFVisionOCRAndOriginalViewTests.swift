@@ -263,9 +263,9 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         app.isAuthenticated = true
         let owner = try XCTUnwrap(app.localLibraryScope?.owner)
         try db.setShareRecipient(owner)
-        let root = try XCTUnwrap(LocalDocumentParser.storedPDFDirectory())
-        let original = try LocalPDFOriginal.url(for: entry.sourceURL, owner: owner, root: root)
-        defer { try? LocalPDFOriginal.erase(owner: owner, root: root) }
+        let root = try XCTUnwrap(LocalDocumentParser.storedOriginalDirectory())
+        let original = try LocalDocumentOriginal.url(for: entry.sourceURL, owner: owner, root: root)
+        defer { try? LocalDocumentOriginal.erase(owner: owner, root: root) }
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
         let summary = app.importParsedEntries(entries)
@@ -273,7 +273,7 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: original), data)
         XCTAssertNotNil(PDFDocument(url: original))
         let other = try XCTUnwrap(ReadingProjection.ownerKey("fixture-other-pdf-owner"))
-        let otherPath = try LocalPDFOriginal.url(for: entry.sourceURL, owner: other, root: root)
+        let otherPath = try LocalDocumentOriginal.url(for: entry.sourceURL, owner: other, root: root)
         XCTAssertFalse(FileManager.default.fileExists(atPath: otherPath.path))
 
         let record = try XCTUnwrap(db.scopedLibrary(.account(owner)).rows.first)

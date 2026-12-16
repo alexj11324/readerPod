@@ -175,7 +175,10 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         XCTAssertEqual(entry.title, "Deep Reading & 深度阅读")
         XCTAssertEqual(entry.author, "Alan Kay, 周明")
         XCTAssertEqual(entry.domain, "local.epub")
-        XCTAssertEqual(entry.sourceURL, "readerpod://local/epub/deep-reading.epub")
+        XCTAssertNotNil(entry.sourceURL.range(
+            of: #"^readerpod://local/epub/deep-reading-[0-9a-f]{16}\.epub$"#, options: .regularExpression
+        ))
+        XCTAssertNil(entry.stagedOriginal)
         XCTAssertTrue(entry.tags.contains("epub"))
 
         let markdown = try XCTUnwrap(entry.canonicalMarkdown)
@@ -474,20 +477,29 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: temp) }
         let url = temp.appendingPathComponent("scope-test.epub")
-        try buildZIPData(files: makeStandardValidEPUBFiles()).write(to: url)
+        let data = try buildZIPData(files: makeStandardValidEPUBFiles())
+        try data.write(to: url)
         let entries = try await FileImportService.importFileAsync(at: url)
         let entry = try XCTUnwrap(entries.first)
 
         let db = try ReaderPodDatabase.inMemory()
         let app = ReaderPodAppStore(
             database: db, apiBaseURL: nil, overrideOnboardingCompleted: true,
-            spotlightAccountIDProvider: { "fixture-epub-owner" }
+            spotlightAccountIDProvider: { "fixture-epub-owner-" + temp.lastPathComponent }
         )
         app.isAuthenticated = true
         let owner = try XCTUnwrap(app.localLibraryScope?.owner)
         try db.setShareRecipient(owner)
+        let root = try XCTUnwrap(LocalDocumentParser.storedOriginalDirectory())
+        let original = try XCTUnwrap(LocalDocumentParser.localOriginalURL(forCanonicalURL: entry.sourceURL, owner: owner))
+        defer { try? LocalDocumentOriginal.erase(owner: owner, root: root) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
         let summary = app.importParsedEntries(entries)
         XCTAssertEqual(summary.itemsAdded, 1)
+        XCTAssertEqual(try Data(contentsOf: original), data)
+        let other = try XCTUnwrap(ReadingProjection.ownerKey("fixture-other-epub-owner"))
+        let otherOriginal = try LocalDocumentOriginal.url(for: entry.sourceURL, owner: other, root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: otherOriginal.path))
 
         let record = try XCTUnwrap(db.scopedLibrary(.account(owner)).rows.first)
         XCTAssertEqual(record.canonicalURL, entry.sourceURL)
