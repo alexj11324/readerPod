@@ -3212,6 +3212,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // Prove the existing account before product routing, including cache hits
     // and direct provider handlers. A service credential alone is not a user.
     let productSubject: string | undefined;
+    const isRetiredIntegration = RETIRED_EXPORT.test(endpointPath) ||
+      endpointPath === "/v1/integrations/kindle/send" ||
+      endpointPath === "/v1/integrations/sync/notion" ||
+      endpointPath === "/v1/integrations/sync/notion/import";
     const isOperatorService = hasValidWorkerSecret(request, env) && (
       (request.method === "GET" && url.pathname === "/v1/email/preview") ||
       isInternalTokenAdministration(request.method, endpointPath)
@@ -3230,7 +3234,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         } });
       }
       productSubject = access.userId;
-      if (request.method !== "POST" || url.pathname !== OWNER_BOOTSTRAP) {
+      // A static decommissioning response carries no product data and must
+      // not contact even the previous Django implementation.
+      if (!isRetiredIntegration && (request.method !== "POST" || url.pathname !== OWNER_BOOTSTRAP)) {
         const owner = await checkProductOwner(request, env, verifiedApiUserId);
         if (owner !== "active") {
           const denied = owner === "denied";
@@ -3245,14 +3251,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
     }
 
-    if (RETIRED_EXPORT.test(endpointPath) ||
-        endpointPath === "/v1/integrations/kindle/send" ||
-        endpointPath === "/v1/integrations/sync/notion" ||
-        endpointPath === "/v1/integrations/sync/notion/import" ||
-        endpointPath === EXPORT_DIRECTORY) {
-      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
-      return retiredIntegration();
-    }
+    if (isRetiredIntegration) return retiredIntegration();
+    if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;

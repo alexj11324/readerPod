@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import worker from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import test from "node:test";
 import { handleDiscoverCatalogPgSyncQueue } from "../discover-catalog-sync.ts";
 import { resumeManualDiscoverCollection, runManualDiscoverCollection } from "../manual-discover-collection.ts";
@@ -365,10 +365,28 @@ for (const crossing of [false,true]) test(
       headers:{"content-type":"application/rss+xml"}});
   });
   const beforeRefresh=bucket.records.size;
-  const refresh=await worker.fetch(new Request("https://api.example/v1/discover/feed?refresh=1"),{
-    ...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",
-  }, {waitUntil(){}});
+  const refreshURL="https://api.example/v1/discover/feed?refresh=1";
+  const refreshEnv={...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"};
+  const ctx={waitUntil(){}};
+  const reader="verified-manual-refresh-fixture";
+  setClerkJwtVerifierForTests(async token=>({ok:token===reader,sub:"manual-ordinary-reader"}));
+  t.after(()=>setClerkJwtVerifierForTests(null));
+  let ownerChecks=0;
+  setContainerFetchForTests(async request=>{
+    const path=new URL(request.url).pathname;
+    if(path==="/v1/internal/accounts/product-session"){
+      assert.equal(request.headers.get("Authorization"),"Bearer "+reader);
+      ownerChecks++;
+      return new Response(null,{status:204,headers:{"Cache-Control":"private, no-store"}});
+    }
+    assert.equal(path,"/v1/discover/feed");
+    return new Response(null,{status:503});
+  });
+  t.after(()=>setContainerFetchForTests(null));
+  assert.equal((await worker.fetch(new Request(refreshURL),refreshEnv,ctx)).status,401);
+  const refresh=await worker.fetch(new Request(refreshURL,{headers:{Authorization:"Bearer "+reader}}),refreshEnv,ctx);
   assert.ok([200,503].includes(refresh.status));
+  assert.equal(ownerChecks,1);
   assert.equal(bucket.records.size,beforeRefresh);
   assert.equal(origins,0);
   assert.deepEqual(queued,[]);
