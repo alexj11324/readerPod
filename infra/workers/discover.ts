@@ -83,6 +83,7 @@ import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
   assertDiscoverProviderAllowed,
+  isEdgeCostKillSwitchActive,
 } from "./cost-budget-guard";
 import {
   DEFAULT_JEV_ARTICLE_BATCH_SIZE,
@@ -247,8 +248,6 @@ export interface DiscoverCatalogArticle {
   catalog_source_id?: string;
   carried_from?: string;
   approval_proof_cutoff_at?: string;
-  // Private exact failed-ACK classification identity, not admission or expiry.
-  feed_review_unknown?: string;
   quality_weight: number;
   content_kind?: DiscoverContentKind;
   rights_state?: "metadata_only" | "public_or_licensed_full";
@@ -3709,6 +3708,10 @@ function ordinaryRss(source: DiscoverSourceDef) {
   return !source.adapter || source.adapter === "rss";
 }
 
+function supportsDurableCapture(source: DiscoverSourceDef) {
+  return ordinaryRss(source) || source.adapter === "publication_index";
+}
+
 function dailyRunMarkerKey(runDateUtc: string): string {
   return `discover/daily-run/v1/${runDateUtc}.json`;
 }
@@ -4284,6 +4287,23 @@ type SourceCaptureRow = Awaited<ReturnType<typeof fetchSingleFeed>> & {
 };
 type SourceCaptureBatch = SourceCaptureRow[];
 type FeedReviewMetrics = Awaited<ReturnType<typeof assessCatalogBatch>>;
+// 160 items = 2 parallel Jev waves (10 items/call * 8 concurrency) so mid-batch
+// crashes lose at most 1 chunk and confirmed chunks replay with zero duplicate spend.
+const REVIEW_CHECKPOINT_CHUNK_SIZE = DEFAULT_JEV_ARTICLE_BATCH_SIZE * DEFAULT_JEV_BATCH_CONCURRENCY * 2;
+const MAX_REVIEW_RECOVERY_ATTEMPTS = 2;
+
+type CaptureReviewState = {
+  input: string;
+  attempts: number;
+  complete: boolean;
+  rows: DiscoverCatalogArticle[];
+  metrics: FeedReviewMetrics;
+};
+type LegacyCaptureReviewState = {
+  input: string;
+  identities: string[];
+  result?: { rows: DiscoverCatalogArticle[]; metrics: FeedReviewMetrics };
+};
 type CaptureWork = {
   day: string;
   scope: string;
@@ -4291,11 +4311,7 @@ type CaptureWork = {
   settled: SourceCaptureBatch;
   recovered?: DiscoverCatalogArticle[];
   parked?: DiscoverCatalogArticle[];
-  review?: {
-    input: string;
-    identities: string[];
-    result?: { rows: DiscoverCatalogArticle[]; metrics: FeedReviewMetrics };
-  };
+  review?: CaptureReviewState | LegacyCaptureReviewState;
 };
 type CaptureCheckpoint = { value: CaptureWork; etag: string };
 type ClosedCaptureCheckpoint = { closed: true; day: string; id: string; parked?: DiscoverCatalogArticle[] };
@@ -4303,6 +4319,46 @@ type CaptureHead = CaptureCheckpoint | { closed: ClosedCaptureCheckpoint; etag: 
 const captureWorkKey = DAILY_READING_ROOT + "feed-capture-current.json";
 const captureWorkIdentity = ({ day, scope, settled, recovered, parked }: Omit<CaptureWork, "id" | "review">) =>
   readingDigest(JSON.stringify([day, scope, settled, recovered, parked]));
+
+const emptyFeedReviewMetrics = (): FeedReviewMetrics => ({
+  jevEnrichedCount: 0,
+  jevBatchRequestCount: 0,
+  jevInputTokens: 0,
+  jevOutputTokens: 0,
+  jevEstimatedCostUsd: 0,
+  jevLastError: null,
+});
+
+function normalizeCaptureReview(
+  review: CaptureReviewState | LegacyCaptureReviewState | undefined,
+): CaptureReviewState | undefined {
+  if (!review) return undefined;
+  if ("complete" in review && Array.isArray(review.rows)) {
+    return {
+      input: review.input,
+      attempts: Number.isInteger(review.attempts) && review.attempts > 0 ? review.attempts : 1,
+      complete: review.complete === true,
+      rows: review.rows,
+      metrics: review.metrics ?? emptyFeedReviewMetrics(),
+    };
+  }
+  if ("result" in review && review.result) {
+    return {
+      input: review.input,
+      attempts: 1,
+      complete: true,
+      rows: review.result.rows,
+      metrics: review.result.metrics,
+    };
+  }
+  return {
+    input: review.input,
+    attempts: 1,
+    complete: false,
+    rows: [],
+    metrics: emptyFeedReviewMetrics(),
+  };
+}
 
 async function readCaptureCheckpoint(bucket: R2Bucket): Promise<CaptureHead | undefined> {
   const stored = await bucket.get(captureWorkKey);
@@ -4335,6 +4391,27 @@ const assessmentIdentity = (row: DiscoverCatalogArticle) => readingDigest(JSON.s
   row.source_domain, row.title, row.summary, row.author_name, row.published_at,
 ]));
 
+async function applyConfirmedReview(
+  row: DiscoverCatalogArticle,
+  decision: DiscoverCatalogArticle | undefined,
+): Promise<boolean> {
+  if (!decision?.jev_assessed || !isRecentAssessment(decision) ||
+      decision.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
+      !await matchesCatalogJevEvidence(row, decision)) {
+    return false;
+  }
+  // Copy only confirmed assessment fields; never restore authority or card metadata.
+  for (const [field, value] of Object.entries(decision)) {
+    if (field.startsWith("jev_")) Object.assign(row, { [field]: value });
+  }
+  row.topics = Array.from(new Set([
+    decision.jev_primary_topic,
+    ...(decision.jev_secondary_topics ?? []),
+    ...row.topics,
+  ].filter((value): value is string => Boolean(value)))).slice(0, 5);
+  return true;
+}
+
 async function sealCaptureCheckpoint(bucket: R2Bucket, day: string, id: string) {
   const current = await readCaptureCheckpoint(bucket);
   if (!current || "closed" in current || current.value.day !== day || current.value.id !== id) return;
@@ -4352,65 +4429,100 @@ async function recoverOrdinaryCapture(
   const previous = live?.settled.filter(result => active.has(sourceStateDigest(result.source))) ?? [];
   const recovered = new Map<string, DiscoverCatalogArticle>();
   const parked = new Map<string, DiscoverCatalogArticle>();
-  const exactReview = new Map(live?.review?.result?.rows.map(row => [assessmentIdentity(row), row]));
-  const uncertain = live?.review?.result ? new Set<string>() : new Set(live?.review?.identities);
+  const priorReview = live ? normalizeCaptureReview(live.review) : undefined;
+  const exactReview = new Map(priorReview?.rows.map(row => [assessmentIdentity(row), row]));
   const raw = [...work.parked ?? [], ...live?.recovered ?? [], ...live?.settled.flatMap(result => result.items.map(row => ({
     ...row, daily_feed_key: sourceStateDigest(result.source),
   }))) ?? []];
   for (const row of raw) {
     if (!row.daily_feed_key || withdrawn.has(row.daily_feed_key)) continue;
-    const identity = assessmentIdentity(row);
-    const decision = exactReview.get(identity);
-    if (decision?.jev_assessed && isRecentAssessment(decision) && await matchesCatalogJevEvidence(row, decision)) {
-      for (const [field, value] of Object.entries(decision)) {
-        if (field.startsWith("jev_")) Object.assign(row, { [field]: value });
-      }
-      row.topics = decision.topics;
-    } else if (uncertain.has(identity)) row.feed_review_unknown = identity;
+    await applyConfirmedReview(row, exactReview.get(assessmentIdentity(row)));
     if (active.has(row.daily_feed_key)) recovered.set(row.canonical_url, row);
-    else parked.set(JSON.stringify([row.daily_feed_key,row.canonical_url]), row);
+    else parked.set(JSON.stringify([row.daily_feed_key, row.canonical_url]), row);
   }
   return { rows: [...recovered.values()], parked: [...parked.values()], previous };
 }
 
 async function assessCaptured(
-  env: DiscoverEnv, checkpoint: CaptureCheckpoint, rows: DiscoverCatalogArticle[],
+  env: DiscoverEnv,
+  checkpoint: CaptureCheckpoint,
+  rows: DiscoverCatalogArticle[],
+  canAssess: boolean,
 ): Promise<FeedReviewMetrics> {
   const input = readingDigest(JSON.stringify(rows.map(assessmentIdentity).sort()));
-  const prior = checkpoint.value.review;
-  if (prior) {
-    // Missing supplier/accounting ACK is not a permission to send again.
-    // Changed assessment inputs also cannot consume another stage's receipt.
-    if (!prior.result) {
-      const reserved = new Set(prior.identities);
-      for (const row of rows) {
-        const identity = assessmentIdentity(row);
-        if (reserved.has(identity)) row.feed_review_unknown = identity;
-      }
-      return { jevEnrichedCount: 0, jevBatchRequestCount: 0, jevInputTokens: 0, jevOutputTokens: 0,
-        jevEstimatedCostUsd: 0, jevLastError: "review_outcome_unknown" };
+  const prior = normalizeCaptureReview(checkpoint.value.review);
+  const confirmed = new Map<string, DiscoverCatalogArticle>();
+  for (const row of prior?.rows ?? []) confirmed.set(assessmentIdentity(row), row);
+
+  const remaining: DiscoverCatalogArticle[] = [];
+  for (const row of rows) {
+    if (!await applyConfirmedReview(row, confirmed.get(assessmentIdentity(row)))) {
+      remaining.push(row);
     }
-    const exact = new Map(prior.result.rows.map(row => [assessmentIdentity(row), row]));
-    for (const row of rows) {
-      const decision = exact.get(assessmentIdentity(row));
-      if (!decision?.jev_assessed || !await matchesCatalogJevEvidence(row, decision)) continue;
-      for (const [field, value] of Object.entries(decision)) {
-        if (field.startsWith("jev_")) Object.assign(row, { [field]: value });
-      }
-      row.topics = decision.topics;
-    }
-    return prior.input === input ? prior.result.metrics : {
-      ...prior.result.metrics, jevEnrichedCount: rows.filter(row => row.jev_assessed).length,
-    };
   }
-  const started = await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
-    ...checkpoint.value, review: { input, identities: rows.map(assessmentIdentity) },
+
+  const totals: FeedReviewMetrics = prior ? { ...prior.metrics } : emptyFeedReviewMetrics();
+  const finishMetrics = (overrideError?: string | null): FeedReviewMetrics => ({
+    ...totals,
+    jevEnrichedCount: prior?.input === input && remaining.length === 0
+      ? totals.jevEnrichedCount
+      : rows.filter(row => row.jev_assessed).length,
+    jevLastError: overrideError ?? totals.jevLastError,
+  });
+
+  if (remaining.length === 0 || (prior?.complete && prior.input === input)) {
+    return finishMetrics();
+  }
+  if (!canAssess) {
+    return finishMetrics(isEdgeCostKillSwitchActive(env) ? "kill_switch_active" : totals.jevLastError);
+  }
+  if (prior && !prior.complete && prior.attempts >= MAX_REVIEW_RECOVERY_ATTEMPTS) {
+    // Bounded retry ceiling prevents crash loops from causing paid retry storms
+    // without permanently poisoning items; unconfirmed rows retry cleanly next cycle.
+    return finishMetrics(totals.jevLastError || "review_retry_budget_exhausted");
+  }
+
+  const attempts = (prior?.attempts ?? 0) + 1;
+  let currentCheckpoint = await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
+    ...checkpoint.value,
+    review: { input, attempts, complete: false, rows: [...confirmed.values()], metrics: { ...totals } },
   }, checkpoint);
-  const metrics = await assessCatalogBatch(env, rows);
-  await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
-    ...started.value, review: { ...started.value.review!, result: { rows: rows.filter(row => row.jev_assessed), metrics } },
-  }, started);
-  return metrics;
+
+  for (let start = 0; start < remaining.length; start += REVIEW_CHECKPOINT_CHUNK_SIZE) {
+    const chunk = remaining.slice(start, start + REVIEW_CHECKPOINT_CHUNK_SIZE);
+    const chunkMetrics = await assessCatalogBatch(env, chunk);
+    for (const row of chunk) {
+      if (row.jev_assessed) confirmed.set(assessmentIdentity(row), row);
+    }
+    totals.jevBatchRequestCount += chunkMetrics.jevBatchRequestCount;
+    totals.jevEnrichedCount += chunkMetrics.jevEnrichedCount;
+    totals.jevInputTokens += chunkMetrics.jevInputTokens;
+    totals.jevOutputTokens += chunkMetrics.jevOutputTokens;
+    totals.jevEstimatedCostUsd += chunkMetrics.jevEstimatedCostUsd;
+    if (chunkMetrics.jevLastError) totals.jevLastError = chunkMetrics.jevLastError;
+
+    const hardStop = Boolean(
+      chunkMetrics.jevLastError && (
+        chunkMetrics.jevEnrichedCount === 0 ||
+        chunkMetrics.jevLastError.includes("budget_exceeded") ||
+        chunkMetrics.jevLastError.includes("kill_switch")
+      )
+    );
+    const isFinalChunk = start + REVIEW_CHECKPOINT_CHUNK_SIZE >= remaining.length || hardStop;
+    currentCheckpoint = await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
+      ...currentCheckpoint.value,
+      review: {
+        input,
+        attempts,
+        complete: isFinalChunk,
+        rows: [...confirmed.values()],
+        metrics: { ...totals },
+      },
+    }, currentCheckpoint);
+    if (hardStop) break;
+  }
+
+  return totals;
 }
 
 type OperatorCapture = { bucket: R2Bucket; prefix: string; allowPartial: boolean };
@@ -4560,7 +4672,7 @@ export async function refreshDiscoverCatalog(
     }));
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
-      if (!source.dailyCandidateBudget && !(completeOrdinaryCapture && (ordinaryRss(source) || source.adapter === "publication_index"))) continue;
+      if (!source.dailyCandidateBudget && !(completeOrdinaryCapture && supportsDurableCapture(source))) continue;
       let domain = source.domain.toLowerCase();
       try {
         domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
@@ -4724,10 +4836,10 @@ export async function refreshDiscoverCatalog(
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
-      const unfinishedOrdinary = durableCapture && latest && ordinaryRss(latest.source) &&
+      const unfinishedDurable = durableCapture && latest && supportsDurableCapture(latest.source) &&
         !oldItem.jev_assessed && oldItem.daily_feed_key === currentSlugs.get(oldItem.source_slug) &&
         latest.failure !== "http_410";
-      if (!options?.isolated && (!refreshedSourceSlugs.has(oldItem.source_slug) || unfinishedOrdinary)) {
+      if (!options?.isolated && (!refreshedSourceSlugs.has(oldItem.source_slug) || unfinishedDurable)) {
         byUrl.set(oldItem.canonical_url, oldItem);
       }
     }
@@ -4740,7 +4852,7 @@ export async function refreshDiscoverCatalog(
       for (const rows of [priorByUrl, byUrl]) {
         const current = rows.get(row.canonical_url);
         if (!current || (!current.jev_assessed && assessmentIdentity(current) === assessmentIdentity(row) &&
-            (row.jev_assessed || row.feed_review_unknown))) rows.set(row.canonical_url, row);
+            row.jev_assessed)) rows.set(row.canonical_url, row);
       }
     }
     let syncedSources = 0;
@@ -4890,9 +5002,6 @@ export async function refreshDiscoverCatalog(
               ...recoveredMetadataCarry,
             };
         mergedItem.daily_feed_key = sourceStateDigest(res.source);
-        if (durableCapture && priorAssessed?.feed_review_unknown === assessmentIdentity(mergedItem)) {
-          mergedItem.feed_review_unknown = priorAssessed.feed_review_unknown;
-        }
         const existing = byUrl.get(item.canonical_url);
         if (!existing || mergedItem.quality_weight > existing.quality_weight ||
             (durableCapture && existing.source_slug === mergedItem.source_slug &&
@@ -4946,15 +5055,15 @@ export async function refreshDiscoverCatalog(
     let jevOutputTokens = 0;
     let jevEstimatedCostUsd = 0;
     let jevLastError: string | null = null;
-    if (!operatorPending && isJevConfigured(env) && items.length > 0) {
+    const reviewStopped = durableCapture && isEdgeCostKillSwitchActive(env);
+    const canAssess = isJevConfigured(env) && !reviewStopped;
+    const priorReview = normalizeCaptureReview(checkpoint?.value.review);
+    const hasConfirmedReview = Boolean(priorReview?.rows.length);
+    if (!operatorPending && (canAssess || hasConfirmedReview || reviewStopped) && items.length > 0) {
       const nowMsForPriority = Date.now();
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
       for (const it of items) {
-        if (durableCapture && it.feed_review_unknown && it.feed_review_unknown === assessmentIdentity(it)) {
-          jevLastError ||= "review_outcome_unknown";
-          continue;
-        }
         if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
             it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
             (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
@@ -4983,24 +5092,45 @@ export async function refreshDiscoverCatalog(
 
       if (unassessedAll.length > 0) {
         // Review is paced; it neither truncates captured work nor closes a
-        // feed validator. Interleave older durable work with newly seen items.
+        // feed validator. Preserve fair-share source priority within fresh work
+        // and interleave it with oldest-first durable backlog.
         let reviewOrder = unassessedAll;
         if (durableCapture) {
-          const backfill: DiscoverCatalogArticle[] = [], fresh: DiscoverCatalogArticle[] = [];
+          const confirmedIds = new Set(priorReview?.rows.map(assessmentIdentity));
+          const alreadyConfirmed: DiscoverCatalogArticle[] = [];
+          const backfill: DiscoverCatalogArticle[] = [];
+          const fresh: DiscoverCatalogArticle[] = [];
           for (const item of reviewOrder) {
+            if (confirmedIds.has(assessmentIdentity(item))) {
+              alreadyConfirmed.push(item);
+              continue;
+            }
             const old = priorByUrl.get(item.canonical_url);
             (old && !old.jev_assessed && old.daily_feed_key === item.daily_feed_key ? backfill : fresh).push(item);
           }
+          const shares = new Map(sourceBudgetAllocations);
+          const fairFresh: DiscoverCatalogArticle[] = [];
+          const overflowFresh: DiscoverCatalogArticle[] = [];
+          for (const item of fresh) {
+            const remaining = shares.get(item.source_slug) ?? 0;
+            if (remaining > 0) {
+              shares.set(item.source_slug, remaining - 1);
+              fairFresh.push(item);
+            } else {
+              overflowFresh.push(item);
+            }
+          }
+          const orderedFresh = fairFresh.concat(overflowFresh);
           const admittedAt = (row: DiscoverCatalogArticle) => Date.parse(priorByUrl.get(row.canonical_url)?.discovered_at || "") || 0;
-          backfill.sort((a,b)=> admittedAt(a) - admittedAt(b));
-          reviewOrder = [];
-          for (let i = 0; i < Math.max(backfill.length, fresh.length); i++) {
-            if (fresh[i]) reviewOrder.push(fresh[i]);
+          backfill.sort((a, b) => admittedAt(a) - admittedAt(b));
+          reviewOrder = [...alreadyConfirmed];
+          for (let i = 0; i < Math.max(backfill.length, orderedFresh.length); i++) {
+            if (orderedFresh[i]) reviewOrder.push(orderedFresh[i]);
             if (backfill[i]) reviewOrder.push(backfill[i]);
           }
         }
         const boundedCandidates = reviewOrder.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
-        if (captureBucket && !checkpoint) {
+        if (canAssess && captureBucket && !checkpoint) {
           // An all-failed poll may retain earlier unassessed raw work. It
           // follows the same durable before-dispatch rule as fresh input.
           const capture = { day: runDateUtc, scope: captureScope, settled, recovered: items, parked };
@@ -5008,10 +5138,17 @@ export async function refreshDiscoverCatalog(
             ...capture, id: captureWorkIdentity(capture),
           }, captureHead);
         }
-        const result = checkpoint ? await assessCaptured(env, checkpoint, boundedCandidates)
-          : await assessCatalogBatch(env, boundedCandidates);
-        ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd } = result);
-        jevLastError = result.jevLastError || jevLastError;
+        if (checkpoint) {
+          const result = await assessCaptured(env, checkpoint, boundedCandidates, canAssess);
+          ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd } = result);
+          jevLastError = result.jevLastError || jevLastError;
+        } else if (canAssess) {
+          const result = await assessCatalogBatch(env, boundedCandidates);
+          ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd } = result);
+          jevLastError = result.jevLastError || jevLastError;
+        } else if (reviewStopped) {
+          jevLastError ||= "kill_switch_active";
+        }
       }
     }
 
@@ -5024,6 +5161,15 @@ export async function refreshDiscoverCatalog(
     const preparedMetadataTasks = shouldEnrichMetadata && enrichmentItems.length
       ? await prepareDiscoverMetadataTasks(env, enrichmentItems.filter(i => !isIndexedDomain(i.source_domain)), runDateUtc, ctx)
       : null;
+    // A stale collector that loses the R2 CAS commit must not dispatch side
+    // work for a competing catalog. Preserve the existing async lifecycle once
+    // both conditional catalog and validator writes succeed.
+    const afterCommit: Array<() => Promise<unknown>> = [];
+    const dispatchAsync = async (start: () => Promise<unknown>) => {
+      const job = start();
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
+      else await job;
+    };
 
     // Publisher Brand Registry V2 proactive pre-build (ADR-0021 Path A):
     // Immediately after Jev triage, collect unique source_domains across Discover-eligible / JEV-vetted
@@ -5069,7 +5215,7 @@ export async function refreshDiscoverCatalog(
           );
 
           if (domainsToEnqueue.length > 0) {
-            const enqueueBrandAll = Promise.all(
+            const enqueueBrandAll = () => Promise.all(
               domainsToEnqueue.map((dom) =>
                 enqueuePublisherBrandEnrichJob(
                   env,
@@ -5082,11 +5228,8 @@ export async function refreshDiscoverCatalog(
                 ).catch(() => {})
               )
             );
-            if (ctx && typeof ctx.waitUntil === "function") {
-              ctx.waitUntil(enqueueBrandAll);
-            } else {
-              await enqueueBrandAll;
-            }
+            if (durableCapture) afterCommit.push(enqueueBrandAll);
+            else await dispatchAsync(enqueueBrandAll);
           }
         }
       }
@@ -5147,7 +5290,7 @@ export async function refreshDiscoverCatalog(
           .slice(0, 40);
 
         if (toEnqueue.length > 0) {
-          const enqueueAll = Promise.all(
+          const enqueueAll = () => Promise.all(
             toEnqueue.map((entry) =>
               enqueueAuthorEnrichJob(
                 env,
@@ -5161,11 +5304,8 @@ export async function refreshDiscoverCatalog(
               ).catch(() => {})
             )
           );
-          if (ctx && typeof ctx.waitUntil === "function") {
-            ctx.waitUntil(enqueueAll);
-          } else {
-            await enqueueAll;
-          }
+          if (durableCapture) afterCommit.push(enqueueAll);
+          else await dispatchAsync(enqueueAll);
         }
       }
     }
@@ -5284,6 +5424,7 @@ export async function refreshDiscoverCatalog(
           ...metadata, ...guard(stateParent),
         });
         if (durableCapture && !stateCommit) throw Error("discover_capture_source_state_changed");
+        for (const start of afterCommit) await dispatchAsync(start);
         if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
