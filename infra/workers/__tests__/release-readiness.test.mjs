@@ -183,9 +183,13 @@ test("release-only native startup waits for actual HTTP; warm tickets cannot aut
     } });
     return privateReleaseProbe(request, env, "fixture-service",
       async () => { throw new Error("native release must not use legacy waitForPort"); },
-      (request, ready) => nativeReleaseContainerFetch(container, request, ready,
-        async signal => { assert.equal(signal.aborted, false); ++started; container.running = true; },
-        () => { ++renewed; }));
+      (request, ready) => {
+        const params = structuredClone([request.url, ready, request.headers.get("X-Worker-Secret") ?? ""]);
+        assert.deepEqual(params.map(x => typeof x), ["string", "boolean", "string"]);
+        return nativeReleaseContainerFetch(container, ...params,
+          async signal => { assert.equal(signal.aborted, false); ++started; container.running = true; },
+          () => { ++renewed; });
+      });
   };
   assert.equal((await invoke("ready", "proof")).status, 404);
   assert.equal((await invoke("native-proof", "ready")).status, 404);

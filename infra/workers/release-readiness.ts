@@ -145,22 +145,24 @@ type NativePort = { fetch(request: Request): Promise<Response> };
 type NativeContainer = { readonly running: boolean; getTcpPort(port: number): NativePort };
 
 export async function nativeReleaseContainerFetch(
-  container: NativeContainer | undefined, request: Request, readiness: boolean,
+  container: NativeContainer | undefined, requestUrl: string, readiness: boolean, workerServiceSecret: string,
   start: (signal: AbortSignal) => Promise<void>, renewActivity: () => void,
 ): Promise<Response> {
   const unavailable = () => new Response(null, { status: 503, headers: { "Cache-Control": "private, no-store" } });
-  const url = new URL(request.url);
-  if (!container || request.method !== "GET" ||
-      url.pathname !== (readiness ? "/v1/health" : "/v1/internal/release-ready")) return unavailable();
-  // Native transport only for the authenticated protected-release RPC.
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(readiness ? 43_000 : 31_000)]);
+  const url = new URL(requestUrl);
+  if (!container || url.protocol !== "https:" ||
+      url.pathname !== (readiness ? "/v1/health" : "/v1/internal/release-ready") ||
+      (readiness ? Boolean(url.search) : !workerServiceSecret)) return unavailable();
+  // RPC uses scalars on our pinned compatibility date; the deadline is local to the DO.
+  const signal = AbortSignal.timeout(readiness ? 43_000 : 31_000);
   try {
     if (readiness && !container.running && !signal.aborted) await start(signal);
     if (!container.running || signal.aborted) return unavailable();
     renewActivity();
     const tcp = container.getTcpPort(8000);
     url.protocol = "http:"; // Preserve the already-authorized operator host used by Django.
-    const internal = new Request(url, { headers: request.headers, signal, redirect: "manual" });
+    const headers = readiness ? undefined : { "X-Worker-Secret": workerServiceSecret };
+    const internal = new Request(url, { headers, signal, redirect: "manual" });
     while (!signal.aborted) {
       try {
         const result = await tcp.fetch(internal);
