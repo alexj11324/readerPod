@@ -280,14 +280,34 @@ def pair(gate, plan, signer, phase, worker, *, direct=False):
     if not direct:
         return _pair(gate, plan, signer, phase, worker, budget=None)
     budget = ProofBudget(DIRECT_PROOF_SECONDS)
-    with enforce_proof_deadline(budget):
-        return _pair(gate, plan, signer, phase, worker, budget=budget)
+    trace = {"attempts": 0, "stage": "deadline_setup", "first_failed_stage": None, "last_failed_stage": None}
+    try:
+        with enforce_proof_deadline(budget):
+            return _pair(gate, plan, signer, phase, worker, budget=budget, trace=trace)
+    except Exception:
+        # One fixed receipt on the protected forward path. Do not print
+        # any exception, request, provider response or release identity.
+        try:
+            print(json.dumps({"event": "forward_pair_probe_diagnostic", **trace}), flush=True)
+        except OSError:
+            pass
+        raise
 
 
-def _pair(gate, plan, signer, phase, worker, *, budget):
+def _pair(gate, plan, signer, phase, worker, *, budget, trace=None):
     direct = budget is not None
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
     first = None
+
+    def mark(stage):
+        if trace is not None:
+            trace["stage"] = stage
+
+    def probe(nonce):
+        mark("signed_http")
+        result = signed_proof(signer, phase, worker, nonce, gate, budget=budget)
+        mark("post_proof_authority")
+        return result
 
     def scoped_read(method, path):
         step_need(method == "GET", Reason.SCOPE)
@@ -298,17 +318,22 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
     if budget:
         # A 100% control-plane deployment can lead the edge. Allow brief
         # propagation before sending any ticket; a masked 404 remains hard.
+        mark("edge_grace")
         budget.wait_for_edge()
+        mark("initial_position")
         check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
         budget.remaining()
 
     for attempt in range(7):
+        if trace is not None:
+            trace["attempts"] = attempt + 1
         try:
             if budget and attempt:
+                mark("retry_position")
                 check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
             kwargs = {"get": scoped_read} if budget else {}
-            ready = gate.verify(expected, **kwargs,
-                probe=lambda nonce: signed_proof(signer, phase, worker, nonce, gate, budget=budget))
+            mark("pre_proof_authority")
+            ready = gate.verify(expected, **kwargs, probe=probe)
             if budget:
                 budget.remaining()
             return ready
@@ -316,6 +341,10 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             if not direct and not isinstance(error, (RuntimeError, ValueError)):
                 raise
             latest = safe_reason(error)
+            if trace is not None:
+                trace["last_failed_stage"] = trace["stage"]
+                if trace["first_failed_stage"] is None:
+                    trace["first_failed_stage"] = trace["stage"]
             if first is None:
                 first = latest
             # A private 503 also represents an explicit build/schema rejection.
@@ -323,6 +352,7 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
                 raise ReleaseStepError(first, latest) from None
             if budget:
                 try:
+                    mark("retry_backoff")
                     budget.backoff()
                 except ReleaseStepError:
                     raise ReleaseStepError(first, Reason.DEADLINE) from None
