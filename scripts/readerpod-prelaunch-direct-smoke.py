@@ -31,13 +31,24 @@ def trial(fault=None,override=None):
         def __init__(self,*a,**kw):pass
         def __enter__(self):return self
         def __exit__(self,*a):return False
-    gate=SimpleNamespace(cf=None,IMAGE_PREFIX="fixture@",OPERATOR_HOST="fixture.invalid",
-        gate=SimpleNamespace(DIGEST=m.re.compile(r"sha256:[a-f0-9]{64}"),VERSION=m.re.compile(r"[a-f0-9-]{36}")))
+    gate=SimpleNamespace(cf=None,IMAGE_PREFIX="fixture@",OPERATOR_HOST="fixture.invalid", A="fixture-account",
+        WORKER="fixture-worker", gate=SimpleNamespace(DIGEST=m.re.compile(r"sha256:[a-f0-9]{64}"),
+        VERSION=m.re.compile(r"[a-f0-9-]{36}"),
+        normalize=lambda *_: {"container":{"rollout_complete": True, "active_image_digests": [state["image"]],
+                                          "running_instance_count": 1}}))
     def snapshot(_):
         return dict(app_path=plan["app_path"],worker_version=state["worker"],active_rollout_id=state["rollout"],
            container_image=gate.IMAGE_PREFIX+state["image"],app_version=state["app_version"])
     def cf(method, route):
-        assert method == "GET" and route == plan["app_path"] + "/rollouts/" + owned
+        assert method == "GET"
+        if route == plan["app_path"] + "/instances-v2":
+            return []
+        if route == plan["app_path"] + "/rollouts/" + rollback:
+            return {"id": rollback, "target_version": 139, "status": "completed",
+                    "description": "ReaderPod protected rollback-django " + plan["change_id"] + " run:1234",
+                    "current_configuration": {"image": gate.IMAGE_PREFIX + d1},
+                    "target_configuration": {"image": gate.IMAGE_PREFIX + d0}}
+        assert route == plan["app_path"] + "/rollouts/" + owned
         receipt_reads.append(state["worker"])
         if fault == "worker_races_ownership_read" and len(receipt_reads) == 2:
             state["worker"] = "unrelated"
@@ -54,7 +65,8 @@ def trial(fault=None,override=None):
         return plan["app_path"], {
             "version": state["app_version"], "active_rollout_id": state["rollout"],
             "configuration": {"image": gate.IMAGE_PREFIX + state["image"]},
-        }, {"versions": [{"version_id": state["worker"], "percentage": 100}]}
+        }, {"id":"12121212-1212-4121-8121-121212121212",
+            "versions": [{"version_id": state["worker"], "percentage": 100}]}
     gate.snapshot,gate.cf,gate.authority=snapshot,cf,authority
     def apply(change,p,phase):
         assert p["expected_worker_in_phase"]==state["worker"]==old
@@ -100,6 +112,7 @@ def trial(fault=None,override=None):
             assert (state["worker"],state["image"],w,d)==(old,d0,old,d0)
             calls.append("restored-health")
             if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
+            if fault=="after_deep_competing_revision":state["app_version"] += 1
         for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,ReleaseSigner=Signer,rendered=render,upload=upload,activate=activate,pair=prove).items():
             stack.enter_context(patch.object(m,name,val))
         def incumbent(_gate, _baseline, _capability):
@@ -123,7 +136,10 @@ def trial(fault=None,override=None):
         config=json.loads((p/"wrangler.jsonc").read_text())
         config["triggers"]["crons"]=[current.QUARTER_HOUR]
         (w0/"wrangler.jsonc").write_text(json.dumps(config))
-        baseline = SimpleNamespace(live=SimpleNamespace(worker=old, source=base_source, image=d0),
+        live = m.custody.Serving(old,"13131313-1313-4131-8131-131313131313",
+            m.datetime(2026,12,14,tzinfo=m.UTC),base_source,"8"*64,1797220000,d0,"sha256:"+"b"*64,137,
+            "14141414-1414-4141-8141-141414141414","fixture-origin")
+        baseline = SimpleNamespace(live=live, anchor=live, deployment_run=1021,
                                    manifest={key: plan[key] for key in ("app_path","account_id","worker_name","migration_leaf_digest")})
         def resolve(*_):
             if fault == "still_live":
@@ -132,15 +148,12 @@ def trial(fault=None,override=None):
         def main_position(*_):
             if fault == "canonical_changed" and calls == ["upload-W1"]:
                 raise RuntimeError("canonical head moved")
-        def rollback_proof(g, w, rid, op, run, failed_digest, capability):
-            assert g is gate and (rid, op, run, failed_digest) == (rollback, plan["change_id"], "1234", d1)
-            assert (state["worker"], state["image"], state["app_version"]) == (old, d0, 139)
-            assert calls[-1] == "restored-health"
-            return {"synthetic": "owned rollback attestation"}
         for name, val in dict(resolve=resolve, require_target=lambda *_: (config,config), check_live=incumbent,
-                              require_current_main=main_position, attest_rollback=rollback_proof).items():
+                              require_current_main=main_position).items():
             stack.enter_context(patch.object(m.custody,name,val))
-
+        from contextlib import redirect_stdout
+        from io import StringIO
+        emitted = stack.enter_context(redirect_stdout(StringIO()))
         try:
             r=m.run_prelaunch_direct(observed,plan["change_id"],w0,p)
             assert r["worker"]==w1 and fault is None and not override
@@ -161,6 +174,17 @@ def trial(fault=None,override=None):
                 assert "rollback_stage=restore_worker rollback_reason=competing_rollout" in str(error)
             if fault == "competing_revision_after_worker_restore":
                 assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
+        result = [json.loads(line) for line in emitted.getvalue().splitlines() if line.startswith("{")]
+        if fault == "proof_fail":
+            assert len(result) == 1
+            assert result[0]["restored"] == {
+                "worker":old,"deployment":"12121212-1212-4121-8121-121212121212", "rollout":rollback,
+                "revision":139,"source":base_source,"artifact":"8"*64,"image":d0,"app_path":base_app,
+                "change":plan["change_id"],
+            }
+            assert result[0]["run"] == 1234 and result[0]["origin"]["run"] == 1021
+        else:
+            assert result == []
     return state,calls
 assert trial()[1]==["upload-W1","django-first","activate-W1","typed-proof"]
 s,c=trial("proof_fail");assert (s["worker"],s["image"])==(old,d0) and c[-3:]==["restore-incumbent","rollback-django","restored-health"]
@@ -185,6 +209,7 @@ assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1
 assert trial(override={"original_worker":"bc037095-0b54-4ef3-abe3-183ffde0f0e4"})[1]==[]
 assert trial(override={"from_digest":"sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"})[1]==[]
 trial("rollback_failure")
+s,c=trial("after_deep_competing_revision"); assert s["app_version"]==140 and c[-1]=="restored-health"
 def versions_only_commands():
     import tempfile
 
