@@ -9,7 +9,14 @@ concurrency:
   cancel-in-progress: false
 jobs:
   collect:
-    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && vars.READERPOD_MANUAL_COLLECTION_ENABLED == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' && github.repository_id == '1486452289' &&
+      github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor &&
+      github.run_attempt == 1 && vars.READERPOD_MANUAL_COLLECTION_ENABLED == 'true'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 5
@@ -57,6 +64,7 @@ jobs:
           import os
           import re
           import urllib.error
+          import urllib.parse
           import urllib.request
           import uuid
           from datetime import datetime, timezone
@@ -119,6 +127,34 @@ jobs:
               or not exact_worker(exact.get("producers"), exact.get("producers_total_count"))
               or not exact_worker(exact.get("consumers"), exact.get("consumers_total_count"))):
               raise SystemExit("Configured queue is not the exact ReaderPod production import queue; no message was submitted")
+
+          def request_identity():
+              endpoint = urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+              if (endpoint.scheme != "https" or not endpoint.hostname
+                      or not endpoint.hostname.endswith(".actions.githubusercontent.com")
+                      or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
+                  raise ValueError("expected GitHub Actions OIDC endpoint")
+              audience = "urn:readerpod:discover:manual-collection:" + issued
+              pairs = [(key, val) for key, val in urllib.parse.parse_qsl(endpoint.query) if key != "audience"]
+              endpoint = endpoint._replace(query=urllib.parse.urlencode(pairs + [("audience", audience)]))
+              request = urllib.request.Request(endpoint.geturl(), headers={
+                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+                  "Accept": "application/json",
+              })
+              with opener.open(request, timeout=15) as response:
+                  raw = response.read(16385)
+                  if response.status != 200 or len(raw) > 16384:
+                      raise ValueError("invalid bounded issuer response")
+              reply = json.loads(raw)
+              assertion = reply.get("value") if isinstance(reply, dict) else None
+              if not isinstance(assertion, str) or len(assertion) > 8192 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", assertion):
+                  raise ValueError("missing OIDC assertion")
+              return assertion
+
+          try:
+              body["proof"] = request_identity()
+          except (KeyError, OSError, ValueError):
+              raise SystemExit("GitHub Actions identity unavailable; no message was submitted") from None
 
           try:
               accepted = call("POST", queue_url + "/messages", dict(content_type="json", body=body)).get("success") is True
