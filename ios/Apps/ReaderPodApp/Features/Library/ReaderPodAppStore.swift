@@ -1244,6 +1244,8 @@ public final class ReaderPodAppStore {
                             if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
+                        case .failure(.publisherRestricted):
+                            self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: .publisherRestricted, showBanner: true)
                         case .failure(let error):
                             if backendTextCount == 0 {
                                 self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
@@ -2007,6 +2009,13 @@ public final class ReaderPodAppStore {
         }
         var updated = items[idx]
         let reason = error.localizedDescription
+        if case .publisherRestricted = error, updated.sourceType == .web {
+            updated.recordVerifiedPublisherRestriction()
+            items[idx] = updated
+            persist(updated, includeContent: false)
+            if showBanner { bannerMessage = "Couldn't extract article: \(reason)" }
+            return
+        }
         let hasOnlyPlaceholder = updated.blocks.isEmpty
             || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
         guard hasOnlyPlaceholder || updated.importStatus != "ready" else {
@@ -2156,6 +2165,11 @@ public final class ReaderPodAppStore {
             incomingIsPaywall: isPaywallHandoff
         )
         if updateDecision.blockedShorterOverwrite {
+            if updated.hasOwnerPaywallBadge {
+                updated.clearOwnerBadgeAfterIncompleteRecheck()
+                items[idx] = updated
+                persist(updated, includeContent: false)
+            }
             LiveServicesManager.reliabilityTelemetry.recordReaderUnexpectedContentReplace(
                 operationID: UUID().uuidString.lowercased(),
                 sourceType: ReliabilitySourceType(sourceType: updated.sourceType, isRSS: updated.savedVia == .rss),
@@ -2171,29 +2185,18 @@ public final class ReaderPodAppStore {
             return
         }
         if isPaywallHandoff {
-            let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
-            let existingCleanPreview = updated.blocks.filter {
-                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-            }
-            var mergedPaywallBlocks = extracted.blocks
-            if !mergedPaywallBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
-                mergedPaywallBlocks.insert(existingCover, at: 0)
-            }
-            let extractedCleanPreview = mergedPaywallBlocks.filter {
-                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-            }
-            if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
-                mergedPaywallBlocks.append(contentsOf: existingCleanPreview)
-            }
-            updated.blocks = mergedPaywallBlocks
+            // Current policy changes presentation, not the retained edition.
             updated.accessState = .paywallPreview
             updated.fallbackReason = extracted.fallbackReason
             updated.ownerPaywallConfirmedInSession = true
-            updated.bodyCompleteness = .partial
-            updated.contentVersion = updateDecision.nextContentVersion
-        } else if extracted.accessState == .fetchFailed {
+            updated.importStatus = "fallback"
+            items[idx] = updated
+            persist(updated, includeContent: false)
+            return
+        }
+        let hadOwnerBadge = updated.hasOwnerPaywallBadge
+        updated.ownerPaywallConfirmedInSession = false
+        if extracted.accessState == .fetchFailed {
             updated.blocks = []
             updated.accessState = .fetchFailed
             updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
@@ -2227,6 +2230,9 @@ public final class ReaderPodAppStore {
             if extracted.isPodcast || extractedTextBlocks.count >= 2 || extractedChars >= 240 {
                 updated.accessState = .publicFull
                 updated.fallbackReason = nil
+            } else if hadOwnerBadge {
+                updated.accessState = .partialExtraction
+                updated.fallbackReason = "http200_incomplete"
             }
         }
         updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)

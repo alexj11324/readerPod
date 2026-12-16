@@ -352,6 +352,7 @@ public enum LiveWebArticleExtractor {
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             logger.warning("HTTP \(http.statusCode) fetching \(effectiveURL.absoluteString, privacy: .public)")
+            if [401, 402, 403, 451].contains(http.statusCode) { return .failure(.publisherRestricted) }
             return .failure(.httpStatus(http.statusCode))
         }
 

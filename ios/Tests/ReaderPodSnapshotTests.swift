@@ -904,6 +904,21 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertEqual(merged.accessState, .publicFull)
         XCTAssertEqual(merged.bodyCompleteness, .full)
         XCTAssertEqual(merged.importStatus, "ready")
+        XCTAssertFalse(merged.suppressesReaderBody)
+        merged.recordVerifiedPublisherRestriction()
+        XCTAssertTrue(merged.suppressesReaderBody)
+        XCTAssertFalse(merged.hasOwnerPaywallBadge)
+        XCTAssertEqual(merged.fallbackReason, "publisher_restricted")
+        XCTAssertEqual(merged.blocks, prose, "Denial changes visibility, not the persisted edition")
+        var ownerHold = ownerHeld
+        ownerHold.blocks = prose
+        ownerHold.bodyCompleteness = .partial
+        XCTAssertTrue(ownerHold.hasOwnerPaywallBadge)
+        XCTAssertTrue(ownerHold.suppressesReaderBody, "Retained prose is not an authorized preview")
+        ownerHold.clearOwnerBadgeAfterIncompleteRecheck()
+        XCTAssertFalse(ownerHold.hasOwnerPaywallBadge)
+        XCTAssertTrue(ownerHold.suppressesReaderBody, "An incomplete recheck does not reauthorize the saved body")
+        XCTAssertEqual(ownerHold.blocks, prose)
 
         var denied = neutral
         denied.fallbackReason = "publisher_restricted"

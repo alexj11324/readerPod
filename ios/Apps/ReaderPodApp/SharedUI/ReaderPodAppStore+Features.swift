@@ -520,6 +520,7 @@ public extension ReaderPodAppStore {
                 incomingIsPaywall: isPaywall
             )
             if decision.blockedShorterOverwrite {
+                updated.clearOwnerBadgeAfterIncompleteRecheck()
                 return updated
             }
             let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -552,27 +553,15 @@ public extension ReaderPodAppStore {
             } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
                 updated.summary = ""
             }
-            if extracted.accessState == .paywallPreview {
-                let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
-                let existingCleanPreview = updated.blocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                var mergedBlocks = extracted.blocks
-                if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
-                    mergedBlocks.insert(existingCover, at: 0)
-                }
-                let extractedCleanPreview = mergedBlocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
-                    mergedBlocks.append(contentsOf: existingCleanPreview)
-                }
-                updated.blocks = mergedBlocks
-            } else {
-                updated.blocks = extracted.blocks
+            if isPaywall {
+                // Never mix retained saved prose into a publisher handoff preview.
+                updated.accessState = .paywallPreview
+                updated.fallbackReason = "owner_paywall_policy"
+                updated.ownerPaywallConfirmedInSession = true
+                updated.importStatus = "fallback"
+                return updated
             }
+            updated.blocks = extracted.blocks
             ArticleDocumentProjectionCache.shared.cacheExtracted(
                 articleID: updated.articleID,
                 blocks: updated.blocks,
@@ -617,6 +606,8 @@ public extension ReaderPodAppStore {
             updated.fallbackReason = "unreadable_content"
             updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
             updated.importStatus = "failed"
+        case .failure(.publisherRestricted) where updated.sourceType == .web:
+            updated.recordVerifiedPublisherRestriction()
         case .failure(let error):
             updated.accessState = .fetchFailed
             updated.fallbackReason = error.localizedDescription

@@ -213,11 +213,26 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     }
 
     var suppressesReaderBody: Bool {
-        if accessState == .paywallPreview {
-            return !hasOwnerPaywallBadge || bodyCompleteness == .full
-        }
+        // Handoff rows do not attest that cached blocks were an authorized excerpt.
+        if accessState == .paywallPreview { return true }
         return sourceType == .web && accessState == .fetchFailed &&
-            (fallbackReason == "publisher_restricted" || fallbackReason == "article_identity_conflict")
+            (fallbackReason == "publisher_restricted" || fallbackReason == "article_identity_conflict" ||
+             fallbackReason == "article_public_access_unverified")
+    }
+
+    mutating func recordVerifiedPublisherRestriction() {
+        accessState = .fetchFailed
+        fallbackReason = "publisher_restricted"
+        ownerPaywallConfirmedInSession = false
+        importStatus = "failed"
+    }
+
+    mutating func clearOwnerBadgeAfterIncompleteRecheck() {
+        guard hasOwnerPaywallBadge else { return }
+        accessState = .fetchFailed
+        fallbackReason = "article_public_access_unverified"
+        ownerPaywallConfirmedInSession = false
+        importStatus = "failed"
     }
 
     func canRunReaderProseFeature(_ displayedBlocks: [ContentBlock]) -> Bool {

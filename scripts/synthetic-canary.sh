@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ReaderPod L3: Live Synthetic Canary Gate
 # Probes 5 real live targets against the ReaderPod Edge Gateway extraction, author, and Vertex AI translation pipelines.
-# Exits 0 only if all 5 checks pass; exits non-zero immediately on any regression.
+# Exits non-zero on any failed check; reports a valid empty owner list as skipped.
 
 EDGE_BASE_URL="${EDGE_BASE_URL:-https://readerpod-edge-gateway.orvilo-preview.workers.dev}"
 EDGE_BASE_URL="${EDGE_BASE_URL%/}"
@@ -22,6 +22,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 PASS_COUNT=0
 FAIL_COUNT=0
+SKIP_COUNT=0
 TOTAL_COUNT=5
 RESULTS=()
 
@@ -33,6 +34,8 @@ record_result() {
   local details="$5"
   if [[ "$status" == "PASS" ]]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+  elif [[ "$status" == "SKIP" ]]; then
+    SKIP_COUNT=$((SKIP_COUNT + 1))
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
   fi
@@ -136,17 +139,15 @@ OWNER_FILE="$TMP_DIR/owner-policy.json"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 owner_domain="$(jq -r '.domains | sort | .[0] // empty' "$script_dir/../backend/apps/discovery/discover_owner_paywall.json")"
 if [[ -z "$owner_domain" ]]; then
-  record_result "non_allowlisted_paywall" "PASS" "200" "0" "empty approved owner policy"
+  record_result "non_allowlisted_paywall" "SKIP" "000" "0" "no owner-listed domain to probe"
 else
   read -r owner_http owner_sec <<<"$(run_post_extract "https://$owner_domain/" "$OWNER_FILE")"
   owner_ms="$(to_ms "$owner_sec")"
-  owner_policy="$(jq -r '.paywall_policy // "null"' "$OWNER_FILE")"
-  owner_reason="$(jq -r '.fallback_reason // "null"' "$OWNER_FILE")"
-  owner_blocks="$(jq -r '.blocks | length' "$OWNER_FILE")"
-  if [[ "$owner_http" == "200" && "$owner_policy" == "owner_paywall" && "$owner_reason" == "owner_paywall_policy" && "$owner_blocks" == "0" ]]; then
+  if [[ "$owner_http" == "200" && "$owner_ms" -lt 3000 ]] &&
+      jq -e 'type == "object" and .paywall_policy == "owner_paywall" and .fallback_reason == "owner_paywall_policy" and (.blocks | type == "array" and length == 0)' "$OWNER_FILE" >/dev/null 2>&1; then
     record_result "non_allowlisted_paywall" "PASS" "$owner_http" "$owner_ms" "owner policy, no body"
   else
-    record_result "non_allowlisted_paywall" "FAIL" "$owner_http" "$owner_ms" "unexpected owner policy response"
+    record_result "non_allowlisted_paywall" "FAIL" "$owner_http" "$owner_ms" "unexpected or slow owner policy response"
   fi
 fi
 
@@ -230,7 +231,7 @@ for row in "${RESULTS[@]}"; do
   printf "%-25s %-6s %-6s %-10s %s\n" "$r_id" "$r_status" "$r_http" "${r_ms}ms" "$r_details"
 done
 echo ""
-echo "Summary: ${PASS_COUNT}/${TOTAL_COUNT} PASS (${FAIL_COUNT} FAIL)"
+echo "Summary: ${PASS_COUNT}/${TOTAL_COUNT} PASS (${FAIL_COUNT} FAIL, ${SKIP_COUNT} SKIP)"
 
 if [[ "$FAIL_COUNT" -gt 0 ]]; then
   exit 1
