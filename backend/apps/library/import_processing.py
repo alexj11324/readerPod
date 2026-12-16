@@ -6,12 +6,14 @@ extracted canonical content through the same storage and status transitions.
 
 from __future__ import annotations
 
+from typing import Any
+
 from django.utils import timezone
 
 from apps.extraction.models import ImportJob
 from apps.extraction.service import ContentExtractionService
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import article_content_repo
+from apps.library.storage import TenantIsolationError, article_content_repo
 
 ARTICLE_EXTRACTION_UPDATE_FIELDS = [
     "title",
@@ -34,6 +36,38 @@ def article_has_stored_content(article: CanonicalArticle) -> bool:
     return bool(article.r2_markdown_key or article.r2_content_key or article.content_json)
 
 
+def unreadable_web_import_status(
+    source_type: str, access_state: str, blocks: list[dict[str, Any]],
+) -> tuple[str, str, str] | None:
+    """Classify only web article results that cannot promise readable text."""
+    if source_type != CanonicalArticle.SourceType.WEB:
+        return None
+    if access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT:
+        return LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, "unsupported_format"
+    is_full = access_state in {
+        CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.AUTHORIZED_FULL,
+    }
+    has_readable_text = any(
+        block.get("block_type") not in {"image", "cover", "video", "divider"}
+        and any(character.isalnum() for character in str(block.get("plain_text") or ""))
+        for block in blocks
+    )
+    if access_state == CanonicalArticle.AccessState.METADATA_ONLY or (is_full and not has_readable_text):
+        return LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, "content_not_ready"
+    return None
+
+
+def finish_unreadable_web_import(
+    item: LibraryItem, job: ImportJob, outcome: tuple[str, str, str], *, provider: str,
+) -> ImportJob:
+    item.import_status, job.status, job.error_category = outcome
+    item.save(update_fields=["import_status"])
+    job.provider_used = provider[:64]
+    job.completed_at = job.completed_at or timezone.now()
+    job.save(update_fields=["status", "error_category", "provider_used", "completed_at"])
+    return job
+
+
 def mark_import_job_extracted(
     *,
     article: CanonicalArticle,
@@ -44,6 +78,20 @@ def mark_import_job_extracted(
     """Extract and persist canonical content, then apply terminal job/item states idempotently."""
     if article_has_stored_content(article):
         terminal_status: tuple[str, str] | None = None
+        if article.source_type == CanonicalArticle.SourceType.WEB:
+            body = None
+            if article.access_state in {
+                CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.AUTHORIZED_FULL,
+            }:
+                try:
+                    body = article_content_repo.read_article_content(article, requesting_user_id=item.user_id)
+                except TenantIsolationError:
+                    body = None
+            outcome = unreadable_web_import_status(
+                article.source_type, article.access_state, (body or {}).get("blocks") or [],
+            )
+            if outcome is not None:
+                return finish_unreadable_web_import(item, job, outcome, provider=job.provider_used or "stored_body")
         if article.access_state in {
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.AUTHORIZED_FULL,
@@ -75,9 +123,15 @@ def mark_import_job_extracted(
     content_payload = extracted.to_content_payload(
         str(article.id), content_version=article.content_version
     )
+    blocks = list(content_payload.get("blocks") or [])
+    outcome = unreadable_web_import_status(article.source_type, extracted.access_state, blocks)
+    if outcome is not None and extracted.access_state != CanonicalArticle.AccessState.UNSUPPORTED_FORMAT:
+        return finish_unreadable_web_import(
+            item, job, outcome, provider=extracted.provider_used or "content_extraction",
+        )
     article_content_repo.write_article_content(
         article,
-        blocks=list(content_payload.get("blocks") or []),
+        blocks=blocks,
         detected_language=extracted.detected_language or "en",
         save_article=False,
     )

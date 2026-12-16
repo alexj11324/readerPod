@@ -35,7 +35,12 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.library.import_processing import article_has_stored_content, mark_import_job_extracted
+from apps.library.import_processing import (
+    article_has_stored_content,
+    finish_unreadable_web_import,
+    mark_import_job_extracted,
+    unreadable_web_import_status,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
     ProgressConflict,
@@ -354,35 +359,20 @@ def _apply_preextracted_content(
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
         CanonicalArticle.AccessState.FETCH_FAILED,
     )
-    # A trusted transport is not a proof of a readable article.
-    is_web_article = article.source_type == CanonicalArticle.SourceType.WEB
-
-    def retain_unreadable_attempt() -> bool:
-        item.import_status = LibraryItem.ImportStatus.FALLBACK
-        job.status = ImportJob.Status.FALLBACK
-        job.error_category = "content_not_ready"
-        job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
-        job.completed_at = timezone.now()
-        item.save(update_fields=["import_status"])
-        job.save(update_fields=["status", "error_category", "provider_used", "completed_at"])
+    def retain_unreadable_attempt(blocks: list[dict[str, Any]]) -> bool:
+        outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
+        if outcome is None:
+            return False
+        finish_unreadable_web_import(
+            item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
+        )
         return True  # Terminal evidence for this attempt; do not start a second extraction.
 
-    def is_textless_full_web_article(blocks: list[dict[str, Any]]) -> bool:
-        return (
-            is_web_article
-            and preextracted.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
-            and not any(
-                block.get("block_type") not in {"image", "cover", "video", "divider"}
-                and any(character.isalnum() for character in str(block.get("plain_text") or ""))
-                for block in blocks
-            )
-        )
-
-    if is_web_article and preextracted.access_state in (
+    if preextracted.access_state in (
         CanonicalArticle.AccessState.METADATA_ONLY,
         CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
-    ):
-        return retain_unreadable_attempt()
+    ) and retain_unreadable_attempt([]):
+        return True
 
     use_markdown = (
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
@@ -402,8 +392,8 @@ def _apply_preextracted_content(
             preextracted.markdown_body or "",
             sidecar=preextracted.sidecar,
         )
-        if is_textless_full_web_article(parsed_doc["blocks"]):
-            return retain_unreadable_attempt()
+        if retain_unreadable_attempt(parsed_doc["blocks"]):
+            return True
         if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
             return False
         detected_lang_pre = (
@@ -440,7 +430,7 @@ def _apply_preextracted_content(
             raw_blocks.append(raw_entry)
 
         if not raw_blocks and preextracted.access_state not in terminal_empty_block_states:
-            return False
+            return retain_unreadable_attempt([])
 
         built_blocks = build_content_blocks(raw_blocks)
         serialized_blocks = []
@@ -459,8 +449,8 @@ def _apply_preextracted_content(
                     block_dict[meta_key] = raw_blocks[idx][meta_key]
             serialized_blocks.append(block_dict)
 
-        if is_textless_full_web_article(serialized_blocks):
-            return retain_unreadable_attempt()
+        if retain_unreadable_attempt(serialized_blocks):
+            return True
         detected_lang_pre = (
             preextracted.detected_language.strip()
             if preextracted.detected_language and preextracted.detected_language.strip()
@@ -839,12 +829,13 @@ def import_content_url(
         except Exception:
             persisted_from_edge = False
 
-    # Fallback: in live runtime (outside pytest unit tests), extract directly if Edge SSOT
-    # payload was not provided (e.g. direct backend call or Edge timeout).
-    if (
-        not persisted_from_edge
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-        and not _article_has_stored_content(article)
+    # Existing web content must be reopened by its real owner before reporting
+    # READY. An unreadable stored pointer never starts a second extraction.
+    # A real miss keeps the existing live-only extraction fallback.
+    has_stored_content = _article_has_stored_content(article)
+    if not persisted_from_edge and (
+        (has_stored_content and article.source_type == CanonicalArticle.SourceType.WEB)
+        or (not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
     ):
         try:
             mark_import_job_extracted(article=article, item=item, job=job)

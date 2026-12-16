@@ -122,3 +122,45 @@ def test_mark_import_job_extracted_marks_unsupported_format_failed(monkeypatch):
     assert processed.status == ImportJob.Status.FAILED
     assert processed.error_category == "unsupported_format"
     assert item.import_status == LibraryItem.ImportStatus.FAILED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("readable", [False, True])
+def test_web_import_requires_readable_content_for_ready(stored, readable):
+    user = UserProfile.objects.create(clerk_user_id="import-body-proof")
+    url, hash_value = canonicalize_url("https://example.org/body-proof")
+    article = CanonicalArticle.objects.create(
+        source_type="web", canonical_url=url, url_hash=hash_value,
+        source_domain="example.org", title="Body proof",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    item = LibraryItem.objects.create(user=user, article=article, import_status=LibraryItem.ImportStatus.QUEUED)
+    job = ImportJob.objects.create(user=user, idempotency_key="processor-body-proof", submitted_url=url, source_type="web")
+    blocks = [{
+        "locator_id": "blk_v1_0000_1111aaaa", "position": 0,
+        "block_type": "paragraph" if readable else "image",
+        "plain_text": "Synthetic article text" if readable else "Image caption",
+        "media_ref": None if readable else "https://media.example.org/illustration.jpg",
+    }]
+    if stored:
+        article_content_repo.write_article_content(article, blocks=blocks)
+
+    def extract(_url):
+        assert not stored, "An unreadable stored pointer cannot trigger a new extraction"
+        return SimpleNamespace(
+            title="Body proof", authors=[], word_count=30, detected_language="en",
+            access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+            fallback_reason=None, provider_used="test", latency_ms=0, cost_units=0,
+            to_content_payload=lambda *_args, **_kwargs: {"blocks": blocks},
+        )
+
+    processed = mark_import_job_extracted(
+        article=article, item=item, job=job,
+        extraction_service=SimpleNamespace(extract=extract),  # type: ignore[arg-type]
+    )
+    item.refresh_from_db()
+    assert item.import_status == (LibraryItem.ImportStatus.READY if readable else LibraryItem.ImportStatus.FALLBACK)
+    assert processed.status == (ImportJob.Status.COMPLETED if readable else ImportJob.Status.FALLBACK)
+    if not readable:
+        assert processed.error_category == "content_not_ready"
