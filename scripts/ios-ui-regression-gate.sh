@@ -29,7 +29,7 @@ if ! grep -Fqx -- "$BOOTED_UDID" <<< "$BOOTED_DEVICES"; then
   exit 1
 fi
 
-RESULT_DIR="$ROOT_DIR/DerivedData/TestResults/layout.$(date -u +%Y%m%dT%H%M%SZ).$"
+RESULT_DIR="$ROOT_DIR/DerivedData/TestResults/layout.$(date -u +%Y%m%dT%H%M%SZ).$$"
 RESULT_BUNDLE="$RESULT_DIR/readerpod-layout-stability.xcresult"
 
 "$ROOT_DIR/scripts/readerpod-xcodebuild.sh" test \

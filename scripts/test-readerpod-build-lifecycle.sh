@@ -1,72 +1,137 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-src="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/scripts/readerpod-xcodebuild.sh"
-fixture="$(mktemp -d)"
-fixture="$(cd -P "$fixture" && pwd -P)"
-trap 'rm -rf -- "$fixture"' EXIT
-mkdir -p "$fixture"/{work/scripts,work/ios,bin,home}
-# Rewrite executable names only in the disposable fixture copies. The
-# production launcher takes no PATH/env override for these binaries.
-sed -e 's|/usr/bin/xcodebuild|xcodebuild|g' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' "$src" > "$fixture/work/scripts/readerpod-xcodebuild.sh"
-sed -e "s|'/bin/df'|'df'|g" -e "s|'/usr/bin/pgrep'|'pgrep'|g" \
-  -e "s|'/usr/bin/xcodebuild'|'xcodebuild'|g" \
-  -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' \
-  "${src%/*}/readerpod-build-lifecycle.pl" > "$fixture/work/scripts/readerpod-build-lifecycle.pl"
-grep -F 'result_path" xcodebuild -project' "$fixture/work/scripts/readerpod-xcodebuild.sh" >/dev/null
-grep -F "'-|', 'df'" "$fixture/work/scripts/readerpod-build-lifecycle.pl" >/dev/null
-grep -F "system('pgrep'" "$fixture/work/scripts/readerpod-build-lifecycle.pl" >/dev/null
-export HOME="$fixture/home" PATH="$fixture/bin:$PATH"
-export STUB_OUTPUT="$fixture/arguments" STUB_FREE=41943040 STUB_PROCESS=1 STUB_EXIT=0
-export STUB_WRAPPER="$fixture/work/scripts/readerpod-xcodebuild.sh"
-export STUB_BUILD=bash
-base="$fixture/work/DerivedData"
-pin="$base/TestResults/layout.fixture/readerpod-layout-stability.xcresult"
-lease="$HOME/Library/Caches/app.readerpod.xcode/managed-build-v1.lock"
-cat > "$fixture/bin/df" <<'EOF'
-#!/usr/bin/env bash
-printf 'Filesystem Blocks Used Available Capacity Mounted on\nfixture 1 0 %s 0%% /\n' "$STUB_FREE"
+homebase="$(cd "$(dirname "$0")/.." && pwd -P)"
+qa="$(mktemp -d)"
+qa="$(cd "$qa" && pwd -P)"
+trap 'rm -rf -- "$qa"' EXIT
+mkdir -p "$qa"/{a,b}/{scripts,ios} "$qa"/{bin,home}
+for w in a b; do
+  sed -e 's|/usr/bin/xcodebuild|xcodebuild|g' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' "$homebase/scripts/readerpod-xcodebuild.sh" > "$qa/$w/scripts/readerpod-xcodebuild.sh"
+  sed -e "s|'/bin/df'|'df'|g" -e "s|'/bin/ps'|'ps'|g" -e "s|'/usr/bin/xcrun'|'xcrun'|g" \
+      -e "s|'/usr/sbin/lsof'|'lsof'|g" -e "s|'/usr/bin/xcodebuild'|'xcodebuild'|g" \
+      -e 's|+ 180;|+ 4;|' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' \
+      "$homebase/scripts/readerpod-build-lifecycle.pl" > "$qa/$w/scripts/readerpod-build-lifecycle.pl"
+done
+export QA="$qa" HOME="$qa/home" PATH="$qa/bin:$PATH"
+export ONE=11111111-1111-1111-1111-111111111111 TWO=22222222-2222-2222-2222-222222222222
+cat > "$qa/bin/df" <<'EOF'
+#!/bin/bash
+printf 'Filesystem Blocks Used Available Capacity Mounted on\nfixture 1 0 %s 0%% /\n' "${FREE:-41943040}"
 EOF
-cat > "$fixture/bin/pgrep" <<'EOF'
-#!/usr/bin/env bash
-exit "$STUB_PROCESS"
-EOF
-cat > "$fixture/bin/xcodebuild" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$@" >> "$STUB_OUTPUT"
-if [[ "${STUB_EXTRA:-0}" == 1 ]]; then printf 'owned fixture\n' > "${TMPDIR}leftover"; fi
-if [[ "${STUB_NESTED:-0}" == 1 ]]; then
-  STUB_NESTED=0 "$STUB_BUILD" "$STUB_WRAPPER" build && exit 75
+cat > "$qa/bin/xcrun" <<'EOF'
+#!/bin/bash
+if [[ "$*" == 'simctl list devices booted --json' ]]; then
+  if [[ "${SIM_BOOTED:-yes}" != yes ]]; then echo '{"devices":{}}'; exit 0; fi
+  printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-3":[{"udid":"%s","isAvailable":true,"state":"Booted"},{"udid":"%s","isAvailable":true,"state":"Booted"}]}}' "$ONE" "$TWO"
+  exit 0
 fi
-exit "$STUB_EXIT"
+[[ "$*" == 'xcdevice list --timeout 2' ]] || exit 3
+printf '[{"platform":"com.apple.platform.iphonesimulator","available":true,"identifier":"%s","name":"Fixture one","operatingSystemVersion":"27.3"},{"platform":"com.apple.platform.iphonesimulator","available":true,"identifier":"%s","name":"Fixture two","operatingSystemVersion":"27.3"}]' "$ONE" "$TWO"
 EOF
-chmod +x "$fixture/bin/"*
-run() { bash "$STUB_WRAPPER" "$@"; }
-deny_no_build() {
-  : > "$STUB_OUTPUT"
-  if run "$@" > /dev/null 2>&1; then
-    echo 'Expected managed wrapper to refuse the fixture.' >&2
-    exit 1
-  fi
-  [[ ! -s "$STUB_OUTPUT" ]]
+cat > "$qa/bin/ps" <<'EOF'
+#!/bin/bash
+peer="${PEER:-}"
+if [[ -n "${RACE:-}" && -e "$RACE" ]]; then peer="${RACE_PEER:-unknown}"; fi
+if [[ "$1" == -axo ]]; then
+  if [[ "${HANG_PROBE:-no}" == yes ]]; then sleep 15; fi
+  printf '0 -1 kernel\n1 0 launchd\n%s 1 perl\n' "$PPID"
+  if [[ -n "$peer" ]]; then printf '999999 1 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild\n'; fi
+elif [[ "$1" == -ww ]]; then
+  case "$peer" in
+    distinct|unproven-output|managed-fd|managed-fd-replaced|managed-fd-unlocked) printf '/usr/bin/xcodebuild test -destination "platform=iOS Simulator,name=Fixture two" -derivedDataPath "%s/b/DerivedData"\n' "$QA" ;;
+    shared) printf '/usr/bin/xcodebuild test -destination "platform=iOS Simulator,id=%s" -derivedDataPath "%s/a/DerivedData"\n' "$TWO" "$QA" ;;
+    wrong) printf '/usr/bin/xcodebuild test -destination "platform=iOS,id=%s" -derivedDataPath "%s/b/DerivedData"\n' "$TWO" "$QA" ;;
+    unknown) printf '/usr/bin/xcodebuild test -destination "platform=iOS,name=Unresolved" -derivedDataPath "%s/b/DerivedData"\n' "$QA" ;;
+    settings) printf '/usr/bin/xcodebuild -showBuildSettings\n' ;;
+    *) exit 1 ;;
+  esac
+else
+  exit 2
+fi
+EOF
+cat > "$qa/bin/lsof" <<'EOF'
+#!/bin/bash
+if [[ "$*" == -nP\ -t\ +D\ * ]]; then
+  case "${SCRATCH_PROBE:-quiet}" in
+    busy) printf '12345\n'; exit 0 ;;
+    unavailable) printf 'observation failed\n' >&2; exit 1 ;;
+    quiet) exit 1 ;;
+  esac
+fi
+peer="${PEER:-}"
+if [[ -n "${RACE:-}" && -e "$RACE" ]]; then peer="${RACE_PEER:-unknown}"; fi
+case "$peer" in
+  shared) path=a ;;
+  distinct|wrong|unknown) path=b ;;
+  managed-fd|managed-fd-replaced|managed-fd-unlocked)
+    /usr/bin/perl -e '
+      my ($path, $kind) = @ARGV; my @st = stat($path);
+      $st[1]++ if $kind eq "managed-fd-replaced";
+      printf "p999999\nf7\nar\nD0x%x\ni%s\nn%s\n", $st[0], $st[1], $path;
+    ' "$PEER_LEASE" "$peer"
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+printf 'p999999\nf7\naw\nn%s/%s/DerivedData/Build/Products/proof\n' "$QA" "$path"
+EOF
+cat > "$qa/bin/xcodebuild" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" >> "$OUT"
+if [[ -n "${RACE:-}" ]]; then
+  trap 'exit 85' INT TERM
+  : > "$RACE"
+fi
+if [[ -n "${HOLD:-}" ]]; then
+  while [[ ! -e "$HOLD" ]]; do sleep .04; done
+fi
+if [[ -n "${RECORD_TMP:-}" ]]; then printf '%s' "$TMPDIR" > "$RECORD_TMP"; fi
+if [[ "${KEEP_SCRATCH:-0}" == 1 ]]; then
+  mkdir -p "${TMPDIR}nested"
+  printf owned > "${TMPDIR}nested/fixture"
+fi
+if [[ "${SCRATCH_CANARY:-}" == symlink ]]; then
+  ln -s "$QA/user-bytes" "${TMPDIR}link"
+elif [[ "${SCRATCH_CANARY:-}" == hardlink ]]; then
+  ln "$QA/user-bytes" "${TMPDIR}link"
+elif [[ "${SCRATCH_CANARY:-}" == evidence ]]; then
+  mkdir "${TMPDIR}retained.xcresult"
+  printf evidence > "${TMPDIR}retained.xcresult/witness"
+fi
+exit "${XCODE_EXIT:-0}"
+EOF
+chmod +x "$qa/bin/"*
+run() { local w="$1" id="$2"; shift 2; bash "$qa/$w/scripts/readerpod-xcodebuild.sh" test -destination "platform=iOS Simulator,id=$id" "$@"; }
+wait_for_write() {
+  local f="$1" n
+  for n in $(seq 1 100); do
+    if [[ -s "$f" ]]; then return 0; fi
+    sleep .04
+  done
+  return 1
+}
+deny() {
+  local name="$1"; shift
+  if OUT="$qa/$name" "$@" >"$qa/$name.log" 2>&1; then printf 'unexpected admission: %s\n' "$name" >&2; exit 1; fi
+  [[ ! -e "$qa/$name" ]]
 }
 
-READERPOD_MIN_FREE_GIB=1 STUB_FREE=31457279 deny_no_build test -resultBundlePath "$pin"
+build() { bash "$qa/a/scripts/readerpod-xcodebuild.sh" build "$@"; }
+base="$qa/a/DerivedData"
+pin="$base/TestResults/layout.fixture/readerpod-layout-stability.xcresult"
+lease="$HOME/Library/Caches/app.readerpod.xcode/managed-build-v1.lock"
+FREE=31457279 deny initial-low-capacity run a "$ONE" -resultBundlePath "$pin"
 [[ ! -e "$base" && ! -e "$lease" ]]
-XCODE_XCCONFIG_FILE="$fixture/external.xcconfig" deny_no_build build
+XCODE_XCCONFIG_FILE="$qa/external.xcconfig" deny inherited-config build
 [[ ! -e "$base" && ! -e "$lease" ]]
-STUB_PROCESS=0 deny_no_build build
-STUB_PROCESS=2 deny_no_build build
-[[ ! -e "$lease" ]]
-deny_no_build test -resultBundlePath "$fixture/out.xcresult"
-deny_no_build test -resultBundlePath "$base/TestResults/../outside.xcresult"
-deny_no_build test -resultBundlePath
-deny_no_build build -derivedDataPath "$fixture/override"
-deny_no_build clean
-mkdir -p "$base/TestResults" "$fixture/unmanaged"
-ln -s "$fixture/unmanaged" "$base/TestResults/linked"
-deny_no_build test -resultBundlePath "$base/TestResults/linked/rejected.xcresult"
-[[ ! -e "$fixture/unmanaged/rejected.xcresult" ]]
+deny outside-result run a "$ONE" -resultBundlePath "$qa/out.xcresult"
+deny traversal-result run a "$ONE" -resultBundlePath "$base/TestResults/../private.xcresult"
+deny missing-result run a "$ONE" -resultBundlePath
+deny output-override build -derivedDataPath "$qa/override"
+
+mkdir -p "$base/TestResults" "$qa/unmanaged"
+ln -s "$qa/unmanaged" "$base/TestResults/linked"
+deny linked-result run a "$ONE" -resultBundlePath "$base/TestResults/linked/rejected.xcresult"
+[[ ! -e "$qa/unmanaged/rejected.xcresult" ]]
 scratch="$base/.readerpod-scratch-v1"
 mkdir -p -m 700 "$scratch"/{run-DeadX12345,run-LiveX12345,run-KeepX12345,run-OopsX12345,run-Mount12345}
 chmod 700 "$scratch"
@@ -87,22 +152,119 @@ stamp Mount12345 999999999 wrong-device > "$scratch/run-Mount12345/.readerpod-ma
 cp "$scratch/run-Mount12345/.readerpod-managed-v1" "$scratch/run-Mount12345/.readerpod-completed-v1"
 mkdir -p "$base/ArchiveFixture.xcarchive"
 touch "$base/ArchiveFixture.xcarchive/keep" "$scratch/run-KeepX12345/keep"
-STUB_NESTED=1 run test -resultBundlePath "$pin"
+OUT="$qa/managed-paths" run a "$ONE" -resultBundlePath "$pin"
 [[ -d "$scratch/run-DeadX12345" && -d "$scratch/run-LiveX12345" ]]
 [[ -f "$scratch/run-KeepX12345/keep" && -f "$base/ArchiveFixture.xcarchive/keep" ]]
 scratch_dirs=("$scratch"/run-*)
 [[ "${#scratch_dirs[@]}" == 5 && -d "$scratch/run-OopsX12345" && -d "$scratch/run-Mount12345" ]]
-grep -Fx -- "$base" "$STUB_OUTPUT" >/dev/null
-grep -Fx -- "$pin" "$STUB_OUTPUT" >/dev/null
-[[ "$(grep -Fc -- '-derivedDataPath' "$STUB_OUTPUT")" == 1 && -f "$lease" ]]
+grep -Fx -- "$base" "$qa/managed-paths" >/dev/null
+grep -Fx -- "$pin" "$qa/managed-paths" >/dev/null
+[[ "$(grep -Fc -- '-derivedDataPath' "$qa/managed-paths")" == 1 && -f "$lease" ]]
 mkdir "$pin"
-deny_no_build test -resultBundlePath "$pin"
+deny existing-result run a "$ONE" -resultBundlePath "$pin"
 [[ -d "$pin" ]]
 status=0
-STUB_EXIT=61 run build || status=$?
+OUT="$qa/native-exit" XCODE_EXIT=61 build || status=$?
 scratch_dirs=("$scratch"/run-*)
-[[ "$status" == 61 && -f "$lease" && -d "$pin" && "${#scratch_dirs[@]}" == 6 ]]
-STUB_EXTRA=1 run build
-scratch_dirs=("$scratch"/run-*)
-[[ "${#scratch_dirs[@]}" == 7 ]]
-echo 'PASS: local ReaderPod build lifecycle fixtures (fake Xcode only).'
+[[ "$status" == 61 && "${#scratch_dirs[@]}" == 6 ]]
+OUT="$qa/nonempty" KEEP_SCRATCH=1 RECORD_TMP="$qa/nonempty-dir" build
+[[ ! -e "$(cat "$qa/nonempty-dir")" ]]
+printf 'original-user-bytes' > "$qa/user-bytes"
+for canary in busy unavailable; do
+  OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_PROBE="$canary" RECORD_TMP="$qa/$canary-dir" build
+  [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]
+done
+for canary in symlink hardlink evidence; do
+  OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_CANARY="$canary" RECORD_TMP="$qa/$canary-dir" build
+  [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]
+done
+[[ "$(cat "$qa/user-bytes")" == original-user-bytes ]]
+[[ "$(cat "$(cat "$qa/evidence-dir")retained.xcresult/witness")" == evidence ]]
+PEER=distinct OUT="$qa/known-separate" run a "$ONE"
+PEER=shared deny shared-output run a "$ONE"
+PEER=wrong deny wrong-platform run a "$ONE"
+PEER=unknown deny unverified-name run a "$ONE"
+PEER=unproven-output deny missing-actual-output-proof run a "$ONE"
+PEER=settings deny settings-not-read-only run a "$ONE"
+PEER=settings deny settings-blocks-performance run a "$ONE" -testPlan ReleasePerformance
+export PEER_LEASE="$(/usr/bin/perl -MDigest::SHA=sha256_hex -e '
+  my ($root,$home) = @ARGV;
+  my @st = stat($root);
+  printf "%s/Library/Caches/app.readerpod.xcode/output-%s.lock", $home, sha256_hex("$st[0]:$st[1]");
+' "$qa/b" "$HOME")"
+/usr/bin/perl -MFcntl=:DEFAULT,:flock -e '
+  my ($path,$ready,$release) = @ARGV;
+  sysopen(my $fd,$path,O_CREAT|O_RDWR,0600) or die $!;
+  flock($fd, LOCK_EX) or die $!;
+  open(my $mark, ">", $ready) or die $!; print {$mark} "ready\\n"; close $mark;
+  select undef,undef,undef,0.03 until -e $release;
+' "$PEER_LEASE" "$qa/fd-ready" "$qa/fd-release" &
+lease_mock=$!
+wait_for_write "$qa/fd-ready"
+PEER=managed-fd OUT="$qa/verified-fd" run a "$ONE"
+PEER=managed-fd-replaced deny replaced-inode-is-not-proof run a "$ONE"
+touch "$qa/fd-release"
+wait "$lease_mock"
+PEER=managed-fd-unlocked deny unlocked-inode-is-not-proof run a "$ONE"
+t=${SECONDS}
+HANG_PROBE=yes deny hanging-probe run a "$ONE"
+(( SECONDS - t < 12 ))
+deny requested-clones run a "$ONE" -parallel-testing-enabled YES
+SIM_BOOTED=no deny shutdown-simulator run a "$ONE"
+FREE=31457279 deny low-capacity run a "$ONE"
+
+# Real lease contention around mock Xcode only, on two test-owned checkout roots.
+OUT="$qa/first" HOLD="$qa/release" run a "$ONE" &
+first_job=$!
+wait_for_write "$qa/first"
+OUT="$qa/same-device" run b "$ONE" &
+same_job=$!
+OUT="$qa/other-device" run b "$TWO" &
+other_job=$!
+# The queued same-device contender in b must not reserve b's output lock.
+wait_for_write "$qa/other-device"
+wait "$other_job"
+[[ ! -e "$qa/same-device" ]]
+touch "$qa/release"
+wait "$first_job"
+wait "$same_job"
+[[ -s "$qa/same-device" ]]
+
+OUT="$qa/output-first" HOLD="$qa/release-output" run a "$ONE" &
+output_first=$!
+wait_for_write "$qa/output-first"
+OUT="$qa/output-second" run a "$TWO" &
+output_second=$!
+sleep .3
+[[ ! -e "$qa/output-second" ]]
+touch "$qa/release-output"
+wait "$output_first"
+wait "$output_second"
+[[ -s "$qa/output-second" ]]
+
+OUT="$qa/perf" HOLD="$qa/finish-perf" run a "$ONE" -testPlan ReleasePerformance &
+perf_job=$!
+wait_for_write "$qa/perf"
+OUT="$qa/during-perf" run b "$TWO" &
+parallel_job=$!
+sleep .30
+[[ ! -e "$qa/during-perf" ]]
+touch "$qa/finish-perf"
+wait "$perf_job"
+wait "$parallel_job"
+[[ -s "$qa/during-perf" ]]
+
+RACE="$qa/compatible-started" RACE_PEER=distinct HOLD="$qa/finish-compatible" OUT="$qa/compatible" run a "$ONE" &
+compatible_job=$!
+wait_for_write "$qa/compatible"
+sleep .8
+kill -0 "$compatible_job"
+touch "$qa/finish-compatible"
+wait "$compatible_job"
+[[ -f "$qa/compatible-started" ]]
+
+status=0
+RACE="$qa/foreign-started" HOLD="$qa/not-released" OUT="$qa/race" run a "$ONE" >"$qa/race.log" 2>&1 || status=$?
+[[ "$status" == 75 && -f "$qa/foreign-started" ]]
+grep -Fq 'protected stop (owned Xcode only): unknown active iOS destination' "$qa/race.log"
+printf 'PASS: managed destination and output scheduling (mock toolchain only)\n'
