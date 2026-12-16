@@ -4123,7 +4123,11 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   const backendFirst=[...ordinarySingles.slice(0,27),...approvedOthers.slice(0,4),omitted];
   const backendNext=[historicApproved,...ordinarySingles.slice(27),...approvedOthers.slice(4)];
   const olderCursor="pg.1.0123456789abcdef01234567."+backendFirst.length;
-  let lastPath;
+  const previousIndependent=release.items.filter(row=>
+    row.source_domain==="independent-writer.example.org" && !membership.has(row.canonical_url),
+  ).slice(0,2);
+  assert.equal(previousIndependent.length,2);
+  let lastPath, previousDaySnapshot=false;
   try {
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-diversity",sub:"diversity-owner-fixture"}));
     setContainerFetchForTests(async req=>{
@@ -4136,7 +4140,8 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
       if(endpoint.pathname.endsWith("/feed")) return Response.json({sections:[]},{headers});
       assert.ok(endpoint.pathname.endsWith("/for_you"));
       const page=endpoint.searchParams.get("cursor")===olderCursor;
-      return Response.json({cards:page?backendNext:backendFirst,next_cursor:page?null:olderCursor},{headers});
+      const cards=page?previousDaySnapshot?[...backendNext,...previousIndependent]:backendNext:backendFirst;
+      return Response.json({cards,next_cursor:page?null:olderCursor},{headers});
     });
     const get=path=>worker.fetch(new Request("https://api.example/v1/discover/"+path,{
       headers:{Authorization:"Bearer fixture-diversity"},
@@ -4180,6 +4185,40 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     assert.equal(new Set([...pgIds,...pgOther]).size,pgIds.length+pgOther.length);
     assert.ok(pgOther.includes(historic.canonical_url));
     assert.ok(omitted && (await readingFilter(f.env))(omitted));
+
+    // Same signed reader after midnight, before and after today's real slate.
+    // Yesterday's different two independent works remain qualified in the
+    // body inventory and are explicitly offered by the projection.
+    const raw=await f.read(DISCOVER_CATALOG_R2_KEY);
+    const yesterday=aged(1);
+    const previousDay=yesterday.slice(0,10);
+    const previousKeys=previousIndependent.map(row=>row.canonical_url);
+    const oldIndependent=release.recommendations.independent["independent-writer.example.org"];
+    assert.ok(oldIndependent.every(key=>!previousKeys.includes(key)));
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({
+      ...raw,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+    }));
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+      ...release,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+      recommendations:{
+        day:previousDay,
+        keys:release.recommendations.keys.filter(key=>!oldIndependent.includes(key)).concat(previousKeys),
+        independent:{...release.recommendations.independent,"independent-writer.example.org":previousKeys},
+      },
+    }));
+    oldRead.clear();
+    previousDaySnapshot=true;
+    const pgNextRoute="sections/for_you?limit=50&cursor="+encodeURIComponent(olderCursor);
+    const indie = keys=>keys.filter(key=>new URL(key).hostname==="independent-writer.example.org");
+    const [,waiting]=await checked(pgNextRoute);
+    assert.ok(waiting.length>=20);
+    assert.deepEqual(indie(waiting),[]);
+    previousDaySnapshot=false;
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify(raw));
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(release));
+    const [,currentDay]=await checked(pgNextRoute);
+    assert.ok(indie(currentDay).length>0);
+    assert.ok(new Set([...indie(waiting),...indie(currentDay)]).size<=2);
     // A malformed *present* current slate is not allowed to go down the
     // legacy recommendation path through any of the three public responses.
     await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
