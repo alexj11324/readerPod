@@ -5,7 +5,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from django.db import connections
+from django.db import OperationalError, connection, connections, transaction
 
 from apps.discovery.catalog_sync_api import (
     DiscoverCatalogSyncRunSchema,
@@ -179,3 +179,136 @@ def test_bounded_index_counts_cannot_certify_publisher_zero(disposition, observe
     model = SourceCaptureSettlement.model_validate(data)
     assert not model.observation_complete
     assert model.model_dump(mode="json", exclude_unset=True)["index_evidence"] == index
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["legacy-pause", "explicit-withdrawal"])
+def test_zero_does_not_ignore_cross_labeled_negative_feed_alias(withdrawn):
+    from apps.discovery.public_metadata import directory_feed_key
+
+    _replicate()
+    primary = DiscoverySource.objects.get(site_domain=ZERO)
+    alias_url = f"https://{ZERO.upper()}:443/feed/"
+    assert alias_url != primary.feed_url
+    assert directory_feed_key(alias_url) == directory_feed_key(primary.feed_url)
+    assert _evidence()["status"] == "zero_captured"
+    alias = DiscoverySource.objects.create(
+        site_domain="historical-label.example.org", name="Synthetic historic alias",
+        feed_url=alias_url, is_active=withdrawn, is_withdrawn=withdrawn,
+        feed_verified_at=datetime(2026, 12, 16, 4, tzinfo=UTC),
+    )
+    # Must fail closed even though the sealed source report contains only the
+    # original publisher row and both raw URLs are legal unique strings.
+    assert _evidence()["status"] in {"observation_incomplete", "enrollment_mismatch"}
+    assert _evidence()["durable_captured_distinct"] is None
+    with pytest.raises(ValueError, match="reason"):
+        record_source_review(**_action())
+    alias.refresh_from_db()
+    assert alias.is_active is withdrawn and alias.is_withdrawn is withdrawn
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["pause", "withdrawal"])
+@pytest.mark.parametrize("existing", [False, True], ids=["inserted-before-scan", "flips-before-lock"])
+def test_committed_concurrent_alias_prevents_review_from_prior_zero(monkeypatch, withdrawn, existing):
+    from threading import Event
+
+    from apps.discovery import source_capture_review as review
+
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    _replicate()
+    alias_url = f"https://{ZERO.upper()}:443/feed/"
+    alias_fields = {
+        "site_domain": "historical-label.example.org", "name": "Synthetic concurrent alias",
+        "feed_url": alias_url, "feed_verified_at": datetime(2026, 12, 16, 4, tzinfo=UTC),
+    }
+    existing_id = DiscoverySource.objects.create(is_active=True, **alias_fields).pk if existing else None
+    prior = _evidence()
+    assert prior["status"] == "zero_captured"
+    decision = _action(expected_evidence=prior["digest"])
+    before_alias_lock = Event()
+    writer_committed = Event()
+    real_alias_ids = review._directory_alias_ids
+
+    def at_alias_read(keys, *, include_active):
+        # Freeze identity scan on the selected side of the writer, never use
+        # timeouts/sleeps to guess whether the other transaction won the race.
+        if not include_active:
+            return real_alias_ids(keys, include_active=False)
+        if existing:
+            ids = real_alias_ids(keys, include_active=True)
+            assert existing_id in ids
+        before_alias_lock.set()
+        assert writer_committed.wait(5), "isolated writer did not commit"
+        return ids if existing else real_alias_ids(keys, include_active=True)
+
+    def change_alias():
+        try:
+            assert before_alias_lock.wait(5), "isolated reviewer did not reach its alias observation"
+            flags = {"is_active": withdrawn, "is_withdrawn": withdrawn}
+            if existing:
+                assert DiscoverySource.objects.filter(pk=existing_id).update(**flags) == 1
+                alias_id = existing_id
+            else:
+                alias_id = DiscoverySource.objects.create(**alias_fields, **flags).pk
+            writer_committed.set()
+            return alias_id
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(review, "_directory_alias_ids", at_alias_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(change_alias)
+        with pytest.raises(ValueError, match="exact current evidence"):
+            record_source_review(**decision)
+        alias_id = pending.result(timeout=5)
+
+    current = _evidence()
+    assert current["status"] == "observation_incomplete"
+    assert current["digest"] != prior["digest"]
+    assert current["durable_captured_distinct"] is None
+    assert not DiscoverDailyRunLedger.objects.get(run_date=DAY).per_source_metrics.get(REVIEW_METRICS_KEY)
+    alias = DiscoverySource.objects.get(pk=alias_id)
+    assert (alias.is_active, alias.is_withdrawn) == (withdrawn, withdrawn)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_confirmed_zero_locks_active_exact_alias_but_not_distinct_path(monkeypatch):
+    from apps.discovery import source_capture_review as review
+
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL row locks")
+    _replicate()
+    alias = DiscoverySource.objects.create(
+        site_domain="historical-label.example.org", name="Synthetic exact alias", is_active=True,
+        feed_url=f"https://{ZERO.upper()}:443/feed/",
+    )
+    different = DiscoverySource.objects.create(
+        site_domain="historical-label.example.org", name="Synthetic distinct case", is_active=True,
+        feed_url=f"https://{ZERO.upper()}:443/Feed/",
+    )
+    real_locks = review._locked_source_review_rows
+
+    def assert_writer_scope():
+        try:
+            with pytest.raises(OperationalError) as conflict:
+                with transaction.atomic():
+                    DiscoverySource.objects.select_for_update(nowait=True).get(pk=alias.pk)
+            cause = conflict.value.__cause__
+            assert (getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)) == "55P03"
+            with transaction.atomic():
+                DiscoverySource.objects.select_for_update(nowait=True).get(pk=different.pk)
+        finally:
+            connections.close_all()
+
+    def with_writer_check(labels, alias_ids):
+        locked = real_locks(labels, alias_ids)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(assert_writer_scope).result(timeout=5)
+        return locked
+
+    monkeypatch.setattr(review, "_locked_source_review_rows", with_writer_check)
+    reviewed = record_source_review(**_action())
+    assert reviewed["observed_status"] == "zero_captured"
+    assert reviewed["observed_outbox"] == "a" * 64

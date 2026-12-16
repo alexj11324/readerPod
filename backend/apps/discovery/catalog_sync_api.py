@@ -65,7 +65,11 @@ from apps.discovery.service import (
     normalize_topics,
 )
 from apps.discovery.slugs import author_slug
-from apps.discovery.source_capture_review import SourceCaptureEvidence, preserve_source_reviews
+from apps.discovery.source_capture_review import (
+    SourceCaptureEvidence,
+    discover_polling_source_rows,
+    preserve_source_reviews,
+)
 from apps.discovery.viewport_history_api import router as viewport_history_router
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
@@ -581,11 +585,7 @@ def _adapter_for_source(source: DiscoverySource) -> str:
 
 def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False) -> Iterator[DiscoverySource]:
     """An HTTP identifier is not sufficient evidence of a publisher feed."""
-    rows = (
-        DiscoverySource.objects.exclude(source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED)
-        .exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
-        .order_by("feed_url", "created_at")
-    )
+    rows = discover_polling_source_rows().order_by("feed_url", "created_at")
     if lifecycle_only:
         rows = rows.only("feed_url", "is_active", "is_withdrawn")
     elif acquisition:
