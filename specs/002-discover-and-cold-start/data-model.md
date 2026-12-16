@@ -196,7 +196,7 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 | `identity_conflict` | `BOOLEAN` | Default `false`, INDEX | `true` when same-name cross-domain ambiguity cannot be resolved safely (fail-closed) |
 | `enrichment_layer` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `rsshub` \| `native_rss` \| `firecrawl_cloud` \| `hybrid` \| `registry_cache` |
 | `enrichment_status` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `completed` \| `partial` \| `stale_refreshing` \| `failed` |
-| `last_enriched_at` | `TIMESTAMPTZ` | NULL | **V2 (`0005`)**: Drives 24h Stale-While-Revalidate freshness window |
+| `last_enriched_at` | `TIMESTAMPTZ` | NULL | **V2 (`0005`)**: Records last enrichment; age does not authorize re-enrichment of a complete author |
 | `article_count` | `INTEGER` | Default `0` | **V2 (`0005`)**: Denormalized count of deduplicated `AuthorArticle` rows |
 | `verified_at` | `TIMESTAMPTZ` | NULL | |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
@@ -267,7 +267,7 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 - Key: `discover:cold_start:v1:<lang_or_orig>` (TTL: 5 minutes) — caches the non-personalized cold-start `Top Picks`, `Trending`, and `Timeless Classics` section payloads so anonymous and first-launch users get sub-100ms edge responses without waking Django Containers unnecessarily.
 
 ### Cloudflare R2 Author Registry Index & Avatar Mirror/CDN (Zone A, `ADR-0020`)
-- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness window and Stale-While-Revalidate (`stale_while_revalidate: true`). Registry articles carry canonical `content_kind` (`article|book|podcast|newsletter|x_article|video`); textual bibliography targets count only `article`, `newsletter`, and verified long-form `x_article` entries.
+- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness classification, not age-triggered enrichment. Ordinary detail reads keep the `stale_while_revalidate` field without claiming that an old complete profile is refreshing. Registry articles carry canonical `content_kind` (`article|book|podcast|newsletter|x_article|video`); textual bibliography targets count only `article`, `newsletter`, and verified long-form `x_article` entries.
 - `authors/by-key/<domain>::<normalized_name>.json` — Composite writer index record guaranteeing strict multi-author isolation (never keyed by bare domain for multi-author publications).
 - `authors/avatars/<sha256>.<ext>` — R2-mirrored author portraits (permitted licenses only per `ADR-0012`, image magic-byte & `Content-Type` validated, `<= 2 MB` size cap), served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
 
