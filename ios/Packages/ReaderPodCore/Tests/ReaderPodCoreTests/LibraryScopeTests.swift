@@ -82,7 +82,8 @@ struct LibraryScopeTests: Sendable {
         #expect(throws: LibrarySyncError.staleCommit) {
             try store.performBulkAction(.archive, itemIDs: ["alpha", "beta"])
         }
-        #expect(try store.fetchItem(id: "beta")?.state == "queue")
+        #expect(try store.fetchItem(id: "beta") == nil)
+        #expect(try db.fetchItem(id: "beta")?.state == "queue") // Raw DB assertion only: the peer was not mutated.
         #expect(try store.fetchItem(id: "alpha")?.state == "queue")
         try db.setShareRecipient(nil)
         #expect(try store.fetchItems().isEmpty)
@@ -109,14 +110,22 @@ struct LibraryScopeTests: Sendable {
     @Test func upgradePreservesUnprovenCopiesButCannotAdoptByMatchingURLOrRetry() throws {
         let queue = try DatabaseQueue()
         try ReaderPodDatabase.migrator.migrate(queue, upTo: "v15_verified_share_handoff")
-        let unknown = row("unknown", nil), owned = row("alpha", alpha)
+        let unknown = row("unknown", nil), owned = row("alpha", alpha), other = row("beta", beta)
         let old = PendingImportRecord(idempotencyKey: "old-unbound", submittedURL: unknown.canonicalURL)
         try queue.write { db in
             try unknown.insert(db)
             try owned.insert(db)
+            try other.insert(db)
             try old.insert(db)
         }
         let db = try ReaderPodDatabase(dbWriter: queue)
+        let store = LibraryStore(database: db)
+        #expect(try store.fetchItems().isEmpty)
+        #expect(try store.fetchItem(id: owned.id) == nil)
+        #expect(try store.fetchItem(id: other.id) == nil)
+        #expect(try db.searchOffline(query: "Archive", owner: alpha).isEmpty)
+        #expect(throws: LibrarySyncError.staleCommit) { try db.scopedLibrary(.account(alpha)) }
+        #expect(throws: LibrarySyncError.staleCommit) { try db.upsert(row("not-signed-in", alpha)) }
         try db.setShareRecipient("guest-v1")
         let guest = try db.scopedLibrary(.device)
         #expect(guest.hasUnverifiedDeviceSaves && guest.rows.isEmpty)
@@ -131,6 +140,9 @@ struct LibraryScopeTests: Sendable {
         try db.setShareRecipient(alpha)
         let signed = try db.scopedLibrary(.account(alpha))
         #expect(!signed.hasUnverifiedDeviceSaves && signed.rows.map(\.id) == ["alpha"])
+        #expect(try store.fetchItem(id: owned.id)?.id == owned.id)
+        #expect(try store.fetchItem(id: other.id) == nil)
+        #expect(try db.fetchItem(id: other.id)?.id == other.id)
         #expect(try db.legacyAnnotationOwners(.account(alpha)) == [owned.id: owned.articleID])
         #expect(try db.searchOffline(query: "unknown", owner: alpha).isEmpty)
         #expect(try db.fetchItem(id: unknown.id)?.note == unknown.note)

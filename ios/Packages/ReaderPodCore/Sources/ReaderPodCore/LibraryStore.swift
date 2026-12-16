@@ -98,7 +98,10 @@ public final class LibraryStore: Sendable {
     }
 
     public func fetchItem(id: String) throws -> LocalLibraryRecord? {
-        try database.fetchItem(id: id)
+        try database.dbWriter.read { db in
+            try LocalLibraryRecord.fetchOne(db, sql:
+                "SELECT l.* FROM local_library_items l WHERE l.id=? AND \(LibraryScope.active)", arguments: [id])
+        }
     }
 
     public func fetchItems(

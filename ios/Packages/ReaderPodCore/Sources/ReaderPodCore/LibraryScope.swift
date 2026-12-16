@@ -37,12 +37,11 @@ public enum LibraryScope: Equatable, Sendable {
         """
 
     static let eligible = "l.readOwnerKey IS ? AND (\(proven))"
-    /// Store-level convenience methods also operate in standalone test or
-    /// maintenance databases, where no application session has ever existed.
-    /// Once bound, a missing/closing slot is never an anonymous guest session.
+    /// Only proved device saves may be visible in an unbound local test or
+    /// maintenance store. Restored signed rows always need their active slot.
     static let active = """
         (\(proven)) AND (
-            NOT EXISTS (SELECT 1 FROM library_session_guard)
+            (l.readOwnerKey IS NULL AND NOT EXISTS (SELECT 1 FROM library_session_guard))
             OR EXISTS (SELECT 1 FROM share_recipient r WHERE r.slot=1
                 AND l.readOwnerKey IS NULLIF(r.ownerKey,'guest-v1'))
         )
@@ -51,8 +50,8 @@ public enum LibraryScope: Equatable, Sendable {
     static func authorized(_ db: Database, owner: String?) throws -> Bool {
         if let owner, owner.isEmpty || owner == "guest-v1" { return false }
         guard let current = try recipient(db) else {
-            // A standalone LibraryStore has no App Group recipient. It still
-            // must prove ownership for each row; no API authority follows.
+            // An unbound store may host device-only records, never a signed scope.
+            guard owner == nil else { return false }
             return try Int.fetchOne(db, sql: "SELECT singleton FROM library_session_guard") == nil
         }
         return current == (owner ?? "guest-v1")

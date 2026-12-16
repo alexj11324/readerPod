@@ -113,7 +113,7 @@ As a reader who occasionally imports DRM-free EPUB e-books alongside articles, I
 
 ### Native Files original custody (#337)
 
-A successful verified-owner Files import retains the already-validated PDF or DRM-free EPUB original in that owner's existing local archive, alongside its typed private Library entry. The file is staged until that owner's Library write commits and shares the existing owner-only erasure path. A preview, rejection, or abandoned selection must not create an archived original. A local Files import does not grant or trigger cloud transmission, and the PDFKit byte-reopen test does not substitute for an actual Original Layout interaction on the signed candidate.
+A successful verified-owner Files import retains the already-validated PDF or DRM-free EPUB original in that owner's existing local archive, alongside its typed private Library entry. The file is staged until that owner's Library write commits and shares the existing owner-only erasure path. A migrated store without its active signed recipient never opens or enumerates any signed owner's files, and a single-record lookup is scoped in the same way as the Library list. A preview, rejection, or abandoned selection must not create an archived original. A local Files import does not grant or trigger cloud transmission, and the PDFKit byte-reopen test does not substitute for an actual Original Layout interaction on the signed candidate.
 
 ### Edge Cases
 
