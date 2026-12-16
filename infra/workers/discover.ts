@@ -87,7 +87,8 @@ import {
 } from "./jev";
 import { sha256Hex } from "./r2-cache";
 import {
-  discoverExposureKey, discoverRecommendationKeySet, finalDiscoverRecommendations, type DiscoverRecommendations,
+  discoverExposureKey, finalDiscoverRecommendations, liveRecommendationKeys, readDiscoverRecommendationGate,
+  type DiscoverRecommendations,
 } from "./discover-exposure";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
@@ -6312,7 +6313,9 @@ export async function handleDiscoverFeed(
     () => prepareReadingFilter(env, snapshot, observation));
   if (!ready) return selectionUnavailable();
   let readableItems = selectableArticles(snapshot.items).filter(eligible);
-  const recommendationKeys = discoverRecommendationKeySet(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return selectionUnavailable();
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
   const recommendable = (card: { canonical_url?: unknown; url?: unknown }) =>
     !recommendationKeys || recommendationKeys.has(discoverExposureKey(card) ?? "");
   const recommendationItems = recommendationKeys ? readableItems.filter(recommendable) : readableItems;
@@ -6640,7 +6643,7 @@ export async function handleDiscoverFeed(
   }
   if (recommendationKeys) {
     const selected = new Set(finalDiscoverRecommendations(
-      payload.sections.flatMap(section => section.cards), recommendationKeys,
+      payload.sections.flatMap(section => section.cards), liveRecommendationKeys(recommendationGate),
     ));
     for (const section of payload.sections) {
       section.cards = section.cards.filter(card => selected.has(card));
@@ -6822,7 +6825,9 @@ export async function handleDiscoverSectionPage(
 
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return privateSectionError();
-  const recommendationKeys = discoverRecommendationKeySet(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return privateSectionError();
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
   const readableItems = selectableArticles(snapshot.items).filter(proof.eligible)
     .filter(item => !recommendationKeys || recommendationKeys.has(discoverExposureKey(item) ?? ""));
   const savedSet = new Set(profile?.saved_urls || []);
@@ -6869,7 +6874,8 @@ export async function handleDiscoverSectionPage(
   const authorized = pageItems.filter(row => clear(row.item)).map((entry) =>
     toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
   );
-  const cards = recommendationKeys ? finalDiscoverRecommendations(authorized, recommendationKeys) : authorized;
+  const cards = recommendationKeys
+    ? finalDiscoverRecommendations(authorized, liveRecommendationKeys(recommendationGate)) : authorized;
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
       enqueueMissing: true,
@@ -7041,11 +7047,13 @@ export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<str
   if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return null;
-  const recommendationKeys = discoverRecommendationKeySet(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return null;
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
   const eligible = projectionFilter(snapshot, card => proof.eligible(card) &&
     (!recommendationKeys || recommendationKeys.has(discoverExposureKey(card) ?? "")), hiddenKeys(profile));
   const filter = await checkedProjectionFilter(env, snapshot, rows, eligible);
-  return filter ? { filter, recommendationKeys } : null;
+  return filter ? { filter, recommendationGate } : null;
 }
 
 export async function handleDiscoverRelated(

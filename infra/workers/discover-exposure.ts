@@ -158,7 +158,31 @@ export function finalDiscoverRecommendations<T extends ExposureCard>(
   return select(eligible).map(row => row.card);
 }
 
-export function discoverRecommendationKeySet(release: { recommendations?: DiscoverRecommendations }) {
-  const keys = release.recommendations?.keys;
-  return Array.isArray(keys) && keys.every(key => typeof key === "string") ? new Set(keys) : undefined;
+type RecommendationGate = { state: "legacy" } | { state: "invalid" } | {
+  state: "published"; day: string; keys: Set<string>; independent: Set<string>;
+};
+
+export function readDiscoverRecommendationGate(
+  release: { daily_run_date?: string; recommendations?: DiscoverRecommendations },
+): RecommendationGate {
+  if (!Object.hasOwn(release, "recommendations") || release.recommendations === undefined) return { state: "legacy" };
+  const record = release.recommendations;
+  if (!record || !/^\d{4}-\d{2}-\d{2}$/.test(record.day) || record.day !== release.daily_run_date ||
+      !Array.isArray(record.keys) || record.keys.some(key => typeof key !== "string" || !key) ||
+      new Set(record.keys).size !== record.keys.length) return { state: "invalid" };
+  try {
+    const independent = new Set([...issuance(record, record.day).values()].flatMap(group => [...group]));
+    return { state: "published", day: record.day, keys: new Set(record.keys), independent };
+  } catch {
+    return { state: "invalid" };
+  }
+}
+
+export function liveRecommendationKeys(gate: RecommendationGate, day = new Date().toISOString().slice(0, 10)) {
+  if (gate.state !== "published") return undefined;
+  if (gate.day === day) return gate.keys;
+  if (gate.day > day) return new Set<string>();
+  // An old slate must not issue independent articles today before today's
+  // release. Otherwise the two old slots plus today's two could reach four.
+  return new Set([...gate.keys].filter(key => !gate.independent.has(key)));
 }

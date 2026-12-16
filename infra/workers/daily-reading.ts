@@ -30,7 +30,7 @@ import {
 import type { WebExtractResponse } from "./extract";
 import { PUBLICATION_INDEXES } from "./publication-index";
 import {
-  buildDiscoverRecommendations, discoverExposureKey, discoverRecommendationKeySet,
+  buildDiscoverRecommendations, discoverExposureKey, readDiscoverRecommendationGate,
   finalDiscoverRecommendations, ordinaryRecommendationPublishers,
 } from "./discover-exposure";
 
@@ -594,10 +594,11 @@ function totals(receipts: Map<string, R2Object>) {
 // A withdrawal narrows the current slate, without issuing any new slots or
 // changing historical daily receipts, hashes, bodies or eligibility policy.
 function narrowRecommendations(release: DiscoverCatalogSnapshot, remaining: Item[]) {
-  const keys = discoverRecommendationKeySet(release);
-  if (!release.recommendations || !keys) return undefined;
-  return { ...release.recommendations,
-    keys: finalDiscoverRecommendations(remaining, keys).map(item => discoverExposureKey(item)!) };
+  const gate = readDiscoverRecommendationGate(release);
+  if (gate.state === "invalid") throw new Error("invalid_discover_recommendations");
+  if (gate.state === "legacy") return undefined;
+  return { ...release.recommendations!,
+    keys: finalDiscoverRecommendations(remaining, gate.keys).map(item => discoverExposureKey(item)!) };
 }
 
 async function publish(
@@ -609,6 +610,9 @@ async function publish(
   const previous = await input.previous();
   if (previous && (!previous.automated || !Array.isArray(previous.items))) throw Error("invalid_reading_publication");
   if (previous?.daily_run_date && previous.daily_run_date > day) throw Error("cycle_expired");
+  if (previous && readDiscoverRecommendationGate(previous).state === "invalid") {
+    throw new Error("invalid_discover_recommendations");
+  }
   const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
   const candidates: Item[] = [];
   for (const item of items) {
@@ -724,7 +728,7 @@ async function publish(
   const recommendations = buildDiscoverRecommendations(ready.sort(compareValue), day, ordinary, previous?.recommendations);
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
-    ...catalog, recommendations, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
+    ...catalog, daily_run_date: day, recommendations, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
     jev_last_error: selection.error, generated_at: effectiveAt, unproved_prior_approvals: unprovedPrior,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildDiscoverRecommendations, discoverExposureKey, finalDiscoverRecommendations,
-  ordinaryRecommendationPublishers,
+  ordinaryRecommendationPublishers, liveRecommendationKeys, readDiscoverRecommendationGate,
 } from "../discover-exposure.ts";
 
 const card = (domain, name, extra = {}) => ({ canonical_url: "https://" + domain + "/article/" + name, ...extra });
@@ -110,4 +110,35 @@ test("maximal feasible count agrees with exhaustive denominator checks on skewed
     for (const {host,p} of groups) assert.ok(names(actual).filter(n=>n===host).length*100<=expected*p);
     assert.equal(new Set(actual.map(eligibleKey)).size,actual.length);
   }
+});
+
+test("an absent legacy slate differs from present malformed or misbound data", () => {
+  assert.equal(readDiscoverRecommendationGate({daily_run_date:day}).state,"legacy");
+  for (const value of [null,{}, {day,keys:[3],independent:{}},
+    {day,keys:["same","same"],independent:{}}, {day:"2026-12-15",keys:[],independent:{}},
+    {day,keys:[],independent:{"publisher.example":["invalid"]}}]) {
+    assert.equal(readDiscoverRecommendationGate({daily_run_date:day,recommendations:value}).state,"invalid");
+  }
+  assert.equal(readDiscoverRecommendationGate({
+    daily_run_date:day,recommendations:{day,keys:[],independent:{}},
+  }).state,"published");
+});
+
+test("midnight does not issue yesterday's independent work alongside today's two", () => {
+  const [a,b,c,d]=repeat("blog.example",4);
+  const inventory=rows(45);
+  const ordinary=new Set([...normal,...names(inventory)]);
+  const yesterday=buildDiscoverRecommendations([a,b,...inventory],day,ordinary);
+  const oldGate=readDiscoverRecommendationGate({daily_run_date:day,recommendations:yesterday});
+  const nextDay="2026-12-17";
+  const waiting=finalDiscoverRecommendations([a,b,...inventory],liveRecommendationKeys(oldGate,nextDay));
+  assert.equal(waiting.length,inventory.length);
+  assert.ok(!waiting.includes(a) && !waiting.includes(b));
+  // A work originally published earlier can still be admitted by today's
+  // real slate alongside a new one, with no state change to the old receipt.
+  const today=buildDiscoverRecommendations([a,c,d,...inventory],nextDay,ordinary,yesterday);
+  const gate=readDiscoverRecommendationGate({daily_run_date:nextDay,recommendations:today});
+  const current=finalDiscoverRecommendations([a,b,c,d,...inventory],liveRecommendationKeys(gate,nextDay));
+  assert.deepEqual(current.filter(x=>new URL(x.canonical_url).hostname==="blog.example"),[a,c]);
+  assert.deepEqual(yesterday.independent["blog.example"],[a,b].map(eligibleKey));
 });

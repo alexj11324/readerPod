@@ -89,7 +89,7 @@ import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
-import { finalDiscoverRecommendations, type ExposureCard } from "./discover-exposure";
+import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
 import {
   publishedReadingEventKey,
   handleDiscoverFeed,
@@ -3660,8 +3660,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
               const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
-              if (selection.recommendationKeys && Array.isArray(payload.cards)) {
-                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], selection.recommendationKeys);
+              const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
+              if (recommendationKeys && Array.isArray(payload.cards)) {
+                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], recommendationKeys);
                 payload.items = payload.cards;
               }
               // A backend continuation promises another candidate window, not

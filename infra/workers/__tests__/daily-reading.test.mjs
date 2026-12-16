@@ -4111,8 +4111,18 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   const readPolicy={"X-ReaderPod-Discover-Policy":"completed-v3"};
   const membership=new Set(release.recommendations.keys);
   const oldRead=new Set();
-  const backendRank=release.items.slice();
-  const olderCursor="pg.1.0123456789abcdef01234567.50";
+  const ordinarySingles=release.items.filter(row=>row.source_domain.startsWith("magazine-"));
+  const historicApproved=release.items.find(row=>row.canonical_url===historic.canonical_url);
+  assert.ok(historicApproved && historicApproved.catalog_source_id);
+  const approvedOthers=release.items.filter(row=>row!==historicApproved &&
+    !ordinarySingles.includes(row) && membership.has(row.canonical_url));
+  const omitted=release.items.find(row=>!membership.has(row.canonical_url));
+  // This controlled backend order supplies both pages with real, sufficiently
+  // diverse recommendations. A thin page would legitimately exclude even
+  // the historical row after applying the actual denominator.
+  const backendFirst=[...ordinarySingles.slice(0,27),...approvedOthers.slice(0,4),omitted];
+  const backendNext=[historicApproved,...ordinarySingles.slice(27),...approvedOthers.slice(4)];
+  const olderCursor="pg.1.0123456789abcdef01234567."+backendFirst.length;
   let lastPath;
   try {
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-diversity",sub:"diversity-owner-fixture"}));
@@ -4126,8 +4136,7 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
       if(endpoint.pathname.endsWith("/feed")) return Response.json({sections:[]},{headers});
       assert.ok(endpoint.pathname.endsWith("/for_you"));
       const page=endpoint.searchParams.get("cursor")===olderCursor;
-      return Response.json({cards:backendRank.slice(page?50:0,page?undefined:50),
-        next_cursor:page?null:olderCursor},{headers});
+      return Response.json({cards:page?backendNext:backendFirst,next_cursor:page?null:olderCursor},{headers});
     });
     const get=path=>worker.fetch(new Request("https://api.example/v1/discover/"+path,{
       headers:{Authorization:"Bearer fixture-diversity"},
@@ -4170,8 +4179,16 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     assert.equal(pgRest.next_cursor,null);
     assert.equal(new Set([...pgIds,...pgOther]).size,pgIds.length+pgOther.length);
     assert.ok(pgOther.includes(historic.canonical_url));
-    const excludedEligible = release.items.find(row=>!membership.has(row.canonical_url));
-    assert.ok(excludedEligible && (await readingFilter(f.env))(excludedEligible));
+    assert.ok(omitted && (await readingFilter(f.env))(omitted));
+    // A malformed *present* current slate is not allowed to go down the
+    // legacy recommendation path through any of the three public responses.
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+      ...release,recommendations:{...release.recommendations,keys:17},
+    }));
+    for(const route of ["feed","sections/top_picks?limit=50","sections/for_you?limit=50"]) {
+      assert.equal((await get(route)).status,503,route);
+    }
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(release));
   } finally {
     setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
