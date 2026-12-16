@@ -183,7 +183,7 @@ print("Exact workflow manifest rejects seven mismatches; competing 100% and appe
 def ft_trial(fault=None):
     current = actual_pair.PRELAUNCH_INCUMBENT
     target = m.FT_TARGET
-    state = {"worker": current}
+    state = {"worker": current, "app_revision": 137}
     trace = []
     app_path = "/containers/applications/" + "a03c8db2-aa89-47ab-939a-b02854a3196d"
     ft_plan = dict(
@@ -206,7 +206,7 @@ def ft_trial(fault=None):
         assert method == "GET"
         trace.append("owned-get")
         if path == app_path:
-            return {"version": 138 if fault == "wrong-version" else 137}
+            return {"version": 138 if fault == "wrong-version" else state["app_revision"]}
         assert path == app_path + "/rollouts/" + m.FT_ROLLOUT
         return receipt
 
@@ -229,7 +229,9 @@ def ft_trial(fault=None):
     def proof(g, p, signer, phase, worker, *, direct=False):
         trace.append("signed")
         assert direct and p["artifact_id"] == m.FT_ARTIFACT and phase == "W-D" and worker == w1
-        if fault == "signed":
+        if fault == "same-image-competing":
+            state["app_revision"] = 138
+        if fault in ("signed", "same-image-competing"):
             raise actual_pair.ReleaseStepError(actual_pair.Reason.PROBE_PAIR)
         return {"source": p["source"], "worker": worker, "container_digest": target}
 
@@ -275,4 +277,7 @@ for fault in ("unapproved", "wrong-rollout", "wrong-version", "wrong-artifact", 
     assert ft_worker == actual_pair.PRELAUNCH_INCUMBENT
 assert ft_trial("signed")[1] == actual_pair.PRELAUNCH_INCUMBENT
 assert ft_trial("unrelated")[1] == "unrelated"
+ft_trace, ft_worker = ft_trial("same-image-competing")
+assert ft_worker == w1
+assert "activate:" + actual_pair.PRELAUNCH_INCUMBENT not in ft_trace
 print("FT owned resume: one signed W1, exact running Container and rollout, negative and owned Worker rollback controls")

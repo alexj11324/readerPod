@@ -198,6 +198,10 @@ def run_ft_forward(plan, current, w0_infra, w1_infra):
                     state["app_path"] == plan["app_path"] and state["active_rollout_id"] is None
                     and state["container_image"] == gate.IMAGE_PREFIX + FT_TARGET and state["worker_version"] == w1
                 ):
+                    # Same-image competing Container revisions do not
+                    # qualify as our completed recovery position.
+                    ft_owned_rollout(gate, plan)
+                    pair.check_position(gate, plan, w1, FT_TARGET)
                     pair.activate(w0_infra, current)
                     pair.check_position(gate, plan, current, FT_TARGET)
                     restored = "exact_prior_worker"
