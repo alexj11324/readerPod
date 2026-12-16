@@ -1,4 +1,5 @@
 import { servingFixture } from "./fixtures/serving-authority.mjs";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -808,8 +809,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       cards: [backendCard],
     };
     const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
     try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
       setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
         const path = new URL(request.url).pathname;
         seen.push({
           path,
@@ -877,7 +883,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
       assert.equal(seen[1]?.projection, null);
 
-      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -889,6 +895,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(fallbackResp.headers.get("Cache-Control"), "private, no-store");
       assert.deepEqual(await fallbackResp.json(), { code: "discover_selection_unavailable" });
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -924,8 +931,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       ],
     };
     const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
     try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
       setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
         seen.push({ path: new URL(request.url).pathname, search: new URL(request.url).search });
         return privateSelectionFixture(backendPayload);
       });
@@ -947,7 +959,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(seen[0]?.path, "/v1/discover/related");
       assert.ok(seen[0]?.search.includes("url=https"));
 
-      setContainerFetchForTests(async () => privateSelectionFixture({ ...backendPayload, cards: [], items: [] }));
+      setContainerFetchForTests(async request =>
+        ownerReceipt(request) ?? privateSelectionFixture({ ...backendPayload, cards: [], items: [] }));
       const emptyResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&limit=6", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -959,7 +972,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const emptyPayload = await emptyResp.json();
       assert.deepEqual(emptyPayload.cards, [], "an authoritative empty PostgreSQL result must not fall back to undismissed R2 cards");
 
-      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -972,6 +985,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(fallbackResp.headers.get("Vary"), "Authorization");
       assert.deepEqual(await fallbackResp.json(), {code:"discover_selection_unavailable"});
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -1039,6 +1053,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         "Content-Type": "application/json",
         Authorization: "Bearer clerk-user-abc-token",
       };
+      const own = request => existingOwnerReceipt(request, authHeaders.Authorization);
+      setContainerFetchForTests(async request => own(request) ??
+        (new URL(request.url).pathname === "/v1/discover/signals"
+          ? new Response(null,{status:202}) : new Response(null,{status:503})));
       const dismissResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/signals", {
           method: "POST",
@@ -1077,7 +1095,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
       assert.equal(offlineFeed.status, 503, "no silent missing-backend downgrade");
       assert.equal(offlineFeed.headers.get("Cache-Control"), "private, no-store");
-      setContainerFetchForTests(async () => Response.json({ sections: [], personalization_state: "personalized" },
+      setContainerFetchForTests(async request => own(request) ?? Response.json({ sections: [], personalization_state: "personalized" },
         { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } }));
       const feedResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=spoofed_user", {
@@ -1105,7 +1123,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const badSig = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/signals", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
         }),
         { CONTENT_BUCKET: bucket },
