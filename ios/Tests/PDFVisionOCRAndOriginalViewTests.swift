@@ -256,9 +256,10 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         let entry = try XCTUnwrap(entries.first)
 
         let db = try ReaderPodDatabase.inMemory()
+        var subject: String? = "fixture-pdf-owner-" + temp.lastPathComponent
         let app = ReaderPodAppStore(
             database: db, apiBaseURL: nil, overrideOnboardingCompleted: true,
-            spotlightAccountIDProvider: { "fixture-pdf-owner-" + temp.lastPathComponent }
+            spotlightAccountIDProvider: { subject }
         )
         app.isAuthenticated = true
         let owner = try XCTUnwrap(app.localLibraryScope?.owner)
@@ -274,6 +275,7 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         XCTAssertNotNil(PDFDocument(url: original))
         let other = try XCTUnwrap(ReadingProjection.ownerKey("fixture-other-pdf-owner"))
         let otherPath = try LocalDocumentOriginal.url(for: entry.sourceURL, owner: other, root: root)
+        defer { try? LocalDocumentOriginal.erase(owner: other, root: root) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: otherPath.path))
 
         let record = try XCTUnwrap(db.scopedLibrary(.account(owner)).rows.first)
@@ -285,6 +287,40 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         XCTAssertEqual(app.items.first?.sourceType, .pdf)
         XCTAssertEqual(app.items.first?.accessState, .authorizedFull)
         XCTAssertTrue(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "local.pdf", sourceType: .pdf))
+
+        // Use the same selection and resolution called by the Reader's real menu and sheet.
+        let item = try XCTUnwrap(app.items.first)
+        let selection = try XCTUnwrap(app.originalPDFSelection(item))
+        XCTAssertEqual(app.originalPDFURL(selection), original)
+        XCTAssertNil(ArticleReaderView.publisherWebsiteURL(item.canonicalURL))
+        let articleURL = "https://example.invalid/article"
+        XCTAssertEqual(ArticleReaderView.publisherWebsiteURL(articleURL)?.absoluteString, articleURL)
+
+        app.resetDiscoverSession()
+        XCTAssertNil(app.originalPDFURL(selection), "An old sheet cannot reopen after a session reset.")
+        let newSelection = try XCTUnwrap(app.originalPDFSelection(item))
+        XCTAssertEqual(app.originalPDFURL(newSelection), original)
+
+        subject = "fixture-other-pdf-owner"
+        try db.setShareRecipient(other)
+        app.reloadFromDatabase()
+        XCTAssertNil(app.originalPDFSelection(item))
+        XCTAssertNil(app.originalPDFURL(newSelection))
+
+        let sameBytes = try await FileImportService.importFileAsync(at: url)
+        XCTAssertEqual(app.importParsedEntries(sameBytes).itemsAdded, 1)
+        let otherItem = try XCTUnwrap(app.items.first)
+        let otherSelection = try XCTUnwrap(app.originalPDFSelection(otherItem))
+        XCTAssertEqual(app.originalPDFURL(otherSelection), otherPath)
+        XCTAssertNil(app.originalPDFURL(newSelection))
+        XCTAssertEqual(try Data(contentsOf: otherPath), data)
+
+        app.isAuthenticated = false
+        subject = nil
+        XCTAssertNil(app.originalPDFSelection(item))
+        XCTAssertNil(app.originalPDFURL(newSelection))
+        XCTAssertNil(app.originalPDFURL(otherSelection))
+        XCTAssertEqual(try Data(contentsOf: original), data, "Access denial must not modify the owner's bytes.")
     }
 
     @MainActor

@@ -769,6 +769,7 @@ enum ReaderActiveSheet: Identifiable {
     case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
     case audioPlayer, notebook, similar, editTags, appearance, articleIssue
     case annotationEditor(block: ContentBlock, anchor: HighlightAnchor?, selectedQuote: String?)
+    case originalPDF(ReaderPodAppStore.OriginalPDFSelection)
     case safari(URL)
 
     var id: String {
@@ -783,6 +784,7 @@ enum ReaderActiveSheet: Identifiable {
         case .annotationEditor(let b, let anchor, _):
             let offsetKey = anchor?.utf16Start.map(String.init) ?? "block"
             return "annotationEditor-\(b.locatorID)-\(offsetKey)"
+        case .originalPDF(let selection): return "originalPDF-\(selection.edition.itemID)"
         case .safari(let url): return "safari-\(url.absoluteString)"
         }
     }

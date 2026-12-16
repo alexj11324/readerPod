@@ -692,7 +692,8 @@ struct ReaderMoreOptionsMenu: View {
     let onAppearance: () -> Void
     let onFindInArticle: () -> Void
     let onNotebook: () -> Void
-    let onViewOriginal: () -> Void
+    let hasLocalPDF: Bool
+    let onViewOriginal: (() -> Void)?
     let onReportIssue: () -> Void
     let onToggleFavorite: () -> Void
     let onEditTags: () -> Void
@@ -710,7 +711,13 @@ struct ReaderMoreOptionsMenu: View {
                 if let shareURL = URL(string: canonicalURL) {
                     ShareLink(item: shareURL, subject: Text(title)) { Label("Share", systemImage: "square.and.arrow.up") }
                 }
-                Button(action: onViewOriginal) { Label("Open Publisher Website", systemImage: "safari") }
+                if let onViewOriginal {
+                    Button(action: onViewOriginal) {
+                        Label(hasLocalPDF ? "Original PDF" : "Open Publisher Website",
+                              systemImage: hasLocalPDF ? "doc.richtext" : "safari")
+                    }
+                    .accessibilityIdentifier(hasLocalPDF ? "reader.openOriginalPDF" : "reader.openPublisherWebsite")
+                }
                 Button(action: onReportIssue) { Label("Report article issue", systemImage: "exclamationmark.bubble") }
                 Button(action: onToggleFavorite) {
                     Label(isFavorite ? "Remove Favorite" : "Favorite", systemImage: isFavorite ? "star.fill" : "star")

@@ -912,6 +912,8 @@ public struct ArticleReaderView: View {
                     SendFeedbackSheet.articleReport(ReaderArticleIssue(item: liveItem))
                         .onChange(of: liveItem.id) { activeSheet = nil }
                         .onChange(of: store.relatedSession?.epoch) { activeSheet = nil }
+                case .originalPDF(let selection):
+                    originalPDFSheet(selection)
                 case .safari(let url):
                     SafariFallbackView(url: url).ignoresSafeArea()
                 }
@@ -1039,9 +1041,47 @@ public struct ArticleReaderView: View {
         .accessibilityLabel("Save to Queue")
     }
 
+    private func originalPDFSheet(_ selection: ReaderPodAppStore.OriginalPDFSelection) -> some View {
+        let edition = selection.edition
+        let url = liveItem.id == edition.itemID ? store.originalPDFURL(selection) : nil
+        return Group {
+            if let url {
+                NavigationStack {
+                    PDFOriginalDocumentView(pdfURL: url, libraryItemID: edition.itemID, articleID: edition.articleID)
+                        .navigationTitle("Original PDF")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { activeSheet = nil }
+                            }
+                        }
+                }
+            } else {
+                // Removing this view also cancels its PDF load when the owner/session changes.
+                Color.clear
+            }
+        }
+        .task(id: url) { if url == nil { activeSheet = nil } }
+    }
+
     private var readerMoreMenuButton: some View {
         let displayed = liveItem
         let choice = store.readSelection(displayed)
+        let pdf = store.originalPDFSelection(displayed)
+        let openOriginal: (() -> Void)?
+        if let pdf {
+            openOriginal = {
+                guard let url = store.originalPDFURL(pdf), FileManager.default.fileExists(atPath: url.path) else {
+                    showToast(icon: "exclamationmark.triangle", message: "Original PDF unavailable on this device")
+                    return
+                }
+                activeSheet = .originalPDF(pdf)
+            }
+        } else if Self.publisherWebsiteURL(displayed.canonicalURL) != nil {
+            openOriginal = { presentWebView() }
+        } else {
+            openOriginal = nil
+        }
         return ReaderMoreOptionsMenu(
             canonicalURL: liveItem.canonicalURL,
             title: liveItem.title,
@@ -1066,7 +1106,8 @@ public struct ArticleReaderView: View {
             onAppearance: { activeSheet = .appearance },
             onFindInArticle: { refreshFindSnapshot(); findController.requestPresentFindNavigator() },
             onNotebook: { activeSheet = .notebook },
-            onViewOriginal: { presentWebView() },
+            hasLocalPDF: pdf != nil,
+            onViewOriginal: openOriginal,
             onReportIssue: { activeSheet = .articleIssue },
             onToggleFavorite: {
                 let targetItem = ensurePersistedLibraryItem()
@@ -1142,10 +1183,14 @@ public struct ArticleReaderView: View {
         }
     }
 
+    static func publisherWebsiteURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
     private func presentWebView() {
-        guard let url = URL(string: liveItem.canonicalURL),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let url = Self.publisherWebsiteURL(liveItem.canonicalURL) else {
             showToast(icon: "exclamationmark.triangle", message: "Original link unavailable")
             return
         }

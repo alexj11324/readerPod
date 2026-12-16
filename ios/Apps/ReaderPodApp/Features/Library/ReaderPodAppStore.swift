@@ -382,6 +382,34 @@ public final class ReaderPodAppStore {
     func isVisibleLibraryItem(_ item: LibraryItemViewModel) -> Bool {
         localLibraryScope?.permits(item.readOwnerKey, revision: item.readRevision) == true
     }
+
+    struct OriginalPDFSelection: Equatable {
+        let edition: ReadSelection.Edition
+        let canonicalURL: String
+    }
+
+    /// A local Files original belongs to a live owner and the exact saved edition, not the URL alone.
+    func originalPDFSelection(_ item: LibraryItemViewModel) -> OriginalPDFSelection? {
+        guard let owner = localLibraryScope?.owner,
+              item.readOwnerKey == owner,
+              let current = items.first(where: { $0.id == item.id }),
+              current.articleID == item.articleID, current.contentVersion == item.contentVersion,
+              current.canonicalURL == item.canonicalURL, current.readOwnerKey == owner,
+              current.sourceType == .pdf, current.savedVia == .fileImport, current.accessState == .authorizedFull,
+              current.canonicalURL.hasPrefix("readerpod://local-pdf/"),
+              let edition = ReadSelection(current, epoch: discoverSessionEpoch)?.edition
+        else { return nil }
+        return .init(edition: edition, canonicalURL: current.canonicalURL)
+    }
+
+    func originalPDFURL(_ selection: OriginalPDFSelection) -> URL? {
+        guard let owner = selection.edition.owner,
+              selection.edition.epoch == discoverSessionEpoch,
+              let item = items.first(where: { $0.id == selection.edition.itemID }),
+              originalPDFSelection(item) == selection
+        else { return nil }
+        return LocalDocumentParser.localOriginalURL(forCanonicalURL: selection.canonicalURL, owner: owner)
+    }
     var libraryAnchorConflicts: [LibraryAnchorDraft] = []
     var libraryDeletionHold: Set<String> {
         guard let plan = undoPlan, plan.field == .deletion else { return [] }
