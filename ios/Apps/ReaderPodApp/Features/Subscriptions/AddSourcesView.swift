@@ -34,8 +34,9 @@ public struct AddSourcesView: View {
     @State private var selectedTab: SourceAddTab
     @State private var searchText: String = ""
     @State private var resolvingFeedKeys: Set<String> = []
-    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
-    @State private var gmailAccountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
+    @State private var gmailHealth: GmailConnectionHealth? = nil
+    @State private var gmailAccountEmail: String? = nil
+    @State private var gmailRefreshID = UUID()
     @State private var isConnectingGmail: Bool = false
     @State private var isPushingGmailManagement: Bool = false
     @State private var oauthCoordinator = GmailOAuthSessionCoordinator()
@@ -177,11 +178,14 @@ public struct AddSourcesView: View {
             }
             .animation(.snappy, value: statusBanner)
         }
-        .onAppear {
-            refreshGmailConnectionState()
-        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
-            refreshGmailConnectionState()
+            gmailHealth = nil
+            gmailAccountEmail = nil
+            gmailRefreshID = UUID()
+        }
+        .task(id: selectedTab == .newsletters ? gmailRefreshID : nil) {
+            guard selectedTab == .newsletters else { return }
+            await refreshGmailConnectionState(for: gmailRefreshID)
         }
         .onChange(of: store.sourceAddCoordinator.presentationRevision) { _, _ in
             if let route = store.sourceAddCoordinator.activeRoute {
@@ -667,7 +671,7 @@ public struct AddSourcesView: View {
                 .padding(.vertical, DesignTokens.Spacing.xs)
 
                 switch gmailHealth {
-                case .disconnected:
+                case .some(.disconnected):
                     Button {
                         connectGmail()
                     } label: {
@@ -688,7 +692,7 @@ public struct AddSourcesView: View {
                     .accessibilityIdentifier("addSources.newsletters.connectGmailButton")
                     .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.sm, leading: DesignTokens.Spacing.lg, bottom: DesignTokens.Spacing.sm, trailing: DesignTokens.Spacing.lg))
 
-                case .connected:
+                case .some(.connected):
                     Button {
                         isPushingGmailManagement = true
                     } label: {
@@ -707,7 +711,7 @@ public struct AddSourcesView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("addSources.newsletters.manageGmailButton")
 
-                case .sessionExpired:
+                case .some(.sessionExpired):
                     Button {
                         connectGmail()
                     } label: {
@@ -743,6 +747,8 @@ public struct AddSourcesView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                case nil:
+                    EmptyView()
                 }
             } header: {
                 Text("Gmail Connection")
@@ -863,18 +869,20 @@ public struct AddSourcesView: View {
 
     private var gmailStatusDescription: String {
         switch gmailHealth {
-        case .connected:
+        case .some(.connected):
             if let email = gmailAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
                 return "Connected as \(email)"
             }
             return "Connected"
-        case .sessionExpired:
+        case .some(.sessionExpired):
             if let email = gmailAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
                 return "Session expired for \(email) — reconnect to sync"
             }
             return "Session expired — reconnect to resume syncing"
-        case .disconnected:
+        case .some(.disconnected):
             return "Not connected · Sync newsletters straight to Inbox"
+        case nil:
+            return "Checking Gmail connection…"
         }
     }
 
@@ -1000,10 +1008,15 @@ public struct AddSourcesView: View {
         }
     }
 
-    private func refreshGmailConnectionState() {
-        let health = IntegrationsService.gmailConnectionHealth
-        gmailHealth = health
-        gmailAccountEmail = health == .disconnected ? nil : IntegrationCredentialStore.load(.gmailAccountEmail)
+    @MainActor
+    private func refreshGmailConnectionState(for request: UUID) async {
+        guard !Task.isCancelled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        gmailHealth = nil
+        gmailAccountEmail = nil
+        let connection = await IntegrationsService.shared.gmailConnectionSnapshot()
+        guard !Task.isCancelled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        gmailHealth = connection.health
+        gmailAccountEmail = connection.email
     }
 
     private func connectGmail() {
