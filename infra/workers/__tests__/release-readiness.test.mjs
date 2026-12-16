@@ -191,7 +191,10 @@ test("release-only native startup waits for actual HTTP; warm tickets cannot aut
           () => { ++renewed; });
       });
   };
+  assert.equal((await invoke("proof", "ready")).status, 404);
+  assert.equal((await invoke("proof", "native-proof")).status, 404);
   assert.equal((await invoke("ready", "proof")).status, 404);
+  assert.equal((await invoke("native-proof", "proof")).status, 404);
   assert.equal((await invoke("native-proof", "ready")).status, 404);
   assert.equal((await invoke("proof", "ready")).status, 404);
   for (const malformed of ["http://untrusted.test/v1/internal/release-ready", "bad?nonce=" + nonce, nonce + "&extra=1"]) {

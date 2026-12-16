@@ -1,4 +1,5 @@
-import { releasePurpose, verifiesReleaseTicket } from "./release-ticket";
+import { verifiesReleaseTicket } from "./release-ticket";
+import { releasePurpose, verifiesNativeReleaseTicket } from "./release-native-ticket";
 
 type ReleaseEnv = {
   RELEASE_VERIFY_HOST?: string;
@@ -57,9 +58,10 @@ export async function privateReleaseProbe(
   const headers = { "Cache-Control": "private, no-store" };
   const artifactMode = env.RELEASE_PAIR_MODE === "artifact-v1";
   const purpose = releasePurpose(request);
-  const authorized = artifactMode
-    ? await verifiesReleaseTicket(request, env)
-    : purpose === "proof" && env.RELEASE_VERIFY_STAGE === "true" && await authorizedReleaseStage(request, env);
+  const authorized = purpose === "proof"
+    ? (artifactMode ? await verifiesReleaseTicket(request, env)
+      : env.RELEASE_VERIFY_STAGE === "true" && await authorizedReleaseStage(request, env))
+    : artifactMode && purpose !== undefined && await verifiesNativeReleaseTicket(request, env);
   if (request.method !== "GET" || !authorized) {
     return Response.json({ code: "not_found" }, { status: 404, headers });
   }
