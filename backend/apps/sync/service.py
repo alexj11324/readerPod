@@ -1639,6 +1639,8 @@ def serialize_export_job(job: ExportJob) -> dict[str, Any]:
 
 
 def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
+    from apps.extended.service import document_binary_store
+
     prefixes = [f"private/{user_id}/", f"exports/{user_id}/"]
     total_deleted = 0
 
@@ -1647,15 +1649,17 @@ def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
         # across live R2, LOCAL_R2_DIR, and in-memory fallback.
         total_deleted += content_store.delete_prefix(prefix)
 
-        # Purge binary export_archive_store.
+        # Purge binary export_archive_store. Real document binaries are in the
+        # same R2 bucket scanned above; only the separate local fallback remains.
         total_deleted += export_archive_store.delete_prefix(prefix)
+        total_deleted += document_binary_store.delete_local_prefix(prefix)
 
     # Verify 0 objects remain under user's Zone C / export prefixes.
     verified_empty = True
     for prefix in prefixes:
         if export_archive_store.list_prefix(prefix):
             verified_empty = False
-        if content_store.list_prefix(prefix):
+        if content_store.list_prefix(prefix) or document_binary_store.list_local_prefix(prefix):
             verified_empty = False
 
     return prefixes, total_deleted, verified_empty

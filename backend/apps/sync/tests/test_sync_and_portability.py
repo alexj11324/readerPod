@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from apps.accounts.erasure_boundary import freeze_admitted_erasure_owner
 from apps.accounts.models import UserProfile
+from apps.extended.service import document_binary_store
 from apps.extraction.models import TranscriptDocument
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -982,11 +983,21 @@ def test_owner_storage_purge_isolated_from_other_account_and_public_content(sync
         url="https://private.example.com/bob-capture",
         visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
     )
+    own_pdf = f"private/{alice.id}/pdfs/{uuid4()}.pdf"
+    own_epub = f"private/{alice.id}/epubs/{uuid4()}.epub"
+    peer_pdf = f"private/{bob.id}/pdfs/{uuid4()}.pdf"
+    document_binary_store.put_bytes(own_pdf, b"synthetic-owner-pdf")
+    document_binary_store.put_bytes(own_epub, b"synthetic-owner-epub")
+    document_binary_store.put_bytes(peer_pdf, b"synthetic-peer-pdf")
+
     alice_id = alice.id
     report = _purge_owner_application_storage(user=alice)
+    assert document_binary_store.get_bytes(own_pdf) is None
+    assert document_binary_store.get_bytes(own_epub) is None
+    assert document_binary_store.get_bytes(peer_pdf) == b"synthetic-peer-pdf"
     assert report.r2_verified_empty is True
     assert report.deleted_r2_prefixes == [f"private/{alice_id}/", f"exports/{alice_id}/"]
-    assert report.r2_objects_deleted == 3
+    assert report.r2_objects_deleted == 5
     assert report.pg_rows_deleted["user_profile"] == 1
     assert not UserProfile.objects.filter(id=alice_id).exists()
     assert not LibraryItem.objects.filter(user_id=alice_id).exists()
@@ -1140,16 +1151,25 @@ def test_pending_receipt_mounted_worker_django(live_server, pending_erasure_fixt
 
 
 @pytest.mark.django_db
-def test_owner_storage_purge_does_not_claim_success_when_owner_keys_remain(sync_users, monkeypatch):
+@pytest.mark.parametrize("remaining", ["markdown", "original"])
+def test_owner_storage_purge_does_not_claim_success_when_owner_keys_remain(sync_users, monkeypatch, remaining):
     owner = sync_users["alice"]
     article, item = _seed_library_item(owner, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
-    monkeypatch.setattr(content_store, "delete_prefix", lambda prefix: 0)
+    original_key = f"private/{owner.id}/epubs/{uuid4()}.epub"
+    if remaining == "markdown":
+        monkeypatch.setattr(content_store, "delete_prefix", lambda prefix: 0)
+    else:
+        document_binary_store.put_bytes(original_key, b"synthetic-undrained-original")
+        monkeypatch.setattr(document_binary_store, "delete_local_prefix", lambda prefix: 0)
     with pytest.raises(RuntimeError, match="could not be verified empty"):
         _purge_owner_application_storage(user=owner)
     # The PG transaction did not commit after negative storage verification.
     assert UserProfile.objects.filter(id=owner.id).exists()
     assert LibraryItem.objects.filter(id=item.id, user=owner).exists()
-    assert content_store.get_json(article.r2_content_key) is not None
+    if remaining == "markdown":
+        assert content_store.get_json(article.r2_content_key) is not None
+    else:
+        assert document_binary_store.get_bytes(original_key) == b"synthetic-undrained-original"
     assert not ErasureAuditReceipt.objects.exists()
 
 

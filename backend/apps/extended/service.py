@@ -110,6 +110,15 @@ class DocumentBinaryStore:
         op = "put" if method == "put_object" else "get"
         return f"https://r2.readerpod.example/{quote(key)}?op={op}&expires_in={expires_in}"
 
+    def list_local_prefix(self, prefix: str) -> list[str]:
+        return [key for key in self._memory if key.startswith(prefix)]
+
+    def delete_local_prefix(self, prefix: str) -> int:
+        keys = self.list_local_prefix(prefix)
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
+
     def clear_memory(self) -> None:
         self._memory.clear()
 
