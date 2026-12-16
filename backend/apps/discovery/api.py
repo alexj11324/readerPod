@@ -313,15 +313,10 @@ def get_discover_section_detail(
     limit: int = Query(default=20, ge=1, le=50),
     topics: str | None = Query(default=None),
 ):
-    if section_key not in VALID_SECTION_KEYS:
-        return Status(
-            404,
-            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
-        )
     user = _get_optional_user(request)
     if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
-        # Internal projection only. The public Worker replaces all caller-supplied
-        # projection headers and the same optional Clerk verifier runs first.
+        # Keep the Worker's signed completion contract after retiring Django's
+        # historical Top Picks selection. No cards are selected by this request.
         private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
         if user is None:
             return HttpResponse(status=401, headers=private)
@@ -335,6 +330,11 @@ def get_discover_section_detail(
         receipt = HttpResponse(status=204, headers=private)
         _confirm_private_discovery_policy(receipt)
         return receipt
+    if section_key not in VALID_SECTION_KEYS:
+        return Status(
+            404,
+            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
+        )
     try:
         payload = get_discover_section_page(
             section_key=section_key,

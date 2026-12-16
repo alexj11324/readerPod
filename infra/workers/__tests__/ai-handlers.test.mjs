@@ -1305,7 +1305,7 @@ ${normalizeCacheText(sourceText)}`);
 
       const resp = await handleCachedTtsSynthesize(
         req,
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, EDGE_MIMO_TTS_APPROVED: "true" },
         ctx,
         fakeUpstream
       );

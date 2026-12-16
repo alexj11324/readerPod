@@ -138,9 +138,15 @@ import {
 } from "./discover-catalog-sync";
 import type { AiBindingLike } from "./jev";
 import {
-  admitEdgeFishTtsCall,
+  EDGE_SKU_REGISTRY,
   EdgeBudgetAdmissionError,
+  effectiveEdgeTier,
+  estimateEdgeCostMicroUsd,
+  isCloudflareGatewayEndpoint,
+  isEdgeCostKillSwitchActive,
+  resolveEdgeSafetyLimits,
   type CostGuardEnv,
+  type EdgeSkuPricingSpec,
 } from "./cost-budget-guard";
 import {
   hasMarkdownTranslationSyntax,
@@ -220,6 +226,7 @@ export interface Env
   FISH_TTS_MODEL?: string;
   FISH_TTS_HEDGE_DELAY_MS?: string;
   MIMO_TTS_MODEL?: string;
+  EDGE_MIMO_TTS_APPROVED?: string;
   APIFY_API_TOKEN?: string;
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
@@ -2717,14 +2724,100 @@ async function handleDiscoverySearch(request: Request, env: Env): Promise<Respon
   }
 }
 
-function decodeBase64ToUint8Array(base64Input: string): Uint8Array {
+function decodeBase64ToUint8Array(base64Input: string): Uint8Array<ArrayBuffer> {
   const cleaned = base64Input.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
   const binary = atob(cleaned);
-  const bytes = new Uint8Array(binary.length);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function extractBase64AudioPayload(data: unknown): Uint8Array<ArrayBuffer> | null {
+  if (!data || typeof data !== "object") return null;
+  const record = data as {
+    audio?: string | { base64?: string; data?: string };
+    base64?: string;
+    data?: string;
+  };
+  const base64Audio =
+    typeof record.audio === "string"
+      ? record.audio
+      : typeof record.audio?.base64 === "string"
+        ? record.audio.base64
+        : typeof record.audio?.data === "string"
+          ? record.audio.data
+          : typeof record.base64 === "string"
+            ? record.base64
+            : typeof record.data === "string"
+              ? record.data
+              : null;
+  if (!base64Audio) return null;
+  try {
+    const decoded = decodeBase64ToUint8Array(base64Audio);
+    return decoded.byteLength > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function secureRandomUnit(): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0] / 0x100000000;
+}
+
+function parseRetryAfterSeconds(headerValue: string | null, maxSeconds = 8): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.min(numeric, maxSeconds);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const deltaSec = Math.max(0, (dateMs - Date.now()) / 1000);
+    return Math.min(deltaSec, maxSeconds);
+  }
+  return null;
+}
+
+function computeTtsRetryDelayMs(attempt: number, retryAfterSeconds: number | null, maxMs = 4_000): number {
+  const jitterMs = Math.round(25 + secureRandomUnit() * 125);
+  if (retryAfterSeconds !== null) {
+    return Math.min(Math.round(retryAfterSeconds * 1000) + jitterMs, maxMs);
+  }
+  return Math.min(250 * 2 ** attempt + jitterMs, maxMs);
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): ArrayBuffer {
+  const buffer = new ArrayBuffer(totalBytes);
+  const merged = new Uint8Array(buffer);
+  let offset = 0;
+  for (const part of chunks) {
+    merged.set(part, offset);
+    offset += part.byteLength;
+  }
+  return buffer;
 }
 
 const FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS = 25_000;
@@ -2732,29 +2825,73 @@ const FISH_FREE_HEDGE_DELAY_MS = 1_200;
 const FISH_PAID_HEDGE_DELAY_MS = 2_500;
 const VERCEL_FISH_TIMEOUT_MS = 45_000;
 const MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS = 10_000;
+const FISH_NATIVE_MAX_CONCURRENCY = 5;
+const MAX_TTS_CACHE_BYTES = 25 * 1024 * 1024; // 25 MiB cap prevents unbounded Worker buffering
 
-interface OpenedAudioStream {
-  stream: ReadableStream<Uint8Array>;
-  contentType: string;
+let activeFishNativeStreams = 0;
+
+export function getActiveFishNativeConcurrencyForTests(): number {
+  return activeFishNativeStreams;
+}
+
+export function resetFishNativeConcurrencyForTests(): void {
+  activeFishNativeStreams = 0;
+}
+
+function tryAcquireFishNativeSlot(maxSlots = FISH_NATIVE_MAX_CONCURRENCY): (() => void) | null {
+  if (activeFishNativeStreams >= maxSlots) {
+    return null;
+  }
+  activeFishNativeStreams += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeFishNativeStreams = Math.max(0, activeFishNativeStreams - 1);
+  };
+}
+
+type AudioStreamAttemptResult =
+  | { ok: true; stream: ReadableStream<Uint8Array>; contentType: string }
+  | { ok: false; status: number; retryAfterSeconds: number | null; aborted: boolean };
+
+type AudioBytesAttemptResult =
+  | { ok: true; bytes: ArrayBuffer; contentType: string }
+  | { ok: false; status: number; retryAfterSeconds: number | null; aborted: boolean };
+
+function isRetryableTtsStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
 }
 
 /**
  * Opens an upstream HTTP audio stream and waits up to `firstByteTimeoutMs` for BOTH HTTP 200
  * headers AND the first non-empty audio byte chunk before committing to the stream.
- * Once the first chunk arrives, the remaining bytes flow directly to the client with zero buffering.
+ * Once the first chunk arrives, remaining bytes flow directly to the client while keeping
+ * `externalSignal` wired and releasing any concurrency slot cleanly on EOF, error, or cancel.
  */
 async function openAudioStreamWithFirstByteTimeout(
   url: string,
   init: RequestInit,
   firstByteTimeoutMs: number,
-  externalSignal?: AbortSignal
-): Promise<OpenedAudioStream | null> {
+  externalSignal?: AbortSignal,
+  onRelease?: () => void
+): Promise<AudioStreamAttemptResult> {
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    onRelease?.();
+  };
+
   if (externalSignal?.aborted) {
-    return null;
+    releaseOnce();
+    return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
   }
+
   const controller = new AbortController();
   let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let timedOut = false;
 
   const onExternalAbort = () => {
     try {
@@ -2768,47 +2905,62 @@ async function openAudioStreamWithFirstByteTimeout(
   };
   externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
+  const detachAndRelease = () => {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    releaseOnce();
+  };
+
   try {
-    const firstBytePromise = (async (): Promise<{
-      firstChunk: Uint8Array;
-      reader: ReadableStreamDefaultReader<Uint8Array>;
-      contentType: string;
-    } | null> => {
+    type FirstByteOutcome =
+      | { ok: true; firstChunk: Uint8Array; reader: ReadableStreamDefaultReader<Uint8Array>; contentType: string }
+      | { ok: false; status: number; retryAfterSeconds: number | null };
+
+    const firstBytePromise = (async (): Promise<FirstByteOutcome> => {
       try {
         const resp = await fetch(url, { ...init, signal: controller.signal });
         if (!resp.ok || !resp.body) {
-          return null;
+          const retryAfterSeconds = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
+          resp.body?.cancel().catch(() => {});
+          return { ok: false, status: resp.status || 502, retryAfterSeconds };
         }
         const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
         // Reject unexpected JSON error/wrapper payloads on a raw audio stream endpoint
         if (rawContentType.includes("application/json")) {
-          return null;
+          resp.body.cancel().catch(() => {});
+          return { ok: false, status: 502, retryAfterSeconds: null };
         }
         const localReader = resp.body.getReader();
         reader = localReader;
         while (true) {
           const { done, value } = await localReader.read();
-          if (done) return null;
+          if (done) {
+            return { ok: false, status: 502, retryAfterSeconds: null };
+          }
           if (value && value.byteLength > 0) {
             const contentType = rawContentType.startsWith("audio/")
               ? rawContentType.split(";")[0].trim()
               : "audio/mpeg";
-            return { firstChunk: value, reader: localReader, contentType };
+            return { ok: true, firstChunk: value, reader: localReader, contentType };
           }
         }
       } catch {
-        return null;
+        return {
+          ok: false,
+          status: externalSignal?.aborted ? 499 : timedOut ? 504 : 503,
+          retryAfterSeconds: null,
+        };
       }
     })();
 
-    const timeoutPromise = new Promise<null>((resolve) => {
+    const timeoutPromise = new Promise<FirstByteOutcome>((resolve) => {
       firstByteTimer = setTimeout(() => {
+        timedOut = true;
         try {
           controller.abort();
         } catch {
           // Ignore abort errors
         }
-        resolve(null);
+        resolve({ ok: false, status: 504, retryAfterSeconds: null });
       }, firstByteTimeoutMs);
     });
 
@@ -2817,11 +2969,17 @@ async function openAudioStreamWithFirstByteTimeout(
       clearTimeout(firstByteTimer);
       firstByteTimer = undefined;
     }
-    if (!opened) {
+    if (!opened.ok) {
       if (reader) {
         reader.cancel().catch(() => {});
       }
-      return null;
+      detachAndRelease();
+      return {
+        ok: false,
+        status: opened.status,
+        retryAfterSeconds: opened.retryAfterSeconds,
+        aborted: Boolean(externalSignal?.aborted),
+      };
     }
 
     const activeReader = opened.reader;
@@ -2834,15 +2992,20 @@ async function openAudioStreamWithFirstByteTimeout(
           return;
         }
         try {
-          const { done, value } = await activeReader.read();
-          if (done) {
-            streamController.close();
-            return;
-          }
-          if (value && value.byteLength > 0) {
-            streamController.enqueue(value);
+          while (true) {
+            const { done, value } = await activeReader.read();
+            if (done) {
+              detachAndRelease();
+              streamController.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              streamController.enqueue(value);
+              return;
+            }
           }
         } catch (err) {
+          detachAndRelease();
           streamController.error(err);
         }
       },
@@ -2853,20 +3016,25 @@ async function openAudioStreamWithFirstByteTimeout(
           // Ignore abort errors
         }
         activeReader.cancel().catch(() => {});
+        detachAndRelease();
       },
     });
 
-    return { stream, contentType: opened.contentType };
+    return { ok: true, stream, contentType: opened.contentType };
   } catch {
-    if (reader) {
-      reader.cancel().catch(() => {});
-    }
-    return null;
-  } finally {
-    externalSignal?.removeEventListener("abort", onExternalAbort);
     if (firstByteTimer !== undefined) {
       clearTimeout(firstByteTimer);
     }
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+    detachAndRelease();
+    return {
+      ok: false,
+      status: externalSignal?.aborted ? 499 : 503,
+      retryAfterSeconds: null,
+      aborted: Boolean(externalSignal?.aborted),
+    };
   }
 }
 
@@ -2874,38 +3042,27 @@ async function openAudioStreamWithFirstByteTimeout(
  * Official Fish Audio HTTP chunked streaming (`POST /v1/tts`, `Transfer-Encoding: chunked`).
  * Sends the entire paragraph intact with `condition_on_previous_chunks: true`, `latency: "balanced"`,
  * and `cf-aig-skip-cache: true` (so Cloudflare AI Gateway does not buffer the audio stream; our Worker
- * caches full MP3s in R2 on EOF via `ReadableStream.tee()`).
+ * caches complete MP3s in R2 on clean EOF). Enforces Fish's 5-slot per-isolate concurrency ceiling.
  */
 async function openFishAudioNativeStream(
   env: Env,
   text: string,
   voice: string,
   language: string,
+  endpoint: string,
   externalSignal?: AbortSignal
-): Promise<OpenedAudioStream | null> {
+): Promise<AudioStreamAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
-
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
-  const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
-
-  try {
-    const admission = admitEdgeFishTtsCall(env, {
-      skuId: "fish_audio:s3-pro-free",
-      text,
-      endpoint,
-    });
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      actualUnits: text.length,
-      succeeded: true,
-      reason: "fish_native_tts_admitted",
-    });
-  } catch {
-    return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
   }
 
+  const releaseSlot = tryAcquireFishNativeSlot();
+  if (!releaseSlot) {
+    return { ok: false, status: 429, retryAfterSeconds: 1, aborted: false };
+  }
+
+  const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
@@ -2941,44 +3098,28 @@ async function openFishAudioNativeStream(
       body: JSON.stringify(payload),
     },
     FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
-    externalSignal
+    externalSignal,
+    releaseSlot
   );
 }
 
 /**
  * Same-voice Fish Audio `s3-pro` synthesis via Vercel AI Gateway (`POST /v4/ai/speech-model`).
- * Sends the entire unsplit paragraph with `conditionOnPreviousChunks: true` and generous 45s timeout.
- * Note: Vercel AI Gateway currently only exposes non-streaming JSON for `fish-audio/s3-pro`,
- * so this serves as our same-voice hedged route when native Fish HTTP streaming queues up.
+ * Sends the entire unsplit paragraph with `conditionOnPreviousChunks: true` and bounded
+ * jittered retries honoring `Retry-After` on 429/5xx (never retrying 400/401/403/404).
  */
 async function synthesizeViaVercelFishS3Pro(
   env: Env,
   text: string,
   voice: string,
   language: string,
+  endpoint: string,
   maxAttempts = 2,
   externalSignal?: AbortSignal
-): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+): Promise<AudioBytesAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
-
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
-
-  try {
-    const admission = admitEdgeFishTtsCall(env, {
-      skuId: "vercel_ai_gateway:fish-audio/s3-pro",
-      text,
-      endpoint,
-    });
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      actualUnits: text.length,
-      succeeded: true,
-      reason: "vercel_fish_tts_admitted",
-    });
-  } catch {
-    return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
   }
 
   const headers: Record<string, string> = {
@@ -3012,8 +3153,13 @@ async function synthesizeViaVercelFishS3Pro(
   }
   const serializedPayload = JSON.stringify(payload);
 
+  let lastStatus = 503;
+  let lastRetryAfter: number | null = null;
+
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (externalSignal?.aborted) return null;
+    if (externalSignal?.aborted) {
+      return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+    }
     try {
       const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
       const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
@@ -3024,110 +3170,100 @@ async function synthesizeViaVercelFishS3Pro(
         signal,
       });
       if (!resp.ok) {
-        if ((resp.status === 429 || resp.status >= 500) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
-          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        lastStatus = resp.status;
+        lastRetryAfter = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
+        resp.body?.cancel().catch(() => {});
+        if (isRetryableTtsStatus(resp.status) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
+          const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, lastRetryAfter), externalSignal);
+          if (!slept) {
+            return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+          }
           continue;
         }
-        return null;
+        return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
       }
 
       const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
       if (rawContentType.includes("application/json")) {
-        const data = (await resp.json()) as {
-          audio?: string | { base64?: string; data?: string };
-          base64?: string;
-          data?: string;
-        };
-        const base64Audio =
-          typeof data.audio === "string"
-            ? data.audio
-            : typeof data.audio?.base64 === "string"
-              ? data.audio.base64
-              : typeof data.audio?.data === "string"
-                ? data.audio.data
-                : typeof data.base64 === "string"
-                  ? data.base64
-                  : typeof data.data === "string"
-                    ? data.data
-                    : null;
-        if (!base64Audio) return null;
-        const decoded = decodeBase64ToUint8Array(base64Audio);
-        if (decoded.byteLength === 0) return null;
-        return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
+        const decoded = extractBase64AudioPayload(await resp.json());
+        if (!decoded) {
+          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+        }
+        return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
       }
 
       const rawBytes = await resp.arrayBuffer();
-      if (rawBytes.byteLength === 0) return null;
+      if (rawBytes.byteLength === 0) {
+        return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+      }
 
       // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
       const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
       if (firstByte === 0x7b) {
         try {
-          const textBody = new TextDecoder().decode(rawBytes);
-          const data = JSON.parse(textBody) as {
-            audio?: string | { base64?: string; data?: string };
-            base64?: string;
-            data?: string;
-          };
-          const base64Audio =
-            typeof data.audio === "string"
-              ? data.audio
-              : typeof data.audio?.base64 === "string"
-                ? data.audio.base64
-                : typeof data.audio?.data === "string"
-                  ? data.audio.data
-                  : typeof data.base64 === "string"
-                    ? data.base64
-                    : typeof data.data === "string"
-                      ? data.data
-                      : null;
-          if (base64Audio) {
-            const decoded = decodeBase64ToUint8Array(base64Audio);
-            if (decoded.byteLength > 0) {
-              return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
-            }
+          const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
+          const decoded = extractBase64AudioPayload(parsed);
+          if (decoded) {
+            return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
           }
-          return null;
+          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
         } catch {
-          return null;
+          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
         }
       }
 
       const contentType = rawContentType.startsWith("audio/")
         ? rawContentType.split(";")[0].trim()
         : "audio/mpeg";
-      return { bytes: rawBytes, contentType };
+      return { ok: true, bytes: rawBytes, contentType };
     } catch {
-      if (externalSignal?.aborted) return null;
+      if (externalSignal?.aborted) {
+        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+      }
+      lastStatus = 503;
       if (attempt + 1 < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, null), externalSignal);
+        if (!slept) {
+          return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+        }
         continue;
       }
-      return null;
+      return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
     }
   }
-  return null;
+  return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
 }
 
 type HedgedFishTtsResult =
   | { kind: "stream"; stream: ReadableStream<Uint8Array>; contentType: string; ttsProvider: "fish_audio_stream" }
-  | { kind: "bytes"; bytes: ArrayBuffer; contentType: string; ttsProvider: "vercel_fish_s3_pro" };
+  | { kind: "bytes"; bytes: ArrayBuffer; contentType: string; ttsProvider: "vercel_fish_s3_pro" }
+  | { kind: "error"; status: number; retryAfterSeconds: number | null; aborted: boolean };
 
 /**
  * Same-voice parallel hedge across Fish Audio's two exact-same `s3-pro` endpoints:
  *   1. T=0ms: Official Fish Audio HTTP chunked streaming (`custom-fish-audio/v1/tts`).
  *      If byte 1 arrives within `hedgeDelayMs`, ZERO secondary request is sent (0% overhead).
- *   2. T=hedgeDelayMs (or immediately if native fails fast): Same-voice `fish-audio/s3-pro` via
- *      Vercel AI Gateway launches in parallel while keeping native streaming alive.
+ *   2. T=hedgeDelayMs (or immediately if native fails fast / hits 5-slot cap): Same-voice
+ *      `fish-audio/s3-pro` via Vercel AI Gateway launches in parallel while keeping native alive.
  *   3. Whichever exact-same-voice route produces playable audio FIRST wins and aborts the loser.
+ *   4. Request cancellation aborts BOTH branches immediately without leaking concurrency slots.
  * NEVER falls back to `edge_tts` or any different voice.
  */
 async function openHedgedFishAudioTts(
   env: Env,
   text: string,
   voice: string,
-  language: string
-): Promise<HedgedFishTtsResult | null> {
+  language: string,
+  endpoints: {
+    nativeEndpoint: string | null;
+    vercelEndpoint: string | null;
+  },
+  requestSignal?: AbortSignal
+): Promise<HedgedFishTtsResult> {
+  if (requestSignal?.aborted) {
+    return { kind: "error", status: 499, retryAfterSeconds: null, aborted: true };
+  }
+
   const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
   const defaultDelay = model.endsWith("-free") ? FISH_FREE_HEDGE_DELAY_MS : FISH_PAID_HEDGE_DELAY_MS;
   const configured = Number(env.FISH_TTS_HEDGE_DELAY_MS);
@@ -3136,12 +3272,14 @@ async function openHedgedFishAudioTts(
       ? Math.round(configured)
       : defaultDelay;
 
-  return new Promise<HedgedFishTtsResult | null>((resolve) => {
+  return new Promise<HedgedFishTtsResult>((resolve) => {
     let settled = false;
-    let nativeDone = false;
+    let nativeDone = !endpoints.nativeEndpoint;
     let vercelStarted = false;
-    let vercelDone = false;
+    let vercelDone = !endpoints.vercelEndpoint;
     let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    let nativeFailure: { status: number; retryAfterSeconds: number | null } | null = null;
+    let vercelFailure: { status: number; retryAfterSeconds: number | null } | null = null;
 
     const nativeAbort = new AbortController();
     const vercelAbort = new AbortController();
@@ -3153,28 +3291,55 @@ async function openHedgedFishAudioTts(
       }
     };
 
-    const finish = (result: HedgedFishTtsResult | null) => {
+    const onRequestAbort = () => {
+      try {
+        nativeAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      try {
+        vercelAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      finish({ kind: "error", status: 499, retryAfterSeconds: null, aborted: true });
+    };
+
+    const finish = (result: HedgedFishTtsResult) => {
       if (settled) return;
       settled = true;
       clearTimer();
+      requestSignal?.removeEventListener("abort", onRequestAbort);
       resolve(result);
     };
 
-    const maybeFinishNull = () => {
-      if (nativeDone && vercelStarted && vercelDone) {
-        finish(null);
+    requestSignal?.addEventListener("abort", onRequestAbort, { once: true });
+
+    const maybeFinishError = () => {
+      if (nativeDone && (vercelDone || !endpoints.vercelEndpoint)) {
+        const rateLimited =
+          vercelFailure?.status === 429 ||
+          (nativeFailure?.status === 429 && (!vercelFailure || vercelFailure.status === 429));
+        const retryAfterSeconds = vercelFailure?.retryAfterSeconds ?? nativeFailure?.retryAfterSeconds ?? null;
+        finish({
+          kind: "error",
+          status: rateLimited ? 429 : 503,
+          retryAfterSeconds,
+          aborted: Boolean(requestSignal?.aborted),
+        });
       }
     };
 
     const startVercel = () => {
-      if (settled || vercelStarted) return;
+      if (settled || vercelStarted || !endpoints.vercelEndpoint) return;
       vercelStarted = true;
       clearTimer();
-      void synthesizeViaVercelFishS3Pro(env, text, voice, language, 2, vercelAbort.signal)
+      const vercelEndpoint = endpoints.vercelEndpoint;
+      void synthesizeViaVercelFishS3Pro(env, text, voice, language, vercelEndpoint, 2, vercelAbort.signal)
         .then((vercelResult) => {
           vercelDone = true;
           if (settled) return;
-          if (vercelResult && vercelResult.bytes.byteLength > 0) {
+          if (vercelResult.ok && vercelResult.bytes.byteLength > 0) {
             try {
               nativeAbort.abort();
             } catch {
@@ -3188,26 +3353,47 @@ async function openHedgedFishAudioTts(
             });
             return;
           }
-          maybeFinishNull();
+          if (!vercelResult.ok) {
+            vercelFailure = {
+              status: vercelResult.status,
+              retryAfterSeconds: vercelResult.retryAfterSeconds,
+            };
+          }
+          maybeFinishError();
         })
         .catch(() => {
           vercelDone = true;
-          maybeFinishNull();
+          vercelFailure = { status: 503, retryAfterSeconds: null };
+          maybeFinishError();
         });
     };
 
-    hedgeTimer = setTimeout(startVercel, hedgeDelayMs);
+    if (!endpoints.nativeEndpoint) {
+      startVercel();
+      return;
+    }
 
-    void openFishAudioNativeStream(env, text, voice, language, nativeAbort.signal)
-      .then((fishStream) => {
+    if (endpoints.vercelEndpoint) {
+      hedgeTimer = setTimeout(startVercel, hedgeDelayMs);
+    }
+
+    void openFishAudioNativeStream(
+      env,
+      text,
+      voice,
+      language,
+      endpoints.nativeEndpoint,
+      nativeAbort.signal
+    )
+      .then((fishResult) => {
         nativeDone = true;
         if (settled) {
-          if (fishStream) {
-            fishStream.stream.cancel().catch(() => {});
+          if (fishResult.ok) {
+            fishResult.stream.cancel().catch(() => {});
           }
           return;
         }
-        if (fishStream) {
+        if (fishResult.ok) {
           try {
             vercelAbort.abort();
           } catch {
@@ -3215,26 +3401,31 @@ async function openHedgedFishAudioTts(
           }
           finish({
             kind: "stream",
-            stream: fishStream.stream,
-            contentType: fishStream.contentType,
+            stream: fishResult.stream,
+            contentType: fishResult.contentType,
             ttsProvider: "fish_audio_stream",
           });
           return;
         }
+        nativeFailure = {
+          status: fishResult.status,
+          retryAfterSeconds: fishResult.retryAfterSeconds,
+        };
         // Native stream failed fast — launch same-voice Vercel immediately without waiting for hedgeTimer
-        if (!vercelStarted) {
+        if (endpoints.vercelEndpoint && !vercelStarted) {
           startVercel();
         } else {
-          maybeFinishNull();
+          maybeFinishError();
         }
       })
       .catch(() => {
         nativeDone = true;
+        nativeFailure = { status: 503, retryAfterSeconds: null };
         if (settled) return;
-        if (!vercelStarted) {
+        if (endpoints.vercelEndpoint && !vercelStarted) {
           startVercel();
         } else {
-          maybeFinishNull();
+          maybeFinishError();
         }
       });
   });
@@ -3242,20 +3433,21 @@ async function openHedgedFishAudioTts(
 
 /**
  * Direct Cloudflare AI Gateway HTTP stream for Xiaomi MiMo TTS (`POST custom-xiaomi-mimo/v1/audio/speech`).
+ * Retries once with bounded jittered backoff on HTTP 429 (honoring `Retry-After`) before byte 1.
  */
 async function openXiaomiMimoStream(
   env: Env,
   text: string,
-  voice: string
-): Promise<OpenedAudioStream | null> {
+  voice: string,
+  endpoint: string,
+  externalSignal?: AbortSignal
+): Promise<AudioStreamAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
+  }
 
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
   const model = (env.MIMO_TTS_MODEL || "mimo-v2.6-tts").trim() || "mimo-v2.6-tts";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-xiaomi-mimo/v1/audio/speech`;
-
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
@@ -3266,56 +3458,187 @@ async function openXiaomiMimoStream(
     headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;
   }
 
-  return openAudioStreamWithFirstByteTimeout(
-    endpoint,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        voice,
-        input: text,
-        response_format: "mp3",
-      }),
-    },
-    MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS
-  );
+  const body = JSON.stringify({
+    model,
+    voice,
+    input: text,
+    response_format: "mp3",
+  });
+
+  const maxAttempts = 2;
+  let lastResult: AudioStreamAttemptResult = {
+    ok: false,
+    status: 503,
+    retryAfterSeconds: null,
+    aborted: false,
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const result = await openAudioStreamWithFirstByteTimeout(
+      endpoint,
+      { method: "POST", headers, body },
+      MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS,
+      externalSignal
+    );
+    if (result.ok || result.aborted) {
+      return result;
+    }
+    lastResult = result;
+    if (result.status === 429 && attempt + 1 < maxAttempts) {
+      const slept = await abortableSleep(
+        computeTtsRetryDelayMs(attempt, result.retryAfterSeconds),
+        externalSignal
+      );
+      if (!slept) {
+        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+      }
+      continue;
+    }
+    return result;
+  }
+  return lastResult;
 }
 
-async function drainStreamToArrayBuffer(stream: ReadableStream<Uint8Array>): Promise<ArrayBuffer | null> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        chunks.push(value);
-        totalBytes += value.byteLength;
-      }
-    }
-    if (totalBytes === 0) return null;
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const part of chunks) {
-      merged.set(part, offset);
-      offset += part.byteLength;
-    }
-    return merged.buffer as ArrayBuffer;
-  } catch {
-    return null;
-  } finally {
-    reader.releaseLock();
+type EdgeTtsSkuId =
+  | "fish_audio:s3-pro-free"
+  | "vercel_ai_gateway:fish-audio/s3-pro"
+  | "xiaomi_mimo:mimo-v2.6-tts";
+
+/**
+ * Direct O(1) fail-closed policy check for Edge TTS synthesis (Fish / Vercel Fish / MiMo).
+ * Enforces kill-switch, SKU registry approval, promo expiry (`2027-01-01T08:00:00Z`),
+ * input length bounds, per-action cost cap, and Cloudflare AI Gateway routing without
+ * allocating throwaway per-request audit ledgers or prematurely reconciling before `fetch()`.
+ */
+function evaluateEdgeTtsPolicy(
+  env: Env,
+  params: {
+    skuId: EdgeTtsSkuId;
+    charCount: number;
+    endpoint: string;
+    nowMs?: number;
   }
+): EdgeSkuPricingSpec {
+  const nowMs = params.nowMs ?? Date.now();
+  if (isEdgeCostKillSwitchActive(env)) {
+    throw new EdgeBudgetAdmissionError("Global cost kill-switch is active.", {
+      reason: "kill_switch_active",
+      skuId: params.skuId,
+      httpStatus: 503,
+    });
+  }
+  const spec = EDGE_SKU_REGISTRY[params.skuId];
+  if (!spec) {
+    throw new EdgeBudgetAdmissionError(`Unknown Edge TTS SKU '${params.skuId}'.`, {
+      reason: "unknown_sku",
+      skuId: params.skuId,
+      httpStatus: 403,
+    });
+  }
+  if (spec.gatewayRequired && !isCloudflareGatewayEndpoint(params.endpoint)) {
+    throw new EdgeBudgetAdmissionError(
+      `Direct gateway bypass detected for '${params.skuId}'.`,
+      {
+        reason: "gateway_bypass_detected",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+  if (spec.maxInputUnits !== null && params.charCount > spec.maxInputUnits) {
+    throw new EdgeBudgetAdmissionError(
+      `TTS input length ${params.charCount} exceeds SKU limit ${spec.maxInputUnits}.`,
+      {
+        reason: "input_limit_exceeded",
+        skuId: params.skuId,
+        httpStatus: 400,
+      }
+    );
+  }
+
+  const mimoExplicitlyApproved =
+    params.skuId === "xiaomi_mimo:mimo-v2.6-tts" &&
+    (env.EDGE_MIMO_TTS_APPROVED || "").trim().toLowerCase() === "true";
+
+  if (spec.approvalStatus === "unapproved" && !mimoExplicitlyApproved) {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' is unapproved pending account pricing/commercial verification (fail-closed).`,
+      {
+        reason: "unapproved_sku",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+  if (mimoExplicitlyApproved) {
+    return spec;
+  }
+
+  const tier = effectiveEdgeTier(spec, nowMs);
+  if (tier === "zero_unit_cost" || tier === "time_limited_free") {
+    return spec;
+  }
+  if (tier === "unknown") {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' has unknown pricing or expired promo without verified post-promo price (fail-closed).`,
+      {
+        reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "missing_price",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+
+  const allowPaidPostPromo =
+    (env.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
+  if (!allowPaidPostPromo) {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' requires paid execution (${tier}) without EDGE_TTS_ALLOW_PAID_POST_PROMO=true.`,
+      {
+        reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "paid_fallback_disallowed",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+
+  const estimatedMicroUsd = estimateEdgeCostMicroUsd(params.skuId, Math.max(1, params.charCount), nowMs);
+  if (estimatedMicroUsd === null) {
+    throw new EdgeBudgetAdmissionError(`Unit price missing for '${params.skuId}'.`, {
+      reason: "missing_price",
+      skuId: params.skuId,
+      httpStatus: 403,
+    });
+  }
+  const perActionCap = resolveEdgeSafetyLimits(env).perActionMicroUsd;
+  if (perActionCap !== undefined && perActionCap !== null && estimatedMicroUsd > perActionCap) {
+    throw new EdgeBudgetAdmissionError(
+      `Estimated TTS cost ${estimatedMicroUsd} microUSD exceeds per-action cap ${perActionCap} microUSD.`,
+      {
+        reason: "action_budget_exceeded",
+        skuId: params.skuId,
+        httpStatus: 429,
+      }
+    );
+  }
+
+  return spec;
 }
 
 export async function handleCachedTtsSynthesize(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  upstreamFetcher?: (req: Request) => Promise<Response>
+  upstreamFetcher?: (req: Request) => Promise<Response>,
+  options?: { nowMs?: number }
 ): Promise<Response> {
+  if (request.signal?.aborted) {
+    return Response.json(
+      { code: "TTS_REQUEST_CANCELLED", message: "TTS synthesis request was cancelled." },
+      { status: 499, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
   const rawBody = await request.text();
   interface TtsProxyBody {
     text?: string;
@@ -3328,22 +3651,31 @@ export async function handleCachedTtsSynthesize(
   }
 
   let parsedBody: TtsProxyBody | null = null;
-
   try {
     parsedBody = JSON.parse(rawBody) as TtsProxyBody | null;
   } catch {
     parsedBody = null;
   }
 
-  const rawText = (parsedBody?.text || "").trim();
+  const rawText = typeof parsedBody?.text === "string" ? parsedBody.text.trim() : "";
   if (!parsedBody || !rawText) {
     return Response.json(
-      { code: "INVALID_TTS_REQUEST", message: "Non-empty JSON text is required." },
+      { code: "INVALID_TTS_REQUEST", message: "Request body must be valid JSON with a non-empty text field." },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
   const normalizedText = normalizeCacheText(rawText);
   const rawProvider = (parsedBody.provider || "edge_tts").trim();
+  if (
+    rawProvider !== "fish_audio" &&
+    rawProvider !== "xiaomi_mimo" &&
+    rawProvider !== "edge_tts"
+  ) {
+    return Response.json(
+      { code: "INVALID_TTS_PROVIDER", message: `Unsupported TTS provider '${rawProvider}'.` },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   const rawVoice = (parsedBody.voice_id || parsedBody.voice || "en-US-AriaNeural").trim();
   const lang = (parsedBody.language || parsedBody.lang || "").trim();
 
@@ -3372,7 +3704,7 @@ export async function handleCachedTtsSynthesize(
 
   if (bucket && normalizedText) {
     const speed =
-      parsedBody?.speed !== undefined && parsedBody?.speed !== null ? String(parsedBody.speed) : "1";
+      parsedBody.speed !== undefined && parsedBody.speed !== null ? String(parsedBody.speed) : "1";
     const hash = await sha256Hex(`${requestedProvider}|${requestedVoice}|${lang}|${speed}|${normalizedText}`);
     r2Key = `cache/tts/v1/${hash}.bin`;
 
@@ -3413,7 +3745,7 @@ export async function handleCachedTtsSynthesize(
     ttsProvider: string,
     status = 200
   ): Promise<Response> => {
-    if (bucket && r2Key && audioBytes.byteLength > 0) {
+    if (bucket && r2Key && audioBytes.byteLength > 0 && !request.signal?.aborted) {
       await scheduleR2Write(
         ctx,
         bucket.put(r2Key, audioBytes, {
@@ -3432,32 +3764,104 @@ export async function handleCachedTtsSynthesize(
     });
   };
 
+  /**
+   * Single pass-through streaming wrapper (no `ReadableStream.tee()`):
+   * - Streams upstream audio bytes to the client immediately with zero extra TTFB delay.
+   * - Persists complete MP3 bytes to R2 ONLY on clean EOF.
+   * - On client cancel, request abort, or upstream mid-stream error, immediately cancels/aborts
+   *   the upstream reader (releasing concurrency slots) and discards partial bytes (never cached).
+   */
   const streamAndCacheResponse = (
     bodyStream: ReadableStream<Uint8Array>,
     contentType: string,
     ttsProvider: string,
     status = 200
   ): Response => {
-    let responseBody: ReadableStream<Uint8Array> = bodyStream;
-    if (bucket && r2Key) {
-      const [clientBranch, cacheBranch] = bodyStream.tee();
-      responseBody = clientBranch;
-      const cacheKeyToWrite = r2Key;
-      const cacheWritePromise = drainStreamToArrayBuffer(cacheBranch).then(async (fullBytes) => {
-        if (fullBytes && fullBytes.byteLength > 0) {
-          await bucket.put(cacheKeyToWrite, fullBytes, {
-            httpMetadata: { contentType },
-            customMetadata: { ttsProvider },
-          });
+    const reader = bodyStream.getReader();
+    const cacheKeyToWrite = bucket && r2Key ? r2Key : null;
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let exceededCap = false;
+    let finalized = false;
+
+    const onRequestAbort = () => {
+      if (finalized) return;
+      finalized = true;
+      chunks.length = 0;
+      reader.cancel("client_aborted").catch(() => {});
+    };
+
+    const cleanup = () => {
+      request.signal?.removeEventListener("abort", onRequestAbort);
+    };
+
+    request.signal?.addEventListener("abort", onRequestAbort, { once: true });
+
+    const responseBody = new ReadableStream<Uint8Array>({
+      async pull(streamController) {
+        if (finalized || request.signal?.aborted) {
+          finalized = true;
+          chunks.length = 0;
+          cleanup();
+          reader.cancel("client_aborted").catch(() => {});
+          streamController.close();
+          return;
         }
-      });
-      if (ctx) {
-        ctx.waitUntil(cacheWritePromise.catch(() => {}));
-      } else {
-        // In unit tests without ExecutionContext, start draining immediately so cache populates on EOF
-        cacheWritePromise.catch(() => {});
-      }
-    }
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              finalized = true;
+              reader.releaseLock();
+              cleanup();
+              if (bucket && cacheKeyToWrite && totalBytes > 0 && !exceededCap && !request.signal?.aborted) {
+                const fullBytes = concatUint8Arrays(chunks, totalBytes);
+                chunks.length = 0;
+                const putPromise = bucket.put(cacheKeyToWrite, fullBytes, {
+                  httpMetadata: { contentType },
+                  customMetadata: { ttsProvider },
+                });
+                if (ctx) {
+                  void scheduleR2Write(ctx, putPromise);
+                } else {
+                  await scheduleR2Write(undefined, putPromise);
+                }
+              } else {
+                chunks.length = 0;
+              }
+              streamController.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              if (cacheKeyToWrite && !exceededCap) {
+                if (totalBytes + value.byteLength <= MAX_TTS_CACHE_BYTES) {
+                  chunks.push(value);
+                  totalBytes += value.byteLength;
+                } else {
+                  exceededCap = true;
+                  chunks.length = 0;
+                }
+              }
+              streamController.enqueue(value);
+              return;
+            }
+          }
+        } catch (err) {
+          finalized = true;
+          chunks.length = 0;
+          cleanup();
+          reader.cancel().catch(() => {});
+          streamController.error(err);
+        }
+      },
+      cancel(reason) {
+        finalized = true;
+        chunks.length = 0;
+        cleanup();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+
     return new Response(responseBody, {
       status,
       headers: {
@@ -3468,26 +3872,118 @@ export async function handleCachedTtsSynthesize(
     });
   };
 
+  const policyErrorResponse = (err: EdgeBudgetAdmissionError, provider: string): Response => {
+    const code = err.reason === "kill_switch_active" ? "KILL_SWITCH_ACTIVE" : "TTS_BILLING_NOT_APPROVED";
+    return Response.json(
+      {
+        code,
+        reason: err.reason,
+        provider,
+        voice_id: requestedVoice,
+        message: err.message,
+      },
+      { status: err.httpStatus, headers: { "Cache-Control": "no-store" } }
+    );
+  };
+
+  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
+  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
+
   // STRICT SAME-VOICE POLICY (Zero silent cross-voice fallback):
   //   `fish_audio`:
-  //     Parallel same-voice hedge between:
-  //     1. Official Fish Audio HTTP chunked stream (`POST custom-fish-audio/v1/tts`, `condition_on_previous_chunks: true`, `cf-aig-skip-cache: true`)
-  //     2. Same-voice Fish Audio `s3-pro` via Vercel AI Gateway (`POST custom-vercel-ai-gateway/v4/ai/speech-model`, unsplit)
-  //     NEVER falls back to `edge_tts` or any other voice. Returns explicit 503 JSON on failure.
-  if (requestedProvider === "fish_audio" && rawText) {
+  //     1. Fail-closed upfront policy check (kill-switch, promo expiry, input bounds, gateway URL).
+  //     2. Parallel same-voice hedge between Fish native HTTP chunked stream and Vercel Fish s3-pro.
+  //     NEVER falls back to `edge_tts` or any different voice.
+  if (requestedProvider === "fish_audio") {
     if (env.CF_AIG_TOKEN) {
-      const winner = await openHedgedFishAudioTts(env, rawText, requestedVoice, lang);
-      if (winner) {
-        if (winner.kind === "stream") {
-          return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
+      const nativeEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
+      const vercelEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
+
+      let allowedNative: string | null = null;
+      let allowedVercel: string | null = null;
+      let firstPolicyErr: EdgeBudgetAdmissionError | null = null;
+
+      try {
+        evaluateEdgeTtsPolicy(env, {
+          skuId: "fish_audio:s3-pro-free",
+          charCount: rawText.length,
+          endpoint: nativeEndpoint,
+          nowMs: options?.nowMs,
+        });
+        allowedNative = nativeEndpoint;
+      } catch (err) {
+        if (err instanceof EdgeBudgetAdmissionError) {
+          firstPolicyErr = err;
         }
+      }
+
+      try {
+        evaluateEdgeTtsPolicy(env, {
+          skuId: "vercel_ai_gateway:fish-audio/s3-pro",
+          charCount: rawText.length,
+          endpoint: vercelEndpoint,
+          nowMs: options?.nowMs,
+        });
+        allowedVercel = vercelEndpoint;
+      } catch (err) {
+        if (err instanceof EdgeBudgetAdmissionError && !firstPolicyErr) {
+          firstPolicyErr = err;
+        }
+      }
+
+      if (!allowedNative && !allowedVercel) {
+        return firstPolicyErr
+          ? policyErrorResponse(firstPolicyErr, "fish_audio")
+          : Response.json(
+              {
+                code: "TTS_BILLING_NOT_APPROVED",
+                provider: "fish_audio",
+                voice_id: requestedVoice,
+                message: "Fish Audio synthesis is currently disabled by billing policy.",
+              },
+              { status: 403, headers: { "Cache-Control": "no-store" } }
+            );
+      }
+
+      const winner = await openHedgedFishAudioTts(
+        env,
+        rawText,
+        requestedVoice,
+        lang,
+        { nativeEndpoint: allowedNative, vercelEndpoint: allowedVercel },
+        request.signal
+      );
+      if (winner.kind === "stream") {
+        return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
+      }
+      if (winner.kind === "bytes") {
         return persistBytesAndReturn(winner.bytes, winner.contentType, winner.ttsProvider);
+      }
+      if (winner.aborted) {
+        return Response.json(
+          { code: "TTS_REQUEST_CANCELLED", provider: "fish_audio", voice_id: requestedVoice, message: "Request cancelled." },
+          { status: 499, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (winner.status === 429) {
+        const retryAfter = String(Math.max(1, Math.ceil(winner.retryAfterSeconds ?? 2)));
+        return Response.json(
+          {
+            code: "TTS_RATE_LIMITED",
+            provider: "fish_audio",
+            voice_id: requestedVoice,
+            retry_after_seconds: Number(retryAfter),
+            message: "Fish Audio rate limit reached. Please retry shortly.",
+          },
+          { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": retryAfter } }
+        );
       }
     } else if (upstreamFetcher) {
       const sameVoiceReq = new Request(request.url, {
         method: request.method,
         headers: request.headers,
         body: rawBody,
+        signal: request.signal,
       });
       const upstreamResp = await fetchUpstream(sameVoiceReq);
       if (upstreamResp.ok && upstreamResp.body) {
@@ -3507,26 +4003,69 @@ export async function handleCachedTtsSynthesize(
     );
   }
 
-  // `xiaomi_mimo`: stream directly via Cloudflare AI Gateway BYOK (ZERO fallback to edge_tts)
-  if (requestedProvider === "xiaomi_mimo" && rawText) {
-    if (env.CF_AIG_TOKEN) {
-      const mimoStream = await openXiaomiMimoStream(env, rawText, requestedVoice);
-      if (mimoStream) {
-        return streamAndCacheResponse(mimoStream.stream, mimoStream.contentType, "xiaomi_mimo_stream");
+  // `xiaomi_mimo`: fail-closed billing governance + direct Cloudflare AI Gateway stream (ZERO fallback to edge_tts)
+  if (requestedProvider === "xiaomi_mimo") {
+    const mimoEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-xiaomi-mimo/v1/audio/speech`;
+    try {
+      evaluateEdgeTtsPolicy(env, {
+        skuId: "xiaomi_mimo:mimo-v2.6-tts",
+        charCount: rawText.length,
+        endpoint: mimoEndpoint,
+        nowMs: options?.nowMs,
+      });
+    } catch (err) {
+      if (err instanceof EdgeBudgetAdmissionError) {
+        return policyErrorResponse(err, "xiaomi_mimo");
       }
       return Response.json(
         {
-          code: "TTS_UPSTREAM_UNAVAILABLE",
+          code: "TTS_BILLING_NOT_APPROVED",
           provider: "xiaomi_mimo",
           voice_id: requestedVoice,
-          message: "Selected MiMo voice is temporarily unavailable. Please try again.",
+          message: "MiMo TTS is currently disabled by billing policy.",
         },
-        { status: 503, headers: { "Cache-Control": "no-store" } }
+        { status: 403, headers: { "Cache-Control": "no-store" } }
       );
     }
+
+    if (env.CF_AIG_TOKEN) {
+      const mimoResult = await openXiaomiMimoStream(env, rawText, requestedVoice, mimoEndpoint, request.signal);
+      if (mimoResult.ok) {
+        return streamAndCacheResponse(mimoResult.stream, mimoResult.contentType, "xiaomi_mimo_stream");
+      }
+      if (mimoResult.aborted) {
+        return Response.json(
+          { code: "TTS_REQUEST_CANCELLED", provider: "xiaomi_mimo", voice_id: requestedVoice, message: "Request cancelled." },
+          { status: 499, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (mimoResult.status === 429) {
+        const retryAfter = String(Math.max(1, Math.ceil(mimoResult.retryAfterSeconds ?? 2)));
+        return Response.json(
+          {
+            code: "TTS_RATE_LIMITED",
+            provider: "xiaomi_mimo",
+            voice_id: requestedVoice,
+            retry_after_seconds: Number(retryAfter),
+            message: "MiMo TTS rate limit reached. Please retry shortly.",
+          },
+          { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": retryAfter } }
+        );
+      }
+    }
+
+    return Response.json(
+      {
+        code: "TTS_UPSTREAM_UNAVAILABLE",
+        provider: "xiaomi_mimo",
+        voice_id: requestedVoice,
+        message: "Selected MiMo voice is temporarily unavailable. Please try again.",
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
-  // `edge_tts` (or explicit container fallback when CF_AIG_TOKEN is absent): stream from Django StreamingHttpResponse
+  // `edge_tts`: stream from Django StreamingHttpResponse with canonical voice ID and abort propagation
   const forwardBody =
     requestedVoice !== rawVoice
       ? JSON.stringify({ ...parsedBody, provider: requestedProvider, voice_id: requestedVoice })
@@ -3535,6 +4074,7 @@ export async function handleCachedTtsSynthesize(
     method: request.method,
     headers: request.headers,
     body: forwardBody,
+    signal: request.signal,
   });
 
   const upstream = await fetchUpstream(forwarded);

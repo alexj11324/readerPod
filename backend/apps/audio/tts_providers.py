@@ -18,8 +18,10 @@ import os
 import random
 import re
 import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Iterator, Literal, Sequence
+from typing import Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -31,6 +33,7 @@ from apps.core.provider_governance import (
 )
 
 TTSProvider = Literal["fish_audio", "xiaomi_mimo", "edge_tts"]
+_TTS_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -440,6 +443,43 @@ class UnifiedTTSService:
             )
         return result
 
+    @staticmethod
+    def _retry_delay_seconds(attempt: int, retry_after_header: str | None = None, *, max_delay: float = 4.0) -> float:
+        jitter = random.uniform(0.05, 0.25)
+        if retry_after_header:
+            try:
+                parsed = float(retry_after_header.strip())
+                if parsed >= 0:
+                    return min(parsed + jitter, max_delay)
+            except ValueError:
+                pass
+        return min(0.5 * (2**attempt) + jitter, max_delay)
+
+    def _fish_request_parts(
+        self,
+        *,
+        text: str,
+        model_id: str,
+        reference_id: str | None = None,
+        language: str | None = None,
+    ) -> tuple[str, dict[str, str], dict]:
+        headers = self._gateway_headers()
+        headers["model"] = model_id  # Explicit `s3-pro-free` model header
+        payload: dict = {
+            "text": text,
+            "format": "mp3",
+            "sample_rate": 44100,
+            "mp3_bitrate": 128,
+            "latency": "balanced",
+            "normalize": True,
+            "condition_on_previous_chunks": True,
+        }
+        if reference_id and not reference_id.startswith("fish_official_"):
+            payload["reference_id"] = reference_id
+        if language and language.strip().lower() != "auto":
+            payload["language"] = language.strip()
+        return self._gateway_url(self.fish_provider_slug, "v1/tts"), headers, payload
+
     def _post_with_bounded_backoff(
         self,
         url: str,
@@ -448,24 +488,82 @@ class UnifiedTTSService:
         json_payload: dict,
         timeout: float = 30.0,
         max_retries: int = 2,
+        slot_context: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> httpx.Response:
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
+            retry_delay: float | None = None
             try:
-                resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
-                if resp.status_code in {429, 502, 503, 504} and attempt < max_retries:
-                    retry_after = resp.headers.get("Retry-After")
-                    delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.5 * (2**attempt) + random.uniform(0.05, 0.25))
-                    time.sleep(min(delay, 4.0))
-                    continue
-                resp.raise_for_status()
-                return resp
-            except httpx.HTTPError as exc:
+                ctx = slot_context() if slot_context is not None else nullcontext()
+                with ctx:
+                    resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
+                if resp.status_code in _TTS_RETRYABLE_STATUS_CODES and attempt < max_retries:
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    retry_after = resp_headers.get("Retry-After") if hasattr(resp_headers, "get") else None
+                    retry_delay = self._retry_delay_seconds(attempt, retry_after)
+                else:
+                    resp.raise_for_status()
+                    return resp
+            except httpx.HTTPStatusError:
+                # Non-retryable 4xx (400/401/403/404/422) or final attempt — fail fast without retry
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt >= max_retries:
                     raise
-                time.sleep(min(0.5 * (2**attempt) + random.uniform(0.05, 0.25), 4.0))
+                retry_delay = self._retry_delay_seconds(attempt)
+            if retry_delay is not None:
+                time.sleep(retry_delay)
         raise RuntimeError(f"Request failed after retries: {last_exc}")
+
+    def _stream_with_bounded_backoff(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_payload: dict,
+        timeout: httpx.Timeout,
+        max_retries: int = 2,
+        slot_context: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> Iterator[bytes]:
+        """Stream audio bytes with pre-first-byte retry on 429/5xx/transport errors.
+
+        Acquires any shared concurrency slot per attempt (never holding slots across retry sleep)
+        and never retries once audio bytes have started yielding to the caller.
+        """
+        for attempt in range(max_retries + 1):
+            yielded_any = False
+            retry_delay: float | None = None
+            try:
+                ctx = slot_context() if slot_context is not None else nullcontext()
+                with ctx:
+                    with httpx.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=json_payload,
+                        timeout=timeout,
+                    ) as resp:
+                        status_code = getattr(resp, "status_code", 200)
+                        if status_code in _TTS_RETRYABLE_STATUS_CODES and attempt < max_retries:
+                            resp_headers = getattr(resp, "headers", None) or {}
+                            retry_after = resp_headers.get("Retry-After") if hasattr(resp_headers, "get") else None
+                            retry_delay = self._retry_delay_seconds(attempt, retry_after)
+                        else:
+                            resp.raise_for_status()
+                            for chunk in resp.iter_bytes():
+                                if chunk:
+                                    yielded_any = True
+                                    yield chunk
+                            return
+            except httpx.HTTPStatusError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError):
+                if yielded_any or attempt >= max_retries:
+                    raise
+                retry_delay = self._retry_delay_seconds(attempt)
+            if retry_delay is not None:
+                time.sleep(retry_delay)
 
     def stream_fish_audio(
         self,
@@ -484,39 +582,27 @@ class UnifiedTTSService:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
             )
-        headers = self._gateway_headers()
-        headers["model"] = policy.model_id  # Explicit `s3-pro-free` model header
-        payload: dict = {
-            "text": text,
-            "format": "mp3",
-            "sample_rate": 44100,
-            "mp3_bitrate": 128,
-            "latency": "balanced",
-            "normalize": True,
-            "condition_on_previous_chunks": True,
-        }
-        if reference_id and not reference_id.startswith("fish_official_"):
-            payload["reference_id"] = reference_id
-        if language and language.strip().lower() != "auto":
-            payload["language"] = language.strip()
-        with FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=True, timeout=10.0):
-            with httpx.stream(
-                "POST",
-                self._gateway_url(self.fish_provider_slug, "v1/tts"),
-                headers=headers,
-                json=payload,
-                timeout=httpx.Timeout(max(policy.timeout_seconds, 60.0), connect=10.0),
-            ) as resp:
-                resp.raise_for_status()
-                for chunk in resp.iter_bytes():
-                    if chunk:
-                        yield chunk
+        url, headers, payload = self._fish_request_parts(
+            text=text,
+            model_id=policy.model_id,
+            reference_id=reference_id,
+            language=language,
+        )
+        yield from self._stream_with_bounded_backoff(
+            url,
+            headers=headers,
+            json_payload=payload,
+            timeout=httpx.Timeout(max(policy.timeout_seconds, 60.0), connect=10.0),
+            max_retries=policy.max_retries,
+            slot_context=lambda: FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=True, timeout=10.0),
+        )
 
     def synthesize_fish_audio(
         self,
         text: str,
         reference_id: str | None = None,
         *,
+        language: str | None = None,
         allow_paid_fallback: bool = False,
     ) -> bytes:
         policy = assert_billing_allowed(
@@ -527,27 +613,20 @@ class UnifiedTTSService:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
             )
-        headers = self._gateway_headers()
-        headers["model"] = policy.model_id  # Explicit `s3-pro-free` model header
-        payload: dict = {
-            "text": text,
-            "format": "mp3",
-            "sample_rate": 44100,
-            "mp3_bitrate": 128,
-            "latency": "balanced",
-            "normalize": True,
-            "condition_on_previous_chunks": True,
-        }
-        if reference_id and not reference_id.startswith("fish_official_"):
-            payload["reference_id"] = reference_id
-        with FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=True, timeout=10.0):
-            resp = self._post_with_bounded_backoff(
-                self._gateway_url(self.fish_provider_slug, "v1/tts"),
-                headers=headers,
-                json_payload=payload,
-                timeout=policy.timeout_seconds,
-                max_retries=policy.max_retries,
-            )
+        url, headers, payload = self._fish_request_parts(
+            text=text,
+            model_id=policy.model_id,
+            reference_id=reference_id,
+            language=language,
+        )
+        resp = self._post_with_bounded_backoff(
+            url,
+            headers=headers,
+            json_payload=payload,
+            timeout=policy.timeout_seconds,
+            max_retries=policy.max_retries,
+            slot_context=lambda: FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=True, timeout=10.0),
+        )
         return resp.content
 
     def stream_mimo_tts(
@@ -566,22 +645,18 @@ class UnifiedTTSService:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
             )
-        with httpx.stream(
-            "POST",
+        yield from self._stream_with_bounded_backoff(
             self._gateway_url(self.mimo_provider_slug, "v1/audio/speech"),
             headers=self._gateway_headers(),
-            json={
+            json_payload={
                 "model": self.mimo_model,
                 "voice": voice_id,
                 "input": text,
                 "response_format": "mp3",
             },
             timeout=httpx.Timeout(max(policy.timeout_seconds, 60.0), connect=10.0),
-        ) as resp:
-            resp.raise_for_status()
-            for chunk in resp.iter_bytes():
-                if chunk:
-                    yield chunk
+            max_retries=policy.max_retries,
+        )
 
     def synthesize_mimo_tts(
         self,
@@ -613,7 +688,11 @@ class UnifiedTTSService:
         return resp.content
 
     def stream_edge_tts(self, text: str, voice_id: str) -> Iterator[bytes]:
-        """Stream official Microsoft Edge neural TTS MP3 chunks as they arrive."""
+        """Stream official Microsoft Edge neural TTS MP3 chunks as they arrive.
+
+        Uses a cancellation event so closing the generator early (client disconnect/pause/skip)
+        terminates the producer thread promptly instead of deadlocking on a full queue.
+        """
         import asyncio
         import queue
         import threading
@@ -621,30 +700,57 @@ class UnifiedTTSService:
         import edge_tts
 
         chunk_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=32)
+        cancel_event = threading.Event()
+
+        def _put_cancellable(item: bytes | Exception | None) -> bool:
+            while not cancel_event.is_set():
+                try:
+                    chunk_queue.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _producer() -> None:
             async def _run() -> None:
                 communicate = edge_tts.Communicate(text=text, voice=voice_id)
-                async for chunk in communicate.stream():
-                    if chunk.get("type") == "audio" and chunk.get("data"):
-                        chunk_queue.put(chunk["data"])
+                stream = communicate.stream()
+                try:
+                    async for chunk in stream:
+                        if cancel_event.is_set():
+                            break
+                        if chunk.get("type") == "audio" and chunk.get("data"):
+                            if not _put_cancellable(chunk["data"]):
+                                break
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
 
             try:
                 asyncio.run(_run())
             except Exception as exc:
-                chunk_queue.put(exc)
+                _put_cancellable(exc)
             finally:
-                chunk_queue.put(None)
+                _put_cancellable(None)
 
         thread = threading.Thread(target=_producer, daemon=True)
         thread.start()
-        while True:
-            item = chunk_queue.get()
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+        try:
+            while True:
+                item = chunk_queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            cancel_event.set()
+            while True:
+                try:
+                    chunk_queue.get_nowait()
+                except queue.Empty:
+                    break
 
     def synthesize_edge_tts(self, text: str, voice_id: str) -> bytes:
         """Synthesize official Microsoft Edge neural TTS audio (MP3 bytes)."""
