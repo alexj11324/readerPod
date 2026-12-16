@@ -125,6 +125,8 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - **FR-009 (Three-Zone Tenant Isolation & Security)**: Every sync, search, entitlement, export, and erasure endpoint MUST enforce Clerk Bearer JWT verification (except the RevenueCat webhook, which verifies its dedicated signed Bearer webhook secret), strict `user_id` row-level scoping, rate limiting, and zero cross-tenant reads or mutations.
 - **FR-010 (Observability & PostHog Telemetry)**: System MUST emit structured PostHog telemetry (ADR 0003) for sync batch latency, conflict rates, tombstone resync events, entitlement webhook lag, export generation time/size, and erasure verification outcomes — without logging PII, note bodies, or private article content.
 
+- **FR-011 (Native Account Setup Receipt, #307)**: For initial online setup of the signed-in native library, `POST /v1/users/session/initialize` MUST verify a genuine non-delegated Clerk session and the current paired Django artifact, accept only the empty setup request, and return the private `readerpod-account-v1` readiness receipt only for an existing or safely initialized account. The action MUST be idempotent and MUST NOT recreate a known erased identity or assume that a missing identity is new when older erased records cannot be attributed. This receipt does not certify issuer deletion, billing, Apple signing, or production deployment.
+
 ### Key Entities
 
 - **SyncDevice**: Registered Apple client device (`id`, `user_id`, `device_id`, `platform`: `ios|ipados`, `app_version`, `last_synced_cursor`, `last_seen_at`).
