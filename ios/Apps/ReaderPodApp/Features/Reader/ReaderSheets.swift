@@ -487,6 +487,7 @@ struct BlockAnnotationEditorSheet: View {
                                 .allowsHitTesting(false)
                         }
                         TextEditor(text: $noteText)
+                            .accessibilityIdentifier("reader.note.editor")
                             .font(.body)
                             .frame(minHeight: 160)
                             .scrollContentBackground(.hidden)

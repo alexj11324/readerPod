@@ -1746,7 +1746,7 @@ extension ReaderPodIsolatedJourneyUITests {
         try require(row, "Missing isolated code fixture")
         row.tap()
         let copy = app.buttons.matching(identifier: "reader.code.copy")
-        let note = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "reader_block_note_pin_")).firstMatch
+        let note = app.buttons["reader_block_note_pin_blk_v1_0006_cfa0bfd3"].firstMatch
         let samples = [
             "\tlet literal = \"资料🙂 | 猫\"  \n\n    print(literal)\n    // preserve tail  ",
             "  SELECT 'emoji🙂';  \n\n\t-- second fence\n  -- second tail  "
@@ -1769,10 +1769,35 @@ extension ReaderPodIsolatedJourneyUITests {
             button.tap()
             XCTAssertTrue(app.staticTexts["Code copied"].firstMatch.waitForExistence(timeout: 3))
             XCTAssertEqual(button.frame.minY, before.minY, accuracy: 2, "Copy moved the reading position")
-            try reveal(note, in: app)
+            if index == 0 { evidence(app, ax5 ? "Copy confirmation · AX5" : "Copy confirmation · Large") }
+            // A sliver at the bottom can be reported hittable while its tap is
+            // outside the usable reading viewport. Move the whole pin clear of
+            // the toolbar and confirmation overlay before opening the sheet.
+            let viewport = app.frame.insetBy(dx: 0, dy: app.frame.height * 0.23)
+            for _ in 0..<7 {
+                if note.exists && note.isHittable && viewport.contains(note.frame) { break }
+                let direction: CGFloat = note.exists && note.frame.midY < viewport.minY ? 1 : -1
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.51))
+                let end = start.withOffset(CGVector(dx: 0, dy: direction * app.frame.height * 0.24))
+                start.press(forDuration: 0.05, thenDragTo: end,
+                            withVelocity: .slow, thenHoldForDuration: 0)
+            }
+            try require(note, "The fixture note pin must be reachable")
+            guard note.isHittable && viewport.contains(note.frame) else {
+                XCTFail("The whole note pin must be visible before tapping")
+                return
+            }
             note.tap()
-            let editor = app.textViews.firstMatch
-            try require(editor, "Expected the existing multiline note editor")
+            guard app.navigationBars["Edit Note"].firstMatch.waitForExistence(timeout: 8) else {
+                XCTFail("The note pin must open the Edit Note sheet")
+                return
+            }
+            let editor = app.textViews["reader.note.editor"].firstMatch
+            try reveal(editor, in: app)
+            guard editor.isHittable && (editor.value as? String) == "Fixture replacement target" else {
+                XCTFail("The actual seeded editor must be visible before opening its edit menu")
+                return
+            }
             editor.press(forDuration: 0.8)
             let selectAll = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Select All")).firstMatch
             try require(selectAll, "Use the system edit action; no clipboard getter")
