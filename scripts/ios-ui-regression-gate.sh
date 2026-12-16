@@ -18,12 +18,13 @@ bash scripts/ios-architecture-guard.sh
 
 echo "=== [3/3] XCUITest Layout Stability, Tab Bar Isolation & Scroll CLS Suite ==="
 # Use only an already-booted simulator; never provision or boot competitors.
-BOOTED_DEVICES="$(xcrun simctl list devices booted | grep -oE '[0-9A-F-]{36}' || true)"
 BOOTED_UDID="${SIM_UDID:-}"
-if [[ -z "$BOOTED_UDID" ]] && [[ "$BOOTED_DEVICES" != *$'\n'* ]]; then
-  BOOTED_UDID="$BOOTED_DEVICES"
+if [[ -z "$BOOTED_UDID" ]]; then
+  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
+  exit 1
 fi
-if [[ -z "$BOOTED_UDID" ]] || ! grep -Fqx -- "$BOOTED_UDID" <<< "$BOOTED_DEVICES"; then
+BOOTED_DEVICES="$(xcrun simctl list devices booted | grep -oE '[0-9A-F-]{36}' || true)"
+if ! grep -Fqx -- "$BOOTED_UDID" <<< "$BOOTED_DEVICES"; then
   echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
   exit 1
 fi
