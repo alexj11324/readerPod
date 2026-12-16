@@ -34,6 +34,7 @@
   "containers": [
     {
       "class_name": "DjangoBackendContainer",
+      "instance_type": "basic",
       "image": "./containers/Dockerfile",
       "image_build_context": "..",
       "max_instances": 3,
