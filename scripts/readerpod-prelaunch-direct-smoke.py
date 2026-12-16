@@ -24,9 +24,19 @@ plan={"original_worker":old,"w0_source":base_source,"from_digest":d0,"to_digest"
       "migration_leaf_digest":base_schema,"app_path":base_app,"account_id":"fixture-account","worker_name":"fixture-worker"}
 env={"GITHUB_ACTIONS":"true","GITHUB_REF":"refs/heads/main","READERPOD_PROTECTED_RELEASE":"production-approved",
      "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"], "GITHUB_REPOSITORY":m.custody.REPOSITORY,"REVIEWED_TARGET":"exact-fixture","GITHUB_RUN_ID":"1234"}
-def trial(fault=None,override=None,*,race=False):
+STARTUP_FAILURES = {
+    "cached_health": "candidate_django_http_unconfirmed",
+    "wrong_health": "candidate_django_http_unconfirmed",
+    "startup_timeout": "timeout",
+    "startup_ownership": "competing_rollout",
+    "startup_fleet_ownership": "competing_rollout",
+    "wrong_running_image": "operation_failed",
+    "startup_budget": "proof_deadline_exhausted",
+}
+
+def trial(fault=None,override=None,*,race=False,cold=False):
     state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
-    receipt_reads = []
+    receipt_reads, startup_reads, fleet_reads = [], [], []
     class Signer:
         def __init__(self,*a,**kw):pass
         def __enter__(self):return self
@@ -34,8 +44,10 @@ def trial(fault=None,override=None,*,race=False):
     gate=SimpleNamespace(cf=None,IMAGE_PREFIX="fixture@",OPERATOR_HOST="fixture.invalid", A="fixture-account",
         WORKER="fixture-worker", gate=SimpleNamespace(DIGEST=m.re.compile(r"sha256:[a-f0-9]{64}"),
         VERSION=m.re.compile(r"[a-f0-9-]{36}"),
-        normalize=lambda *_: {"container":{"rollout_complete": True, "active_image_digests": [state["image"]],
-                                          "running_instance_count": 1}}))
+        normalize=lambda *_: {"traffic":[{"version_id":state["worker"],"percentage":100}],
+                              "container":{"rollout_complete": True, "active_image_digests": [state["image"]],
+                                           "configuration":{"image":"fixture@"+state["image"]},
+                                           "running_instance_count": 1}}))
     if race:
         # Exercise the real signer, ordered verifier and exact pair evaluator.
         gate = m.load_gate()
@@ -49,7 +61,13 @@ def trial(fault=None,override=None,*,race=False):
     def cf(method, route, *, timeout=None):
         assert method == "GET"
         if route == plan["app_path"] + "/instances-v2":
-            return [{"status":{"state":"running"}, "image":gate.IMAGE_PREFIX+state["image"]}] if race else []
+            fleet_reads.append(state["worker"])
+            if fault == "startup_budget" and state["worker"] == old:
+                elapsed[0] = 211
+            if fault == "startup_fleet_ownership" and state["worker"] == old:
+                state["app_version"] += 1
+            images = [d0, d1] if fault == "wrong_running_image" and state["image"] == d1 else [state["image"]]
+            return [{"status":{"state":"running"}, "image":gate.IMAGE_PREFIX+image} for image in images]
         if route == plan["app_path"] + "/rollouts/" + rollback:
             return {"id": rollback, "target_version": 139, "status": "completed",
                     "description": "ReaderPod protected rollback-django " + plan["change_id"] + " run:1234",
@@ -57,12 +75,12 @@ def trial(fault=None,override=None,*,race=False):
                     "target_configuration": {"image": gate.IMAGE_PREFIX + d0}}
         assert route == plan["app_path"] + "/rollouts/" + owned
         receipt_reads.append(state["worker"])
-        if fault == "worker_races_ownership_read" and len(receipt_reads) == 2:
+        if fault == "worker_races_ownership_read" and state["worker"] == w1:
             state["worker"] = "unrelated"
         return {
             "id": owned, "target_version": 138, "status": "completed",
             "description": "ReaderPod protected django-first " + (
-                "unrelated-operation" if fault == "wrong_operation" and len(receipt_reads) > 1 else plan["change_id"]
+                "unrelated-operation" if fault == "wrong_operation" and state["worker"] == w1 else plan["change_id"]
             ),
             "current_configuration": {"image": gate.IMAGE_PREFIX + d0},
             "target_configuration": {"image": gate.IMAGE_PREFIX + d1},
@@ -99,6 +117,8 @@ def trial(fault=None,override=None,*,race=False):
         calls.append("upload-W1")
         return w1
     def activate(p,worker):
+        if worker == w1 and cold and startup_reads:
+            assert fleet_reads == [old]
         state["worker"]=worker
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
         if worker == old and fault == "competing_revision_after_worker_restore":
@@ -127,6 +147,30 @@ def trial(fault=None,override=None,*,race=False):
             elapsed, signed, arrivals = [0.0], [], []
             @contextmanager
             def opener(req, timeout):
+                if req.full_url == "https://fixture.invalid/v1/health":
+                    assert (state["worker"], state["image"], state["app_version"]) == (old, d1, 138)
+                    assert receipt_reads == [old] and not fleet_reads
+                    assert req.get_header("X-readerpod-release-ticket") is None
+                    assert req.get_header("Cache-control") == "no-cache"
+                    startup_reads.append(timeout)
+                    if fault == "startup_timeout":
+                        elapsed[0] += timeout
+                        raise TimeoutError()
+                    if cold:
+                        # 49841945527: forwarding to the application required 29.605 s before handler entry.
+                        assert timeout >= 29.605
+                        elapsed[0] += 29.605
+                    headers = Message()
+                    headers.add_header("Content-Type", "application/json")
+                    if fault == "cached_health":
+                        headers.add_header("Age", "9")
+                    if fault == "startup_ownership":
+                        state["app_version"] += 1
+                    body = dict(status="ok", service="readerpod-backend", version="0.7.0")
+                    if fault == "wrong_health":
+                        body = {"status": "ok", "gateway": "cloudflare-worker"}
+                    yield SimpleNamespace(status=200, headers=headers, read=lambda n: json.dumps(body).encode())
+                    return
                 if req.full_url == "https://fixture.invalid/health":
                     actual = old if len(arrivals) < 2 else w1
                     arrivals.append(actual)
@@ -146,7 +190,15 @@ def trial(fault=None,override=None,*,race=False):
                         state["app_version"] += 1
                     raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
                 assert len(signed) == 2 and len(arrivals) == 4
-                assert receipt_reads == [old, w1] and calls[-1] == "recheck-main"
+                assert receipt_reads[-1] == w1 and all(v == old for v in receipt_reads[:-1])
+                assert calls[-1] == "recheck-main"
+                if cold:
+                    # The exact old controller timed out here; the same open app now has only
+                    # the 5.198 s PostgreSQL/migration portion left, not the cold ingress delay.
+                    needed = 5.198 + (0 if startup_reads else 29.605)
+                    elapsed[0] += min(timeout, needed)
+                    if needed > timeout:
+                        raise TimeoutError()
                 assert signed[0][0] != nonce and signed[0][1] != signed[1][1]
                 if fault == "second_404":
                     raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
@@ -163,6 +215,7 @@ def trial(fault=None,override=None,*,race=False):
         else:
             stack.enter_context(patch.object(m, "ReleaseSigner", Signer))
             stack.enter_context(patch.object(m, "pair", prove))
+            stack.enter_context(patch.object(m, "await_django_http", create=True))
         for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,rendered=render,upload=upload,activate=activate).items():
             stack.enter_context(patch.object(m,name,val))
         def incumbent(_gate, _baseline, _capability):
@@ -218,7 +271,9 @@ def trial(fault=None,override=None,*,race=False):
             assert isinstance(error,m.DirectReleaseHold)
             assert "private-artifact" not in str(error)
             assert "synthetic readiness" not in str(error)
-            if race:
+            if fault in STARTUP_FAILURES:
+                assert f"stage=await_django_http reason={STARTUP_FAILURES[fault]}" in str(error)
+            elif race:
                 expected_reason = {"second_404":"proof_http_404", "second_timeout":"timeout",
                                    "revision_drift":"competing_rollout", "reserve_exhausted":"proof_deadline_exhausted"}
                 assert f"reason=proof_http_404 latest_reason={expected_reason[fault]}" in str(error)
@@ -235,10 +290,13 @@ def trial(fault=None,override=None,*,race=False):
             if fault == "competing_revision_after_worker_restore":
                 assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
         result = [json.loads(line) for line in emitted.getvalue().splitlines() if line.startswith("{")]
-        if race:
-            assert calls.count("recheck-main") == 1
+        if fault in STARTUP_FAILURES:
+            assert startup_reads == [45] and not signed and not arrivals
+        elif race:
+            assert calls.count("recheck-main") == 1 and startup_reads == [45]
             assert len(signed) == (1 if fault in ("revision_drift", "reserve_exhausted") else 2)
-        if fault in ("proof_fail","canonical_changed_before_worker","second_404","second_timeout","reserve_exhausted"):
+        if (fault in ("proof_fail","canonical_changed_before_worker","second_404","second_timeout","reserve_exhausted")
+                or fault in STARTUP_FAILURES and fault not in ("startup_ownership", "startup_fleet_ownership")):
             assert len(result) == 1
             assert result[0]["restored"] == {
                 "worker":old,"deployment":"12121212-1212-4121-8121-121212121212", "rollout":rollback,
@@ -261,6 +319,41 @@ def signed_race(fault):
 
 for scenario in (None, "second_404", "second_timeout", "revision_drift", "reserve_exhausted"):
     signed_race(scenario)
+
+def django_startup(fault):
+    state, calls = trial(fault, race=True, cold=True)
+    expected = ["upload-W1", "django-first"]
+    if not fault:
+        assert state["worker"] == w1 and state["image"] == d1
+        expected += ["activate-W1", "recheck-main"]
+    elif fault in ("startup_ownership", "startup_fleet_ownership"):
+        assert (state["worker"], state["image"], state["app_version"]) == (old, d1, 139)
+    else:
+        assert state["worker"] == old and state["image"] == d0
+        expected += ["rollback-django", "restored-health"]
+    assert calls == expected
+
+for scenario in (None, *STARTUP_FAILURES):
+    django_startup(scenario)
+
+# The shallow probe cannot consume the whole convergence budget even when the
+# opener ignores its socket timeout; the real wall alarm must interrupt it.
+def delayed_startup(*args, **kwargs):
+    m.time.sleep(0.2)
+    raise AssertionError("late startup response must not be read")
+
+
+with patch.object(m, "DJANGO_READINESS_HTTP_SECONDS", 0.02), \
+     patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=delayed_startup)):
+    time_limit = m.ProofBudget(1)
+    with m.enforce_proof_deadline(time_limit):
+        try:
+            m.await_django_http(m.load_gate(), time_limit)
+            raise AssertionError("startup deadline did not fire")
+        except m.ReleaseStepError as error:
+            assert error.reason == m.Reason.TIMEOUT
+        assert m.signal.getitimer(m.signal.ITIMER_REAL)[0] > 0
+assert m.signal.getitimer(m.signal.ITIMER_REAL) == (0, 0)
 
 assert trial()[1]==["upload-W1","django-first","activate-W1","typed-proof"]
 s,c=trial("proof_fail");assert (s["worker"],s["image"])==(old,d0) and c[-3:]==["restore-incumbent","rollback-django","restored-health"]
