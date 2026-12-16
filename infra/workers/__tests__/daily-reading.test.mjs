@@ -2975,3 +2975,39 @@ test("completed days still withdraw at :00, never republish, and poll Inbox on b
   assert.equal(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").length,0);
   assert.deepEqual(inbox.map(message=>message.triggeredAt),[clock("06:00").toISOString(),clock("06:15").toISOString()]);
 });
+
+test("05:00 Inbox is enqueued even while legacy Discover is still waiting for a publisher",async t=>{
+  const f=await setup(t,[]);
+  let entered,release;
+  const enteredPublisher=new Promise(resolve=>{entered=resolve;});
+  const publisherGate=new Promise(resolve=>{release=resolve;});
+  const inbox=[];
+  f.env.DISCOVER_AUTOMATIC_READING="false";
+  f.env.RSS_QUEUE={send:async message=>inbox.push(message)};
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  const originRuns=rssFixture(f);
+  const rss=f.feed;
+  f.feed=async()=>{entered(); await publisherGate;return rss();};
+  const run=worker.scheduled({scheduledTime:clock().getTime(),cron:"*/15 * * * *"},f.env,context);
+  try {
+    await enteredPublisher;
+    assert.deepEqual(inbox.map(message=>message.kind),["poll_due_feeds"]);
+    assert.equal(originRuns(),0);
+  } finally {
+    release();
+    await run;
+  }
+  assert.equal(originRuns(),1);
+  assert.equal(inbox.length,1);
+});
+
+test("an Inbox queue failure remains visible without stopping the scheduled Discover cycle",async t=>{
+  const f=await setup(t,["free"]);
+  const expected=new Error("synthetic Inbox enqueue failure");
+  f.env.RSS_QUEUE={send:async()=>{throw expected;}};
+  await assert.rejects(worker.scheduled({scheduledTime:clock().getTime(),cron:"*/15 * * * *"},f.env,context),
+    error=>error===expected);
+  assert.deepEqual(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").map(entry=>entry.body),[
+    {kind:"discover_cycle",day},
+  ]);
+});

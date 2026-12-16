@@ -3675,6 +3675,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // removal propagates. An omitted expression is accepted for local tests.
     if (cronExpr && cronExpr !== "*/15 * * * *") return;
     const isDailyDiscoverTick = scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0;
+    // Retiring a separate Cron must not put Inbox behind publisher I/O.
+    const bucket = scheduledIso.slice(0, 16);
+    const pollInbox = Promise.resolve().then(() => env.RSS_QUEUE.send({
+      kind: "poll_due_feeds",
+      triggeredAt: scheduledIso,
+      idempotencyKey: `cron-rss-due-${bucket}`,
+    })).then(() => ({ ok: true } as const), (error: unknown) => ({ ok: false, error } as const));
     // ZERO background translation, summary, TTS, STT, embedding, or paid-search pre-warming!
     if (env.DISCOVER_MANUAL_COLLECTION_ENABLED === "true") {
       await resumeManualDiscoverCollection(env).catch(() => console.warn("manual_discover_resume_unavailable"));
@@ -3708,13 +3715,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
     }
 
-    // 2. User-subscribed Inbox RSS polling (`*/15 * * * *`) — preserves independent user feed contract
-    const bucket = scheduledIso.slice(0, 16);
-    await env.RSS_QUEUE.send({
-      kind: "poll_due_feeds",
-      triggeredAt: scheduledIso,
-      idempotencyKey: `cron-rss-due-${bucket}`,
-    });
+    const inbox = await pollInbox;
+    if (!inbox.ok) throw inbox.error;
 
     // 3. Reconcile the already-published Discover serving snapshot into PostgreSQL. This only
     //    republishes durable catalog metadata; it never crawls upstream sources or invokes Jev/AI.
