@@ -11,8 +11,10 @@ import worker, {
   resetClerkJwksCacheForTests,
   resetEdgeRateLimitStoreForTests,
   setClerkJwtVerifierForTests,
+  setContainerFetchForTests,
   verifyOptionalEdgeAuth,
 } from "../index.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import { classifyArticleTopics } from "../classify.ts";
 import { handleCachedSttTranscribe } from "../stt-proxy.ts";
 import { sha256Hex } from "../integrations.ts";
@@ -1459,10 +1461,14 @@ ${normalizeCacheText(sourceText)}`);
       return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 7));
     };
 
+    const session = "fixture-owned-stream-translation";
+    setClerkJwtVerifierForTests(async token => ({ok:token===session,sub:"fixture-translator"}));
+    setContainerFetchForTests(async request =>
+      existingOwnerReceipt(request, "Bearer " + session) ?? assert.fail("Unexpected backend work during translation"));
     try {
       const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + session },
         body: JSON.stringify({
           target_lang: targetLang,
           article_title: "Structured Streaming Translation",
@@ -1518,6 +1524,8 @@ ${normalizeCacheText(sourceText)}`);
 
       assert.equal(bucket.store.size, 1, "No shared cache entries were written");
     } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }
   });
