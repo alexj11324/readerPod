@@ -105,32 +105,22 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
   });
 
-  it("checks the production signing key before any schema changes", () => {
-    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml"), "utf8");
-    const migration = workflow.split("\n  migrate-production:")[1].split("\n  deploy:")[0];
-    const deploy = workflow.split("\n  deploy:")[1];
-    for (const job of [migration, deploy]) {
-      assert.match(job, /^    environment: production$/m);
-      assert.match(job, /DJANGO_SECRET_KEY: \$\{\{ secrets\.DJANGO_SECRET_KEY \}\}/);
-    }
-    const check = migration.indexOf('if [ -z "${DJANGO_SECRET_KEY}" ]; then');
-    assert.ok(check >= 0 && check < migration.indexOf("ensure_db_migrations --apply"));
-    assert.match(migration.slice(check).split("fi\n")[0], /exit 1/);
+  it("publishes with existing Cloudflare secrets and no database or secret writes", () => {
+    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "backend-ci.yml"), "utf8");
+    const publish = workflow.split("\n  publish-backend:")[1];
+    assert.match(publish, /^    environment: production$/m);
+    assert.match(publish, /CLOUDFLARE_API_TOKEN:\s+\$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
+    assert.doesNotMatch(publish, /SECRET_KEY|secrets? put|--keep-vars|manage\.py|ensure_db_migrations|\/v1\/health/);
+    const vars = JSON.parse(fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8")).vars;
+    assert.notEqual(vars.DJANGO_DEBUG, "true");
+    assert.notEqual(vars.DJANGO_AUTO_MIGRATE, "true");
   });
 
-  it("deploy-cloudflare.yml stages DJANGO_SECRET_KEY without deploying an ungated Worker version", () => {
-    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
-    const workflow = fs.readFileSync(workflowPath, "utf8");
-    assert.match(workflow, /wrangler versions secret put DJANGO_SECRET_KEY/);
-    assert.doesNotMatch(workflow, /wrangler secret put DJANGO_SECRET_KEY/);
-  });
-
-  it("deploy-cloudflare.yml retries /v1/health/deep across container cold start and fails closed", () => {
-    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
-    const workflow = fs.readFileSync(workflowPath, "utf8");
-    assert.match(workflow, /MAX_ATTEMPTS=6/);
-    assert.match(workflow, /--max-time 45/);
-    assert.match(workflow, /sleep 10/);
-    assert.match(workflow, /if \[ "\$\{DEEP_STATUS\}" != "200" \]; then/);
+  it("pending migrations stay outside the ordinary publish lane across later merges", () => {
+    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "backend-ci.yml"), "utf8");
+    assert.match(workflow, /APPLIED_MIGRATION_SOURCE: [a-f0-9]{40}/);
+    assert.match(workflow, /git diff --quiet "\$APPLIED_MIGRATION_SOURCE" "\$GITHUB_SHA" -- ':\(glob\)backend\/\*\*\/migrations\/\*\*'/);
+    assert.match(workflow, /needs\.changes\.outputs\.should_publish == 'true'/);
+    assert.doesNotMatch(workflow.split("\n  publish-backend:")[1], /PROD_DATABASE_URL|manage\.py migrate/);
   });
 });

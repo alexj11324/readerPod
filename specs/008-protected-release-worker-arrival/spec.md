@@ -1,7 +1,7 @@
 # Feature Specification: Worker Arrival for Protected ReaderPod Releases
 
 **Issue**: [#351](https://github.com/alexj11324/readerPod/issues/351)
-**Status**: Release candidate; production acceptance pending.
+**Status**: Historical protected incident workflow. Ordinary releases now use [#349: protected main CI and one native Cloudflare publish](https://github.com/alexj11324/readerPod/issues/349) without the checks or dependencies below. Keep these details for owner-only historical recovery and incident #351, not as release instructions.
 
 ## Scenario
 

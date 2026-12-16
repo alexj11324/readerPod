@@ -806,10 +806,12 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     const rsshubContainer = wrangler.containers.find(
       (c) => c.class_name === "RssHubContainer"
     );
-    assert.deepEqual(rsshubContainer, {
+    const { image, ...rsshubSettings } = rsshubContainer;
+    const [repository, digest] = image.split("@");
+    assert.equal(repository, `registry.cloudflare.com/${wrangler.vars.CF_ACCOUNT_ID}/readerpod-edge-gateway-rsshubcontainer`);
+    assert.match(digest, /^sha256:[a-f0-9]{64}$/);
+    assert.deepEqual(rsshubSettings, {
       class_name: "RssHubContainer",
-      image: "./containers/rsshub/Dockerfile",
-      image_build_context: "./containers/rsshub",
       max_instances: 2,
       rollout_step_percentage: 100,
       rollout_active_grace_period: 0,
