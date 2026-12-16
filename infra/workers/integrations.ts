@@ -97,6 +97,15 @@ const NOTION_API_VERSION = "2022-06-28";
 const DEFAULT_READWISE_API_BASE = "https://readwise.io";
 const KINDLE_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@(?:free\.)?kindle\.com$/i;
 const MAX_ACTIVE_TOKENS_PER_USER = 25;
+const ACTIVE_TOKEN_SCOPES = new Set(["read", "write", "sync", "inbox"]);
+const retiredScope = (scope: string) => ["kindle", "notion"].includes(scope.trim().toLowerCase());
+export function retiredIntegration(): Response {
+  return jsonResponse({
+    ok: false, code: "INTEGRATION_RETIRED", error_code: "INTEGRATION_RETIRED",
+    message: "This integration has been removed. Nothing was sent.",
+  }, 410, { "Cache-Control": "private, no-store" });
+}
+
 const MAX_REVOKED_HISTORY_PER_USER = 50;
 
 function jsonResponse(payload: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
@@ -2479,7 +2488,7 @@ function toPublicToken(record: StoredApiTokenRecord): PublicApiToken {
     id: record.id,
     name: record.name,
     prefix: record.prefix,
-    scopes: record.scopes,
+    scopes: record.scopes.filter(scope=>ACTIVE_TOKEN_SCOPES.has(scope)),
     created_at: record.created_at,
     last_used_at: record.last_used_at,
   };
@@ -2812,21 +2821,33 @@ export async function verifyPersonalApiToken(
     return { ok: false };
   }
 
+  // An index can outlive its owner during revocation or account erasure.
+  // Only a unique, current owner record confers authority and scopes.
   const userId = sanitizeUserKey(indexEntry.user_id);
+  if (userId !== indexEntry.user_id || typeof indexEntry.token_id !== "string" || !indexEntry.token_id.trim()) {
+    return { ok: false };
+  }
   const userRecords = await readUserTokens(env.CONTENT_BUCKET, userId);
-  const matchedRecord = userRecords.find(
-    (r) => r.token_hash === tokenHash || (Boolean(indexEntry.token_id) && r.id === indexEntry.token_id)
-  );
-  if (matchedRecord && matchedRecord.revoked_at) {
+  const matches = userRecords.filter((r) => r.token_hash === tokenHash || r.id === indexEntry.token_id);
+  const record = matches[0];
+  if (
+    matches.length !== 1 ||
+    !record ||
+    record.token_hash !== tokenHash ||
+    record.id !== indexEntry.token_id ||
+    record.revoked_at !== null ||
+    !Array.isArray(record.scopes) ||
+    !record.scopes.length ||
+    !record.scopes.every((scope) => typeof scope === "string" && scope.trim().length > 0)
+  ) {
     return { ok: false };
   }
 
-  return {
-    ok: true,
-    userId,
-    tokenId: typeof indexEntry.token_id === "string" ? indexEntry.token_id : undefined,
-    scopes: Array.isArray(indexEntry.scopes) ? indexEntry.scopes : matchedRecord?.scopes,
-  };
+  // Historical entries stay intact and can still be listed/revoked. Retired-only
+  // scopes can no longer authenticate, even if a secondary index outlives them.
+  const scopes = record.scopes.filter(scope => ACTIVE_TOKEN_SCOPES.has(scope));
+  if (!scopes.length) return { ok: false };
+  return { ok: true, userId, tokenId: record.id, scopes };
 }
 
 export async function resolveAuthenticatedTokenOwner(
@@ -2985,10 +3006,19 @@ export async function handleCreateApiToken(request: Request, env: IntegrationsEn
     );
   }
 
-  const allowedScopes = new Set(["read", "write", "sync", "kindle", "inbox"]);
+  // A stale request must not silently become the more powerful default read/write pair.
+  if (parsed.data.scopes !== undefined && !Array.isArray(parsed.data.scopes)) {
+    return jsonResponse({ok:false,code:"INVALID_REQUEST",message:"Expected a list of token scopes."},400);
+  }
+  if (Array.isArray(parsed.data.scopes) && parsed.data.scopes.some(v => retiredScope(String(v)))) {
+    return retiredIntegration();
+  }
   const requestedScopes = Array.isArray(parsed.data.scopes)
-    ? parsed.data.scopes.map((s) => String(s).trim().toLowerCase()).filter((s) => allowedScopes.has(s))
+    ? parsed.data.scopes.map((s) => String(s).trim().toLowerCase()).filter((s) => ACTIVE_TOKEN_SCOPES.has(s))
     : [];
+  if (parsed.data.scopes?.length && !requestedScopes.length) {
+    return jsonResponse({ok:false,code:"INVALID_REQUEST",message:"No supported token scope."},400);
+  }
   const scopes = requestedScopes.length > 0 ? Array.from(new Set(requestedScopes)) : ["read", "write"];
 
   const records = await readUserTokens(env.CONTENT_BUCKET, userKey);
@@ -3092,7 +3122,7 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
   const path = url.pathname.replace(/\/+$/, "");
 
   if (request.method === "POST" && path === "/v1/integrations/kindle/send") {
-    return handleKindleSend(request, env);
+    return retiredIntegration();
   }
   if (request.method === "GET" && path === "/v1/integrations/gmail/connect") {
     return handleGmailConnect(request, env);
@@ -3110,10 +3140,10 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleForwardingInbox(request, env);
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/notion") {
-    return handleNotionSync(request, env);
+    return retiredIntegration();
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/notion/import") {
-    return handleNotionImport(request, env);
+    return retiredIntegration();
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/readwise") {
     return handleReadwiseSync(request, env);
