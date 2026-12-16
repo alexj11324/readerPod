@@ -36,19 +36,26 @@ def pack(body):
     return out.getvalue()
 
 
-def scenario(n, age=33, fault=None, restored=False):
+def scenario(n, age=33, fault=None, restored=False, native=False):
     issue = NOW - timedelta(days=age)
     start, receipt, end = (issue + timedelta(seconds=s) for s in (0, 90, 100))
     worker = str(UUID(int=n))
     image, previous = digest(n), digest(n - 1)
     source, artifact = oid(n), f"{n:064x}"
+    change = f"synthetic-cut-{n}"
+    backend, infra = oid(n + 300), oid(n + 400)
+    target = f"{source}:{backend}:{infra}"
+    if native:
+        from readerpod_release_event import MERGIFY_ACTOR, REPOSITORY_ID, WORKFLOW, WORKFLOW_NAME
+
+        _, change, artifact, native_name = c.native_identity(target)
     app = {"version": n, "active_rollout_id": None, "scheduling_policy": "default",
            "configuration": {"image": PREFIX + image}}
     deploy = {"versions": [{"version_id": worker, "percentage": 100}],
               "id": str(UUID(int=100+n)), "created_on": (start + timedelta(seconds=40)).isoformat()}
     owned = {"target_version": n, "status": "completed", "id": str(UUID(int=200+n)),
              "created_at": (start + timedelta(seconds=10)).isoformat(),
-             "description": f"ReaderPod protected django-first synthetic-cut-{n}",
+             "description": f"ReaderPod protected django-first {change}",
              "current_configuration": {"image": PREFIX + previous},
              "target_configuration": {"image": PREFIX + image}}
     expiry = int((issue + timedelta(minutes=20)).timestamp())
@@ -97,7 +104,7 @@ def scenario(n, age=33, fault=None, restored=False):
                 "status": "completed", "conclusion": "success", "steps": steps,
                 "started_at": start.isoformat(), "completed_at": end.isoformat()}
 
-    manifest = {"source": source, "artifact_id": artifact, "change_id": f"synthetic-cut-{n}",
+    manifest = {"source": source, "artifact_id": artifact, "change_id": change,
                 "from_digest": previous, "to_digest": image, "app_path": APP,
                 "account_id": gate.A, "worker_name": gate.WORKER, "migration_leaf_digest": LEAF}
     packaged = pack(manifest)
@@ -142,6 +149,7 @@ def scenario(n, age=33, fault=None, restored=False):
         del routes[f"actions/jobs/{n+100}/steps/8/logs"]
 
     if restored:
+        rollback_change = f"readerpod-main-{oid(n + 1)}" if native else f"rollback-case-{n}"
         restore_id, restore_run = str(UUID(int=600 + n)), n + 1000
         current_deployment = str(UUID(int=500 + n))
         app["version"] = n + 2
@@ -149,7 +157,7 @@ def scenario(n, age=33, fault=None, restored=False):
         deploy["id"] = current_deployment
         deploy["created_on"] = restore_time.isoformat()
         reverse = {**owned, "id": restore_id, "target_version": n + 2,
-                   "description": f"ReaderPod protected rollback-django rollback-case-{n} run:{restore_run}",
+                   "description": f"ReaderPod protected rollback-django {rollback_change} run:{restore_run}",
                    "current_configuration": {"image": PREFIX + digest(n + 1)}}
         owned["status"] = "replaced"
         rollouts.append(reverse)
@@ -164,7 +172,7 @@ def scenario(n, age=33, fault=None, restored=False):
         marked = {"event": "readerpod_verified_rollback_v1", "run": restore_run,
                   "restored": {"worker": worker, "deployment": current_deployment, "rollout": restore_id,
                                "revision": n + 2, "source": source, "artifact": artifact, "image": image,
-                               "app_path": APP, "change": f"rollback-case-{n}"},
+                               "app_path": APP, "change": rollback_change},
                   "origin": {"run": n, "deployed_at": (start + timedelta(seconds=40)).isoformat(),
                              "rollout": owned["id"]}}
         logs = f"actions/jobs/{restore_run+100}/steps/8/logs"
@@ -184,6 +192,66 @@ def scenario(n, age=33, fault=None, restored=False):
         routes[logs] = raw_line * (2 if fault == "rollback_duplicate_receipt" else 1)
         if fault == "rollback_absent_receipt":
             routes[logs] = b"unrelated result\n"
+
+    if native:
+        workflow_id = 5501
+        repo = {"id": REPOSITORY_ID, "full_name": c.REPOSITORY}
+        bot = {"id": MERGIFY_ACTOR, "type": "Bot"}
+
+        def main_run(identity, canonical, at, until, outcome):
+            return {"id": identity, "workflow_id": workflow_id, "run_attempt": 1, "event": "push",
+                    "head_branch": "main", "head_sha": canonical, "path": WORKFLOW, "status": "completed",
+                    "conclusion": outcome, "repository": repo, "head_repository": repo,
+                    "actor": bot, "triggering_actor": bot, "run_started_at": at, "updated_at": until}
+
+        def main_job(selected, cut):
+            t = c.instant(cut["started_at"])
+            before = lambda seconds: (t - timedelta(seconds=seconds)).isoformat()
+            first = {**step(c.PRODUCER, 5), "started_at": before(10), "completed_at": before(6)}
+            save = {**step(c.NATIVE_UPLOAD, 6), "started_at": before(5), "completed_at": before(1)}
+            return {**job(selected["id"], c.NATIVE_JOB, [first, save, cut]),
+                    "head_sha": selected["head_sha"], "conclusion": selected["conclusion"]}
+
+        chosen = main_run(n, source, start.isoformat(), end.isoformat(), "success")
+        if fault == "native_foreign_actor":
+            chosen["actor"] = {"id": 2, "type": "User"}
+        cut = {**step(c.DIRECT, 8), "started_at": (start + timedelta(seconds=20)).isoformat()}
+        actual_job = main_job(chosen, cut)
+        archive = pack({**manifest, "reviewed_target": target})
+        name = native_name
+        exact_upload_time = (start + timedelta(seconds=17)).isoformat()
+        archived = {**metadata, "name": name, "size_in_bytes": len(archive),
+                    "created_at": exact_upload_time,
+                    "digest": "sha256:" + sha256(archive).hexdigest(),
+                    "workflow_run": {"id": n, "head_branch": "main", "head_sha": source, "repository_id": REPOSITORY_ID,
+                                     "head_repository_id": REPOSITORY_ID}}
+        repo_tree = oid(n + 2000)
+        routes.update({
+            f"git/commits/{source}": {"sha": source, "tree": {"sha": repo_tree}},
+            f"git/trees/{repo_tree}": {"sha": repo_tree, "truncated": fault == "native_tree_truncated",
+                                     "tree": [{"path": "backend", "type": "tree", "sha": backend},
+                                              {"path": "infra", "type": "tree", "sha": infra}]},
+            f"actions/workflows/{WORKFLOW_NAME}": {"id": workflow_id, "path": WORKFLOW, "state": "active"},
+            f"actions/workflows/{workflow_id}/runs{query}": payload("workflow_runs", [chosen]),
+            f"actions/runs/{n}": chosen,
+            f"actions/runs/{n}/attempts/1/jobs?per_page=100": payload("jobs", [actual_job]),
+            f"actions/jobs/{n+100}/steps/6/logs": (f"{exact_upload_time} Artifact {name} has been successfully "
+                                                 f"uploaded! Final size is {len(archive)} bytes. "
+                                                 f"Artifact ID is {n+900}\n").encode(),
+            f"actions/artifacts/{n+900}": archived,
+            f"actions/artifacts/{n+900}/zip": archive,
+        })
+        if restored:
+            owner_receipt = main_run(restore_run, oid(n + 1), downstream["run_started_at"],
+                                     downstream["updated_at"], "failure")
+            if fault == "native_rollback_wrong_actor":
+                owner_receipt["actor"] = {"id": 4, "type": "User"}
+            if fault == "native_rollback_wrong_status":
+                owner_receipt["conclusion"] = "success"
+            routes[f"actions/runs/{restore_run}"] = owner_receipt
+            routes[f"actions/runs/{restore_run}/attempts/1/jobs?per_page=100"] = payload(
+                "jobs", [main_job(owner_receipt, failed)]
+            )
 
     def read(path, *, raw=False):
         if path not in routes:
@@ -393,7 +461,7 @@ def native_attempt(witness, fault=None, *, terminal=False):
         if fault == "native_wrong_actor":
             run["actor"] = {"id": 12, "type": "User"}
         return c.verify_native_incumbent_manifest(read, target, run_id, live, APP, "fixture-account",
-                                                  "fixture-worker", check_at)
+                                                  "fixture-worker", check_at)[1]
 
     actual_image = digest(1 if fault == "wrong_producer_image" else 139)
     return c.read_native_manifest(read, target, run_id, archive_id, output_sha, actual_image,
@@ -428,6 +496,24 @@ def test_native():
             continue
         raise AssertionError(f"accepted terminal native fault: {fault}")
     print("Native terminal history: legacy signed format retained, exact prior archive, 15 fail-closed cases")
+
+    a = c.resolve(*scenario(137, age=61), NOW)
+    b = c.resolve(*scenario(138, age=1, native=True), NOW)
+    c.require_candidate(candidate(a, 138), a)
+    c.require_candidate(candidate(b, 139), b)
+    assert b.build_run == b.deployment_run == 138 and b.archive == 1038
+    recovered = c.resolve(*scenario(138, age=61, native=True, restored=True), NOW)
+    assert recovered.anchor.source == b.live.source and recovered.live.revision == 140
+    assert recovered.deployment_run == recovered.build_run == 138 and recovered.archive == 1038
+    c.require_candidate(candidate(recovered, 140), recovered)
+    for fault in ("native_foreign_actor", "native_tree_truncated", "rollback_absent_receipt",
+                  "native_rollback_wrong_actor", "native_rollback_wrong_status"):
+        try:
+            c.resolve(*scenario(138, age=61, fault=fault, native=True, restored=True), NOW)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted historical native fault: {fault}")
+    print("Historical Legacy→Native→failed Native→exact restore: accepted actual custody path; 5 fail-closed cases")
 
 
 if __name__ == "__main__":

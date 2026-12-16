@@ -403,7 +403,7 @@ def verify_native_incumbent_manifest(read, target, run_id, live, app_path, accou
     require(len(raw) == expected_size and manifest.get("reviewed_target") == target,
             "native artifact does not match committed trees")
     check_producer_pair(manifest, live, app_path, account, worker_name)
-    return manifest
+    return archive_id, manifest
 
 
 def check_producer_pair(manifest, live, app_path, account, worker_name):
@@ -462,8 +462,11 @@ def read_rollback_anchor(read, gate, live, app_path, now):
     source = run.get("head_sha")
     require(run.get("id") == live.rollback_run and exact(SOURCE, source) and source != live.source,
             "unverified rollback run identity")
-    job = workflow_job(read, run, "paired")
-    step = paired_step(run, job, source, outcome="failure")
+    if live.change == f"readerpod-main-{source}":
+        _, job, _, step = native_terminal_step(read, source, run["id"], now, outcome="failure")
+    else:
+        job = workflow_job(read, run, "paired")
+        step = paired_step(run, job, source, outcome="failure")
     start, end = instant(step["started_at"]), instant(step["completed_at"])
     require(start <= end <= now, "invalid rollback step times")
     rows = []
@@ -513,6 +516,45 @@ def attest_rollback(gate, witness, receipt, change, run, d1, capability):
     return rollback_receipt(witness, restored, prior["app_path"], run)
 
 
+def native_git_target(read, source):
+    commit = unique_json(read(f"git/commits/{source}"))
+    tree_id = commit.get("tree", {}).get("sha")
+    require(commit.get("sha") == source and exact(SOURCE, tree_id), "unverified historical native commit tree")
+    tree = unique_json(read(f"git/trees/{tree_id}"))
+    require(tree.get("sha") == tree_id and tree.get("truncated") is False
+            and isinstance(tree.get("tree"), list), "unverified historical native git tree")
+    dirs = []
+    for directory in ("backend", "infra"):
+        row = one([row for row in tree["tree"] if row.get("path") == directory], "missing exact native runtime tree")
+        require(row.get("type") == "tree" and exact(SOURCE, row.get("sha")), "invalid native runtime tree")
+        dirs.append(row["sha"])
+    return ":".join((source, *dirs))
+
+
+def resolve_native_history(read, gate, app_path, live, anchor, origin_run, now):
+    from readerpod_release_event import WORKFLOW, WORKFLOW_NAME, valid_run
+
+    target = native_git_target(read, anchor.source)
+    workflow = unique_json(read(f"actions/workflows/{WORKFLOW_NAME}"))
+    workflow_id = workflow.get("id")
+    require(workflow.get("path") == WORKFLOW and type(workflow_id) is int and workflow_id > 0,
+            "unverified native history workflow")
+    query = f"actions/workflows/{workflow_id}/runs?head_sha={anchor.source}&per_page=100"
+    runs = []
+    for row in complete_list(unique_json(read(query)), "workflow_runs"):
+        if not valid_run(row, anchor.source, workflow_id, row.get("id"), status="completed"):
+            continue
+        if row.get("conclusion") != "success" or (origin_run is not None and row["id"] != origin_run):
+            continue
+        if instant(row.get("run_started_at")) <= anchor.deployed_at <= instant(row.get("updated_at")):
+            runs.append(row["id"])
+    run_id = one(runs, "missing or ambiguous native protected publication")
+    archive, manifest = verify_native_incumbent_manifest(
+        read, target, run_id, anchor, app_path, gate.A, gate.WORKER, now,
+    )
+    return Custody(live, anchor, run_id, run_id, archive, manifest)
+
+
 def resolve(gate, read, now):
     """Resolve one prior actually serving pair using only scoped provider/GitHub reads."""
     app_path, app, deployment = gate.authority(gate.cf)
@@ -529,6 +571,8 @@ def resolve(gate, read, now):
             and container["running_instance_count"] >= 1, "running incumbent image not proven")
     anchor, origin_run = (read_rollback_anchor(read, gate, live, app_path, now)
                           if live.rollback_run is not None else (live, None))
+    if anchor.change == f"readerpod-main-{anchor.source}":
+        return resolve_native_history(read, gate, app_path, live, anchor, origin_run, now)
     query = f"?head_sha={live.source}&per_page=100"
 
     def runs(path, workflow):
