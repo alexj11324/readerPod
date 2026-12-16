@@ -1927,7 +1927,9 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
     assert stored["publishers"][0]["receipts"] == row["receipts"]
 
 
-@pytest.mark.parametrize("ordering", ["legacy_first", "edge_first", "edge_during_legacy"])
+@pytest.mark.parametrize("ordering", [
+    "legacy_first", "edge_first", "edge_during_legacy", "unsealed_edge_first", "unsealed_edge_after",
+])
 def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sync_client, ordering):
     import hashlib
     import json
@@ -1965,13 +1967,40 @@ def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sy
             replicate()
         return HttpConditionalResponse(status_code=304)
 
-    if ordering == "edge_first":
+    if ordering.startswith("unsealed_edge"):
+        old_run = {
+            "sync_key": f"full:{day}:run", "run_date": day,
+            "run": {"generated_at": f"{day}T06:00:00Z", "completion_time_source": "daily_run_marker",
+                    "source_count": 99, "item_count": 1},
+        }
+
+        def unsealed(payload):
+            reply = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=payload)
+            assert reply.status_code == 200
+            assert "X-ReaderPod-Source-Capture-Final" not in reply.headers
+
+        if ordering == "unsealed_edge_first":
+            unsealed(old_run)
+            assert DiscoverDailyRunLedger.objects.get(run_date=day).sources_eligible == 99
         replicate()
-    run_daily_discover_pipeline(
-        run_date=day, sources=[source], fetcher=fetch, jev_client=JevDecisionClient(api_key=""), force=True,
-    )
-    if ordering == "legacy_first":
-        replicate()
+        unsealed(old_run)
+        old_run["run"]["generated_at"] = f"{day}T04:00:00Z"
+        unsealed(old_run)
+        # Ignoring the unsealed run metrics must not reject legitimate old
+        # clients' catalog item upserts on the same endpoint.
+        canonical = "https://www.bbc.com/news/articles/synthetic-compat-witness"
+        batch = _payload(canonical)
+        batch.update(old_run)
+        unsealed(batch)
+        assert CatalogItem.objects.filter(canonical_url=canonical).exists()
+    else:
+        if ordering == "edge_first":
+            replicate()
+        run_daily_discover_pipeline(
+            run_date=day, sources=[source], fetcher=fetch, jev_client=JevDecisionClient(api_key=""), force=True,
+        )
+        if ordering == "legacy_first":
+            replicate()
     stored = DiscoverDailyRunLedger.objects.get(run_date=day)
     assert stored.sources_eligible == 8
     assert stored.per_source_metrics["edge_snapshot"]["source_capture"] == evidence

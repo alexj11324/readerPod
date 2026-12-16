@@ -313,32 +313,32 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         exact_replay = edge_snapshot == exact_metrics
         if exact_replay:
             return True
-        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at"))
-        # The local legacy job's wall-clock completion is not evidence about
-        # when a separately signed Edge capture settled. Keep the legacy
-        # fallback only for requests without final source evidence.
-        if stored_generated_at is None and (edge_snapshot or run.source_capture is None):
-            stored_generated_at = ledger.completed_at
-        incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
-        stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
-        same_projection = bool(
-            run.item_identity_fingerprint
-            and edge_snapshot.get("item_identity_fingerprint")
-            and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
-        )
-        if same_projection and incoming_source_rank < stored_source_rank:
+        incoming_sealed = run.source_capture is not None
+        stored_sealed = edge_snapshot.get("source_capture") is not None
+        # A run without final settlement (old Worker or legacy projection)
+        # cannot erase authoritative intake regardless of its generated time.
+        # Its ordinary item upserts and legacy HTTP ACK remain unchanged.
+        if stored_sealed and not incoming_sealed:
             return False
-        if (
-            (not same_projection or incoming_source_rank == stored_source_rank)
-            and stored_generated_at is not None
-            and incoming_generated_at < stored_generated_at
-        ):
-            return False
-        if (
-            run.source_capture is not None and edge_snapshot.get("source_capture") is not None
-            and stored_generated_at == incoming_generated_at and incoming_source_rank <= stored_source_rank
-        ):
-            return False  # Nonidentical source facts tied at the same authoritative cutoff.
+        if incoming_sealed == stored_sealed:
+            stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
+            incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
+            stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
+            same_projection = bool(
+                run.item_identity_fingerprint
+                and edge_snapshot.get("item_identity_fingerprint")
+                and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
+            )
+            if same_projection and incoming_source_rank < stored_source_rank:
+                return False
+            if (
+                (not same_projection or incoming_source_rank == stored_source_rank)
+                and stored_generated_at is not None
+                and incoming_generated_at < stored_generated_at
+            ):
+                return False
+            if incoming_sealed and stored_generated_at == incoming_generated_at and incoming_source_rank <= stored_source_rank:
+                return False  # Nonidentical source facts tied at the same authoritative cutoff.
         values["per_source_metrics"] = preserve_source_reviews(values["per_source_metrics"], metrics)
         for field, value in values.items():
             setattr(ledger, field, value)
