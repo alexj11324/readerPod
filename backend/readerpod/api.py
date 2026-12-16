@@ -2,7 +2,7 @@ import logging
 from typing import Literal
 
 from django.db import transaction
-from django.http import StreamingHttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
@@ -71,6 +71,22 @@ def initialize_native_product_account(request):
                 return reply(503, unavailable)
             UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={"email": email})
     return reply(200, {"policy": "readerpod-account-v1", "ready": True})
+
+
+@api.get("/internal/accounts/product-session", auth=clerk_auth, include_in_schema=False)
+def confirm_existing_product_account(request):
+    """Private no-content acknowledgement before the paired Edge touches product data."""
+    mounted = mounted_artifact_id()
+    if mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact"):
+        return HttpResponse(status=503, headers={"Cache-Control": "private, no-store"})
+    reply = HttpResponse(status=204, headers={
+        "Cache-Control": "private, no-store",
+        "Vary": "Authorization",
+        "X-ReaderPod-Product-Admission": "readerpod-existing-owner-v1",
+    })
+    if mounted is not None:
+        reply["X-ReaderPod-Django-Artifact"] = mounted
+    return reply
 
 
 api.add_router("/library", library_router, tags=["library"])
@@ -155,7 +171,7 @@ def deep_health(request):
     return api.create_response(request, payload, status=200 if ready else 503)
 
 
-@api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices", tags=["reader-audio"])
 def list_official_tts_voices(request):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""
     from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
@@ -180,7 +196,7 @@ class SynthesizeSpeechRequest(Schema):
     voice_id: str = "en-US-AriaNeural"
 
 
-@api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
+@api.post("/reader-audio/audio/synthesize", tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     from apps.audio.tts_providers import UnifiedTTSService

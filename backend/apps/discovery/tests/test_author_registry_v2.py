@@ -98,7 +98,13 @@ def author_api_client(monkeypatch, db):
     test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_author_registry_v2_api")
     test_api.add_router("/authors", authors_router)
     test_api.add_router("/discover", discovery_router)
-    return TestClient(test_api)
+    class SignedProductReads(TestClient):
+        def get(self, path, *args, **kwargs):
+            if not path.startswith("/authors/cold-start/"):
+                kwargs.setdefault("headers", {"Authorization": "Bearer tok-alice"})
+            return super().get(path, *args, **kwargs)
+
+    return SignedProductReads(test_api)
 
 
 # ---------------------------------------------------------------------------

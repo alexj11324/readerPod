@@ -26,6 +26,10 @@ import {
   type EmailTemplatePayloads,
 } from "./email-templates";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
+import {
+  hasExistingOwnerReceipt, hideSignedProductFromSharedCaches, isProductOperatorRequest,
+  isRetiredCatalogRefresh, isSignedProductRoute, OWNER_SESSION_PATH,
+} from "./product-access";
 import { handleEntityResolve } from "./entity-resolver";
 import {
   handleAuthorArticlesPage,
@@ -469,10 +473,40 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
   }
 }
 
+async function checkExistingProductOwner(
+  request: Request, env: Env, verifiedApiUserId: string | undefined,
+): Promise<"active" | "denied" | "unavailable"> {
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return "unavailable";
+  const authorization = request.headers.get("Authorization");
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (!authorization || (verifiedApiUserId && !workerSecret)) return "unavailable";
+  // A credential travels only to the fixed private Django binding, never to a
+  // product URL, another origin, a cache, or a caller-supplied redirect.
+  const headers = new Headers({Authorization: authorization});
+  if (verifiedApiUserId) {
+    headers.set("X-Worker-Secret", workerSecret);
+    headers.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
+  }
+  try {
+    const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
+      headers, redirect: "manual", signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)]),
+    });
+    const reply = await fetchPairedDiscoverBackend(env, check);
+    if (reply?.status === 401 || reply?.status === 403) return "denied";
+    if (hasExistingOwnerReceipt(reply)) return "active";
+  } catch {
+    // Unavailable authority is not an anonymous product fallback.
+  }
+  return "unavailable";
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireSignedIdentity = false,
 ): Promise<
   | {
       ok: true;
@@ -486,7 +520,7 @@ export async function verifyOptionalEdgeAuth(
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireSignedIdentity || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -3250,7 +3284,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await this.handleFetch(request, env, ctx, observation);
+      let response = await this.handleFetch(request, env, ctx, observation);
+      let productPath = "";
+      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
+      catch { /* Malformed paths have already been rejected. */ }
+      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+        response = hideSignedProductFromSharedCaches(response, productPath);
+      }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
@@ -3276,7 +3316,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
-    if (endpointPath === "/v1/internal/release-ready") {
+    if (endpointPath === "/v1/internal/release-ready" || endpointPath === OWNER_SESSION_PATH ||
+        endpointPath === "/v1/library/imports/existing-readable") {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
     if (endpointPath === "/v1/ops/release-ready") {
@@ -3340,18 +3381,32 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       verifiedApiUserId = verified.userId;
     }
 
-    if (RETIRED_EXPORT.test(endpointPath) ||
-        endpointPath === "/v1/integrations/kindle/send" ||
-        endpointPath === "/v1/integrations/sync/notion" ||
-        endpointPath === "/v1/integrations/sync/notion/import" ||
-        endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
-      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
-      return retiredIntegration();
+    let productSubject: string | undefined;
+    const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
+      endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
+      endpointPath === "/v1/integrations/sync/notion/import";
+    const isStaticRetirement = retiredIntegrationPath ||
+      (request.method === "POST" && endpointPath === "/v1/articles/classify");
+    const productOperator = hasValidWorkerSecret(request, env) &&
+      isProductOperatorRequest(request.method, endpointPath, url);
+    if (isSignedProductRoute(request.method, endpointPath) && !productOperator) {
+      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!access.ok) return access.response;
+      if (!access.userId) {
+        return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+      }
+      if (!isStaticRetirement) {
+        const admission = await checkExistingProductOwner(request, env, verifiedApiUserId);
+        if (admission === "denied") {
+          return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+        }
+        if (admission !== "active") return Response.json({code:"account_access_unavailable"}, {status: 503});
+      }
+      productSubject = access.userId;
     }
+
+    if (retiredIntegrationPath) return retiredIntegration();
+    if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const requestedTemplate = url.searchParams.get("template") || "welcome";
@@ -3455,7 +3510,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx);
+      return handleCachedTtsSynthesize(request, env, ctx, forwarded =>
+        fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
+          pathname: "/v1/reader-audio/audio/synthesize",
+          verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+        })));
     }
     if (
       request.method === "GET" &&
@@ -3593,11 +3652,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "GET" &&
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
-      const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
-      const forceCatalogSync =
-        refreshParam === "catalog" ||
-        url.searchParams.get("force_sync") === "1" ||
-        url.searchParams.get("force_sync") === "true";
+      const forceCatalogSync = isRetiredCatalogRefresh(endpointPath, url);
       if (forceCatalogSync && !hasValidWorkerSecret(request, env)) {
         return Response.json(
           {
@@ -3612,7 +3667,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
         });
       }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedDiscoverUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
@@ -3753,7 +3808,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -3815,15 +3870,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = productSubject;
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
-    }
-    // Only in-process Library import can call this authenticated backend read.
-    if (url.pathname === "/v1/library/imports/existing-readable" ||
-        url.pathname === "/v1/library/imports/existing-readable/") {
-      return new Response(null, { status: 404 });
     }
     if (
       request.method === "POST" &&

@@ -17,6 +17,7 @@ from apps.discovery.models import (
 )
 from apps.discovery.service import (
     BOT_BURST_MAX_EVENTS,
+    build_discover_feed,
     ingest_editorial_seed,
     ingest_hn_stories,
     ingest_rss_source,
@@ -159,7 +160,7 @@ def anon_discover_client():
 
 
 @pytest.mark.django_db
-def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client):
+def test_zero_user_ingestion_remains_independent_of_authenticated_serving(anon_discover_client):
     assert UserProfile.objects.count() == 0
 
     rss_source = DiscoverySource.objects.create(
@@ -176,10 +177,10 @@ def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client)
 
     _seed_cold_start_catalog()
 
-    # Anonymous cold-start feed works with 0 users and NO Authorization header
-    resp = anon_discover_client.get("/discover/feed")
-    assert resp.status_code == 200
-    body = resp.json()
+    # Backend can seed and compose an editorial catalog before sign-ups,
+    # but it is never accessible to a guest over the actual product API.
+    assert anon_discover_client.get("/discover/feed").status_code == 401
+    body = build_discover_feed(user=None)
     assert body["personalization_state"] == "cold_start_anonymous"
 
     section_keys = [s["section_key"] for s in body["sections"]]
@@ -500,7 +501,7 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
     assert sig_24h.meets_min_threshold is True
     assert sig_24h.decayed_score > 0.0
 
-    feed = discover_client.get("/discover/feed").json()
+    feed = discover_client.get("/discover/feed", headers={"Authorization": "Bearer tok-alice"}).json()
     trending_cards = {s["section_key"]: s for s in feed["sections"]}["trending"]["cards"]
     assert trending_cards[0]["catalog_item_id"] == str(target_item.id)
     assert trending_cards[0]["reason"]["reason_type"] == "platform_trending"
@@ -546,8 +547,9 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
 @pytest.mark.django_db
 def test_section_detail_pagination_and_404(discover_client):
     _seed_cold_start_catalog()
+    headers = {"Authorization": "Bearer tok-alice"}
 
-    page1 = discover_client.get("/discover/sections/top_picks?limit=1")
+    page1 = discover_client.get("/discover/sections/top_picks?limit=1", headers=headers)
     assert page1.status_code == 200
     p1 = page1.json()
     assert p1["section_key"] == "top_picks"
@@ -555,18 +557,18 @@ def test_section_detail_pagination_and_404(discover_client):
     assert p1["next_cursor"] is not None
 
     page2 = discover_client.get(
-        f"/discover/sections/top_picks?limit=1&cursor={p1['next_cursor']}"
+        f"/discover/sections/top_picks?limit=1&cursor={p1['next_cursor']}", headers=headers
     )
     assert page2.status_code == 200
     assert len(page2.json()["cards"]) == 1
     assert page2.json()["next_cursor"] is None
 
     # Unknown section key -> 404
-    missing = discover_client.get("/discover/sections/does_not_exist")
+    missing = discover_client.get("/discover/sections/does_not_exist", headers=headers)
     assert missing.status_code == 404
 
     # Invalid cursor -> 400
-    bad_cursor = discover_client.get("/discover/sections/top_picks?cursor=!!!bad!!!")
+    bad_cursor = discover_client.get("/discover/sections/top_picks?cursor=!!!bad!!!", headers=headers)
     assert bad_cursor.status_code == 400
 
 
@@ -683,8 +685,8 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
 
     bob = discover_client.get(path, headers={"Authorization": "Bearer tok-bob"} | hint).json()
     assert bob["sections"] == [] and bob["dismissed_article_urls"] == []
-    anonymous = discover_client.get(path, headers=hint).json()
-    assert "top_picks" in [s["section_key"] for s in anonymous["sections"]]
+    anonymous = discover_client.get(path, headers=hint)
+    assert anonymous.status_code == 401 and "X-ReaderPod-Discover-Policy" not in anonymous.headers
     invalid = discover_client.get(path, headers={"Authorization": "Bearer bad-token"} | hint)
     assert invalid.status_code == 401
 
@@ -761,7 +763,7 @@ def test_cursor_scope_survives_identical_order_without_crossing_user_or_filter(d
         request(cursor=cursor.rsplit(".", 1)[0] + ".2"),
     ]
     statuses = [item.status_code for item in changed]
-    assert statuses == [400] * len(changed), statuses
+    assert statuses == [400, 401, 400, 400, 400], statuses
     for stale in changed:
         assert stale.json()["code"] == "invalid_cursor"
         assert "X-ReaderPod-Discover-Policy" not in stale.headers
@@ -779,7 +781,7 @@ def test_authoritative_personal_response_carries_no_identity_or_read_receipt(dis
         assert "completed-v3" not in str(signed.json())
         assert "X-ReaderPod-Discover-Completed-V3" not in signed.headers
         guest = discover_client.get(path, headers={header: "completed-v3"})
-        assert guest.status_code == 200 and header not in guest.headers
+        assert guest.status_code == 401 and header not in guest.headers
         rejected = discover_client.get(path, headers={"Authorization": "Bearer invalid-token"})
         assert rejected.status_code == 401 and header not in rejected.headers
 
@@ -861,7 +863,7 @@ def test_private_refresh_returns_only_the_confirmed_intersection_to_its_projecti
                   auth | hint | {window: "bad"},
                   auth | hint | {window: ",".join(f"{i:064x}" for i in range(97))}):
         response = discover_client.get(path, headers=other)
-        assert response.status_code == 200
+        assert response.status_code == (200 if "Authorization" in other else 401)
         assert receipt not in response.headers
 
 
@@ -1104,7 +1106,7 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
     )
 
     def listed():
-        res = discover_client.get("/discover/sections/trending")
+        res = discover_client.get("/discover/sections/trending", headers={"Authorization": "Bearer tok-alice"})
         assert res.status_code == 200
         return {c["catalog_item_id"] for c in res.json()["cards"]}
 
@@ -1178,7 +1180,8 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
     assert not LibraryItem.objects.filter(user=users["alice"]).exists()
     assert proof(alice) == "1" and proof(bob) == "-"
     assert visible(alice) == (False, False)
-    assert visible(bob) == (True, True) and visible({}) == (True, True)
+    assert visible(bob) == (True, True)
+    assert discover_client.get(first).status_code == 401
     assert discover_client.get(first + "&cursor=" + old_next, headers=alice).status_code == 400
     personal = discover_client.get(
         "/discover/feed?topics=ai",

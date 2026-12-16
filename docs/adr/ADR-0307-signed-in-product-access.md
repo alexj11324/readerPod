@@ -17,6 +17,8 @@ There is no anonymous product experience. Gate all product APIs before reading c
 
 Sign-in, registration/recovery, public support/privacy/marketing and health probes remain reachable; internal service routes keep their existing service authentication rather than becoming user-public. No second identity provider or permission model. This decision supersedes anonymous Discover and guest-content assumptions in ADR-0014 and supplements ADR 0003; the auth technology itself is unchanged. Verify authenticated positive access, anonymous and invalid-token denial, wrong owner denial, cached sign-out, expired logout and sign-in callbacks across the same new app/backend pair.
 
+The gateway admits product traffic only after an existing-owner receipt from the same private Django service. Django ordinary auth is read-only and rejects held/removed owners; native setup is the only creation entry. The browser extension and service callbacks keep their own credential types and existing scopes. No second user registry, persistent edge permit, or shared HTTP product cache.
+
 ## Consequences
 
 The policy applies to the applicable features after its exact implementation is reviewed and verified. Do not interpret this ADR as a production receipt or permission to bypass existing controls.

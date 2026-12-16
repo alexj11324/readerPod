@@ -5,6 +5,7 @@ from typing import Any
 
 import jwt
 from django.conf import settings
+from django.db.models import Exists, OuterRef, Q
 from ninja.security import HttpBearer
 
 from apps.accounts.models import UserProfile
@@ -79,55 +80,42 @@ class ClerkEnrollmentIdentityAuth(HttpBearer):
         return _clerk_identity(token, enrollment=True)
 
 
+def active_product_profile(subject: str) -> UserProfile | None:
+    """One existing-owner lookup; never provision a profile or read product data."""
+    from apps.sync.models import ErasureRequest
+
+    held = ErasureRequest.objects.filter(Q(user_id=OuterRef("pk")) | Q(clerk_user_id=subject))
+    return UserProfile.objects.filter(clerk_user_id=subject).filter(~Exists(held)).first()
+
+
 class ClerkBearerAuth(HttpBearer):
-    """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
+    """Authenticate an active existing owner, via a Clerk session or the verified Edge identity."""
 
-    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
-        user, _ = UserProfile.objects.get_or_create(
-            clerk_user_id=clerk_user_id,
-            defaults={"email": email},
-        )
-        return user
-
-    def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
+    def _verified_worker_subject(self, request: Any) -> str | None:
         expected_secret = _get_worker_shared_secret()
-        if not expected_secret:
-            return None
-
         provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
-        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        if not expected_secret or not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
             return None
-
-        api_user_id = _extract_header(
-            request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID"
-        )
-        if not api_user_id or len(api_user_id) > 128:
-            return None
-
-        return self._resolve_profile(api_user_id, "")
+        subject = _extract_header(request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID")
+        return subject if 1 <= len(subject) <= 128 else None
 
     def __call__(self, request: Any) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        subject = self._verified_worker_subject(request)
+        if subject is not None:
+            # Never substitute a second identity when this verified owner is held.
+            return active_product_profile(subject)
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
-
-        identity = _clerk_identity(token)
+        subject = self._verified_worker_subject(request)
+        if subject is not None:
+            return active_product_profile(subject)
+        identity = _clerk_identity(token, enrollment=True)
         if identity is None:
             return None
-        try:
-            return self._resolve_profile(*identity)
-        except Exception:
-            return None
+        return active_product_profile(identity[0])
 
 
-class ExistingClerkBearerAuth(ClerkBearerAuth):
-    """Use ordinary bearer verification without provisioning a missing profile."""
-
-    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
-        return UserProfile.objects.filter(clerk_user_id=clerk_user_id).first()
+# The explicit import replay already depends on this name. Both ordinary
+# routes and replay now use exactly the same read-only owner admission.
+ExistingClerkBearerAuth = ClerkBearerAuth
