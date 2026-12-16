@@ -112,7 +112,9 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       }
     },
     async start(){
-      await worker.scheduled({scheduledTime:clock().getTime(),cron:"0 5 * * *"},env,context);
+      // This fixture isolates the Daily producer; scheduler fan-out is
+      // covered separately with exact Inbox and legacy-trigger assertions.
+      await scheduleDailyReading(env,clock());
       assert.equal(tasks[0]?.body.kind,"discover_cycle");
     },
   };
@@ -693,7 +695,7 @@ test("oversized publisher XML never sends the partial entry to Jev or recovery",
   assert.deepEqual(f.posts,[]);
 });
 
-test("simultaneous daily and quarter-hour triggers collect one real RSS feed, approve it, and serve refresh without new spend",async t=>{
+test("overlapping scheduled deliveries collect one real RSS feed, approve it, and serve refresh without new spend",async t=>{
   const f=await setup(t,[]);
   await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
   const runs=rssFixture(f);
@@ -2924,4 +2926,52 @@ test("Related never reports a partial authority check as complete: signed=" + si
     setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
   }
+});
+
+test("single quarter-hour schedule owns 05:00 collection and Inbox during old-trigger propagation",async t=>{
+  const f=await setup(t,["free"]);
+  const inbox=[];
+  f.env.RSS_QUEUE={send:async message=>inbox.push(message)};
+  const scheduledTime=clock().getTime();
+  await Promise.all(["0 5 * * *","*/15 * * * *"].map(cron=>worker.scheduled({scheduledTime,cron},f.env,context)));
+  assert.deepEqual(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").map(entry=>entry.body),[
+    {kind:"discover_cycle",day},
+  ]);
+  assert.deepEqual(inbox,[{
+    kind:"poll_due_feeds",triggeredAt:clock().toISOString(),idempotencyKey:"cron-rss-due-"+clock().toISOString().slice(0,16),
+  }]);
+  assert.equal(f.calls.length,0);
+});
+
+test("quarter-hour scheduler preserves old automatic-off 05:00 supply and does not collect at 05:15",async t=>{
+  const f=await setup(t,[]);
+  const inbox=[];
+  f.env.DISCOVER_AUTOMATIC_READING="false";
+  f.env.RSS_QUEUE={send:async message=>inbox.push(message)};
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  const originRuns=rssFixture(f);
+  await worker.scheduled({scheduledTime:clock("05:15").getTime(),cron:"*/15 * * * *"},f.env,context);
+  assert.equal(originRuns(),0);
+  await worker.scheduled({scheduledTime:clock().getTime(),cron:"*/15 * * * *"},f.env,context);
+  assert.equal(originRuns(),1);
+  assert.equal((await f.read(marker)).item_count,2);
+  assert.equal(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").length,0);
+  assert.equal(inbox.length,2);
+});
+
+test("completed days still withdraw at :00, never republish, and poll Inbox on both ticks",async t=>{
+  const f=await setup(t,["free"]);
+  const inbox=[];
+  f.env.RSS_QUEUE={send:async message=>inbox.push(message)};
+  await f.start();await f.drain();
+  const edition=await f.read(base+"complete.json");
+  const article=f.items[0];
+  assert.equal((await readingFilter(f.env))(article),true);
+  f.directory.is_active=false;
+  await worker.scheduled({scheduledTime:clock("06:00").getTime(),cron:"*/15 * * * *"},f.env,context);
+  assert.equal((await readingFilter(f.env))(article),false);
+  await worker.scheduled({scheduledTime:clock("06:15").getTime(),cron:"*/15 * * * *"},f.env,context);
+  assert.deepEqual(await f.read(base+"complete.json"),edition);
+  assert.equal(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").length,0);
+  assert.deepEqual(inbox.map(message=>message.triggeredAt),[clock("06:00").toISOString(),clock("06:15").toISOString()]);
 });
