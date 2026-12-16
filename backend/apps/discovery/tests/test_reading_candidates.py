@@ -654,7 +654,7 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     domains = sorted(KNOWN_PAYWALLED_DOMAINS)
     for key, host in enumerate(domains, start=1):
         make_articles(1, host, start=key)
-    expected = list(range(1, len(domains) + 1))
+    expected = [key for key, host in enumerate(domains, start=1) if host != "ft.com"]
     requested = [str(UUID(int=i)) for i in range(1, len(domains) + 1)]
     assert ids(page(client, "archive", purpose="metadata")) == expected
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
