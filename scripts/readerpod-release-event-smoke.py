@@ -4,7 +4,7 @@ import unittest
 
 from readerpod_release_event import (
     MAIN, MERGIFY_ACTOR, REPO, REPOSITORY_ID, ROUTINE, WORKFLOW, WORKFLOW_NAME,
-    Hold, classify_diff, inspect,
+    RELEASE_CONTROLS, Hold, classify_diff, cumulative_scope, inspect,
 )
 
 A, B, C = "1" * 40, "2" * 40, "3" * 40
@@ -19,7 +19,7 @@ PULL = {"number": 51, "merged_at": "2026-01-01T00:00:00Z", "merged": True, "merg
 ENV = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": MAIN, "GITHUB_REPOSITORY": REPO,
        "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID), "GITHUB_WORKFLOW_REF": f"{REPO}/{WORKFLOW}@{MAIN}",
        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_ACTOR_ID": str(MERGIFY_ACTOR),
-       "GITHUB_SHA": B, "GITHUB_RUN_ID": "83"}
+       "GITHUB_WORKFLOW_SHA": B, "GITHUB_SHA": B, "GITHUB_RUN_ID": "83"}
 EVENT = {"repository": REPOSITORY, "sender": BOT, "ref": MAIN, "after": B, "before": A,
          "forced": False, "created": False, "deleted": False}
 
@@ -78,6 +78,11 @@ class Shadow(unittest.TestCase):
         with self.assertRaisesRegex(Hold, "untrusted_main_push"):
             self.inspect()
 
+    def test_workflow_code_must_be_the_admitted_commit(self):
+        self.env["GITHUB_WORKFLOW_SHA"] = C
+        with self.assertRaisesRegex(Hold, "untrusted_main_push"):
+            self.inspect()
+
     def test_paths_cannot_substitute_a_dispatch_workflow_or_wrong_actor(self):
         for key, value in (("path", ".github/workflows/fake.yml"), ("event", "workflow_dispatch"),
                            ("workflow_id", 98), ("run_attempt", 2), ("triggering_actor", {"id": 3}),
@@ -132,6 +137,39 @@ class Shadow(unittest.TestCase):
         self.assertEqual(classify_diff(changed(".github/workflows/readerpod-main-release.yml")), "manual_scope")
         with self.assertRaisesRegex(Hold, "unverified_git_diff"):
             classify_diff(changed(leaf)[:-1])
+
+    def test_cumulative_a_then_docs_b_runs_exact_serving_to_b_check(self):
+        control = "4" * 40
+        app = sorted(ROUTINE)[0]
+        visited = []
+
+        def compare(argv):
+            visited.append(argv)
+            if argv == ["merge-base", "--is-ancestor", A, C]:
+                return b""
+            if argv == ["merge-base", "--is-ancestor", control, C]:
+                return b""
+            if argv == ["diff", "--name-only", "-z", control, C, "--", *RELEASE_CONTROLS]:
+                return b""
+            if argv == ["diff", "--raw", "--no-renames", "-z", A, C, "--", "backend", "infra"]:
+                # C is a docs-only merge. The cumulative serving A -> C still
+                # includes the eligible earlier B change.
+                return changed(app)
+            self.fail(f"Queried an unsupported frontier: {argv}")
+
+        self.assertEqual(cumulative_scope(compare, A, C, control), "routine")
+        self.assertFalse(any(B in argv for argv in visited))
+        self.assertEqual(len(visited), 4)
+
+    def test_cumulative_hold_missing_custody_control_drift_and_test_payload(self):
+        with self.assertRaisesRegex(Hold, "verified_serving_or_controls_missing"):
+            cumulative_scope(lambda _: self.fail("read on missing custody"), "", C, A)
+        with self.assertRaisesRegex(Hold, "verified_serving_or_controls_missing"):
+            cumulative_scope(lambda _: self.fail("read on missing controls"), B, C, "")
+        self.assertEqual(cumulative_scope(lambda argv: b"x\0" if argv[0] == "diff" else b"", A, C, B),
+                         "manual_controls")
+        self.assertEqual(classify_diff(changed("backend/apps/discovery/tests/side_effect.py")), "manual_scope")
+        self.assertEqual(classify_diff(changed("infra/workers/__tests__/runtime.py")), "manual_scope")
 
 
 if __name__ == "__main__":

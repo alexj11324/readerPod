@@ -59,7 +59,7 @@ def event_source(event, env, checkout):
         and exact_actor(event.get("sender")) and event.get("ref") == MAIN
         and all(event.get(k) is False for k in ("forced", "created", "deleted"))
         and sha(source) and sha(before) and before != source
-        and env.get("GITHUB_SHA") == checkout == source,
+        and env.get("GITHUB_WORKFLOW_SHA") == env.get("GITHUB_SHA") == checkout == source,
         "untrusted_main_push",
     )
     return before, source
@@ -118,13 +118,33 @@ def classify_diff(raw):
             return "manual_scope"
         elif path.startswith(("ios/", "docs/", "specs/", ".github/ISSUE_TEMPLATE/")) or path == "README.md":
             continue
-        elif path.startswith(("backend/", "infra/workers/")) and any(
-            p in ("tests", "__tests__") for p in path.split("/")[:-1]
-        ):
-            continue
         else:
             return "manual_scope"
     return "routine" if routine else "unchanged"
+
+
+RELEASE_CONTROLS = (
+    ".github", ".mergify.yml", ".dockerignore", "scripts",
+    "infra/containers", "infra/wrangler.jsonc", "infra/package.json", "infra/package-lock.json",
+    "backend/pyproject.toml", "backend/uv.lock",
+)
+
+
+def cumulative_scope(git, served, source, approved_controls):
+    """Plan only after the original provider/receipt resolver supplied the exact serving SHA.
+
+    A merge tip or passed CI job is not a serving proof. Release control changes
+    are checked against the separately approved control tree, not the change
+    under evaluation. Only the proven code path may call this at activation.
+    """
+    require(sha(served) and sha(source) and sha(approved_controls), "verified_serving_or_controls_missing")
+    git(["merge-base", "--is-ancestor", served, source])
+    git(["merge-base", "--is-ancestor", approved_controls, source])
+    if git(["diff", "--name-only", "-z", approved_controls, source, "--", *RELEASE_CONTROLS]):
+        return "manual_controls"
+    # Only cumulative runtime leaves, not this push's diff, can publish.
+    raw = git(["diff", "--raw", "--no-renames", "-z", served, source, "--", "backend", "infra"])
+    return classify_diff(raw)
 
 
 def inspect(event, env, git, api):

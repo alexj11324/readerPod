@@ -14,6 +14,8 @@ jobs:
     name: Verify protected main event (no release authority)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      verified_event: ${{ steps.inspection.outputs.verified_event }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,6 +24,29 @@ jobs:
       - name: Test release-event contract
         run: python3 -B scripts/readerpod-release-event-smoke.py
       - name: Inspect GitHub merge and show diagnostic decision
+        id: inspection
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/readerpod_release_event.py
+        run: |
+          set -euo pipefail
+          result="$(python3 -B scripts/readerpod_release_event.py)"
+          echo "$result"
+          echo "verified_event=$(jq -r '.status == "shadow"' <<< "$result")" >> "$GITHUB_OUTPUT"
+
+  backend:
+    name: Exact SHA / Backend & Edge
+    needs: inspect
+    if: needs.inspect.outputs.verified_event == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/backend-ci.yml
+
+  security:
+    name: Exact SHA / Security
+    needs: inspect
+    if: needs.inspect.outputs.verified_event == 'true'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/security-ci.yml
