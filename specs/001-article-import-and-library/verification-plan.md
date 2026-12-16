@@ -42,3 +42,7 @@ Run the [joint scenarios](../002-discover-and-cold-start/verification-plan.md) a
 ## Reuse of an existing readable save (#9)
 
 Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ordinary Clerk import replay must return the exact saved receipt with no origin request, provider call or new Library/job row; an internal miss preserves normal extraction. Verify empty body, wrong owner, private capture and unsupported backend have no new positive path. These tests do not authorize a live import or provider replay.
+
+Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
+
+Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
