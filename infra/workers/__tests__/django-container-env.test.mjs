@@ -4,12 +4,60 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { DjangoBackendContainer } from "../index.ts";
+import worker, { DjangoBackendContainer, setContainerFetchForTests } from "../index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INFRA_DIR = path.resolve(__dirname, "../..");
 
 describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
+  it("DjangoBackendContainer probes Django's /v1/health route on port readiness instead of 404 root", () => {
+    const container = new DjangoBackendContainer({}, {});
+    assert.equal(container.defaultPort, 8000);
+    assert.equal(container.pingEndpoint, "localhost/v1/health");
+  });
+
+  it("worker.fetch forwards the exact same X-Request-Id to Django that it returns to the client", async () => {
+    const seenForwardIds = [];
+    setContainerFetchForTests(async (req) => {
+      seenForwardIds.push(req.headers.get("X-Request-Id"));
+      return Response.json({ status: "ok", service: "readerpod-backend", version: "0.7.0" });
+    });
+    try {
+      const env = { DJANGO_BACKEND: {} };
+      const ctx = { waitUntil() {} };
+
+      // 1. Missing X-Request-Id: generated UUID must match between Worker response and Django forward
+      const generatedResp = await worker.fetch(new Request("https://api.readerpod.app/v1/health"), env, ctx);
+      assert.equal(generatedResp.status, 200);
+      const generatedClientId = generatedResp.headers.get("X-Request-Id");
+      assert.match(generatedClientId ?? "", /^[0-9a-f-]{36}$/i);
+      assert.equal(seenForwardIds[0], generatedClientId);
+
+      // 2. Valid incoming X-Request-Id: preserved identically across both hops
+      const explicitResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/health", { headers: { "X-Request-Id": "req-hop-trace-001" } }),
+        env,
+        ctx
+      );
+      assert.equal(explicitResp.headers.get("X-Request-Id"), "req-hop-trace-001");
+      assert.equal(seenForwardIds[1], "req-hop-trace-001");
+
+      // 3. Unsafe incoming X-Request-Id: sanitized once into one shared UUID across both hops
+      const unsafeResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/health", {
+          headers: { "X-Request-Id": "eyJhbGciOiJIUzI1NiJ9.payload.sig" },
+        }),
+        env,
+        ctx
+      );
+      const sanitizedClientId = unsafeResp.headers.get("X-Request-Id");
+      assert.match(sanitizedClientId ?? "", /^[0-9a-f-]{36}$/i);
+      assert.equal(seenForwardIds[2], sanitizedClientId);
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("wrangler.jsonc declares CLOUDFLARE_R2_ENDPOINT matching CF_ACCOUNT_ID", () => {
     const wranglerRaw = fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8");
     const parsed = JSON.parse(wranglerRaw);

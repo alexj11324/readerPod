@@ -29,16 +29,17 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 from uuid import UUID
 
-import feedparser
 import httpx
-from bs4 import BeautifulSoup
 from django.conf import settings
 from django.db import IntegrityError
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from bs4 import BeautifulSoup
 
 from apps.discovery.models import AuthorEnrichmentJob, AuthorIdentity, PublisherProfile
 from apps.discovery.registry import (
@@ -829,6 +830,8 @@ def _extract_html_signals(
     requested_author: str = "",
 ) -> dict[str, Any]:
     """Extract JSON-LD, IndieWeb rel='me', author profile URL, avatar hints, and native RSS/Atom links."""
+    from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(html[:MAX_HTML_BYTES], "html.parser")
     norm_requested = normalize_author_name(requested_author)
 
@@ -1203,6 +1206,8 @@ def parse_feed_payload(
             }
 
     # RSS / Atom via feedparser
+    import feedparser
+
     parsed = feedparser.parse(raw_body)
     feed_meta = parsed.get("feed") or {}
     entries = parsed.get("entries") or []

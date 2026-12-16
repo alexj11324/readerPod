@@ -28,6 +28,13 @@ const DEFAULT_MAX_ENTRIES = 100;
 export type CanonicalFeedFormat = "rss" | "atom" | "rdf" | "json";
 export type FeedBodyCompleteness = "full" | "summary_only" | "partial" | "empty";
 
+export interface FeedSummaryLinkSpan {
+  kind: "link";
+  start: number;
+  end: number;
+  href: string;
+}
+
 export interface CanonicalFeedEnclosure {
   url: string;
   type: string | null;
@@ -55,6 +62,7 @@ export interface CanonicalFeedEntry {
   has_explicit_authorship?: boolean;
   summary_html: string | null;
   summary_text: string | null;
+  summary_rich_spans?: FeedSummaryLinkSpan[];
   content_html: string | null;
   content_text: string | null;
   has_full_content: boolean;
@@ -177,6 +185,76 @@ export function stripHtmlToPlainText(raw: string | null | undefined): string {
     .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** Extract normalized plain text and UTF-16 safe HTTP(S) link spans from an HTML summary in a single DOM pass. */
+function extractHtmlSummaryTextAndSpans(
+  html: string,
+  baseUrl?: string
+): { text: string; spans: FeedSummaryLinkSpan[] } {
+  if (!html.includes("<") || html.length > 65_536) {
+    return { text: stripHtmlToPlainText(html), spans: [] };
+  }
+  try {
+    const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+    for (const el of Array.from(document.querySelectorAll("script, style, noscript"))) el.remove();
+    const body = document.body;
+    if (!body) return { text: "", spans: [] };
+
+    let out = "";
+    let pendingSpace = false;
+    const anchorRanges = new Map<Element, { start: number; end: number }>();
+    const walker = document.createTreeWalker(body, 4); // NodeFilter.SHOW_TEXT
+
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const value = (node.textContent || "").replace(/\u00a0/g, " ");
+      if (!value) continue;
+      const anchor = node.parentElement?.closest("a[href]") ?? null;
+      for (let i = 0; i < value.length; i += 1) {
+        const ch = value[i];
+        if (/\s/.test(ch)) {
+          if (out.length > 0) pendingSpace = true;
+          continue;
+        }
+        if (pendingSpace) {
+          out += " ";
+          pendingSpace = false;
+        }
+        const pos = out.length;
+        out += ch;
+        if (anchor) {
+          const prior = anchorRanges.get(anchor);
+          if (prior) prior.end = out.length;
+          else anchorRanges.set(anchor, { start: pos, end: out.length });
+        }
+      }
+    }
+
+    const spans: FeedSummaryLinkSpan[] = [];
+    for (const [anchor, range] of anchorRanges) {
+      const rawHref = anchor.getAttribute("href")?.trim();
+      if (!rawHref || rawHref.startsWith("#")) continue;
+      const resolved = baseUrl
+        ? resolveFeedUrl(rawHref, baseUrl)
+        : /^https?:\/\//i.test(rawHref) && isSafePublicHttpUrl(rawHref)
+          ? rawHref
+          : null;
+      if (!resolved || resolved.length > 2_048) continue;
+      try {
+        const target = new URL(resolved);
+        if (target.username || target.password) continue;
+        const href = target.toString();
+        if (range.end <= range.start || range.end > out.length) continue;
+        if (range.start < (spans.at(-1)?.end ?? 0)) continue;
+        spans.push({ kind: "link", start: range.start, end: range.end, href });
+      } catch {
+        continue;
+      }
+    }
+    return { text: out, spans };
+  } catch {
+    return { text: stripHtmlToPlainText(html), spans: [] };
+  }
 }
 
 function normalizeIsoDate(raw: unknown): string | null {
@@ -772,8 +850,18 @@ function parseFeedDocument(
       const contentHtml = extractTextValue(entry.content);
       const summaryHtml = extractTextValue(entry.summary);
       const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
-      const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+      const atomSummary = entry.summary;
+      const atomSummaryType =
+        atomSummary && typeof atomSummary === "object" && "type" in atomSummary && typeof atomSummary.type === "string"
+          ? atomSummary.type.toLowerCase()
+          : "";
+      const isAtomHtmlSummary = atomSummaryType === "html" || atomSummaryType === "xhtml";
+      const parsedSummary =
+        summaryHtml && isAtomHtmlSummary ? extractHtmlSummaryTextAndSpans(summaryHtml, entryBase) : null;
+      const summaryText = parsedSummary ? parsedSummary.text : summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
       const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+      const summaryRichSpans =
+        completeness === "summary_only" && parsedSummary ? parsedSummary.spans : [];
 
       const media = entry.media as Record<string, unknown> | undefined;
       appendMediaNamespacePlaybackEnclosures(media, entryBase, enclosures);
@@ -802,6 +890,7 @@ function parseFeedDocument(
         has_explicit_authorship: hasExplicitAuthorship,
         summary_html: summaryHtml,
         summary_text: summaryText,
+        ...(summaryRichSpans.length ? { summary_rich_spans: summaryRichSpans } : {}),
         content_html: contentHtml,
         content_text: contentText,
         has_full_content: hasFullContent,
@@ -929,8 +1018,11 @@ function parseFeedDocument(
       typeof contentNs?.encoded === "string" && contentNs.encoded.trim() ? contentNs.encoded.trim() : null;
     const summaryHtml = extractTextValue(item.description) || (itunes?.summary ? itunes.summary.trim() : null);
     const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
-    const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+    const parsedSummary = summaryHtml ? extractHtmlSummaryTextAndSpans(summaryHtml, entryUrl) : null;
+    const summaryText = parsedSummary ? parsedSummary.text : null;
     const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+    const summaryRichSpans =
+      completeness === "summary_only" && parsedSummary ? parsedSummary.spans : [];
 
     const enclosures: CanonicalFeedEnclosure[] = [];
     const rawEnclosures = Array.isArray(item.enclosures)
@@ -1010,6 +1102,7 @@ function parseFeedDocument(
       has_explicit_authorship: hasExplicitAuthorship,
       summary_html: summaryHtml,
       summary_text: summaryText,
+      ...(summaryRichSpans.length ? { summary_rich_spans: summaryRichSpans } : {}),
       content_html: contentHtml,
       content_text: contentText,
       has_full_content: hasFullContent,

@@ -76,6 +76,7 @@ import {
   fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
   healAuthorRegistryRecord,
+  isSharedHostingApexHost,
   lookupAuthorRegistry,
   mergePaginationLedgers,
   mirrorAuthorAvatarToR2,
@@ -84,6 +85,7 @@ import {
   normalizeAuthorKeyName,
   normalizeRegistryArticle,
   registryArticleXSourcePostId,
+  registryNamesConflict,
   normalizeRegistryDomain,
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
@@ -4417,16 +4419,7 @@ async function resolveWikipediaPortrait(
 }
 
 export function namesConflict(a: string, b: string): boolean {
-  const normA = a.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim();
-  const normB = b.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim();
-  if (!normA || !normB) return false;
-  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
-  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
-  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
-  for (const t of tokensA) {
-    if (tokensB.has(t)) return false;
-  }
-  return true;
+  return registryNamesConflict(a, b);
 }
 
 function inferDefaultAvatarLicense(source: AuthorAvatarSource): AvatarLicense | null {
@@ -6889,27 +6882,26 @@ async function runCrossPlatformEmployerDiscovery(options: {
     }
   }
 
-  // Bluesky identity pass (author-controlled social evidence): when sameAs links or the
-  // resolved profile surface a bsky.app handle whose displayName exactly matches, the bio's
-  // employer claims count as social_bio evidence and author-shared external links reveal
-  // other-platform candidates (e.g. Substack) as social_post_link candidates. Social posts
-  // never enter the bibliography — they are identity evidence only.
-  const bskyHandles = new Set<string>();
+  // Bluesky identity pass (author-controlled social evidence): explicit sameAs handles
+  // carry verified profile identity; guessed name-slug handles are candidate-only hints
+  // and must never be promoted into strong same_as identity anchors unless corroborated
+  // by an explicit back-link to this author's own domain.
+  const bskyHandles = new Map<string, boolean>();
   for (const link of options.sameAs || []) {
     const m = /bsky\.app\/profile\/([a-z0-9.-]+)/i.exec(link || "");
-    if (m) bskyHandles.add(m[1]);
-    // Twitter/X handles are candidate-generation hints only: many authors reuse
-    // the same handle on Bluesky. The guess is verified strictly below (exact
-    // displayName match required) before any evidence edge is written.
+    if (m) bskyHandles.set(m[1].toLowerCase(), true);
     const tw = /(?:twitter\.com|x\.com)\/(@?[A-Za-z0-9_]{2,30})/i.exec(link || "");
-    if (tw) bskyHandles.add(`${tw[1].replace(/^@/, "").toLowerCase()}.bsky.social`);
+    if (tw) {
+      const guessed = `${tw[1].replace(/^@/, "").toLowerCase()}.bsky.social`;
+      if (!bskyHandles.has(guessed)) bskyHandles.set(guessed, false);
+    }
   }
-  // Name-slug candidate (e.g. "Constance Grady" -> constancegrady.bsky.social):
-  // heuristic candidate generation only; identity proof comes from the verified
-  // profile displayName exact match, never from the slug itself.
   const slug = displayName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
-  if (slug.length >= 5) bskyHandles.add(`${slug}.bsky.social`);
-  for (const handle of bskyHandles) {
+  if (slug.length >= 5) {
+    const guessed = `${slug}.bsky.social`;
+    if (!bskyHandles.has(guessed)) bskyHandles.set(guessed, false);
+  }
+  for (const [handle, isExplicitBskyAnchor] of bskyHandles.entries()) {
     try {
       const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates, extractPublisherLinkCandidates } = await import("./author-bluesky-identity");
       const profile = await fetchBlueskyProfile(handle);
@@ -6917,6 +6909,15 @@ async function runCrossPlatformEmployerDiscovery(options: {
       const nameMatches = (profile.displayName || "").trim().toLowerCase().replace(/\s+/g, " ")
         === displayName.trim().toLowerCase().replace(/\s+/g, " ");
       if (!nameMatches) continue;
+      const bskyBioBacklinksDomain = Boolean(
+        domain &&
+        !isSharedHostingApexHost(domain) &&
+        profile.description &&
+        profile.description.toLowerCase().includes(domain.toLowerCase())
+      );
+      const socialBioClaimSource = isExplicitBskyAnchor || bskyBioBacklinksDomain
+        ? profile.profileUrl
+        : "bluesky_guessed_candidate";
       if (profile.description) {
         const socialClaims = extractEmployerClaims(profile.description);
         for (const claim of socialClaims) {
@@ -6929,7 +6930,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               publication: candidate.publication,
               publisher_domain: candidate.domain,
               claim_text: claim.claimText,
-              claim_source: profile.profileUrl,
+              claim_source: socialBioClaimSource,
               corroboration_url: corroborationUrl,
               corroborated: corroborationUrl !== null,
               tense: claim.tense,
@@ -7051,6 +7052,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
         let negativeVerified = false;
         let corroborated = false;
         let failureStatus: number | null = null;
+        let fetchedHtml: string | null = null;
+        let fetchedSignals: ExtractedPageSignals | null = null;
         try {
           const resp = await authorFetch(pub.url, {
             headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
@@ -7058,6 +7061,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
           failureStatus = resp.ok ? null : resp.status;
           if (resp.ok) {
             const html = await resp.text();
+            fetchedHtml = html;
+            fetchedSignals = extractSignalsFromHtml(html, pub.url, displayName);
             const normalizedTarget = displayName.trim().toLowerCase().replace(/\s+/g, " ");
             const metaAuthor = /<meta[^>]+name=["']author["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1]
               ?? /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']author["']/i.exec(html)?.[1]
@@ -7067,15 +7072,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
             const matches = (value: string | undefined | null) =>
               !!value && value.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget;
             corroborated = matches(metaAuthor) || matches(jsonLdName);
-            // Negative verification requires a COMPLETE structured author list: a single
-            // meta/byline name is often just the first author of a compressed display
-            // byline, so mismatch there can only stay open. Only a JSON-LD author array
-            // (or publisher archive row-level bylines) that provably enumerates all
-            // authors — with the target absent — is a closed negative determination.
             if (!corroborated) {
-              // Use the parsed structured author list — never raw HTML regex, which can
-              // hit unrelated scripts/escaped text and cannot confirm completeness.
-              const structuredNames = extractSignalsFromHtml(html, pub.url, displayName).jsonLdAuthorNames || [];
+              const structuredNames = fetchedSignals.jsonLdAuthorNames || [];
               if (
                 structuredNames.length > 0 &&
                 !structuredNames.some((n) => n.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget)
@@ -7088,15 +7086,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
           failureStatus = -1;
         }
         let host = "";
+        let pubOrigin = "";
         try {
-          host = new URL(pub.url).hostname.replace(/^www\./, "");
+          const parsedPub = new URL(pub.url);
+          host = parsedPub.hostname.replace(/^www\./, "");
+          pubOrigin = parsedPub.origin;
         } catch {
           continue;
         }
-        // Substack share/short links on the apex host (substack.com/@handle/p-…) redirect
-        // to the writer's subdomain — canonicalize before edge creation so the edge lands
-        // on the same publisher host as the verified feed instead of a permanent open
-        // duplicate on bare substack.com.
         if ((host === "substack.com") && pub.url) {
           const shareMatch = /substack\.com\/@([a-z0-9-]+)/i.exec(pub.url);
           if (shareMatch) host = `${shareMatch[1].toLowerCase()}.substack.com`;
@@ -7130,17 +7127,22 @@ async function runCrossPlatformEmployerDiscovery(options: {
             source_domain: host,
             evidence_source_url: pub.evidence.postUrl,
           });
-          // Deep recall: the corroborated article page may expose the author's publisher
-          // contributor archive (JSON-LD sameAs) — walk it via capability dispatch.
+          // Deep recall: reuse the already-fetched article HTML to locate an author/contributor
+          // archive URL on the same publication origin without hardcoding any publisher domain.
           try {
-            const resp2 = await authorFetch(pub.url, {
-              headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
-            });
-            if (resp2.ok) {
-              const html2 = await resp2.text();
-              const jsonLdContributor = /"(?:sameAs|url)"\s*:\s*"(https?:\/\/(?:www\.)?newyorker\.com\/contributors\/[^"?#]+)"/.exec(html2)?.[1] ?? null;
-              const hrefContributor = /href="(\/contributors\/[a-z0-9-]+)"/.exec(html2)?.[1];
-              const sameAsContributor = jsonLdContributor ?? (hrefContributor ? `https://www.newyorker.com${hrefContributor}` : null);
+            if (fetchedHtml && pubOrigin) {
+              const signalAuthorUrl =
+                fetchedSignals?.jsonLdAuthorUrl &&
+                normalizeRegistryDomain(fetchedSignals.jsonLdAuthorUrl) === host &&
+                MULTI_AUTHOR_PROFILE_PATH_RE.test(new URL(fetchedSignals.jsonLdAuthorUrl).pathname)
+                  ? fetchedSignals.jsonLdAuthorUrl
+                  : null;
+              const matchedHref = Array.from(
+                fetchedHtml.matchAll(/href="(\/(?:contributors?|authors?|by)\/[a-z0-9-]+)"/gi)
+              )
+                .map((match) => `${pubOrigin}${match[1]}`)
+                .find((url) => isAuthorScopedFeedUrl(url, displayName)) ?? null;
+              const sameAsContributor = signalAuthorUrl ?? matchedHref;
               if (sameAsContributor) {
                 const deepWalk = await walkPublisherDeepArchive({
                   publisherDomain: host,
@@ -7148,13 +7150,13 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(host.toLowerCase()) ?? null,
                   ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
-                })
+                });
                 if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
                   const consumedToken = options.deepwalkTokenByDomain?.get(host.toLowerCase());
                   if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
                 }
-            if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
+                  fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);
                   for (const work of deepWalk.works) {
                     appendArticle({
                       title: work.title,
@@ -10724,29 +10726,29 @@ async function enrichPersonalSiteAuthor(
   const wikidataIdentity = identityLookupName && identityLookupName !== domain
     ? await lookupWikidataAuthorIdentity(identityLookupName, { domain, allowWorkDomainDisambiguation: true })
     : null;
-  const currentSiteCorroboratesNotableWorkIdentity = Boolean(
+  const normalizedCurrentHost = normalizeRegistryDomain(domain);
+  const matchesCurrentSite = (url: string): boolean => {
+    try {
+      return Boolean(normalizedCurrentHost) && normalizeRegistryDomain(new URL(url).hostname) === normalizedCurrentHost;
+    } catch {
+      return false;
+    }
+  };
+  const currentSiteCorroboratesWikidataIdentity = Boolean(
     wikidataIdentity &&
     !wikidataIdentity.ambiguous &&
-    (wikidataIdentity.notableWorkWebsites || []).some((url) => {
-      try {
-        return normalizeRegistryDomain(new URL(url).hostname) === normalizeRegistryDomain(domain);
-      } catch {
-        return false;
-      }
-    })
+    !isSharedHostingApexHost(normalizedCurrentHost) &&
+    (
+      (wikidataIdentity.notableWorkWebsites || []).some(matchesCurrentSite) ||
+      (wikidataIdentity.officialWebsites || []).some(matchesCurrentSite)
+    )
   );
-  const notableWorkUrls = currentSiteCorroboratesNotableWorkIdentity
-    ? (wikidataIdentity?.notableWorkWebsites || []).filter((url) => {
-        try {
-          return normalizeRegistryDomain(new URL(url).hostname) !== normalizeRegistryDomain(domain);
-        } catch {
-          return false;
-        }
-      })
+  const notableWorkUrls = currentSiteCorroboratesWikidataIdentity
+    ? (wikidataIdentity?.notableWorkWebsites || []).filter((url) => !matchesCurrentSite(url))
     : [];
-  if (currentSiteCorroboratesNotableWorkIdentity && wikidataIdentity) {
-    // The current publication itself is a Wikidata-attributed notable work, so its structured
-    // authorship edge is strong cross-platform identity evidence rather than a guessed homepage.
+  if (currentSiteCorroboratesWikidataIdentity && wikidataIdentity) {
+    // The current personal site matches a Wikidata-attributed official website (P856) or
+    // notable work (P800), providing structured cross-site identity evidence.
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
   }
 

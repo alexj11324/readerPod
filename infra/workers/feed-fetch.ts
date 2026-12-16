@@ -23,6 +23,7 @@ import {
   type CanonicalFeedFormat,
   type CanonicalPodcastMeta,
   type FeedBodyCompleteness,
+  type FeedSummaryLinkSpan,
 } from "./feed-parser";
 
 export const FEED_FETCH_CONTRACT_VERSION = 1 as const;
@@ -79,6 +80,8 @@ export interface EdgeFeedEntryDTO {
   authors: string[];
   primary_author: string | null;
   summary_text: string | null;
+  /** UTF-16 spans in the exact plain summary; not a body or a readability grant. */
+  summary_rich_spans?: FeedSummaryLinkSpan[];
   content_html: string | null;
   content_text: string | null;
   has_full_content: boolean;
@@ -239,6 +242,7 @@ function mapCanonicalEntry(entry: CanonicalFeedEntry): EdgeFeedEntryDTO {
     authors: entry.authors,
     primary_author: entry.primary_author,
     summary_text: entry.summary_text,
+    ...(entry.summary_rich_spans?.length ? { summary_rich_spans: entry.summary_rich_spans } : {}),
     content_html: entry.content_html,
     content_text: entry.content_text,
     has_full_content: entry.has_full_content,

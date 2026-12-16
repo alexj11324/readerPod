@@ -458,7 +458,30 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
   if (!canonical) return null;
   try {
     const parsed = new URL(canonical);
-    if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
+    const host = parsed.hostname.toLowerCase();
+    if (host === "wikidata.org") {
+      const qidMatch = /^\/wiki\/(Q[1-9]\d*)$/i.exec(parsed.pathname);
+      if (qidMatch) {
+        return `https://wikidata.org/wiki/${qidMatch[1].toUpperCase()}`;
+      }
+    }
+    if (host === "bsky.app") {
+      const bskyMatch = /^\/profile\/([A-Za-z0-9._:-]+)$/.exec(parsed.pathname);
+      if (bskyMatch) {
+        return `https://bsky.app/profile/${bskyMatch[1].toLowerCase()}`;
+      }
+    }
+    if (host === "github.com") {
+      const ghMatch = /^\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))$/.exec(parsed.pathname);
+      if (ghMatch) {
+        return `https://github.com/${ghMatch[1].toLowerCase()}`;
+      }
+    }
+    const atMatch = /^\/(@[A-Za-z0-9_.-]+)$/.exec(parsed.pathname);
+    if (atMatch && !parsed.search) {
+      return `${parsed.origin}/${atMatch[1].toLowerCase()}`;
+    }
+    if (host.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
       const rawTitle = parsed.pathname.slice("/wiki/".length);
       let title = rawTitle;
       try {
@@ -467,7 +490,7 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
         title = rawTitle;
       }
       const first = title.charAt(0);
-      const wikiLanguage = parsed.hostname.split(".")[0].toLowerCase();
+      const wikiLanguage = host.split(".")[0];
       const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug"]).has(wikiLanguage);
       const foldedFirst = usesDotlessI && first === "I"
         ? "ı"
@@ -743,18 +766,15 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       url: article.url,
       title: article.title,
       audioUrl: cleanAudioUrl,
-      authoritative: (article as { kind_authoritative?: boolean }).kind_authoritative === true,
+      authoritative: article.kind_authoritative === true,
     }),
     audio_url: cleanAudioUrl,
-    ...((article as { kind_authoritative?: boolean }).kind_authoritative === true ? { kind_authoritative: true } : {}),
+    ...(article.kind_authoritative === true ? { kind_authoritative: true } : {}),
     ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
       ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean).slice(0, 10) }
       : {}),
-    // Exact shallow-card evidence must survive normalization: attribution healing and
-    // precision accounting distinguish evidence-backed rows from unattributed rows by
-    // this field — stripping it makes provenance invisible after persistence.
-    ...(typeof (article as { author_name?: string }).author_name === "string" && (article as { author_name?: string }).author_name!.trim()
-      ? { author_name: (article as { author_name?: string }).author_name!.trim() }
+    ...(typeof article.author_name === "string" && article.author_name.trim()
+      ? { author_name: article.author_name.trim() }
       : {}),
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
     ...(cleanEvidenceSourceUrl ? { evidence_source_url: cleanEvidenceSourceUrl } : {}),
@@ -1221,15 +1241,16 @@ export function mergeRegistryArticlePair(
         return v ? { value: v } : {};
       };
       const out: Record<string, unknown> = {};
-      const an = pick((prev as { author_name?: string }).author_name, (norm as { author_name?: string }).author_name);
+      const an = pick(prev.author_name, norm.author_name);
       if (an.value) out.author_name = an.value;
       else if (an.conflict) out.author_name = undefined;
-      const bh = pick((prev as { substack_byline_handle?: string }).substack_byline_handle, (norm as { substack_byline_handle?: string }).substack_byline_handle);
+      const bh = pick(prev.substack_byline_handle, norm.substack_byline_handle);
       if (bh.value) out.substack_byline_handle = bh.value;
       else if (bh.conflict) out.substack_byline_handle = undefined;
-      const uidPrev = (prev as { substack_user_id?: string | number }).substack_user_id;
-      const uidNorm = (norm as { substack_user_id?: string | number }).substack_user_id;
-      const uid = pick(uidPrev != null ? String(uidPrev) : null, uidNorm != null ? String(uidNorm) : null);
+      const uid = pick(
+        prev.substack_user_id != null ? String(prev.substack_user_id) : null,
+        norm.substack_user_id != null ? String(norm.substack_user_id) : null
+      );
       if (uid.value) out.substack_user_id = uid.value;
       else if (uid.conflict) out.substack_user_id = undefined;
       return out;
@@ -1403,19 +1424,124 @@ function filterDeterministicIdentitySeedUrls(
 }
 
 
+// Multi-tenant UGC/social/hosting apex domains whose bare roots belong to platforms,
+// never to an individual human writer (platform boundaries, not editorial publisher lists).
+const SHARED_HOSTING_APEX_HOSTS = new Set<string>([
+  "beehiiv.com",
+  "blogspot.com",
+  "bsky.app",
+  "facebook.com",
+  "ghost.io",
+  "github.com",
+  "github.io",
+  "instagram.com",
+  "linkedin.com",
+  "medium.com",
+  "mirror.xyz",
+  "mp.weixin.qq.com",
+  "notion.site",
+  "open.spotify.com",
+  "paragraph.xyz",
+  "podcasts.apple.com",
+  "reddit.com",
+  "substack.com",
+  "threads.net",
+  "tiktok.com",
+  "twitter.com",
+  "wikidata.org",
+  "wikipedia.org",
+  "wordpress.com",
+  "x.com",
+  "youtu.be",
+  "youtube.com",
+  "zhihu.com",
+]);
+
+const RESERVED_X_HANDLES = new Set<string>([
+  "explore",
+  "hashtag",
+  "home",
+  "i",
+  "intent",
+  "login",
+  "messages",
+  "notifications",
+  "privacy",
+  "search",
+  "settings",
+  "share",
+  "signup",
+  "tos",
+  "widgets",
+]);
+
+const RESERVED_GITHUB_PATHS = new Set<string>([
+  "about",
+  "account",
+  "apps",
+  "collections",
+  "contact",
+  "customer-stories",
+  "enterprise",
+  "events",
+  "explore",
+  "features",
+  "issues",
+  "login",
+  "marketplace",
+  "new",
+  "notifications",
+  "orgs",
+  "organizations",
+  "pricing",
+  "pulls",
+  "search",
+  "security",
+  "settings",
+  "signup",
+  "site",
+  "sponsors",
+  "team",
+  "topics",
+  "trending",
+]);
+
+export function isSharedHostingApexHost(domain: string | null | undefined): boolean {
+  const host = normalizeRegistryDomain(domain);
+  if (!host) return false;
+  return SHARED_HOSTING_APEX_HOSTS.has(host) || host.endsWith(".wikipedia.org");
+}
+
 function identitySeedPriority(matchKey: string): number {
   try {
     const parsed = new URL(matchKey);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     const path = parsed.pathname.replace(/\/+$/, "");
-    if (host === "wikidata.org" && /^\/wiki\/Q[1-9]\d*$/i.test(path)) return 0;
-    if (host.endsWith(".wikipedia.org") && path.startsWith("/wiki/")) return 1;
-    if ((host === "x.com" || host === "twitter.com") && /^\/[A-Za-z0-9_]{1,15}$/.test(path)) return 2;
-    if (!path || path === "/") return 3;
+    if (wikidataIdFromCanonicalIdentityUrl(matchKey)) return 0;
+    if (wikipediaArticleTitleFromUrl(matchKey)) return 1;
+    if (
+      xHandleFromCanonicalIdentityUrl(matchKey) ||
+      substackUserIdFromCanonicalIdentityUrl(matchKey) ||
+      bskyHandleFromCanonicalIdentityUrl(matchKey) ||
+      githubUserFromCanonicalIdentityUrl(matchKey) ||
+      linkedinPersonSlugFromCanonicalIdentityUrl(matchKey) ||
+      atHandleProfileFromCanonicalIdentityUrl(matchKey)
+    ) {
+      return 2;
+    }
+    if ((!path || path === "/") && !isSharedHostingApexHost(host)) return 3;
     return 4;
   } catch {
     return 4;
   }
+}
+
+function sortSameAsByIdentityStrength(urls: ReadonlyArray<string>): string[] {
+  return [...urls].sort((a, b) => {
+    const keyA = identityUrlMatchKey(a) || a;
+    const keyB = identityUrlMatchKey(b) || b;
+    return identitySeedPriority(keyA) - identitySeedPriority(keyB) || keyA.localeCompare(keyB);
+  });
 }
 
 /**
@@ -1468,7 +1594,7 @@ export async function computeDeterministicAuthorId(
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}handle:${cleanDomain}::${cleanHandle}`;
-  } else if (input.isPersonalSite) {
+  } else if (input.isPersonalSite && !isSharedHostingApexHost(cleanDomain)) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}site:${cleanDomain}`;
   } else {
     seed = `${UUID_V5_NAMESPACE_PREFIX}publisher:${cleanDomain}`;
@@ -1507,7 +1633,7 @@ function accentInsensitiveAuthorKeyName(name: string): string {
     .trim();
 }
 
-type RegistryNameCompatibility = "equivalent" | "variant" | "conflict";
+export type RegistryNameCompatibility = "equivalent" | "variant" | "conflict";
 
 function registryNameTokens(name: string): string[] {
   return accentInsensitiveAuthorKeyName(name).split(/\s+/).filter(Boolean);
@@ -1527,7 +1653,6 @@ function tokenMultisetIsSubset(small: string[], large: string[]): boolean {
   return true;
 }
 
-
 function tokensDifferOnlyByPrefixVariant(tokensA: string[], tokensB: string[]): boolean {
   if (tokensA.length !== tokensB.length || tokensA.length < 2) return false;
   const remainingB = [...tokensB];
@@ -1545,7 +1670,7 @@ function tokensDifferOnlyByPrefixVariant(tokensA: string[], tokensB: string[]): 
   return a.length >= 3 && b.startsWith(a);
 }
 
-function registryNameCompatibility(a: string, b: string): RegistryNameCompatibility {
+export function registryNameCompatibility(a: string, b: string): RegistryNameCompatibility {
   const normA = normalizeAuthorKeyName(a);
   const normB = normalizeAuthorKeyName(b);
   if (!normA || !normB) return "equivalent";
@@ -1563,13 +1688,17 @@ function registryNameCompatibility(a: string, b: string): RegistryNameCompatibil
   ) {
     return "variant";
   }
-  if (normA.includes(normB) || normB.includes(normA) || foldedA.includes(foldedB) || foldedB.includes(foldedA)) {
+  // Allow whitespace-stripped compound variants ("ScottAlexander" <-> "Scott Alexander")
+  // without permitting arbitrary partial-token substrings ("Al" inside "Malcom").
+  const compactA = foldedA.replace(/\s+/g, "");
+  const compactB = foldedB.replace(/\s+/g, "");
+  if (compactA.length >= 4 && compactA === compactB) {
     return "variant";
   }
   return "conflict";
 }
 
-function registryNamesConflict(a: string, b: string): boolean {
+export function registryNamesConflict(a: string, b: string): boolean {
   return registryNameCompatibility(a, b) === "conflict";
 }
 
@@ -1584,11 +1713,13 @@ function canonicalSameAsSet(sameAs: string[] | undefined): Set<string> {
 function xHandleFromCanonicalIdentityUrl(url: string): string | null {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname !== "x.com") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
     const segments = parsed.pathname.split("/").filter(Boolean);
     if (segments.length !== 1) return null;
     const handle = segments[0].replace(/^@/, "").toLowerCase();
-    return /^[a-z0-9_]{1,15}$/.test(handle) ? handle : null;
+    if (!/^[a-z0-9_]{1,15}$/.test(handle) || RESERVED_X_HANDLES.has(handle)) return null;
+    return handle;
   } catch {
     return null;
   }
@@ -1597,24 +1728,152 @@ function xHandleFromCanonicalIdentityUrl(url: string): string | null {
 function wikidataIdFromCanonicalIdentityUrl(url: string): string | null {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname !== "www.wikidata.org" && parsed.hostname !== "wikidata.org") return null;
-    const match = /^\/wiki\/(Q\d+)$/i.exec(parsed.pathname);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "wikidata.org") return null;
+    const match = /^\/wiki\/(Q[1-9]\d*)$/i.exec(parsed.pathname);
     return match ? match[1].toUpperCase() : null;
   } catch {
     return null;
   }
 }
 
-function strongIdentityValues(urls: ReadonlySet<string>): { wikidata: Set<string>; x: Set<string> } {
+function wikipediaArticleTitleFromUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host.endsWith(".wikipedia.org") || !parsed.pathname.startsWith("/wiki/")) return null;
+    const rawTitle = parsed.pathname.slice("/wiki/".length).replace(/\/+$/, "");
+    if (!rawTitle || rawTitle.includes("/")) return null;
+    let decoded = rawTitle;
+    try {
+      decoded = decodeURIComponent(rawTitle);
+    } catch {
+      decoded = rawTitle;
+    }
+    if (/^(?:special|category|help|wikipedia|file|template|portal|talk):/i.test(decoded)) return null;
+    if (decoded.toLowerCase() === "main_page") return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function bskyHandleFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "bsky.app") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 2 || segments[0].toLowerCase() !== "profile") return null;
+    const handle = segments[1].toLowerCase();
+    return /^[a-z0-9._:-]{3,253}$/.test(handle) ? handle : null;
+  } catch {
+    return null;
+  }
+}
+
+function substackUserIdFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "substack.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 2 || segments[0].toLowerCase() !== "profile") return null;
+    return /^\d{1,20}$/.test(segments[1]) ? segments[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function githubUserFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "github.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 1) return null;
+    const username = segments[0].toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(username) || RESERVED_GITHUB_PATHS.has(username)) {
+      return null;
+    }
+    return username;
+  } catch {
+    return null;
+  }
+}
+
+function linkedinPersonSlugFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "linkedin.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 2 || segments[0].toLowerCase() !== "in") return null;
+    const slug = segments[1].toLowerCase();
+    return /^[a-z0-9][a-z0-9._-]{1,100}$/.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
+function atHandleProfileFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host || parsed.search) return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 1 || !segments[0].startsWith("@") || segments[0].length < 3) return null;
+    return `${host}/${segments[0].toLowerCase()}`;
+  } catch {
+    return null;
+  }
+}
+
+function isVerifiedPersonalSiteRootUrl(
+  url: string,
+  publisherDomains: ReadonlySet<string> = new Set()
+): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host || parsed.search) return false;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length > 0) return false;
+    return !publisherDomains.has(host) && !isSharedHostingApexHost(host);
+  } catch {
+    return false;
+  }
+}
+
+function strongIdentityValues(urls: ReadonlySet<string>): {
+  wikidata: Set<string>;
+  x: Set<string>;
+  substackUserIds: Set<string>;
+  bsky: Set<string>;
+  github: Set<string>;
+  atProfiles: Set<string>;
+} {
   const wikidata = new Set<string>();
   const x = new Set<string>();
+  const substackUserIds = new Set<string>();
+  const bsky = new Set<string>();
+  const github = new Set<string>();
+  const atProfiles = new Set<string>();
   for (const url of urls) {
     const qid = wikidataIdFromCanonicalIdentityUrl(url);
     if (qid) wikidata.add(qid);
     const handle = xHandleFromCanonicalIdentityUrl(url);
     if (handle) x.add(handle);
+    const substackId = substackUserIdFromCanonicalIdentityUrl(url);
+    if (substackId) substackUserIds.add(substackId);
+    const bskyHandle = bskyHandleFromCanonicalIdentityUrl(url);
+    if (bskyHandle) bsky.add(bskyHandle);
+    const ghUser = githubUserFromCanonicalIdentityUrl(url);
+    if (ghUser) github.add(ghUser);
+    const atProfile = atHandleProfileFromCanonicalIdentityUrl(url);
+    if (atProfile) atProfiles.add(atProfile);
   }
-  return { wikidata, x };
+  return { wikidata, x, substackUserIds, bsky, github, atProfiles };
 }
 
 function disjointNonEmptySets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -1631,27 +1890,35 @@ function strongIdentityConflict(
 ): boolean {
   const a = strongIdentityValues(sameAsA);
   const b = strongIdentityValues(sameAsB);
-  return disjointNonEmptySets(a.wikidata, b.wikidata);
+  return (
+    disjointNonEmptySets(a.wikidata, b.wikidata) ||
+    disjointNonEmptySets(a.substackUserIds, b.substackUserIds)
+  );
 }
 
 function isStrongPersonalIdentityUrl(
   url: string,
-  publisherDomains: ReadonlySet<string> = new Set(),
-  _authorName?: string | null
+  publisherDomains: ReadonlySet<string> = new Set()
 ): boolean {
-  try {
-    const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
-    const path = parsed.pathname.replace(/\/+$/, "");
-    const segments = path.split("/").filter(Boolean);
-    if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;
-    if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
-    if (!segments.length) return !publisherDomains.has(host);
-    if (segments[0].startsWith("@") && segments[0].length > 3) return true;
-    return false;
-  } catch {
-    return false;
-  }
+  return Boolean(
+    wikidataIdFromCanonicalIdentityUrl(url) ||
+      wikipediaArticleTitleFromUrl(url) ||
+      xHandleFromCanonicalIdentityUrl(url) ||
+      bskyHandleFromCanonicalIdentityUrl(url) ||
+      substackUserIdFromCanonicalIdentityUrl(url) ||
+      githubUserFromCanonicalIdentityUrl(url) ||
+      linkedinPersonSlugFromCanonicalIdentityUrl(url) ||
+      atHandleProfileFromCanonicalIdentityUrl(url) ||
+      isVerifiedPersonalSiteRootUrl(url, publisherDomains)
+  );
+}
+
+function isVerifiedSocialProfileAnchorUrl(url: string): boolean {
+  return Boolean(
+    xHandleFromCanonicalIdentityUrl(url) ||
+      bskyHandleFromCanonicalIdentityUrl(url) ||
+      githubUserFromCanonicalIdentityUrl(url)
+  );
 }
 
 // ============================================================================
@@ -1884,11 +2151,16 @@ async function lookupRegistryRecord(
     }
   }
 
-  // 3. Canonical same_as lookup
+  // 3. Canonical same_as lookup (prioritizing strongest identity anchors like Wikidata/Wikipedia/X first)
   if (Array.isArray(input.sameAs) && input.sameAs.length > 0) {
-    for (const rawUrl of input.sameAs.slice(0, 6)) {
+    const incomingSameAsSet = canonicalSameAsSet(input.sameAs);
+    const prioritizedSameAs = sortSameAsByIdentityStrength(input.sameAs).slice(0, 12);
+    for (const rawUrl of prioritizedSameAs) {
       const canon = identityUrlMatchKey(rawUrl);
       if (!canon) continue;
+      if (isSharedHostingApexHost(canon) && new URL(canon).pathname.replace(/\/+$/, "") === "") {
+        continue;
+      }
       try {
         const idxKey = await authorRegistrySameAsKey(canon);
         const idxObj = await bucket.get(idxKey);
@@ -1898,6 +2170,9 @@ async function lookupRegistryRecord(
         const rec = await readIndexedAuthor(bucket, ptr.author_id, canon, input.strictRead);
         if (!rec) continue;
         if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
+          continue;
+        }
+        if (strongIdentityConflict(incomingSameAsSet, canonicalSameAsSet(rec.same_as))) {
           continue;
         }
         const healed = healAuthorRegistryRecord(rec);
@@ -2228,6 +2503,113 @@ function canonicalWorkKey(article: { content_kind?: string | null; url?: string 
   return `${(article.content_kind || "article").toLowerCase()}::${(article.url || "").trim().toLowerCase()}::${(article.title || "").trim().toLowerCase()}`;
 }
 
+async function computeWorksSnapshotHash(
+  articles: ReadonlyArray<{ content_kind?: string | null; url?: string | null; title?: string | null }>
+): Promise<string> {
+  const fingerprint = articles.map(canonicalWorkKey).sort().join("\n");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fingerprint));
+  return Array.from(new Uint8Array(digest).slice(0, 16))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function strongReconciliationUrlsForRecord(record: Pick<AuthorRegistryRecord, "same_as" | "domain" | "is_personal_site">): string[] {
+  const cleanDomain = normalizeRegistryDomain(record.domain);
+  const publisherDomains = new Set(record.is_personal_site === true || !cleanDomain ? [] : [cleanDomain]);
+  const filtered = filterCanonicalSameAsUrls(record.same_as, cleanDomain, record.is_personal_site)
+    .filter((url) => isStrongPersonalIdentityUrl(url, publisherDomains));
+  return sortSameAsByIdentityStrength(filtered);
+}
+
+function canSafelyReconcileRecords(
+  winner: AuthorRegistryRecord,
+  incoming: AuthorRegistryRecord,
+  matchKey?: string
+): boolean {
+  if (
+    winner.display_name &&
+    incoming.display_name &&
+    registryNamesConflict(winner.display_name, incoming.display_name)
+  ) {
+    return false;
+  }
+  const sameAsWinner = canonicalSameAsSet(winner.same_as);
+  const sameAsIncoming = canonicalSameAsSet(incoming.same_as);
+  if (strongIdentityConflict(sameAsWinner, sameAsIncoming)) {
+    return false;
+  }
+  const winnerPersonKey = derivePlatformPersonKey(winner);
+  const incomingPersonKey = derivePlatformPersonKey(incoming);
+  if (winnerPersonKey && incomingPersonKey && winnerPersonKey !== incomingPersonKey) {
+    return false;
+  }
+  if (matchKey) {
+    const combinedPublisherDomains = new Set<string>();
+    const winnerDomain = normalizeRegistryDomain(winner.domain);
+    const incomingDomain = normalizeRegistryDomain(incoming.domain);
+    if (winner.is_personal_site !== true && winnerDomain) combinedPublisherDomains.add(winnerDomain);
+    if (incoming.is_personal_site !== true && incomingDomain) combinedPublisherDomains.add(incomingDomain);
+    if (!isStrongPersonalIdentityUrl(matchKey, combinedPublisherDomains)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function resolvePublisherEdgeWinnerId(
+  bucket: R2Bucket,
+  edgeKey: string,
+  record: AuthorRegistryRecord,
+  options: {
+    allowCorroboratedPublisherUpgrade?: boolean;
+    edgeDomain?: string;
+    publisherKeys?: Array<{ domain: string; authorName: string }>;
+  } = {}
+): Promise<string> {
+  const edgeObj = await bucket.get(edgeKey);
+  const edgePtr = edgeObj ? ((await edgeObj.json()) as { author_id?: string }) : null;
+  const personKey = derivePlatformPersonKey(record);
+  const ownLower = record.author_id.toLowerCase();
+  const basePrefix = edgeKey.replace(/\.json$/, "");
+
+  if (personKey) {
+    const encodedKey = personKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
+    const samePersonList = await bucket.list({ prefix: `${basePrefix}__pk_${encodedKey}__aid_` });
+    for (const obj of samePersonList?.objects || []) {
+      const bindingObj = await bucket.get(obj.key);
+      if (!bindingObj) continue;
+      const keyedPtr = (await bindingObj.json()) as { author_id?: string };
+      const candidate = typeof keyedPtr.author_id === "string" ? keyedPtr.author_id.trim().toLowerCase() : "";
+      if (candidate && candidate !== ownLower) return candidate;
+    }
+    const keyedList = await bucket.list({ prefix: `${basePrefix}__pk_` });
+    if ((keyedList?.objects || []).length > 0) {
+      return "";
+    }
+    return edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+  }
+
+  const keyedList = await bucket.list({ prefix: `${basePrefix}__pk_` });
+  if (options.allowCorroboratedPublisherUpgrade && !keyedList.truncated && keyedList.objects.length === 1) {
+    const binding = await bucket.get(keyedList.objects[0].key);
+    const ptr = (await binding?.json()) as { author_id?: string; platform_person_key?: string } | undefined;
+    if (ptr?.author_id && ptr.platform_person_key) {
+      const writer = await readRecordOrAliasById(bucket, ptr.author_id);
+      if (writer && corroboratesPublisherRecord(writer, record, ptr.platform_person_key)) {
+        if (options.edgeDomain && options.publisherKeys) {
+          options.publisherKeys.push({ domain: options.edgeDomain, authorName: record.display_name });
+        }
+        return writer.author_id.toLowerCase();
+      }
+    }
+    return "";
+  }
+  if (!keyedList.truncated && keyedList.objects.length === 0) {
+    return edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+  }
+  return "";
+}
+
 export async function saveAuthorRegistryRecord(
   env: AuthorRegistryEnv | undefined,
   record: AuthorRegistryRecord,
@@ -2240,14 +2622,13 @@ export async function saveAuthorRegistryRecord(
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return record;
 
-  // Verified social identity anchors embedded in cross-platform evidence claim sources are
-  // person-level identity evidence: index them into same_as so canonical resolution and
-  // cross-id reconciliation can actually hit. Restricted to strong identity URL shapes —
-  // never bare publisher links, or namesakes would merge on weak evidence.
-  const STRONG_ANCHOR = /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/[A-Za-z0-9.-]+|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$)/i;
+  // Verified social profile anchors from CORROBORATED non-post cross-platform evidence
+  // (never uncorroborated edges, never social post URLs, never bare publisher links)
+  // are indexed into same_as so cross-site identity reconciliation can hit.
   const evidenceAnchors = (record.cross_platform_evidence || [])
-    .map((edge) => String(edge?.claim_source || "").split(/[?#]/)[0].replace(/\/+$/, ""))
-    .filter((url) => STRONG_ANCHOR.test(url) || /^https?:\/\/(?:www\.)?bsky\.app\/profile\//i.test(url));
+    .filter((edge) => edge?.corroborated === true && edge.kind !== "social_post_link")
+    .map((edge) => canonicalizeIdentityUrl(edge.claim_source))
+    .filter((url): url is string => Boolean(url && isVerifiedSocialProfileAnchorUrl(url)));
   if (evidenceAnchors.length > 0) {
     record = {
       ...record,
@@ -2268,123 +2649,59 @@ export async function saveAuthorRegistryRecord(
     next_archive_urls: nextArchiveUrls,
   };
 
-  // NOTE: works_snapshot_hash is computed AFTER reconciliation on the final merged catalog —
-  // a pre-merge hash would be stale exactly when identity merging changed the works set.
-
-  // Destructive-reconciliation detection: compare against the previously persisted record.
-  // A canonical key that was persisted before and is gone now means an authoritative
-  // removal/correction — bump the monotonic revision. Pure additions never bump.
-  // When the new record is saturated at the persistence cap, truncation is
-  // indistinguishable from deletion, so we conservatively skip the bump (documented gap:
-  // destructive reconciliation of cap-saturated catalogs is rare and still converges via
-  // later non-saturated saves).
-
-
-  // Cross-id identity reconciliation BEFORE writing: a canonical same_as URL that already
-  // reverse-indexes to a different live author proves both records are one natural person.
-  // The pre-existing id stays the stable canonical id (never mint-and-orphan); the incoming
-  // record's id is tombstoned to an alias pointer and its works union into the winner.
-  // This closes both the sequential warm cross-seed case and the concurrent first-seed
-  // race — the later save always reconciles the loser.
+  // Cross-id identity reconciliation BEFORE writing: a verified strong same_as anchor
+  // (Wikidata QID, Wikipedia, verified social/platform profile, or verified personal site)
+  // or corroborated publisher edge pointing to a compatible live author unifies both records
+  // under the pre-existing canonical author_id while refusing any name or strong-ID conflict.
   let reconciledRecord = normalizedRecord;
   const loserAliasIds: string[] = [...(options.aliasAuthorIds || [])];
   const publisherKeys: Array<{ domain: string; authorName: string }> = [];
   const incomingWinnerIds = new Set<string>();
   try {
-    // Person-level evidence only: reconciliation triggers exclusively on strong social
-    // identity anchors (verified profile URLs), never on publisher/author-archive links —
-    // namesakes at the same publisher share those structurally and must never merge.
-    const STRONG_PROFILE = /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/[A-Za-z0-9.-]+|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i;
-    // Publisher-edge reverse resolution: if a verified edge from an existing canonical
-    // author corroborates THIS domain+name, that author is the winner — even when neither
-    // side carries a discoverable shared social URL (real Substack/print cross-seed case).
-    // Person-level safeguard: the edge itself was corroborated at evidence time, and the
-    // exact-name slug must match, so unrelated namesakes at the same publisher never merge.
     const edgeDomain = normalizeRegistryDomain(record.domain || "");
     const edgeSlug = normalizeAuthorKeySlug(record.display_name || record.normalized_name || "");
     if (edgeDomain && edgeSlug) {
       const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
-      const edgeObj = await bucket.get(edgeKey);
-      const edgePtr = edgeObj ? ((await edgeObj.json()) as { author_id?: string }) : null;
-      {
-        // Namesake enforcement: keyed-only bindings must resolve WITHOUT the bare object —
-        // the keyed writer writes only sibling keys, so gating on the bare object makes
-        // keyed bindings invisible (hard fail).
-        const incomingPersonKey = derivePlatformPersonKey(normalizedRecord);
-        let edgeWinnerId = "";
-        if (incomingPersonKey) {
-          const encodedIncoming = incomingPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
-          // Per-author binding keys: same-person bindings live under the person-key prefix, one
-          // object per author id — concurrent writers cannot overwrite each other. Scan the
-          // prefix and consider bindings for OTHER author ids as merge candidates.
-          const ownLower = normalizedRecord.author_id.toLowerCase();
-          const samePersonList = await bucket.list({ prefix: `${edgeKey.replace(/\.json$/, "")}__pk_${encodedIncoming}__aid_` });
-          for (const obj of samePersonList?.objects || []) {
-            if (edgeWinnerId) break;
-            const bindingObj = await bucket.get(obj.key);
-            if (!bindingObj) continue;
-            const keyedPtr = (await bindingObj.json()) as { author_id?: string };
-            const candidate = typeof keyedPtr.author_id === "string" ? keyedPtr.author_id.trim().toLowerCase() : "";
-            if (candidate && candidate !== ownLower) edgeWinnerId = candidate;
-          }
-          // If ANY per-person keyed binding exists for a DIFFERENT person at this publisher+name,
-          // namesake collision is proven — never merge through the unkeyed legacy binding.
-          if (!edgeWinnerId) {
-            const keyedList = await bucket.list({ prefix: `${edgeKey.replace(/\.json$/, "")}__pk_` });
-            if ((keyedList?.objects || []).length > 0) {
-              edgeWinnerId = ""; // conflicting keyed entries exist: exact-name merge forbidden
-            } else {
-              edgeWinnerId = edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
-            }
-          }
-        } else {
-          // Multiple keyed bindings are ambiguous. A unique keyed writer must
-          // still independently corroborate this exact publisher record.
-          const keyedList = await bucket.list({ prefix: `${edgeKey.replace(/\.json$/, "")}__pk_` });
-          if (!keyedList.truncated && keyedList.objects.length === 1) {
-            const binding = await bucket.get(keyedList.objects[0].key);
-            const ptr = await binding?.json() as { author_id?: string; platform_person_key?: string } | undefined;
-            if (ptr?.author_id && ptr.platform_person_key) {
-              const writer = await readRecordOrAliasById(bucket, ptr.author_id);
-              if (writer && corroboratesPublisherRecord(writer, normalizedRecord, ptr.platform_person_key)) {
-                edgeWinnerId = writer.author_id;
-                publisherKeys.push({ domain: edgeDomain, authorName: normalizedRecord.display_name });
-              }
-            }
-          } else if (!keyedList.truncated && keyedList.objects.length === 0) {
-            edgeWinnerId = edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
-          }
-        }
-        if (edgeWinnerId && edgeWinnerId !== normalizedRecord.author_id.toLowerCase()) {
-          const winnerObj2 = await bucket.get(authorRegistryByIdKey(edgeWinnerId));
-          if (winnerObj2) {
-            const winnerParsed2 = (await winnerObj2.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
-            if (winnerParsed2 && typeof winnerParsed2.alias_of !== "string" && typeof winnerParsed2.author_id === "string") {
-              // Same merge path as the strong-anchor hit below — handled by injecting the
-              // winner into the same flow: emulate a same_as hit via the winner id.
-              incomingWinnerIds.add(edgeWinnerId);
-            }
+      const edgeWinnerId = await resolvePublisherEdgeWinnerId(bucket, edgeKey, normalizedRecord, {
+        allowCorroboratedPublisherUpgrade: true,
+        edgeDomain,
+        publisherKeys,
+      });
+      if (edgeWinnerId && edgeWinnerId !== normalizedRecord.author_id.toLowerCase()) {
+        const winnerObj = await bucket.get(authorRegistryByIdKey(edgeWinnerId));
+        if (winnerObj) {
+          const winnerParsed = (await winnerObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
+          if (winnerParsed && typeof winnerParsed.alias_of !== "string" && typeof winnerParsed.author_id === "string") {
+            incomingWinnerIds.add(edgeWinnerId);
           }
         }
       }
     }
-    const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site)
-      .filter((url) => STRONG_PROFILE.test(url.replace(/\/+$/, "")));
+
+    const incomingSameAs = strongReconciliationUrlsForRecord(normalizedRecord);
     const tryMergeIntoWinner = async (winnerId: string, matchKey?: string): Promise<boolean> => {
       if (!winnerId || winnerId === normalizedRecord.author_id.toLowerCase()) return false;
       const winnerRecord = await readIndexedAuthor(bucket, winnerId, matchKey);
-      if (!winnerRecord || winnerRecord.author_id.toLowerCase() === normalizedRecord.author_id.toLowerCase()) return false;
+      if (!winnerRecord || winnerRecord.author_id.toLowerCase() === normalizedRecord.author_id.toLowerCase()) {
+        return false;
+      }
+      if (!canSafelyReconcileRecords(winnerRecord, normalizedRecord, matchKey)) {
+        return false;
+      }
       reconciledRecord = mergeAuthorRecordsForReconciliation(winnerRecord, normalizedRecord);
       if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
         loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
       }
+      if (edgeDomain && normalizedRecord.display_name) {
+        publisherKeys.push({ domain: edgeDomain, authorName: normalizedRecord.display_name });
+      }
       return true;
     };
-    // Publisher-edge hits resolve first when present — they are the strongest cross-seed proof.
+
     for (const edgeWinnerId of incomingWinnerIds) {
       if (await tryMergeIntoWinner(edgeWinnerId)) break;
     }
-    for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
+    for (const canonicalUrl of incomingSameAs.slice(0, 12)) {
       if (reconciledRecord !== normalizedRecord) break;
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
       const idxKey = await authorRegistrySameAsKey(canonUrl);
@@ -2395,6 +2712,7 @@ export async function saveAuthorRegistryRecord(
       if (!hitId || hitId === normalizedRecord.author_id.toLowerCase()) continue;
       if (await tryMergeIntoWinner(hitId, canonUrl)) break;
     }
+
     // Reverse arrival order: the publisher profile was saved before the
     // independent writer. Preserve the UID-bearing home record in both orders.
     const writerKey = derivePlatformPersonKey(normalizedRecord);
@@ -2404,7 +2722,7 @@ export async function saveAuthorRegistryRecord(
         const domain = normalizeRegistryDomain(claim.publisher_domain);
         const prefix = `authors/by-publisher-edge/${domain}/${edgeSlug}`;
         const object = await bucket.get(`${prefix}.json`);
-        const pointer = await object?.json() as { author_id?: string } | undefined;
+        const pointer = (await object?.json()) as { author_id?: string } | undefined;
         if (!pointer?.author_id || pointer.author_id === normalizedRecord.author_id) continue;
         const existing = await bucket.list({ prefix: `${prefix}__pk_`, limit: 2 });
         if (existing.truncated || existing.objects.some(({ key }) =>
@@ -2424,18 +2742,8 @@ export async function saveAuthorRegistryRecord(
   }
 
   const finalRecord = reconciledRecord;
-  // Final-catalog hash: represents exactly what clients will paginate.
-  {
-    const worksFingerprint = finalRecord.articles.map(canonicalWorkKey).sort().join("\n");
-    const worksDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(worksFingerprint));
-    finalRecord.works_snapshot_hash = Array.from(new Uint8Array(worksDigest).slice(0, 16))
-      .map((byte) => byte.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  // Revision comparison must run against the FINAL (winner) id: after reconciliation the
-  // incoming record's id is tombstoned — comparing it would compare the wrong catalog and
-  // let the winner's higher revision regress. Monotonic carry: max(persisted final revision,
-  // winner revision, loser revision), then +1 only on real destructive disappearance.
+  finalRecord.works_snapshot_hash = await computeWorksSnapshotHash(finalRecord.articles);
+
   let reconcileRevision = typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0;
   if (typeof record.works_reconcile_revision === "number" && record.works_reconcile_revision > reconcileRevision) {
     reconcileRevision = record.works_reconcile_revision;
@@ -2453,17 +2761,12 @@ export async function saveAuthorRegistryRecord(
       if (typeof existing.works_reconcile_revision === "number" && existing.works_reconcile_revision > reconcileRevision) {
         reconcileRevision = existing.works_reconcile_revision;
       }
-      // Destructive reconciliation is unconditional: a disappeared canonical key ALWAYS bumps
-      // the revision — including cap-saturated catalogs. Cap eviction is itself
-      // server-authoritative reconciliation; high-volume authors are exactly where wrong-author
-      // deletions must invalidate client caches.
       if (disappeared > 0) {
         reconcileRevision += 1;
       }
     }
   } catch {
-    // Revision continuity failure must never block persistence; worst case the client
-    // keeps stale works until the next successful reconcile save.
+    // Revision continuity failure must never block persistence.
   }
   finalRecord.works_reconcile_revision = reconcileRevision;
 
@@ -2493,11 +2796,8 @@ export async function saveAuthorRegistryRecord(
     writes.push(bucket.put(extraKey, serialized, jsonMeta));
   }
 
-  // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author!)
-  // Multi-tenant UGC hosts (x.com etc.) must never own a bare site key even if the
-  // enrichment path flags personal-site semantics — two authors on the host would
-  // overwrite each other's identity through it.
-  const bareSiteKeySuppressed = /(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i.test(finalRecord.domain);
+  // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author or shared UGC apex hosts!)
+  const bareSiteKeySuppressed = isSharedHostingApexHost(finalRecord.domain);
   if (finalRecord.is_personal_site === true && !bareSiteKeySuppressed) {
     const siteKey = authorRegistryPersonalSiteKey(finalRecord.domain);
     if (!writtenCompositeKeys.has(siteKey)) {
@@ -2506,7 +2806,6 @@ export async function saveAuthorRegistryRecord(
   }
 
   // 5. Alias ID pointers (so pre-enrichment composite author_ids seamlessly resolve to canonical ID)
-  // Post-reconciliation this also tombstones the loser id — it must never remain a separate live author.
   for (const aliasId of loserAliasIds) {
     const cleanAlias = aliasId.trim().toLowerCase();
     if (!cleanAlias || cleanAlias === finalRecord.author_id.toLowerCase()) continue;
@@ -2517,24 +2816,14 @@ export async function saveAuthorRegistryRecord(
     writes.push(bucket.put(authorRegistryByIdKey(cleanAlias), JSON.stringify(aliasPayload), jsonMeta));
   }
 
-  // 5b. Corroborated publisher-edge reverse pointers: a verified cross-platform evidence
-  // edge is person-level proof that this canonical author publishes at publisher_domain
-  // under their exact byline name. A later first-seed enrichment of that domain+name must
-  // resolve here rather than mint a divergent identity — the only mechanism that closes
-  // real cross-seed identity when the secondary publication exposes no social links.
+  // 5b. Corroborated publisher-edge reverse pointers
   for (const edge of finalRecord.cross_platform_evidence || []) {
     if (!edge || edge.corroborated !== true) continue;
     const edgeDomain = normalizeRegistryDomain(edge.publisher_domain || "");
     const edgeSlug = normalizeAuthorKeySlug(finalRecord.display_name || finalRecord.normalized_name || "");
     if (!edgeDomain || !edgeSlug) continue;
     const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
-    // Namesake-safe platform-person key: when any corroborated row carries a first-party
-    // Substack byline handle, bind it into the pointer so merge decisions can demand it —
-    // exact-name domain keys alone are namesake-unsafe.
     const personKey = derivePlatformPersonKey(finalRecord);
-    // Per-person INDEPENDENT pointer keys: keyed persons write their own object keyed by the
-    // platform-person key — no read-modify-write, no multi-writer overwrite collision, no CAS
-    // retry needed. The legacy bare key stays for unkeyed/name-only bindings.
     if (personKey) {
       const encodedKey = personKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
       const encodedAid = finalRecord.author_id.toLowerCase().replace(/[^a-z0-9-]/gi, "_").slice(0, 64);
@@ -2556,15 +2845,20 @@ export async function saveAuthorRegistryRecord(
     }
   }
 
-  // 6. Canonical same_as reverse pointers — always the FINAL (post-reconciliation) identity,
-  // never the tombstoned loser, or the index would point at dead records.
-  const canonicalSameAs = filterCanonicalSameAsUrls(
-    finalRecord.same_as,
-    finalRecord.domain,
-    finalRecord.is_personal_site
+  // 6. Canonical same_as reverse pointers — prioritized by identity strength so Wikidata QIDs
+  // and verified handles are always indexed first and never truncated by alphabetical order.
+  const canonicalSameAs = sortSameAsByIdentityStrength(
+    filterCanonicalSameAsUrls(
+      finalRecord.same_as,
+      finalRecord.domain,
+      finalRecord.is_personal_site
+    )
   );
-  for (const canonicalUrl of canonicalSameAs.slice(0, 8)) {
+  for (const canonicalUrl of canonicalSameAs.slice(0, 12)) {
     const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
+    if (isSharedHostingApexHost(canonUrl) && new URL(canonUrl).pathname.replace(/\/+$/, "") === "") {
+      continue;
+    }
     const idxKey = await authorRegistrySameAsKey(canonUrl);
     const ptr: SameAsIndexPointer = {
       author_id: finalRecord.author_id,
@@ -2573,28 +2867,13 @@ export async function saveAuthorRegistryRecord(
     writes.push(bucket.put(idxKey, JSON.stringify(ptr), jsonMeta));
   }
 
-  // Identity-critical write ordering: with a real Workers ctx defers via
-  // ctx.waitUntil and resolves immediately — the post-write scan would race our own pointer
-  // writes and the lockstep closure would be a local-harness artifact. Await the batch for
-  // real so the scan below has genuine post-write visibility in production semantics.
   await Promise.all(writes);
-  // Lockstep-race closure: yield one event-loop turn before scanning. Truly concurrent saves
-  // (Promise.all) interleave at await boundaries — the yield window lets the sibling writer's
-  // write phase complete, so the post-write scan observes its keyed/anchor pointers. Without
-  // this, lockstep saves both scan before either writes and never converge in one pass.
   await new Promise((resolve) => setTimeout(resolve, 0));
 
-  // Post-write read-back reconciliation (the real concurrent-race closure). Anchor keys are
-  // enumerable — strong social anchors AND the publisher-edge key for this record's own
-  // domain+name — so no R2 scan is needed. If any pointer now names ANOTHER live canonical
-  // author, this generation is the loser: full-record merge into the winner, tombstone our
-  // by-id, and rewrite our composite keys to the winner generation so public composite
-  // lookups never expose duplicate live authors.
+  // Post-write read-back reconciliation for concurrent first-seed races.
   try {
     const checkKeys: Array<{ idxKey: string; matchKey?: string }> = [];
-    const strongUrls = filterCanonicalSameAsUrls(finalRecord.same_as, finalRecord.domain, finalRecord.is_personal_site)
-      .filter((url) => /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i.test(url.replace(/\/+$/, "")));
-    for (const canonicalUrl of strongUrls.slice(0, 8)) {
+    for (const canonicalUrl of strongReconciliationUrlsForRecord(finalRecord).slice(0, 12)) {
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
       checkKeys.push({ idxKey: await authorRegistrySameAsKey(canonUrl), matchKey: canonUrl });
     }
@@ -2603,35 +2882,14 @@ export async function saveAuthorRegistryRecord(
     if (rbEdgeDomain && rbEdgeSlug) {
       checkKeys.push({ idxKey: `authors/by-publisher-edge/${rbEdgeDomain}/${rbEdgeSlug}.json` });
     }
-    const rbPersonKey = derivePlatformPersonKey(finalRecord);
     for (const { idxKey, matchKey } of checkKeys) {
-      const isEdgeKey = !matchKey;
-      const ptrObj = await bucket.get(idxKey);
-      // Edge keys: keyed-only bindings must be visible WITHOUT the bare object — the keyed
-      // writer never writes the bare key, so `if (!ptrObj) continue` made them invisible.
-      if (!ptrObj && !isEdgeKey) continue;
-      const ptr = ptrObj ? ((await ptrObj.json()) as { author_id?: string }) : {};
       let otherId = "";
-      if (isEdgeKey && rbPersonKey) {
-        const encodedRb = rbPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
-        const ownLowerRb = finalRecord.author_id.toLowerCase();
-        const samePersonList = await bucket.list({ prefix: `${idxKey.replace(/\.json$/, "")}__pk_${encodedRb}__aid_` });
-        for (const obj of samePersonList?.objects || []) {
-          if (otherId) break;
-          const bindingObj = await bucket.get(obj.key);
-          if (!bindingObj) continue;
-          const kp = (await bindingObj.json()) as { author_id?: string };
-          const candidate = typeof kp.author_id === "string" ? kp.author_id.trim().toLowerCase() : "";
-          if (candidate && candidate !== ownLowerRb) otherId = candidate;
-        }
-        if (!otherId) {
-          const kl = await bucket.list({ prefix: `${idxKey.replace(/\.json$/, "")}__pk_` });
-          otherId = (kl?.objects || []).length > 0 ? "" : (typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "");
-        }
-      } else if (isEdgeKey) {
-        const kl = await bucket.list({ prefix: `${idxKey.replace(/\.json$/, "")}__pk_` });
-        otherId = (kl?.objects || []).length > 0 ? "" : (typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "");
+      if (!matchKey) {
+        otherId = await resolvePublisherEdgeWinnerId(bucket, idxKey, finalRecord);
       } else {
+        const ptrObj = await bucket.get(idxKey);
+        if (!ptrObj) continue;
+        const ptr = (await ptrObj.json()) as { author_id?: string };
         otherId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
       }
       if (!otherId || otherId === finalRecord.author_id.toLowerCase()) continue;
@@ -2639,44 +2897,30 @@ export async function saveAuthorRegistryRecord(
       if (!winnerRecord) continue;
       otherId = winnerRecord.author_id.toLowerCase();
       if (otherId === finalRecord.author_id.toLowerCase()) continue;
-      // Deterministic winner selection: the lexicographically lower canonical id ALWAYS wins.
-      // Concurrent races converge identically regardless of save ordering — no cross-run
-      // winner nondeterminism. If we are the lower id, the other generation converges into
-      // us when ITS save reads back; we must not tombstone ourselves.
+      if (!canSafelyReconcileRecords(winnerRecord, finalRecord, matchKey)) continue;
       if (finalRecord.author_id.toLowerCase() < otherId) continue;
-      // We are the loser: FULL-record merge (same invariant as the pre-check path), then
-      // tombstone our by-id and rewrite every composite binding we wrote this save.
+
       const mergedWinner = {
         ...mergeAuthorRecordsForReconciliation(winnerRecord, finalRecord),
         updated_at: finalRecord.updated_at,
       };
-      // Final-catalog invariants must hold in the convergence path exactly as in the main
-      // path: recompute works_snapshot_hash over the merged catalog and carry the destructive
-      // revision forward (monotonic max, incremented if any canonical work disappears).
-      {
-        const fp = mergedWinner.articles.map(canonicalWorkKey).sort().join("\n");
-        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fp));
-        mergedWinner.works_snapshot_hash = Array.from(new Uint8Array(digest).slice(0, 16))
-          .map((byte) => byte.toString(16).padStart(2, "0"))
-          .join("");
-        const priorKeys = new Set((winnerRecord.articles || []).map(canonicalWorkKey));
-        const finalKeys = new Set(mergedWinner.articles.map(canonicalWorkKey));
-        let destructive = false;
-        for (const key of priorKeys) if (!finalKeys.has(key)) { destructive = true; break; }
-        const baseRev = Math.max(
-          typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0,
-          typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0
-        );
-        mergedWinner.works_reconcile_revision = destructive ? baseRev + 1 : baseRev;
-      }
+      mergedWinner.works_snapshot_hash = await computeWorksSnapshotHash(mergedWinner.articles);
+      const priorKeys = new Set((winnerRecord.articles || []).map(canonicalWorkKey));
+      const finalKeys = new Set(mergedWinner.articles.map(canonicalWorkKey));
+      let destructive = false;
+      for (const key of priorKeys) if (!finalKeys.has(key)) { destructive = true; break; }
+      const baseRev = Math.max(
+        typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0,
+        typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0
+      );
+      mergedWinner.works_reconcile_revision = destructive ? baseRev + 1 : baseRev;
+
       const winnerSerialized = JSON.stringify(mergedWinner);
       const tombstone = JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer);
       const convergeWrites: Array<Promise<unknown>> = [
         bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta),
         bucket.put(authorRegistryByIdKey(finalRecord.author_id), tombstone, jsonMeta),
       ];
-      // Rewrite composite bindings written earlier in this save so they carry the winner
-      // generation, never divergent full loser copies.
       for (const compositeKey of writtenCompositeKeys) {
         convergeWrites.push(bucket.put(compositeKey, winnerSerialized, jsonMeta));
       }
@@ -2684,8 +2928,7 @@ export async function saveAuthorRegistryRecord(
       return mergedWinner;
     }
   } catch {
-    // Read-back reconciliation failure is non-fatal — the next save of either generation
-    // re-runs both the pre-check and this read-back, so convergence is eventual but guaranteed.
+    // Read-back reconciliation failure is non-fatal.
   }
   return finalRecord;
 }
@@ -3014,16 +3257,14 @@ export async function disambiguateAuthorIdentityWithJev(
       .map((domain) => normalizeRegistryDomain(domain))
       .filter(Boolean)
   );
-  let hasOverlappingSameAs = false;
   let hasStrongOverlappingSameAs = false;
   for (const canonB of sameAsB) {
-    if (!sameAsA.has(canonB)) continue;
-    hasOverlappingSameAs = true;
-    if (isStrongPersonalIdentityUrl(canonB, publisherDomains)) {
+    if (sameAsA.has(canonB) && isStrongPersonalIdentityUrl(canonB, publisherDomains)) {
       hasStrongOverlappingSameAs = true;
+      break;
     }
   }
-  if (hasOverlappingSameAs && hasStrongOverlappingSameAs) {
+  if (hasStrongOverlappingSameAs) {
     return {
       decision: "same_person",
       identityConflict: false,
@@ -3034,7 +3275,46 @@ export async function disambiguateAuthorIdentityWithJev(
 
   const domA = normalizeRegistryDomain(candidateA.domain);
   const domB = normalizeRegistryDomain(candidateB.domain);
-  if (domA && domB && domA === domB && nameCompatibility === "equivalent") {
+  const hasConflictingSameDomainEvidence = (): boolean => {
+    const valsA = strongIdentityValues(sameAsA);
+    const valsB = strongIdentityValues(sameAsB);
+    if (
+      disjointNonEmptySets(valsA.x, valsB.x) ||
+      disjointNonEmptySets(valsA.bsky, valsB.bsky) ||
+      disjointNonEmptySets(valsA.github, valsB.github) ||
+      disjointNonEmptySets(valsA.atProfiles, valsB.atProfiles)
+    ) {
+      return true;
+    }
+    const personalRoots = (urls: ReadonlySet<string>) =>
+      new Set([...urls].filter((u) => isVerifiedPersonalSiteRootUrl(u, publisherDomains)));
+    if (disjointNonEmptySets(personalRoots(sameAsA), personalRoots(sameAsB))) {
+      return true;
+    }
+    const domainProfileUrls = (urls: ReadonlySet<string>) =>
+      new Set(
+        [...urls].filter((u) => {
+          try {
+            const parsed = new URL(u);
+            return (
+              normalizeRegistryDomain(parsed.hostname) === domA &&
+              parsed.pathname.replace(/\/+$/, "").length > 0
+            );
+          } catch {
+            return false;
+          }
+        })
+      );
+    return disjointNonEmptySets(domainProfileUrls(sameAsA), domainProfileUrls(sameAsB));
+  };
+  if (
+    domA &&
+    domB &&
+    domA === domB &&
+    nameCompatibility === "equivalent" &&
+    !isSharedHostingApexHost(domA) &&
+    !hasConflictingSameDomainEvidence()
+  ) {
     return {
       decision: "same_person",
       identityConflict: false,
@@ -3924,7 +4204,8 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
       if (!personKey) liveIds.sort();
       const winnerId = liveIds[0];
       let mergedWinner = live.get(winnerId)!;
-      const loserIds = liveIds.slice(1);
+      const loserIds = liveIds.slice(1).filter((loserId) => canSafelyReconcileRecords(mergedWinner, live.get(loserId)!));
+      if (loserIds.length === 0) continue;
       for (const loserId of loserIds) {
         mergedWinner = {
           ...mergeAuthorRecordsForReconciliation(mergedWinner, live.get(loserId)!),
@@ -3932,26 +4213,20 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
         };
       }
       // 5. Final-catalog invariants: hash + monotonic destructive revision.
-      {
-        const fp = mergedWinner.articles.map(canonicalWorkKey).sort().join("\n");
-        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fp));
-        mergedWinner.works_snapshot_hash = Array.from(new Uint8Array(digest).slice(0, 16))
-          .map((byte) => byte.toString(16).padStart(2, "0"))
-          .join("");
-        const finalKeys = new Set(mergedWinner.articles.map(canonicalWorkKey));
-        let maxRev = typeof mergedWinner.works_reconcile_revision === "number" ? mergedWinner.works_reconcile_revision : 0;
-        let destructive = false;
-        for (const id of liveIds) {
-          const rec = live.get(id)!;
-          if (typeof rec.works_reconcile_revision === "number") maxRev = Math.max(maxRev, rec.works_reconcile_revision);
-          if (id === winnerId) {
-            for (const key of (rec.articles || []).map(canonicalWorkKey)) {
-              if (!finalKeys.has(key)) { destructive = true; break; }
-            }
+      mergedWinner.works_snapshot_hash = await computeWorksSnapshotHash(mergedWinner.articles);
+      const finalKeys = new Set(mergedWinner.articles.map(canonicalWorkKey));
+      let maxRev = typeof mergedWinner.works_reconcile_revision === "number" ? mergedWinner.works_reconcile_revision : 0;
+      let destructive = false;
+      for (const id of [winnerId, ...loserIds]) {
+        const rec = live.get(id)!;
+        if (typeof rec.works_reconcile_revision === "number") maxRev = Math.max(maxRev, rec.works_reconcile_revision);
+        if (id === winnerId) {
+          for (const key of (rec.articles || []).map(canonicalWorkKey)) {
+            if (!finalKeys.has(key)) { destructive = true; break; }
           }
         }
-        mergedWinner.works_reconcile_revision = destructive ? maxRev + 1 : maxRev;
       }
+      mergedWinner.works_reconcile_revision = destructive ? maxRev + 1 : maxRev;
       // 6. Persist: winner by-id + tombstones + rewrite loser edge bindings + primary composite.
       const winnerSerialized = JSON.stringify(mergedWinner);
       const writes: Array<Promise<unknown>> = [bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta)];

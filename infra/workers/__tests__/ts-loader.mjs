@@ -27,6 +27,12 @@ export function getContainer(namespace) {
 `;
 
 const CLOUDFLARE_WORKERS_STUB = `
+export class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
 export class WorkflowEntrypoint {
   constructor(ctx, env) {
     this.ctx = ctx;

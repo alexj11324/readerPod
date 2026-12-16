@@ -1272,7 +1272,7 @@ ${normalizeCacheText(sourceText)}`);
     const bucket = createInMemoryR2Bucket();
     const bg = [];
     const ctx = { waitUntil: (p) => bg.push(p) };
-    const voiceId = "mimo_default";
+    const voiceId = "Chloe";
     const fetchedUrls = [];
     let upstreamCalls = 0;
 

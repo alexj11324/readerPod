@@ -1,4 +1,5 @@
 import { authorFetch } from "./author-budget";
+import { isSharedHostingApexHost } from "./author-registry";
 export interface WikidataAuthorIdentity {
   qid: string;
   label: string;
@@ -235,12 +236,15 @@ export async function lookupWikidataAuthorIdentity(
   let entity: WikidataEntity | null = null;
   let notableWorkEntities: Record<string, WikidataEntity | undefined> = {};
 
-  // A full-name Wikidata candidate can be the correct person even when the public byline uses
-  // only their first two names (for example Scott Alexander -> Scott Alexander Siskind). Do not
-  // accept that partial match on name similarity alone: require a notable-work official website
-  // that exactly matches the publisher/domain being enriched. This also disambiguates exact-name
-  // namesakes when the domain itself is strong bibliographic evidence.
-  if (options.allowWorkDomainDisambiguation && targetHost && humanEntities.length > 0) {
+  // A full-name or namesake Wikidata candidate can be disambiguated when the author's
+  // own official website (P856) or a Wikidata-attributed notable work's official website
+  // (P800 -> P856) matches the non-shared domain being enriched.
+  if (
+    options.allowWorkDomainDisambiguation &&
+    targetHost &&
+    !isSharedHostingApexHost(targetHost) &&
+    humanEntities.length > 0
+  ) {
     const candidateWorkIds = Array.from(new Set(
       humanEntities.flatMap((candidate) => entityIdClaimValues(candidate, "P800"))
     )).slice(0, 40);
@@ -252,16 +256,18 @@ export async function lookupWikidataAuthorIdentity(
         languages: "en",
       });
       notableWorkEntities = (objectRecord(objectRecord(workResponse)?.entities) as Record<string, WikidataEntity | undefined> | null) || {};
-      const corroborated = humanEntities.filter((candidate) =>
-        entityCompatibleNameMatches(candidate, normalizedTarget) &&
+    }
+    const corroborated = humanEntities.filter((candidate) =>
+      entityCompatibleNameMatches(candidate, normalizedTarget) && (
+        stringClaimValues(candidate, "P856").some((url) => normalizeIdentityHost(url) === targetHost) ||
         entityIdClaimValues(candidate, "P800").some((workId) => {
           const work = notableWorkEntities[workId];
           return stringClaimValues(work || {}, "P856").some((url) => normalizeIdentityHost(url) === targetHost);
         })
-      );
-      if (corroborated.length > 1) return emptyAmbiguous();
-      if (corroborated.length === 1) entity = corroborated[0];
-    }
+      )
+    );
+    if (corroborated.length > 1) return emptyAmbiguous();
+    if (corroborated.length === 1) entity = corroborated[0];
   }
 
   if (!entity) {

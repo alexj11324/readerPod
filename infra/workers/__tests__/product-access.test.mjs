@@ -13,6 +13,8 @@ const product = [
   ["GET","/v1/library"], ["GET","/v1/library/items"], ["POST","/v1/library/imports"],
   ["POST","/v1/translations/blocks"], ["POST","/v1/ai/coreader/ask"], ["POST","/v1/tts"],
   ["POST","/v1/stt/transcribe"], ["GET","/v1/reader-audio/audio/voices"],
+  ["GET","/v1/reader-audio/audio/voices/en-US-AriaNeural/preview"],
+  ["HEAD","/v1/reader-audio/audio/voices/en-US-AriaNeural/preview"],
   ["GET","/v1/authors/resolve"], ["POST","/v1/authors/batch"], ["HEAD","/v1/authors/avatar/"+asset],
   ["GET","/v1/publishers/brand"], ["GET","/v1/publishers/asset/"+asset],
   ["POST","/v1/extract"], ["POST","/v1/feeds/fetch"], ["GET","/v1/sync/pull"],
@@ -120,4 +122,28 @@ test("product routes stop before all cache/provider/origin work; only a fresh pa
   assert.equal((await send("GET","/v1/discover/feed?force_sync=1",null,{headers:{
     "X-Worker-Secret":"synthetic-only-worker-key",
   }})).status,410);
+});
+
+test("an existing owner can hear a cold official voice preview through authorized Django", async t => {
+  const authorization = "Bearer " + owner;
+  const forwarded = [];
+  setClerkJwtVerifierForTests(async token => ({ok:token === owner,sub:owner}));
+  setContainerFetchForTests(async request => {
+    if (new URL(request.url).pathname === proof) return existingOwnerReceipt(request,authorization);
+    assert.equal(request.headers.get("Authorization"),authorization);
+    assert.equal(new URL(request.url).pathname,"/v1/reader-audio/audio/synthesize");
+    forwarded.push(await request.json());
+    return new Response("ID3synthetic",{headers:{"Content-Type":"audio/mpeg"}});
+  });
+  t.after(()=>{setClerkJwtVerifierForTests(null);setContainerFetchForTests(null);});
+  const response = await worker.fetch(
+    new Request("https://readerpod.invalid/v1/reader-audio/audio/voices/en-US-AriaNeural/preview",{
+      headers:{Authorization:authorization},
+    }), {}, {waitUntil(){}},
+  );
+  assert.equal(response.status,200);
+  assert.equal(await response.text(),"ID3synthetic");
+  assert.equal(response.headers.get("Cache-Control"),"private, no-store");
+  assert.equal(forwarded.length,1);
+  assert.equal(forwarded[0].voice_id,"en-US-AriaNeural");
 });

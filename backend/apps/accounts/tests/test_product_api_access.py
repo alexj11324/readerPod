@@ -50,7 +50,8 @@ def test_direct_product_auth_precedes_work_and_never_provisions(signed_product, 
     monkeypatch.setattr("apps.discovery.api.build_discover_feed", forbidden)
     for route in (
         "/v1/discover/feed", "/v1/discover/sections/top_picks", "/v1/discover/related", "/v1/library/items",
-        "/v1/authors/resolve", "/v1/publishers/brand", "/v1/reader-audio/audio/voices", PROOF,
+        "/v1/authors/resolve", "/v1/publishers/brand", "/v1/reader-audio/audio/voices",
+        "/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview", PROOF,
     ):
         assert client.get(route).status_code == 401, route
     assert client.post("/v1/reader-audio/audio/synthesize",{"text":"synthetic"},content_type="application/json").status_code == 401
@@ -102,3 +103,26 @@ def test_existing_owner_receipt_and_resource_ownership_hold_after_erasure(signed
     assert client.get("/v1/library/items", **removed_headers).status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id="already-removed-owner").exists()
     assert client.get("/v1/library/items", **peer_headers).status_code == 200
+
+
+
+@pytest.mark.django_db
+def test_existing_owner_can_access_the_new_voice_preview(signed_product, monkeypatch):
+    owner = UserProfile.objects.create(clerk_user_id="fixture-preview-owner")
+    headers = {"HTTP_AUTHORIZATION": f"Bearer {signed_product(owner.clerk_user_id)}"}
+    seen = []
+
+    def existing_preview(key):
+        seen.append(key)
+        return b"ID3synthetic-preview"
+
+    monkeypatch.setattr("apps.audio.service.audio_store.get_bytes", existing_preview)
+    client = Client()
+    voices = client.get("/v1/reader-audio/audio/voices?lang=en", **headers)
+    assert voices.status_code == 200
+    assert voices.json()["language"] == "en"
+    response = client.get("/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview", **headers)
+    assert response.status_code == 200
+    assert response.content == b"ID3synthetic-preview"
+    assert response["Cache-Control"] == "private, no-store"
+    assert len(seen) == 1

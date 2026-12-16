@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
@@ -73,7 +74,11 @@ import {
   beginFeedObservation, type DiscoverResponseObservation, type FeedReviewSink,
 } from "./discover-observability";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
-import { handleListDynamicVoices } from "./voices";
+import {
+  handleListDynamicVoices,
+  handleVoicePreview,
+  validateVoiceForSynthesis,
+} from "./voices";
 import {
   generateArticleSummary,
   handleAISummarySseStream,
@@ -614,10 +619,13 @@ export async function verifyOptionalEdgeAuth(
   return { ok: true, trustedWorker: false, authType: "anonymous" };
 }
 
+const activeRequestIdStore = new AsyncLocalStorage<string>();
+
 export function buildContainerForwardRequest(
   request: Request,
   options: {
     pathname?: string;
+    requestId?: string;
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
@@ -658,7 +666,7 @@ export function buildContainerForwardRequest(
     headers.set("X-ReaderPod-Discover-Projection-Version", "3");
     if (options.discoverWindow) headers.set("X-ReaderPod-Discover-Window", options.discoverWindow);
   }
-  headers.set("X-Request-Id", resolveSafeRequestId(request));
+  headers.set("X-Request-Id", options.requestId || activeRequestIdStore.getStore() || resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
@@ -1120,7 +1128,10 @@ export function isTranslationQualityValid(
   const dst = translatedText.trim();
   if (!dst) return false;
 
-  const latinCount = (src.match(/[A-Za-z]/g) || []).length;
+  const srcVisible = src
+    .replace(/`+[^`\n]+`+/g, "")
+    .replace(/\]\((?:[^()\s]+|\([^()\s]*\))+\)/g, "]");
+  const latinCount = (srcVisible.match(/[A-Za-z]/g) || []).length;
   // 1. Target script check (prevent returning untranslated English when translating to CJK/JA/KO)
   if (latinCount >= 12) {
     if (targetLang.startsWith("zh")) {
@@ -2989,10 +3000,37 @@ export async function handleCachedTtsSynthesize(
   }
 
   const rawText = (parsedBody?.text || "").trim();
+  if (!parsedBody || !rawText) {
+    return Response.json(
+      { code: "INVALID_TTS_REQUEST", message: "Non-empty JSON text is required." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   const normalizedText = normalizeCacheText(rawText);
-  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
-  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
-  const lang = (parsedBody?.language || parsedBody?.lang || "").trim();
+  const rawProvider = (parsedBody.provider || "edge_tts").trim();
+  const rawVoice = (parsedBody.voice_id || parsedBody.voice || "en-US-AriaNeural").trim();
+  const lang = (parsedBody.language || parsedBody.lang || "").trim();
+
+  const voiceCheck = validateVoiceForSynthesis({
+    provider: rawProvider,
+    voiceId: rawVoice,
+    language: lang,
+  });
+  if (!voiceCheck.ok) {
+    return Response.json(
+      {
+        code: voiceCheck.code,
+        provider: rawProvider,
+        voice_id: rawVoice,
+        fallback_voice_id: voiceCheck.fallbackVoiceId,
+        message: voiceCheck.message,
+      },
+      { status: voiceCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const requestedProvider = voiceCheck.provider;
+  const requestedVoice = voiceCheck.providerVoiceId;
   const bucket = env.CONTENT_BUCKET;
   let r2Key: string | null = null;
 
@@ -3153,10 +3191,14 @@ export async function handleCachedTtsSynthesize(
   }
 
   // `edge_tts` (or explicit container fallback when CF_AIG_TOKEN is absent): stream from Django StreamingHttpResponse
+  const forwardBody =
+    requestedVoice !== rawVoice
+      ? JSON.stringify({ ...parsedBody, provider: requestedProvider, voice_id: requestedVoice })
+      : rawBody;
   const forwarded = new Request(request.url, {
     method: request.method,
     headers: request.headers,
-    body: rawBody,
+    body: forwardBody,
   });
 
   const upstream = await fetchUpstream(forwarded);
@@ -3183,6 +3225,7 @@ export class DjangoBackendContainer extends Container<Env> {
   private readonly releaseContainer: Parameters<typeof nativeReleaseContainerFetch>[0];
   private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
+  pingEndpoint = "localhost/v1/health";
   sleepAfter = "10m";
 
   override fetch(request: Request) {
@@ -3284,7 +3327,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      let response = await this.handleFetch(request, env, ctx, observation);
+      let response = await activeRequestIdStore.run(requestId, () =>
+        this.handleFetch(request, env, ctx, observation)
+      );
       let productPath = "";
       try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
       catch { /* Malformed paths have already been rejected. */ }
@@ -3506,21 +3551,41 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       return handleLiveCoReaderAsk(request, env, true, ctx);
     }
+    const synthesizeAuthorizedClip = (clip: Request) => handleCachedTtsSynthesize(clip, env, ctx, forwarded =>
+      fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
+        pathname: "/v1/reader-audio/audio/synthesize",
+        verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+      })));
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx, forwarded =>
-        fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
-          pathname: "/v1/reader-audio/audio/synthesize",
-          verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
-        })));
+      return synthesizeAuthorizedClip(request);
     }
     if (
       request.method === "GET" &&
       (url.pathname === "/v1/reader-audio/audio/voices" || url.pathname === "/v1/reader-audio/voices")
     ) {
       return handleListDynamicVoices(request);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      const voicePreviewMatch = /^\/v1\/reader-audio\/(?:audio\/)?voices\/([^/]+)\/preview$/.exec(
+        url.pathname
+      );
+      if (voicePreviewMatch) {
+        return handleVoicePreview(
+          request,
+          voicePreviewMatch[1],
+          env,
+          ctx,
+          (synthReq) => {
+            const headers = new Headers(synthReq.headers);
+            const authorization = request.headers.get("Authorization");
+            if (authorization) headers.set("Authorization", authorization);
+            return synthesizeAuthorizedClip(new Request(synthReq, {headers}));
+          }
+        );
+      }
     }
     if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
       return handleAuthorResolve(request, ctx, env);

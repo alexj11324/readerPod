@@ -98,6 +98,10 @@ import {
   handleLiveBlockTranslation,
   handleLiveCoReaderAsk,
 } from "./workers/index.ts";
+import {
+  handleListDynamicVoices,
+  handleVoicePreview,
+} from "./workers/voices.ts";
 
 function assertKeys(obj, keys, label) {
   for (const k of keys) {
@@ -662,6 +666,120 @@ function assertKeys(obj, keys, label) {
     );
     assert.equal(feedData.entries[0].body_completeness, "summary_only");
     console.log("  ✔ POST /v1/feeds/fetch contract verified");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// 7. GET /v1/reader-audio/audio/voices & GET /v1/reader-audio/audio/voices/:voiceId/preview contracts (Issue #6)
+{
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    Response.json([
+      { Locale: "zh-HK", ShortName: "zh-HK-HiuMaanNeural", Gender: "Female" },
+      { Locale: "zh-CN", ShortName: "zh-CN-XiaoxiaoNeural", Gender: "Female" },
+      { Locale: "zh-TW", ShortName: "zh-TW-HsiaoChenNeural", Gender: "Female" },
+      { Locale: "en-US", ShortName: "en-US-AvaNeural", Gender: "Female" },
+    ]);
+  try {
+    const zhResp = await handleListDynamicVoices(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices?lang=zh-Hans")
+    );
+    assert.equal(zhResp.status, 200);
+    const zhData = await zhResp.json();
+    assertKeys(
+      zhData,
+      ["language", "total", "default_voice_id", "edge_catalog", "voices"],
+      "GET /v1/reader-audio/audio/voices"
+    );
+    assert.equal(zhData.edge_catalog, "complete");
+    assert.equal(zhData.default_voice_id, "edge_zh_cn_xiaoxiaoneural");
+    assert.ok(
+      zhData.voices.every((v) => v.provider_voice_id !== "zh-HK-HiuMaanNeural"),
+      "Cantonese voice must be excluded from Mandarin catalog"
+    );
+    assertKeys(
+      zhData.voices[0],
+      [
+        "id",
+        "display_name",
+        "provider",
+        "provider_voice_id",
+        "language_codes",
+        "language_tag",
+        "subtitle",
+        "primary_rgb",
+        "secondary_rgb",
+        "accent_rgb",
+        "is_default",
+        "preview_url",
+      ],
+      "GET /v1/reader-audio/audio/voices voices[0]"
+    );
+
+    const yueResp = await handleListDynamicVoices(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices?lang=yue")
+    );
+    assert.equal(yueResp.status, 200);
+    const yueData = await yueResp.json();
+    assert.equal(yueData.edge_catalog, "complete");
+    assert.deepEqual(yueData.voices, []);
+
+    const previewStore = new Map();
+    const previewBucket = {
+      async get(key) {
+        const entry = previewStore.get(key);
+        if (!entry) return null;
+        return {
+          key,
+          size: entry.bytes.byteLength,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(entry.bytes);
+              controller.close();
+            },
+          }),
+          httpMetadata: entry.httpMetadata,
+          customMetadata: entry.customMetadata,
+        };
+      },
+      async put(key, value, options) {
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+        previewStore.set(key, {
+          bytes,
+          httpMetadata: options?.httpMetadata || {},
+          customMetadata: options?.customMetadata || {},
+        });
+      },
+    };
+    let synthCalls = 0;
+    const synthStub = async () => {
+      synthCalls += 1;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg", "X-ReaderPod-TTS-Provider": "edge_tts" },
+      });
+    };
+    const prev1 = await handleVoicePreview(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview"),
+      "edge_zh_xiaoxiao",
+      { CONTENT_BUCKET: previewBucket },
+      undefined,
+      synthStub
+    );
+    assert.equal(prev1.status, 200);
+    assert.equal(prev1.headers.get("X-ReaderPod-Cache"), "MISS");
+    const prev2 = await handleVoicePreview(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview"),
+      "edge_zh_xiaoxiao",
+      { CONTENT_BUCKET: previewBucket },
+      undefined,
+      synthStub
+    );
+    assert.equal(prev2.status, 200);
+    assert.equal(prev2.headers.get("X-ReaderPod-Cache"), "HIT");
+    assert.equal(synthCalls, 1);
+    console.log("  ✔ GET /v1/reader-audio/audio/voices & /preview contracts verified");
   } finally {
     globalThis.fetch = originalFetch;
   }
