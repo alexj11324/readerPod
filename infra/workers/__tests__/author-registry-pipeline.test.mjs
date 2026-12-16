@@ -1238,11 +1238,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
     };
     const exhausted = { ...resolved, bibliography_exhausted: true, articles: [neverNeeded] };
-    assert.equal(shouldRevalidateIncompleteAuthorRecord(exhausted, true), false);
+    assert.equal(shouldRevalidateIncompleteAuthorRecord(exhausted), false);
     assert.equal(shouldRevalidateIncompleteAuthorRecord({
       ...exhausted,
       next_archive_urls: ["https://work-bound.example/page/2"],
-    }, true), true);
+    }), true);
     const atThreshold = Array.from({ length: 20 }, (_, i) => work(i));
     assert.equal(shouldRevalidateIncompleteAuthorRecord({ ...resolved, articles: [...atThreshold, neverNeeded] }), false);
     assert.equal(shouldRevalidateIncompleteAuthorRecord({ ...resolved, articles: atThreshold.slice(1) }), true);
@@ -1358,7 +1358,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       await ctx.flush();
       assert.equal(queue.sent.length, 0);
       assert.equal(freshResp.status, 200);
-      assert.equal(freshResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
+      assert.equal(freshResp.headers.get("X-ReaderPod-Author-Cache"), "STALE");
+      assert.equal(freshResp.headers.get("Cache-Control"), "public, max-age=60, stale-while-revalidate=300");
       const freshData = await freshResp.json();
       for (const key of SHARED_WIRE_CONTRACT_KEYS) {
         assert.ok(Object.prototype.hasOwnProperty.call(freshData, key), `Missing contract key ${key}`);
@@ -1373,6 +1374,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       );
       await ctx.flush();
       assert.equal(byId.status, 200);
+      assert.equal(byId.headers.get("X-ReaderPod-Author-Cache"), "STALE");
+      assert.equal(byId.headers.get("Cache-Control"), "public, max-age=60, stale-while-revalidate=300");
       assert.equal((await byId.json()).enrichment_status, "completed");
       assert.equal(queue.sent.length, 0);
 
@@ -1434,11 +1437,35 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
 
     const old = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
     await saveAuthorRegistryRecord(env, { ...record, cached_at: old, updated_at: old });
+    const article = await handleWebExtract(new Request("https://api.readerpod.app/v1/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: `https://${domain}/2026/durable-systems`,
+        html: `<!doctype html><html><head><title>Durable Systems</title>
+          <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"Durable Systems","author":{"@type":"Person","name":"${author}"}}</script>
+          </head><body><article><h1>Durable Systems</h1>
+          <p>Building resilient distributed systems requires careful attention to failure boundaries, caching contracts, and latency budgets across edge and origin layers.</p>
+          <p>When author metadata is persisted in a shared registry, the client avoids redundant scrapes and can display the existing data immediately.</p>
+          </article></body></html>`,
+      }),
+    }), env, ctx);
+    await ctx.flush();
+    assert.equal(article.status, 200);
+    assert.equal((await article.json()).author_id, authorId);
+    assert.equal(queue.sent.length, 0, "ordinary article reads cannot restart a failed cold-start job");
     await poll();
     await poll();
     assert.equal(queue.sent.length, 1);
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, undefined);
+    const key = Array.from(bucket.store.keys()).find((key) => key.startsWith("authors/enqueue-dedup/"));
+    assert.ok(key);
+    const receipt = await (await bucket.get(key)).json();
+    await bucket.put(key, JSON.stringify({ ...receipt, status: "completed", enqueued_at: Date.now() - 8 * 60 * 60 * 1000 }));
+    await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/resolve?domain=${domain}&author=Synthetic%20Writer&url=https%3A%2F%2F${domain}%2F2026%2Fanother`), env, ctx);
+    await ctx.flush();
+    assert.equal(queue.sent.length, 1, "a no-result receipt holds the full window even across different viewed URLs");
   });
 
   it("fresh partial cache HIT schedules bounded incomplete bibliography revalidation with dedup cooldown and exhausts cleanly", async () => {

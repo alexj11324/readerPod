@@ -4471,7 +4471,7 @@ async function hydrateExtractAuthorMetadata(
   // Enqueue async Layer 1 -> Layer 2 -> Layer 3 author enrichment via ctx.waitUntil (non-blocking!)
   const shouldEnqueue =
     Boolean(env?.IMPORT_QUEUE) &&
-    (!lookup.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record, lookup.isStale));
+    (!lookup.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record));
 
   if (shouldEnqueue && env?.IMPORT_QUEUE) {
     const enqueuePromise = enqueueAuthorEnrichJob(

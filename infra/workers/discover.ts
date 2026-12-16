@@ -5022,7 +5022,7 @@ export async function refreshDiscoverCatalog(
           .filter((entry) => {
             if (isFeedOnlyPublisher(entry.domain)) return false;
             const hit = registryBatch.get(entry.mapKey);
-            return !hit?.hit || !hit.record || shouldRevalidateIncompleteAuthorRecord(hit.record, hit.isStale);
+            return !hit?.hit || !hit.record || shouldRevalidateIncompleteAuthorRecord(hit.record);
           })
           .slice(0, 40);
 
@@ -5553,7 +5553,7 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
       !seenPending.has(mapKey) &&
       !isFeedOnlyPublisher(dom) &&
       isEnrichableDiscoverAuthor(authorName, dom) &&
-      (!lookup?.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record, lookup.isStale))
+      (!lookup?.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record))
     ) {
       seenPending.add(mapKey);
       pendingEnrichJobs.push({
