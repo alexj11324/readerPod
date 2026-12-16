@@ -24,7 +24,7 @@ const key=generateKeyPairSync("rsa",{modulusLength:2048});
 const encode=x=>Buffer.from(JSON.stringify(x)).toString("base64url");
 function authorized(job, overrides={}, header={}) {
   const iat=Math.floor(Date.now()/1000);
-  const claims={iss:issuer,aud:audience,environment:"production",
+  const claims={iss:issuer,aud:audience+":"+job.issued_at,environment:"production",
     repository_id:"1486452289",repository_owner_id:actor,repository:"alexj11324/readerPod",
     actor_id:actor,run_id:job.workflow_run_id,run_attempt:"1",ref:"refs/heads/main",
     workflow_ref:"alexj11324/readerPod/.github/workflows/readerpod-manual-discover-collect.yml@refs/heads/main",
@@ -117,6 +117,21 @@ test("unsigned, expired, altered or ineligible Actions identity cannot mutate di
   env.DISCOVER_MANUAL_COLLECTION_ENABLED="false";
   assert.equal(await runManualDiscoverCollection(env,valid),"denied");
   assert.equal(bucket.records.size,0);assert.deepEqual(queued,[]);
+});
+
+test("the same valid assertion cannot be replayed into a different UTC submission partition",async t=>{
+  const now=new Date(issued.slice(0,10)+"T00:00:05Z");
+  t.mock.timers.enable({apis:["Date"],now});
+  const original=new Date(now.getTime()-10_000).toISOString().replace(".000Z","Z");
+  const retimed=now.toISOString().replace(".000Z","Z");
+  const job=request("2030",{issued_at:original,day:original.slice(0,10)});
+  const signed=authorized(job);
+  const {env,bucket,queued}=fixture();
+  t.mock.method(globalThis,"fetch",async u=>signingKeys(String(u))??assert.fail("no collection for retimed proof"));
+  assert.notEqual(original.slice(0,10),retimed.slice(0,10));
+  assert.equal(await runManualDiscoverCollection(env,{...signed,issued_at:retimed,day:retimed.slice(0,10)}),"denied");
+  assert.equal(bucket.records.size,0);
+  assert.deepEqual(queued,[]);
 });
 
 test("an admitted run past six hours is not resumed, and a live lease prevents another owner taking over", async t=>{

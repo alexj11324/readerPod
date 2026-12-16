@@ -134,7 +134,7 @@ jobs:
                       or not endpoint.hostname.endswith(".actions.githubusercontent.com")
                       or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443)):
                   raise ValueError("expected GitHub Actions OIDC endpoint")
-              audience = "urn:readerpod:discover:manual-collection"
+              audience = "urn:readerpod:discover:manual-collection:" + issued
               pairs = [(key, val) for key, val in urllib.parse.parse_qsl(endpoint.query) if key != "audience"]
               endpoint = endpoint._replace(query=urllib.parse.urlencode(pairs + [("audience", audience)]))
               request = urllib.request.Request(endpoint.geturl(), headers={

@@ -52,7 +52,9 @@ def trial(changed=None, *, fail=None, account_id=account):
             assert req.get_method() == "GET" and req.data is None
             assert req.get_header("Authorization") == "Bearer " + identity_request
             assert urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query) == {
-                "api-version": ["2.0"], "audience": ["urn:readerpod:discover:manual-collection"],
+                "api-version": ["2.0"],
+                "audience": ["urn:readerpod:discover:manual-collection:" +
+                             datetime.fromisoformat(now.replace("Z", "+00:00")).strftime("%Y-%m-%dT%H:%M:%SZ")],
             }
             requests.append("OIDC")
             if fail == "OIDC":

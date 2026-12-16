@@ -47,13 +47,15 @@ export async function verifyManualDiscoverIdentity(job: Dispatch, proof: unknown
     const hint = decodeJwt(proof).exp;
     if (!Number.isSafeInteger(hint) || !hint || hint * 1000 <= Date.now()) return false;
     expiresAt = hint * 1000;
+    // The signed audience binds the original dispatch stamp and UTC partition.
+    const audience = `${AUDIENCE}:${job.issued_at}`;
     const { payload } = await jwtVerify(proof, keys, {
-      issuer: ISSUER, audience: AUDIENCE, algorithms: ["RS256"],
+      issuer: ISSUER, audience, algorithms: ["RS256"],
       requiredClaims: ["iat", "exp", "nbf", "jti"],
     });
     const start = Date.parse(job.issued_at) / 1000;
     const issued = payload.iat;
-    return payload.aud === AUDIENCE && payload.environment === "production" &&
+    return payload.aud === audience && payload.environment === "production" &&
       payload.repository_id === REPOSITORY_ID && payload.repository_owner_id === OWNER_ID &&
       typeof payload.repository === "string" && payload.repository.toLowerCase() === REPOSITORY &&
       payload.actor_id === OWNER_ID && payload.run_id === job.workflow_run_id && payload.run_attempt === "1" &&
