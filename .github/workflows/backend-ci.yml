@@ -20,6 +20,7 @@ on:
       - "scripts/readerpod_release_custody.py"
       - "scripts/readerpod-release-custody-smoke.py"
       - ".github/workflows/build-readerpod-release.yml"
+      - "scripts/readerpod-producer-startup-smoke*.py"
       - "scripts/readerpod-current-capability-smoke.py"
       - ".github/workflows/deploy-readerpod-paired-protected.yml"
       - ".github/workflows/resume-readerpod-worker.yml"
@@ -52,7 +53,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
+          if grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod-producer-startup-smoke(-test)?\.py|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -166,6 +167,7 @@ jobs:
         run: |
           python -B scripts/readerpod-prelaunch-direct-smoke.py
           python -B scripts/readerpod-current-capability-smoke.py
+          python -B scripts/readerpod-producer-startup-smoke-test.py
           python -B scripts/readerpod-release-custody-smoke.py
       - name: Protected ReaderPod Worker inventory offline gate
         working-directory: .
