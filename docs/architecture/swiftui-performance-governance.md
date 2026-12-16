@@ -95,6 +95,7 @@ xcodebuild -project ios/ReaderPod.xcodeproj \
 : "${READERPOD_PERF_DEVICE_ID:?approved physical destination required}"
 : "${READERPOD_PERF_QUEUE_TITLE:?synthetic Queue title required}"
 : "${READERPOD_PERF_BODY:?synthetic visible prose marker required}"
+: "${READERPOD_PERF_REVEALED_BODY:?distinct synthetic prose marker just below the starting viewport required}"
 : "${READERPOD_PERF_DERIVED_DATA:?managed worktree-local DerivedData required}"
 : "${READERPOD_PERF_XCRESULT:?unique retained result path required}"
 case "${READERPOD_PERF_GESTURE:-}" in
@@ -105,6 +106,7 @@ esac
 (cd ios && xcodegen generate) || exit $?
 TEST_RUNNER_READERPOD_PERF_QUEUE_TITLE="$READERPOD_PERF_QUEUE_TITLE" \
 TEST_RUNNER_READERPOD_PERF_BODY="$READERPOD_PERF_BODY" \
+TEST_RUNNER_READERPOD_PERF_REVEALED_BODY="$READERPOD_PERF_REVEALED_BODY" \
 TEST_RUNNER_READERPOD_PERF_GESTURE="$READERPOD_PERF_GESTURE" \
 xcodebuild -project ios/ReaderPod.xcodeproj \
   -scheme ReaderPodReleasePerformance -testPlan ReleasePerformance \
@@ -120,9 +122,11 @@ It must reach the article's own scroll surface and see expected rendered prose
 before measuring; the DEBUG acceptance route is not active in Release. Run
 `slow` (continuous finger-down drag) and `fast` (fling/deceleration) in separate
 result bundles on the same build, hardware, content and reading mode. A gesture
-is measured only after the same interaction moves the actual Reader and the
-fixture returns to its starting prose. Keep the original XCTest metrics and
-do not interpret them as a per-phase trace without separate profiling. For paired
+is measured only after the same interaction displaces the starting marker or
+reveals a distinct, previously offscreen prose marker, and the fixture returns
+to its starting prose. A missing accessibility frame alone is not movement.
+Keep the original XCTest metrics and do not interpret them as a per-phase trace
+without separate profiling. For paired
 Original and prepared Bilingual results, use distinct expected prose markers and
 record the actual build, hardware, content, reading mode, hitch metrics and result
 bundle. Keep hardware and fixture fixed across the comparison. Record functional

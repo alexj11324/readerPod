@@ -57,8 +57,11 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         // The Release app ignores DEBUG acceptance routes.
         let environment = ProcessInfo.processInfo.environment
         guard let title = environment["READERPOD_PERF_QUEUE_TITLE"], !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let bodyMarker = environment["READERPOD_PERF_BODY"], !bodyMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            XCTFail("Provision the synthetic Release Reader fixture before launch.")
+              let bodyMarker = environment["READERPOD_PERF_BODY"], !bodyMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let revealedMarker = environment["READERPOD_PERF_REVEALED_BODY"],
+              !revealedMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !revealedMarker.contains(bodyMarker), !bodyMarker.contains(revealedMarker) else {
+            XCTFail("Provision distinct starting and below-fold prose markers for the synthetic Release Reader fixture.")
             return
         }
 
@@ -95,9 +98,12 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             XCTFail("Expected the actual Reader article scroll surface.")
             return
         }
-        let prose = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", bodyMarker, bodyMarker)
-        let staticMarker = reader.staticTexts.matching(prose).firstMatch
-        let textMarker = reader.textViews.matching(prose).firstMatch
+        func readerMarkers(for marker: String) -> (XCUIElement, XCUIElement) {
+            let prose = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", marker, marker)
+            return (reader.staticTexts.matching(prose).firstMatch, reader.textViews.matching(prose).firstMatch)
+        }
+        let (staticMarker, textMarker) = readerMarkers(for: bodyMarker)
+        let (belowStaticMarker, belowTextMarker) = readerMarkers(for: revealedMarker)
         let window = app.frame
         let viewport = reader.frame.intersection(window.insetBy(dx: 4, dy: 88))
         guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty,
@@ -123,8 +129,9 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             XCTFail("Expected the rendered synthetic article text before measuring.")
             return
         }
-        guard let initial = visibleFrame(marker) else {
-            XCTFail("Synthetic prose disappeared before measuring.")
+        guard let initial = visibleFrame(marker),
+              visibleFrame(belowStaticMarker) == nil, visibleFrame(belowTextMarker) == nil else {
+            XCTFail("Expected visible starting prose and a separate marker below the Reader viewport.")
             return
         }
 
@@ -150,9 +157,17 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         // Selectable prose need not have a native tap target. Establish its
         // actual movement before recording hitch metrics, not inside them.
         scrollReader(up: true)
-        let moved = visibleFrame(marker).map { initial.midY - $0.midY > 24 } ?? true
-        guard moved else {
-            XCTFail("The rendered article did not move enough to benchmark scrolling.")
+        let displaced = visibleFrame(marker).map { initial.midY - $0.midY > 24 } ?? false
+        if !displaced {
+            let revealed = (belowStaticMarker.waitForExistence(timeout: 2) && visibleFrame(belowStaticMarker) != nil)
+                || (belowTextMarker.waitForExistence(timeout: 2) && visibleFrame(belowTextMarker) != nil)
+            guard revealed else {
+                XCTFail("No displaced starting prose or newly visible below-fold prose after the Reader gesture.")
+                return
+            }
+        }
+        guard reader.exists, reader.isHittable else {
+            XCTFail("The article Reader left the foreground during the gesture.")
             return
         }
         scrollReader(up: false)
