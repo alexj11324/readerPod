@@ -133,6 +133,8 @@ public final class ReaderPodAppStore {
     public var discoverCatalog: [DiscoverSectionModel] = []
     public var liveDiscoverSections: [LiveDiscoverSectionModel] = []
     public var discoverRankingEngine: String? = nil
+    private var discoverOrderingLease: LiveServicesManager.ClerkSessionLease?
+    private var discoverRequests = DiscoverRequestOrdering()
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
     public var personalizationEnabled: Bool = true {
@@ -311,8 +313,10 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
-        if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cachedDiscover)
+        if let lease = LiveServicesManager.currentClerkLease,
+           let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+            discoverOrderingLease = lease
+            applyLiveDiscoverResponse(cachedDiscover, lease: lease)
         }
         if apiBaseURL != nil {
             if database == nil {
@@ -381,6 +385,7 @@ public final class ReaderPodAppStore {
     public func reconcileAuthenticationState() {
         LiveServicesManager.configureIfNeeded()
         let signedIn = LiveServicesManager.isSignedIn
+        synchronizeDiscoverOrdering(to: LiveServicesManager.currentClerkLease)
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         if signedIn {
@@ -426,6 +431,7 @@ public final class ReaderPodAppStore {
         audioPlayer.stop()
         dismissUndo()
         await LiveServicesManager.signOut()
+        synchronizeDiscoverOrdering(to: nil)
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
@@ -749,30 +755,50 @@ public final class ReaderPodAppStore {
     }
 
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
-        // Hydrate instantaneously from bounded disk cache if memory is empty.
-        if liveDiscoverSections.isEmpty,
+        let activeLease = LiveServicesManager.currentClerkLease
+        synchronizeDiscoverOrdering(to: activeLease)
+        guard let lease = activeLease else { return }
+
+        let request = discoverRequests.begin()
+        let allowCachedFeed = !discoverRequests.cacheDenied
+        if allowCachedFeed, !forceRefresh, liveDiscoverSections.isEmpty,
            let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cached)
+            applyLiveDiscoverResponse(cached, lease: lease)
         }
 
         isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
-        discoverErrorMessage = nil
-        defer { isLoadingDiscover = false }
-
-        let topics = preferredDiscoverTopics()
-        if let liveResponse = await LiveDiscoverService.shared.fetchFeed(
-            topics: topics,
-            forceRefresh: forceRefresh
-        ) {
-            applyLiveDiscoverResponse(liveResponse)
-            return
+        discoverErrorMessage = allowCachedFeed ? nil : "Sign in again to refresh Discover."
+        defer {
+            if discoverRequests.isNewest(request) { isLoadingDiscover = false }
         }
 
-        // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
-        if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
-            discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
-        } else if forceRefresh {
-            discoverErrorMessage = "Offline — showing cached Discover feed."
+        let outcome = await LiveDiscoverService.shared.fetchFeed(
+            topics: preferredDiscoverTopics(), forceRefresh: forceRefresh,
+            allowCachedFeed: allowCachedFeed, expectedLease: lease
+        )
+        guard LiveServicesManager.currentClerkLease == lease else { return }
+        switch outcome {
+        case .live(let response, let preparedCache):
+            guard discoverRequests.accept(.live, for: request) else { return }
+            LiveDiscoverService.persistAcceptedFeedCache(preparedCache, matching: lease)
+            applyLiveDiscoverResponse(response, lease: lease)
+        case .cached(let response):
+            guard discoverRequests.accept(.cached, for: request) else { return }
+            applyLiveDiscoverResponse(response, lease: lease)
+        case .authorizationDenied:
+            guard discoverRequests.accept(.authorizationDenied, for: request) else { return }
+            LiveDiscoverService.invalidateDeniedFeedCache(matching: lease)
+            clearVisibleDiscoverFeed()
+            discoverErrorMessage = "Sign in again to refresh Discover."
+        case .unavailable:
+            guard discoverRequests.accept(.unavailable, for: request) else { return }
+            if discoverRequests.cacheDenied {
+                discoverErrorMessage = "Sign in again to refresh Discover."
+            } else if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+                discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
+            } else if forceRefresh {
+                discoverErrorMessage = "Offline — showing cached Discover feed."
+            }
         }
     }
 
@@ -795,7 +821,24 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
+    private func synchronizeDiscoverOrdering(to lease: LiveServicesManager.ClerkSessionLease?) {
+        guard discoverOrderingLease != lease else { return }
+        discoverOrderingLease = lease
+        discoverRequests = DiscoverRequestOrdering()
+        isLoadingDiscover = false
+        clearVisibleDiscoverFeed()
+    }
+
+    private func clearVisibleDiscoverFeed() {
+        liveDiscoverSections = []
+        discoverCatalog = []
+        discoverRankingEngine = nil
+        discoverErrorMessage = nil
+    }
+
+    private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse,
+                                           lease: LiveServicesManager.ClerkSessionLease) {
+        guard LiveServicesManager.currentClerkLease == lease else { return }
         let mapped = LiveDiscoverService.mapSections(from: response)
         guard !mapped.liveSections.isEmpty else { return }
         let allCards = mapped.liveSections.flatMap(\.items)
