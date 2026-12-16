@@ -1,0 +1,27 @@
+name: ReaderPod main release (held, read-only)
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  inspect:
+    name: Verify protected main event (no release authority)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release-event contract
+        run: python3 -B scripts/readerpod-release-event-smoke.py
+      - name: Inspect GitHub merge and show diagnostic decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/readerpod_release_event.py
