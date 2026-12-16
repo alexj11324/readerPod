@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {test as runTest} from "node:test";
 import {dirname,join} from "node:path";
 import {fileURLToPath} from "node:url";
-import {inspectManualReceipt as next} from "../readerpod-manual-verify-receipt.mjs";
+import {inspectManualReceipt as next} from "../../../scripts/readerpod-manual-verify-receipt.mjs";
 runTest("manual inspector reports durable expiry shape without promoting completion or exposing receipt fields",async t=>{
   const here=dirname(fileURLToPath(import.meta.url));
   const day="2026-01-02", run="a0000000-1111-4444-8111-000000000001";
@@ -48,7 +48,7 @@ runTest("manual inspector reports durable expiry shape without promoting complet
   const folder=await mkdtemp(join(tmpdir(),"readerpod-manual-inspector."));
   t.after(()=>rm(folder,{recursive:true,force:true}));
   for(const [name,data] of Object.entries(original))await writeFile(join(folder,name+".json"),JSON.stringify(data));
-  const args=[join(here,"../readerpod-manual-verify-receipt.mjs"),day,run,folder];
+  const args=[join(here,"../../../scripts/readerpod-manual-verify-receipt.mjs"),day,run,folder];
   let cli=spawnSync(process.execPath,args,{encoding:"utf8"});
   assert.equal(cli.status,0);
   assert.deepEqual(JSON.parse(cli.stdout),result);

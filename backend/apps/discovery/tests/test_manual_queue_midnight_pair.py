@@ -65,7 +65,7 @@ def test_manual_index_expired_worker_django_pair(live_server, monkeypatch, suffi
     result = subprocess.run(
         ["node", "--import", os.environ["READERPOD_MANUAL_LOOPBACK_GUARD"],
          "--import", "./workers/__tests__/ts-loader.mjs", "--test",
-         "--test-isolation=none", "--test-reporter=tap",
+         "--experimental-test-isolation=none", "--test-reporter=tap",
          f"--test-name-pattern=receipts; paired-{suffix}$", "workers/__tests__/manual-discover-collection.test.mjs"],
         cwd=Path(__file__).resolve().parents[4] / "infra",
         env={**os.environ, "READERPOD_TEST_LOCAL_INDEXED_D": url},
