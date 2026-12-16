@@ -640,7 +640,7 @@ interface CanonicalTableLinkCell {
   links: Array<{ id: string; start: number; end: number; href: string }>;
 }
 
-function sourceTableCellHref(href: string | null): string | null {
+function safeTableCellHttpHref(href: string | null): string | null {
   if (!href || href.length > 2_048) return null;
   try {
     const url = new URL(href);
@@ -664,7 +664,6 @@ function parseTableTokens(
   const rows: string[][] = [];
   const alignments: Array<"left" | "center" | "right" | null> = [];
   const linkCells: CanonicalTableLinkCell[] = [];
-  let anchors = 0;
 
   let inHead = false;
   let currentRow: string[] = [];
@@ -701,21 +700,18 @@ function parseTableTokens(
       if (next && next.type === "inline") {
         const cell = renderInlineChildren(next.children, baseUrl, false);
         const text = cell.plainText.trim();
-        // These coordinates are UTF-16 within a cell, never flattened text.
         const startTrim = cell.plainText.length - cell.plainText.trimStart().length;
         const row = inHead && headers.length === 0 ? 0 : rows.length + (headers.length === 0 ? 0 : 1);
         const column = currentRow.length;
         const links: CanonicalTableLinkCell["links"] = [];
         for (const span of cell.richSpans) {
-          if (anchors >= 128) break;
           if (span.kind !== "link") continue;
-          const href = sourceTableCellHref(span.href);
+          const href = safeTableCellHttpHref(span.href);
           const start = Math.max(0, span.start - startTrim);
           const end = Math.min(text.length, span.end - startTrim);
           if (!href || end <= start || !text.slice(start, end).trim() ||
               start < (links.at(-1)?.end ?? 0)) continue;
           links.push({ id: `r${row}c${column}a${links.length}`, start, end, href });
-          anchors += 1;
         }
         if (links.length > 0) linkCells.push({ row, column, links });
         currentRow.push(text);
@@ -866,14 +862,94 @@ export function parseMarkdownToCanonicalDocument(
       }
     }
 
-    // Optional inline image splitting (for legacy third-party Markdown where images appear inline with prose)
+    // Optional inline image splitting (for HTML/Markdown where images appear inline with prose or side-by-side)
     if (
       splitInlineImages &&
       inlineToken.children &&
       inlineToken.children.some((c) => c.type === "image")
     ) {
+      const serializeSegmentMarkdown = (segTokens: Token[]): string => {
+        const stack: Array<{ type: string; href: string | null }> = [];
+        let md = "";
+        for (const tok of segTokens) {
+          switch (tok.type) {
+            case "text":
+            case "text_special":
+              md += tok.content.replace(/([\\`*_{}[\]()~|<>])/g, "\\$1");
+              break;
+            case "code_inline": {
+              const runs = tok.content.match(/`+/g);
+              const ticks = "`".repeat((runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1);
+              const pad = tok.content.startsWith("`") || tok.content.endsWith("`") ? " " : "";
+              md += `${ticks}${pad}${tok.content}${pad}${ticks}`;
+              break;
+            }
+            case "softbreak":
+              md += " ";
+              break;
+            case "hardbreak":
+              md += "\\\n";
+              break;
+            case "strong_open":
+              stack.push({ type: "strong", href: null });
+              md += "**";
+              break;
+            case "strong_close":
+              if (stack.at(-1)?.type === "strong") {
+                stack.pop();
+                md += "**";
+              }
+              break;
+            case "em_open":
+              stack.push({ type: "em", href: null });
+              md += "*";
+              break;
+            case "em_close":
+              if (stack.at(-1)?.type === "em") {
+                stack.pop();
+                md += "*";
+              }
+              break;
+            case "s_open":
+              stack.push({ type: "s", href: null });
+              md += "~~";
+              break;
+            case "s_close":
+              if (stack.at(-1)?.type === "s") {
+                stack.pop();
+                md += "~~";
+              }
+              break;
+            case "link_open": {
+              const safeHref = sanitizeLinkHref(getTokenAttrString(tok, "href"), baseUrl);
+              stack.push({ type: "link", href: safeHref });
+              if (safeHref) md += "[";
+              break;
+            }
+            case "link_close": {
+              const top = stack.at(-1);
+              if (top?.type === "link") {
+                stack.pop();
+                if (top.href) md += `](${top.href})`;
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+        return md.trim();
+      };
+
       let segmentTokens: Token[] = [];
       const flushSegment = (): void => {
+        // Trim dangling open/close link wrappers left around a linked image
+        while (segmentTokens.length > 0 && segmentTokens[segmentTokens.length - 1].type === "link_open") {
+          segmentTokens.pop();
+        }
+        while (segmentTokens.length > 0 && segmentTokens[0].type === "link_close") {
+          segmentTokens.shift();
+        }
         if (segmentTokens.length === 0) return;
         const rendered = renderInlineChildren(segmentTokens, baseUrl, tightenCjk);
         const trimmed = rendered.plainText.trim();
@@ -886,13 +962,16 @@ export function parseMarkdownToCanonicalDocument(
               end: Math.min(trimmed.length, s.end - leadingDelta),
             }))
             .filter((s) => s.end > s.start);
+          const segMd = serializeSegmentMarkdown(segmentTokens);
           intermediate.push({
             block_type: targetType,
             level,
             plain_text: trimmed,
             media_ref: null,
             rich_spans: sortRichSpans(shiftedSpans),
-            ...range,
+            md_start: range.md_start,
+            md_end: range.md_end,
+            ...(segMd ? { md_fragment: targetType === "list_item" ? formatListItemMarkdown(level ?? 1, segMd) : segMd } : {}),
           });
         }
         segmentTokens = [];
@@ -910,7 +989,8 @@ export function parseMarkdownToCanonicalDocument(
               plain_text: alt,
               media_ref: safeSrc,
               rich_spans: [],
-              ...range,
+              md_start: range.md_start,
+              md_end: range.md_end,
               md_fragment: `![${escapeMdAltText(alt)}](${safeSrc})`,
             });
           }
@@ -1298,14 +1378,26 @@ export function parseMarkdownToCanonicalDocument(
 
     if (overlay) {
       const overlayType = normalizeBlockType(overlay.block_type);
-      if (raw.block_type !== "table" &&
-          (overlayType === "cover" || overlayType === "video" || overlayType === "tweet")) {
+      const canPromoteType =
+        (overlayType === "cover" && (raw.block_type === "image" || raw.block_type === "paragraph")) ||
+        (overlayType === "video" &&
+          (raw.block_type === "image" || raw.block_type === "paragraph" || raw.block_type === "blockquote")) ||
+        (overlayType === "tweet" && (raw.block_type === "blockquote" || raw.block_type === "paragraph"));
+      if (canPromoteType) {
         blockType = overlayType;
       }
-      if (raw.block_type !== "table" && overlay.level !== undefined && overlay.level !== null) {
+      if (
+        (blockType === "heading" || blockType === "list_item") &&
+        overlay.level !== undefined &&
+        overlay.level !== null
+      ) {
         level = overlay.level;
       }
-      if (raw.block_type !== "table" && typeof overlay.media_ref === "string" && overlay.media_ref.length > 0) {
+      if (
+        (blockType === "image" || blockType === "cover" || blockType === "video" || blockType === "tweet") &&
+        typeof overlay.media_ref === "string" &&
+        overlay.media_ref.length > 0
+      ) {
         mediaRef = overlay.media_ref;
       }
       if (
@@ -1319,17 +1411,21 @@ export function parseMarkdownToCanonicalDocument(
       if (typeof overlay.alt === "string") {
         altFromSidecar = overlay.alt;
       }
-      // Table geometry and links must come from the same publisher Markdown,
-      // not a stale or unrelated sidecar; legacy clients still see plain cells.
-      if (blockType !== "table" && overlay.media_meta && typeof overlay.media_meta === "object") {
-        mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
-      }
-      if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
-        plainText = "";
-        richSpans = [];
-      } else if (blockType !== "table" && richSpans.length === 0 &&
-                 Array.isArray(overlay.rich_spans) && overlay.rich_spans.length > 0) {
-        richSpans = overlay.rich_spans;
+      // Canonical Markdown AST owns table structure and cell links; sidecar only preserves locators.
+      if (blockType !== "table") {
+        if (overlay.media_meta && typeof overlay.media_meta === "object") {
+          mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
+        }
+        if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
+          plainText = "";
+          richSpans = [];
+        } else if (
+          richSpans.length === 0 &&
+          Array.isArray(overlay.rich_spans) &&
+          overlay.rich_spans.length > 0
+        ) {
+          richSpans = overlay.rich_spans;
+        }
       }
       if (typeof overlay.legacy_v1_locator_id === "string" && overlay.legacy_v1_locator_id.trim()) {
         legacyLocatorId = overlay.legacy_v1_locator_id.trim();
@@ -1461,25 +1557,40 @@ function pickBestSrcsetCandidate(srcset: string | null | undefined, baseUrl: str
 }
 
 function resolveDomImageUrl(img: Element, baseUrl: string): string | null {
-  const parent = img.parentElement;
-  if (parent && parent.tagName.toLowerCase() === "picture") {
-    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
-      const srcset =
-        sourceEl.getAttribute("srcset") ||
-        sourceEl.getAttribute("srcSet") ||
-        sourceEl.getAttribute("data-srcset") ||
-        sourceEl.getAttribute("data-srcSet");
-      const best = pickBestSrcsetCandidate(srcset, baseUrl);
-      if (best) return best;
-    }
-  }
-  for (const attr of ["data-src", "data-original", "data-lazy-src", "src"]) {
+  for (const attr of ["data-src", "data-original", "data-lazy-src", "data-actualsrc", "data-url"]) {
     const val = img.getAttribute(attr);
     const resolved = sanitizeMediaUrl(val, baseUrl);
     if (resolved) return resolved;
   }
-  const imgSrcset = img.getAttribute("srcset") || img.getAttribute("srcSet");
-  return pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  const parent = img.closest("picture");
+  if (parent) {
+    let bestNonAvif: string | null = null;
+    let fallbackAvif: string | null = null;
+    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
+      const typeAttr = (sourceEl.getAttribute("type") || "").toLowerCase();
+      const srcset =
+        sourceEl.getAttribute("data-srcset") ||
+        sourceEl.getAttribute("data-srcSet") ||
+        sourceEl.getAttribute("srcset") ||
+        sourceEl.getAttribute("srcSet");
+      const best = pickBestSrcsetCandidate(srcset, baseUrl);
+      if (!best) continue;
+      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(best)) {
+        bestNonAvif = bestNonAvif ?? best;
+      } else if (!fallbackAvif) {
+        fallbackAvif = best;
+      }
+    }
+    if (bestNonAvif || fallbackAvif) return bestNonAvif ?? fallbackAvif;
+  }
+  const imgSrcset =
+    img.getAttribute("data-srcset") ||
+    img.getAttribute("data-srcSet") ||
+    img.getAttribute("srcset") ||
+    img.getAttribute("srcSet");
+  const fromSrcset = pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  if (fromSrcset) return fromSrcset;
+  return sanitizeMediaUrl(img.getAttribute("src"), baseUrl);
 }
 
 /**
@@ -1610,6 +1721,14 @@ export function htmlToCanonicalMarkdown(
     const resolved = resolveDomImageUrl(img, baseUrl);
     if (resolved) {
       img.setAttribute("src", resolved);
+      img.removeAttribute("srcset");
+      img.removeAttribute("srcSet");
+      const picture = img.closest("picture");
+      if (picture) {
+        for (const sourceEl of Array.from(picture.querySelectorAll("source"))) {
+          sourceEl.remove();
+        }
+      }
     }
   }
 
@@ -1668,6 +1787,7 @@ export function htmlToCanonicalMarkdown(
 
   const parsed = parseMarkdownToCanonicalDocument(markdownBody, null, {
     baseUrl,
+    splitInlineImages: true,
     tightenCjkSpacing: options?.tightenCjkSpacing,
   });
 
@@ -2063,33 +2183,48 @@ export function verifyMarkdownMarkerIntegrity(
   const srcNoCode = src.replace(/`+[^`\n]+`+/g, "");
   const dstNoCode = dst.replace(/`+[^`\n]+`+/g, "");
 
-  // 2. Markdown link URL preservation & safety (reject broken links or unsafe schemes)
+  // 2. Markdown link URL preservation & safety via markdown-it AST (reject broken links or unsafe schemes)
   if (/\]\([^)\n]*$/.test(dstNoCode)) {
     return { ok: false, reason: "unclosed_markdown_link" };
   }
-  const extractLinks = (text: string): string[] => {
+  const extractAstLinks = (text: string): string[] => {
     const urls: string[] = [];
-    const linkRe = /(?<!!)\[[^\]]+\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = linkRe.exec(text)) !== null) {
-      urls.push(m[1].trim());
+    const tokens = CANONICAL_MD_PARSER.parse(text, {});
+    for (const tok of tokens) {
+      if (tok.type !== "inline" || !tok.children) continue;
+      for (const child of tok.children) {
+        if (child.type === "link_open") {
+          const rawHref = getTokenAttrString(child, "href")?.trim();
+          if (rawHref) urls.push(rawHref);
+        }
+      }
     }
     return urls;
   };
 
-  const srcLinks = extractLinks(srcNoCode);
-  const dstLinks = extractLinks(dstNoCode);
+  const srcLinks = extractAstLinks(src);
+  const dstLinks = extractAstLinks(dst);
   for (const dstHref of dstLinks) {
     const lower = dstHref.replace(/\s+/g, "").toLowerCase();
     if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
       return { ok: false, reason: "unsafe_link_scheme" };
     }
   }
-  const safeSrcLinks = srcLinks.filter((u) => sanitizeLinkHref(u) !== null);
-  if (safeSrcLinks.length > 0) {
-    const dstLinkSet = new Set(dstLinks);
-    for (const reqHref of safeSrcLinks) {
-      if (!dstLinkSet.has(reqHref)) {
+  const srcCounts = new Map<string, number>();
+  for (const rawHref of srcLinks) {
+    const normalized = sanitizeLinkHref(rawHref);
+    if (!normalized) continue;
+    srcCounts.set(normalized, (srcCounts.get(normalized) ?? 0) + 1);
+  }
+  if (srcCounts.size > 0) {
+    const dstCounts = new Map<string, number>();
+    for (const rawHref of dstLinks) {
+      const normalized = sanitizeLinkHref(rawHref);
+      if (!normalized) continue;
+      dstCounts.set(normalized, (dstCounts.get(normalized) ?? 0) + 1);
+    }
+    for (const [reqHref, needed] of srcCounts.entries()) {
+      if ((dstCounts.get(reqHref) ?? 0) < needed) {
         return { ok: false, reason: "missing_or_corrupted_link_url" };
       }
     }

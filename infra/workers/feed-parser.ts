@@ -187,54 +187,73 @@ export function stripHtmlToPlainText(raw: string | null | undefined): string {
     .trim();
 }
 
-/** Map real Atom summary anchors onto the existing normalized summary text. */
-function atomSummaryLinkSpans(
-  html: string, summary: string,
-): FeedSummaryLinkSpan[] {
-  // Keep previews bounded independently of the feed's aggregate parsing budget.
-  if (html.length > 16_384 || summary.length > 4_096 || !html.includes("<")) return [];
+/** Extract normalized plain text and UTF-16 safe HTTP(S) link spans from an HTML summary in a single DOM pass. */
+function extractHtmlSummaryTextAndSpans(
+  html: string,
+  baseUrl?: string
+): { text: string; spans: FeedSummaryLinkSpan[] } {
+  if (!html.includes("<") || html.length > 65_536) {
+    return { text: stripHtmlToPlainText(html), spans: [] };
+  }
   try {
     const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
     for (const el of Array.from(document.querySelectorAll("script, style, noscript"))) el.remove();
     const body = document.body;
-    if (!body) return [];
-    const chunks: string[] = [];
-    const anchors = new Map<Element, { start: number; end: number }>();
+    if (!body) return { text: "", spans: [] };
+
+    let out = "";
+    let pendingSpace = false;
+    const anchorRanges = new Map<Element, { start: number; end: number }>();
     const walker = document.createTreeWalker(body, 4); // NodeFilter.SHOW_TEXT
-    let offset = 0;
+
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const value = node.textContent || "";
+      const value = (node.textContent || "").replace(/\u00a0/g, " ");
       if (!value) continue;
-      chunks.push(value);
-      const anchor = node.parentElement?.closest("a[href]");
-      if (anchor) {
-        const prior = anchors.get(anchor);
-        if (prior) prior.end = offset + value.length;
-        else if (anchors.size < 16) anchors.set(anchor, { start: offset, end: offset + value.length });
+      const anchor = node.parentElement?.closest("a[href]") ?? null;
+      for (let i = 0; i < value.length; i += 1) {
+        const ch = value[i];
+        if (/\s/.test(ch)) {
+          if (out.length > 0) pendingSpace = true;
+          continue;
+        }
+        if (pendingSpace) {
+          out += " ";
+          pendingSpace = false;
+        }
+        const pos = out.length;
+        out += ch;
+        if (anchor) {
+          const prior = anchorRanges.get(anchor);
+          if (prior) prior.end = out.length;
+          else anchorRanges.set(anchor, { start: pos, end: out.length });
+        }
       }
-      offset += value.length;
     }
-    const raw = chunks.join("");
-    const normalized = (value: string) => value.replace(/\s+/g, " ").trimStart();
-    if (normalized(raw).trimEnd() !== summary) return [];
-    const result: FeedSummaryLinkSpan[] = [];
-    for (const [anchor, range] of anchors) {
+
+    const spans: FeedSummaryLinkSpan[] = [];
+    for (const [anchor, range] of anchorRanges) {
       const rawHref = anchor.getAttribute("href")?.trim();
-      if (!rawHref || !/^https?:\/\//i.test(rawHref) || !isSafePublicHttpUrl(rawHref)) continue;
-      const target = new URL(rawHref);
-      const href = target.toString();
-      if (target.username || target.password || href.length > 2_048) continue;
-      const visible = raw.slice(range.start, range.end);
-      if (!visible.trim()) continue;
-      const start = normalized(raw.slice(0, range.start + visible.length - visible.trimStart().length)).length;
-      const end = normalized(raw.slice(0, range.start + visible.trimEnd().length)).length;
-      if (end <= start || end > summary.length || start < (result.at(-1)?.end ?? 0)) return [];
-      result.push({ kind: "link", start, end, href });
+      if (!rawHref || rawHref.startsWith("#")) continue;
+      const resolved = baseUrl
+        ? resolveFeedUrl(rawHref, baseUrl)
+        : /^https?:\/\//i.test(rawHref) && isSafePublicHttpUrl(rawHref)
+          ? rawHref
+          : null;
+      if (!resolved || resolved.length > 2_048) continue;
+      try {
+        const target = new URL(resolved);
+        if (target.username || target.password) continue;
+        const href = target.toString();
+        if (range.end <= range.start || range.end > out.length) continue;
+        if (range.start < (spans.at(-1)?.end ?? 0)) continue;
+        spans.push({ kind: "link", start: range.start, end: range.end, href });
+      } catch {
+        continue;
+      }
     }
-    return result;
+    return { text: out, spans };
   } catch {
-    // Old clients and malformed snippets retain the ordinary plain preview.
-    return [];
+    return { text: stripHtmlToPlainText(html), spans: [] };
   }
 }
 
@@ -831,14 +850,18 @@ function parseFeedDocument(
       const contentHtml = extractTextValue(entry.content);
       const summaryHtml = extractTextValue(entry.summary);
       const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
-      const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
-      const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
-
       const atomSummary = entry.summary;
-      const summaryRichSpans = completeness === "summary_only" && summaryHtml && summaryText &&
-        atomSummary && typeof atomSummary === "object" && "type" in atomSummary && atomSummary.type === "html"
-        ? atomSummaryLinkSpans(summaryHtml, summaryText)
-        : [];
+      const atomSummaryType =
+        atomSummary && typeof atomSummary === "object" && "type" in atomSummary && typeof atomSummary.type === "string"
+          ? atomSummary.type.toLowerCase()
+          : "";
+      const isAtomHtmlSummary = atomSummaryType === "html" || atomSummaryType === "xhtml";
+      const parsedSummary =
+        summaryHtml && isAtomHtmlSummary ? extractHtmlSummaryTextAndSpans(summaryHtml, entryBase) : null;
+      const summaryText = parsedSummary ? parsedSummary.text : summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+      const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+      const summaryRichSpans =
+        completeness === "summary_only" && parsedSummary ? parsedSummary.spans : [];
 
       const media = entry.media as Record<string, unknown> | undefined;
       appendMediaNamespacePlaybackEnclosures(media, entryBase, enclosures);
@@ -995,8 +1018,11 @@ function parseFeedDocument(
       typeof contentNs?.encoded === "string" && contentNs.encoded.trim() ? contentNs.encoded.trim() : null;
     const summaryHtml = extractTextValue(item.description) || (itunes?.summary ? itunes.summary.trim() : null);
     const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
-    const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+    const parsedSummary = summaryHtml ? extractHtmlSummaryTextAndSpans(summaryHtml, entryUrl) : null;
+    const summaryText = parsedSummary ? parsedSummary.text : null;
     const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+    const summaryRichSpans =
+      completeness === "summary_only" && parsedSummary ? parsedSummary.spans : [];
 
     const enclosures: CanonicalFeedEnclosure[] = [];
     const rawEnclosures = Array.isArray(item.enclosures)
@@ -1076,6 +1102,7 @@ function parseFeedDocument(
       has_explicit_authorship: hasExplicitAuthorship,
       summary_html: summaryHtml,
       summary_text: summaryText,
+      ...(summaryRichSpans.length ? { summary_rich_spans: summaryRichSpans } : {}),
       content_html: contentHtml,
       content_text: contentText,
       has_full_content: hasFullContent,

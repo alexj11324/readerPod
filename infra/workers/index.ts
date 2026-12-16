@@ -1086,7 +1086,10 @@ export function isTranslationQualityValid(
   const dst = translatedText.trim();
   if (!dst) return false;
 
-  const latinCount = (src.match(/[A-Za-z]/g) || []).length;
+  const srcVisible = src
+    .replace(/`+[^`\n]+`+/g, "")
+    .replace(/\]\((?:[^()\s]+|\([^()\s]*\))+\)/g, "]");
+  const latinCount = (srcVisible.match(/[A-Za-z]/g) || []).length;
   // 1. Target script check (prevent returning untranslated English when translating to CJK/JA/KO)
   if (latinCount >= 12) {
     if (targetLang.startsWith("zh")) {
