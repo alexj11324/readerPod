@@ -55,12 +55,15 @@ class Command(BaseCommand):
             if evidence is not None:
                 digest = snapshot.get("source_capture_digest")
                 raw_time = snapshot.get("generated_at")
+                item_count = snapshot.get("item_count")
                 try:
                     completed = parse_datetime(raw_time) if isinstance(raw_time, str) else None
                 except ValueError:
                     completed = None
                 if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                         or digest != capture_settlement_digest(day, marker)
+                        or not isinstance(item_count, int) or isinstance(item_count, bool) or item_count < 0
+                        or (marker["completion"] == "verified_empty") != (item_count == 0)
                         or completed is None or completed.utcoffset() is None or completed != ledger.completed_at
                         or completed.astimezone(UTC).date().isoformat() != day):
                     result["status"] = "settled_intake_evidence_unbound"
