@@ -69,6 +69,7 @@ interface DiscoverCatalogSyncSuccessRecord {
   run_generated_at?: string;
   run_completion_time_source?: string;
   run_item_identity_fingerprint?: string;
+  source_capture_digest?: string;
   synced_at: string;
 }
 
@@ -79,6 +80,7 @@ interface DiscoverCatalogSyncProgressRecord {
   completed_canonical_urls: string[];
   run_replicated?: boolean;
   run_fingerprint?: string;
+  source_capture_superseded?: string;
   updated_at: string;
 }
 
@@ -204,6 +206,23 @@ export async function readCatalogSyncSuccessRecord(
   return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
 }
 
+export async function exactEmptySourceCaptureRecorded(
+  env: DiscoverCatalogPgSyncEnv,
+  receipt: { runDate: string; syncKey: string; outboxFingerprint: string; settlementDigest: string },
+  completedAt: string,
+) {
+  const { runDate, syncKey, outboxFingerprint, settlementDigest } = receipt;
+  const pending = await readCatalogSyncOutboxRecord(env, syncKey);
+  const sourceCapture = pending?.run?.source_capture as { completion?: string; outbox_fingerprint?: string } | undefined;
+  if (pending?.sync_key === syncKey && pending.run_date === runDate &&
+      pending.items_fingerprint === outboxFingerprint && pending.captured_items?.length === 0 &&
+      sourceCapture?.completion === "verified_empty" && sourceCapture.outbox_fingerprint === outboxFingerprint &&
+      pending.run?.source_capture_digest === settlementDigest && catalogRunGeneratedAt(pending.run) === completedAt) return true;
+  const final = await readCatalogSyncSuccessRecord(env, syncKey);
+  return final?.run_date === runDate && final.item_count === 0 && final.items_fingerprint === outboxFingerprint &&
+    final.source_capture_digest === settlementDigest && final.run_generated_at === completedAt;
+}
+
 async function readCatalogSyncProgressRecord(
   env: DiscoverCatalogPgSyncEnv,
   syncKey: string
@@ -213,6 +232,15 @@ async function readCatalogSyncProgressRecord(
   if (!object) return null;
   const parsed = (await object.json()) as DiscoverCatalogSyncProgressRecord;
   return parsed && parsed.kind === "discover_catalog_pg_sync_progress" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+function exactSupersededSourceCapture(
+  payload: DiscoverCatalogPgSyncQueueMessage, progress: DiscoverCatalogSyncProgressRecord | null,
+) {
+  const digest = payload.run?.source_capture_digest;
+  return Boolean(payload.run?.source_capture && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) &&
+    payload.sync_key === "full:" + payload.run_date && payload.items_fingerprint &&
+    progress?.items_fingerprint === payload.items_fingerprint && progress.source_capture_superseded === digest);
 }
 
 async function writeCatalogSyncProgressRecord(
@@ -296,6 +324,10 @@ function isCatalogRunCovered(
   successRecord: DiscoverCatalogSyncSuccessRecord,
   run: Record<string, unknown> | null | undefined
 ): boolean {
+  if (run?.source_capture &&
+      (typeof run.source_capture_digest !== "string" || successRecord.source_capture_digest !== run.source_capture_digest)) {
+    return false;
+  }
   const runGeneratedAt = catalogRunGeneratedAt(run);
   if (!runGeneratedAt) return true;
   const incomingMs = Date.parse(runGeneratedAt);
@@ -319,7 +351,7 @@ function isCompletedCatalogSyncRedelivery(
   message: DiscoverCatalogPgSyncQueueMessage,
   successRecord: DiscoverCatalogSyncSuccessRecord | null
 ): boolean {
-  if (!successRecord) return false;
+  if (!successRecord || (message.run?.source_capture && !isCatalogRunCovered(successRecord, message.run))) return false;
   if (message.items_fingerprint && successRecord.items_fingerprint) {
     if (message.items_fingerprint !== successRecord.items_fingerprint) return false;
     return isCatalogRunCovered(successRecord, message.run);
@@ -373,6 +405,11 @@ async function writeCatalogSyncOutbox(
     const pointInTimeItems = capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls));
     payload.items_fingerprint = await catalogItemsFingerprint(pointInTimeItems);
     payload.run = withCatalogRunItemIdentityFingerprint(payload.run, await catalogItemIdentityFingerprint(pointInTimeItems)) || undefined;
+    if (payload.run && payload.sync_key === "full:" + payload.run_date && payload.run.source_capture &&
+        typeof payload.run.source_capture === "object") {
+      payload.run.source_capture = { ...payload.run.source_capture, outbox_fingerprint: payload.items_fingerprint };
+      payload.run.source_capture_digest = await sha256Hex(JSON.stringify(stableJsonValue([payload.run_date, payload.run.source_capture])));
+    }
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
       captured_items: pointInTimeItems,
@@ -434,6 +471,8 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
           continue;
         }
         if (!catalogSyncOutboxDueForRepublish(payload)) continue;
+        if (payload.run?.source_capture &&
+            exactSupersededSourceCapture(payload, await readCatalogSyncProgressRecord(env, payload.sync_key))) continue;
         const queueMessage = { ...payload } as Record<string, unknown>;
         delete queueMessage.captured_items;
         delete queueMessage.queue_publish_state;
@@ -467,6 +506,7 @@ async function writeCatalogSyncSuccess(
     run_generated_at: catalogRunGeneratedAt(run) || undefined,
     run_completion_time_source: catalogRunCompletionTimeSource(run) || undefined,
     run_item_identity_fingerprint: catalogRunItemIdentityFingerprint(run) || undefined,
+    source_capture_digest: typeof run?.source_capture_digest === "string" ? run.source_capture_digest : undefined,
     synced_at: new Date().toISOString(),
   };
   await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
@@ -477,6 +517,7 @@ export type DiscoverCatalogPgSyncReconcileStatus =
   | "missing_snapshot"
   | "already_synced"
   | "outbox_pending"
+  | "superseded_held"
   | "queued"
   | "outbox_write_failed";
 
@@ -497,11 +538,14 @@ export async function reconcileDiscoverCatalogPgSync(
     discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate)),
     await catalogItemIdentityFingerprint(items)
   ) as Record<string, unknown>;
+  const pending = await readCatalogSyncOutboxRecord(env, syncKey);
+  if (pending?.run?.source_capture &&
+      exactSupersededSourceCapture(pending, await readCatalogSyncProgressRecord(env, syncKey))) return "superseded_held";
   const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
   if (successRecord && isCatalogRunCovered(successRecord, run)) {
     return "already_synced";
   }
-  if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
+  if (pending) return "outbox_pending";
 
   const sent = await enqueueDiscoverCatalogPgSync(
     env,
@@ -758,7 +802,7 @@ export async function fetchDiscoverCatalogSourceDirectory(
 export async function postBatchToDjango(
   env: DiscoverCatalogPgSyncEnv,
   payload: Record<string, unknown>
-): Promise<void> {
+): Promise<"replicated" | "superseded"> {
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!workerSecret) throw new Error("missing_worker_secret");
   const headers: Record<string, string> = {
@@ -790,10 +834,26 @@ export async function postBatchToDjango(
         })
       );
     } else {
-      return;
+      return "replicated";
     }
 
+    const final = payload.run as {
+      source_capture?: { outbox_fingerprint?: string }; source_capture_digest?: string;
+    } | undefined;
+    const captureFingerprint = final?.source_capture?.outbox_fingerprint;
+    const settlementDigest = final?.source_capture_digest;
+    if (resp.status === 409 && captureFingerprint && /^[a-f0-9]{64}$/.test(captureFingerprint) &&
+        settlementDigest && /^[a-f0-9]{64}$/.test(settlementDigest) &&
+        resp.headers.get("Cache-Control") === "private, no-store" &&
+        resp.headers.get("X-ReaderPod-Source-Capture-Superseded") === `${captureFingerprint}:${settlementDigest}` &&
+        !resp.redirected && !resp.headers.has("Age") &&
+        !resp.headers.has("X-Cache") && !resp.headers.has("Warning")) {
+      const detail = (await resp.json().catch(() => null)) as {code?: string} | null;
+      if (detail?.code === "source_capture_superseded") return "superseded";
+      throw new Error("django_source_capture_superseded_unconfirmed");
+    }
     if (!resp.ok) {
+      if (final?.source_capture) throw new Error(`django_source_capture_final_http_${resp.status}`);
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
@@ -804,6 +864,14 @@ export async function postBatchToDjango(
     if (result.skipped_items > 0) {
       throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
     }
+    if (final?.source_capture &&
+        (!captureFingerprint || !settlementDigest || resp.status !== 200 || resp.redirected ||
+         resp.headers.get("Cache-Control") !== "private, no-store" || resp.headers.has("Age") ||
+         resp.headers.has("X-Cache") || resp.headers.has("Warning") ||
+         resp.headers.get("X-ReaderPod-Source-Capture-Final") !== `${captureFingerprint}:${settlementDigest}`)) {
+      throw new Error("django_source_capture_final_unconfirmed");
+    }
+    return "replicated";
   } finally {
     clearTimeout(timer);
   }
@@ -823,12 +891,13 @@ async function syncCatalogItemsToPostgres(
     runFingerprint?: string | null;
     projectionVersion?: string;
   } = {}
-): Promise<number> {
-  if (!backendConfigured(env)) return 0;
+): Promise<"replicated" | "superseded"> {
+  if (!backendConfigured(env)) return "replicated";
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const completedCanonicalUrls = [...(options.completedCanonicalUrls || [])];
   let runReplicated = options.runReplicated === true;
+  let superseded: string | undefined;
   let firstPostedChunk = true;
   const writeProgress = async () => {
     if (!options.itemsFingerprint) return;
@@ -839,27 +908,35 @@ async function syncCatalogItemsToPostgres(
       completed_canonical_urls: completedCanonicalUrls,
       run_replicated: runReplicated || undefined,
       run_fingerprint: options.runFingerprint || undefined,
+      source_capture_superseded: superseded,
       updated_at: new Date().toISOString(),
     });
   };
 
-  if (items.length === 0) {
-    if (run && !runReplicated) {
-      await postBatchToDjango(env, {
-        run_date: runDate,
-        sync_key: `${syncKey}:run`,
-        projection_version: options.projectionVersion,
-        sources: [],
-        items: [],
-        run,
-      });
+  const postFinalRun = async () => {
+    if (!run || runReplicated) return;
+    const result = await postBatchToDjango(env, {
+      run_date: runDate,
+      sync_key: `${syncKey}:run`,
+      projection_version: options.projectionVersion,
+      sources: [],
+      items: [],
+      run,
+    });
+    if (result === "superseded") {
+      if (typeof run.source_capture_digest !== "string" || !options.itemsFingerprint) {
+        throw new Error("django_source_capture_superseded_unbound");
+      }
+      superseded = run.source_capture_digest;
+    } else {
       runReplicated = true;
-      await writeProgress();
     }
-    return 0;
+    await writeProgress();
+  };
+  if (items.length === 0) {
+    await postFinalRun();
+    return superseded ? "superseded" : "replicated";
   }
-
-  let synced = 0;
   const completedBeforeResume = completedCanonicalUrls.length;
   for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
     const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
@@ -869,7 +946,7 @@ async function syncCatalogItemsToPostgres(
       .map((slug) => sourceBySlug.get(slug))
       .filter((source): source is DiscoverSourceDef => Boolean(source))
       .map(source => sourcePayload(source, facts));
-    const includeRun = firstPostedChunk && !runReplicated && Boolean(run);
+    const includeRun = firstPostedChunk && !runReplicated && Boolean(run) && !run?.source_capture;
     await postBatchToDjango(env, {
       run_date: runDate,
       sync_key: `${syncKey}:chunk:${Math.floor((completedBeforeResume + offset) / DJANGO_SYNC_BATCH_SIZE)}`,
@@ -882,9 +959,9 @@ async function syncCatalogItemsToPostgres(
     runReplicated = runReplicated || includeRun;
     firstPostedChunk = false;
     await writeProgress();
-    synced += chunk.length;
   }
-  return synced;
+  if (run?.source_capture) await postFinalRun();
+  return superseded ? "superseded" : "replicated";
 }
 
 async function postUserSignalToDjango(
@@ -1002,6 +1079,28 @@ export async function handleDiscoverCatalogPgSyncQueue(
               ? body.run
               : undefined,
       };
+      if (effectiveMessage.run?.source_capture &&
+          (body.sync_key !== "full:" + body.run_date || !/^\d{4}-\d{2}-\d{2}$/.test(body.run_date) ||
+           body.canonical_urls?.length || outboxRecord?.canonical_urls?.length)) {
+        throw new Error("catalog_source_capture_scope");
+      }
+      let verifiedCaptureFingerprint: string | undefined;
+      if (effectiveMessage.run?.source_capture && outboxRecord) {
+        const evidence = effectiveMessage.run.source_capture as {outbox_fingerprint?: string};
+        if (!Array.isArray(outboxRecord.captured_items) || outboxRecord.run_date !== body.run_date ||
+            outboxRecord.sync_key !== body.sync_key || evidence.outbox_fingerprint !== outboxRecord.items_fingerprint) {
+          throw new Error("catalog_source_capture_outbox_mismatch");
+        }
+        verifiedCaptureFingerprint = await catalogItemsFingerprint(outboxRecord.captured_items);
+        if (verifiedCaptureFingerprint !== outboxRecord.items_fingerprint) {
+          throw new Error("catalog_source_capture_outbox_mismatch");
+        }
+      }
+      if (outboxRecord?.run?.source_capture &&
+          exactSupersededSourceCapture(outboxRecord, await readCatalogSyncProgressRecord(env, body.sync_key))) {
+        message.ack();
+        continue;
+      }
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
         await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
         message.ack();
@@ -1015,6 +1114,22 @@ export async function handleDiscoverCatalogPgSyncQueue(
         message.ack();
         continue;
       }
+      if (effectiveMessage.run?.source_capture) {
+        const evidence = effectiveMessage.run.source_capture as {outbox_fingerprint?: string};
+        if (!outboxRecord || !verifiedCaptureFingerprint) throw new Error("catalog_source_capture_outbox_mismatch");
+        const settlement = await sha256Hex(JSON.stringify(stableJsonValue([body.run_date, evidence])));
+        const markerObject = await env.CONTENT_BUCKET.get(`discover/daily-run/v1/${body.run_date}.json`);
+        const marker = await markerObject?.json<{
+          run_date?: string; completed_at?: string;
+          captureIntake?: { runDate?: string; syncKey?: string; outboxFingerprint?: string; settlementDigest?: string };
+        }>();
+        if (marker?.run_date !== body.run_date || marker.captureIntake?.runDate !== body.run_date ||
+            marker.captureIntake?.syncKey !== body.sync_key || marker.captureIntake?.outboxFingerprint !== outboxRecord.items_fingerprint ||
+            marker.captureIntake?.settlementDigest !== settlement || effectiveMessage.run.source_capture_digest !== settlement ||
+            marker.completed_at !== effectiveMessage.run.generated_at) {
+          throw new Error("catalog_source_capture_uncommitted");
+        }
+      }
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
@@ -1024,14 +1139,16 @@ export async function handleDiscoverCatalogPgSyncQueue(
       // additionally guards against stale metadata replays. Fall back to the serving snapshot only for
       // legacy messages that predate captured outbox items.
       const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
-      const recoverableItems = capturedItems.length > 0 ? capturedItems : catalogItems;
+      const evidence = outboxRecord?.run?.source_capture as {completion?: unknown; outbox_fingerprint?: unknown} | undefined;
+      const explicitEmpty = Array.isArray(outboxRecord?.captured_items) && !capturedItems.length &&
+        body.sync_key === "full:" + body.run_date && evidence?.completion === "verified_empty" &&
+        typeof outboxRecord?.items_fingerprint === "string" && evidence.outbox_fingerprint === outboxRecord.items_fingerprint;
+      const recoverableItems = explicitEmpty || capturedItems.length > 0 ? capturedItems : catalogItems;
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
-      if (items.length === 0) {
-        throw new Error("catalog_sync_items_unavailable");
-      }
-      const itemsFingerprint = await catalogItemsFingerprint(items);
+      if (!items.length && !explicitEmpty) throw new Error("catalog_sync_items_unavailable");
+      const itemsFingerprint = verifiedCaptureFingerprint || await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
       const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
       const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"
@@ -1067,7 +1184,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
           : []
       );
       const pendingItems = items.filter((item) => !completedUrls.has(item.canonical_url));
-      await syncCatalogItemsToPostgres(
+      const result = await syncCatalogItemsToPostgres(
         env,
         pendingItems,
         sources,
@@ -1084,6 +1201,12 @@ export async function handleDiscoverCatalogPgSyncQueue(
           projectionVersion: outboxRecord?.queued_at || body.queued_at,
         }
       );
+      if (result === "superseded") {
+        // Keep the older exact capture outbox for audit/recovery. Its own
+        // digest must match the progress disposition to stop redelivery.
+        message.ack();
+        continue;
+      }
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.

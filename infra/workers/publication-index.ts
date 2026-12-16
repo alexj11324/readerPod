@@ -1,5 +1,5 @@
 import type { DiscoverSourceDef } from "./discover";
-import { parseCanonicalFeed, readFeedText, stripHtmlToPlainText } from "./feed-parser";
+import { parseCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
 import { sha256HexSync } from "./markdown-content";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
@@ -51,24 +51,44 @@ function publicDescription(title: string, raw: unknown): string {
   return text.toLowerCase() === stripHtmlToPlainText(title).toLowerCase() ? "" : text.slice(0, 420);
 }
 
-async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<Link[]> {
+function readIndexRows<T>(rows: T[] | undefined, isRow: (row: T) => boolean) {
+  if (!Array.isArray(rows)) throw new Error("invalid_index_sample");
+  const valid = rows.filter(row => !!row && typeof row === "object" && !Array.isArray(row) && isRow(row));
+  if (rows.length && !valid.length) throw new Error("invalid_index_sample");
+  return { rows: valid, partial: valid.length !== rows.length };
+}
+
+async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<{links: Link[]; partial: boolean}> {
   const response = await fetch(endpoint, init);
   if (!response.ok) throw new Error("http_" + response.status);
   if (endpoint === bluesky(domain)) {
     const data = await response.json() as { feed?: { post?: Post; reason?: object }[] };
-    return (data.feed ?? []).flatMap(({ post, reason }) => {
+    const { rows, partial } = readIndexRows(data?.feed, row => {
+      const card = row.post?.embed?.external;
+      return typeof row.post?.author?.handle === "string" && (card == null ||
+        (typeof card.title === "string" && typeof card.uri === "string"));
+    });
+    const links = rows.flatMap(({ post, reason }) => {
       const card = post?.embed?.external;
-      if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
+      if (reason || post?.author?.handle !== domain || typeof card?.title !== "string" || typeof card.uri !== "string") return [];
       return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "",
         summary: publicDescription(card.title, card.description) }];
     });
+    return { links, partial };
   }
   if (endpoint === hn(domain)) {
     const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
-    return (data.hits ?? []).map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
+    const { rows, partial } = readIndexRows(data?.hits,
+      row => typeof row.title === "string" && typeof row.url === "string" && typeof row.created_at === "string");
+    return { links: rows.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at })), partial };
   }
-  const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
-  return (feed?.entries ?? []).map(entry => {
+  const envelope = await readFeedEnvelope(response);
+  let rawCount = 0;
+  const feed = parseCanonicalFeed(envelope.text, endpoint, {
+    maxEntries: 40, onRawEntryCount: count => { rawCount = count; },
+  });
+  if (!feed) throw new Error("invalid_index_sample");
+  const links = feed.entries.map(entry => {
     // The wrapper is data only. Never request the tracking URL.
     const wrapper = new URL(entry.url);
     const target = wrapper.hostname === "www.bing.com" && wrapper.pathname === "/news/apiclick.aspx"
@@ -76,6 +96,7 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "",
       summary: publicDescription(entry.title, entry.summary_text) };
   });
+  return { links, partial: envelope.clipped || !!feed.next_page_url || rawCount > links.length };
 }
 
 function destination(raw: string, domain: string): string | null {
@@ -90,6 +111,8 @@ function destination(raw: string, domain: string): string | null {
   u.hash = "";
   return u.href;
 }
+
+export type PublicationIndexEvidence = { parsed: number; partial: number; malformed: number; unavailable: number };
 
 // An unresolved short link is private source work, not an article or a
 // publisher-coverage result. It can only resume through the same fixed adapter.
@@ -107,6 +130,7 @@ export async function readPublicationLinks(
   if (!fixed) return { links: [], failure: "unregistered_index" };
   const { domain } = fixed;
   const errors: string[] = [];
+  const indexEvidence: PublicationIndexEvidence = { parsed: 0, partial: 0, malformed: 0, unavailable: 0 };
   const links = new Map<string, Link>();
   const pending = new Map((capture?.pending ?? []).map(row => [row.url, row]));
   const retry = new Map<string, PendingPublicationLink>();
@@ -200,15 +224,18 @@ export async function readPublicationLinks(
     const timer = setTimeout(() => controller.abort(), 12000);
     const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
     try {
-      const entries = await readIndex(endpoint, domain, init);
+      const { links: entries, partial } = await readIndex(endpoint, domain, init);
+      indexEvidence[partial ? "partial" : "parsed"]++;
       await accept(entries, init, controller);
-      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, continuation: continuation(true) };
+      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, continuation: continuation(true), indexEvidence };
       errors.push("no_links");
     } catch (err) {
-      errors.push(err instanceof Error && /^http_\d{3}$/.test(err.message) ? err.message : "unavailable");
+      const malformed = err instanceof SyntaxError || (err instanceof Error && err.message === "invalid_index_sample");
+      indexEvidence[malformed ? "malformed" : "unavailable"]++;
+      errors.push(malformed ? "invalid_index_sample" : err instanceof Error && /^http_\d{3}$/.test(err.message) ? err.message : "unavailable");
     } finally {
       clearTimeout(timer);
     }
   }
-  return { links: [], failure: errors.join(","), continuation: continuation(true) };
+  return { links: [], failure: errors.join(","), continuation: continuation(true), indexEvidence };
 }

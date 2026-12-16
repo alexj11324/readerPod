@@ -24,7 +24,8 @@ import type { PublisherObserver } from "./publisher-observations";
 import { ROOT as DAILY_READING_ROOT } from "./reading-store";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
-import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
+import { publisherCaptureReceipt, sourceSettlementReceipt, type SourceSettlement } from "./discover-source-settlement";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
@@ -52,6 +53,7 @@ import {
 } from "./discover-metadata";
 import {
   discoverCatalogRunPayload,
+  exactEmptySourceCaptureRecorded,
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
   prepareDiscoverCatalogPgSyncOutbox,
@@ -255,6 +257,7 @@ export interface DiscoverCatalogArticle {
 export interface DiscoverCatalogSnapshot {
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
+  collection_verified_empty?: true;
   version: 1;
   automated?: boolean;
   collection_only?: boolean;
@@ -3369,11 +3372,12 @@ export function observePublisherFeed(xml: string, source: DiscoverSourceDef, now
   return { sample: feedArticles(observation.preview, source, nowIso), metadata: observation.metadata };
 }
 
-function readSourceFeed(xml: string, source: DiscoverSourceDef) {
+function readSourceFeed(xml: string, source: DiscoverSourceDef, onRawEntryCount?: (count: number) => void) {
   if (!xml || xml.length < 40) return null;
   return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
     maxEntries: resolveDiscoverSourceItemBudget(source) * 2,
     includeGenerator: true,
+    onRawEntryCount,
   });
 }
 
@@ -3682,12 +3686,17 @@ function dailyRunMarkerKey(runDateUtc: string): string {
   return `discover/daily-run/v1/${runDateUtc}.json`;
 }
 
+export async function dailyDiscoverCollectionState(env: DiscoverEnv, day: string) {
+  const marker = await env.CONTENT_BUCKET?.get(dailyRunMarkerKey(day));
+  if (!marker) return "due";
+  return marker.customMetadata?.source_capture === "verified_empty" ? "verified_empty" : "collected";
+}
+
 export async function isDailyDiscoverRunDue(
   env: DiscoverEnv,
   runDateUtc: string = new Date().toISOString().slice(0, 10)
 ): Promise<boolean> {
-  if (!env.CONTENT_BUCKET) return true;
-  return (await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc))) === null;
+  return (await dailyDiscoverCollectionState(env, runDateUtc)) === "due";
 }
 
 interface HnStoryLike {
@@ -3857,6 +3866,9 @@ async function fetchSingleFeed(
   continuationGone?: boolean;
   continuation?: FeedContinuation;
   indexContinuation?: IndexCaptureContinuation;
+  settlement?: SourceSettlement["disposition"];
+  rawEntries?: number;
+  indexEvidence?: SourceSettlement["indexEvidence"];
   etag?: string;
   lastModified?: string;
 }> {
@@ -3880,6 +3892,10 @@ async function fetchSingleFeed(
       source, items: [...items.values()], ok: items.size > 0, indexContinuation: result.continuation,
       captureContinued: durableCapture && !!prior?.resume && prior.pending.length > 0,
       failure: result.failure ?? "no_eligible_items",
+      settlement: result.indexEvidence
+        ? (result.indexEvidence.parsed || result.indexEvidence.partial ? "sampled" : "unavailable")
+        : (items.size ? "sampled" : "unavailable"),
+      indexEvidence: result.indexEvidence,
     };
   }
   if (source.adapter === "hn_api") {
@@ -3983,12 +3999,17 @@ async function fetchSingleFeed(
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
-    const envelope = completeRss ? await readFeedEnvelope(resp, { timeoutMs }) : null;
-    if (envelope?.clipped && !durableCapture) return { source, items: [], ok: false, failure: "partial_feed" };
-    const xml = envelope?.text ?? await readFeedText(resp, { timeoutMs });
+    const envelope = await readFeedEnvelope(resp, { timeoutMs });
+    if (completeRss && envelope.clipped && !durableCapture) return { source, items: [], ok: false, failure: "partial_feed" };
+    let rawCount: number | undefined;
+    const countEntries = (count: number) => { rawCount = count; };
     const channel = completeRss
-      ? parseCompleteCanonicalFeed(xml, source.feedUrl)
-      : readSourceFeed(xml, source);
+      ? parseCompleteCanonicalFeed(envelope.text, source.feedUrl, countEntries)
+      : readSourceFeed(envelope.text, source, countEntries);
+    // A continuation (even its final page) is not a full source observation
+    // for this run. It must never be recorded as a verified empty source.
+    const settlement = !channel ? "invalid_feed" : envelope.clipped || !!channel.next_page_url || !!continuation
+      ? "sampled" : rawCount === 0 ? "verified_empty_feed" : "parsed";
     const items = feedArticles(channel, source, nowIso, completeRss, durableCapture);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
@@ -4001,7 +4022,7 @@ async function fetchSingleFeed(
       ? { url: next, origin, seen, etag: continuation ? continuation.etag : etag,
           lastModified: continuation ? continuation.lastModified : lastModified } : undefined;
     return {
-      source, items, ok: items.length > 0 || (durableCapture && !!channel),
+      source, items, settlement, rawEntries: channel ? rawCount : undefined, ok: items.length > 0 || (durableCapture && !!channel),
       rssOnlyOrigins: origins, etag: continuation ? continuation.etag : etag,
       lastModified: continuation ? continuation.lastModified : lastModified,
       captureComplete: durableCapture && !!channel && !!envelope && !envelope.clipped && !next,
@@ -4441,10 +4462,35 @@ export async function refreshDiscoverCatalog(
     const captureHead = captureBucket ? await readCaptureCheckpoint(captureBucket) : undefined;
     const storedDay = captureHead && ("closed" in captureHead ? captureHead.closed.day : captureHead.value.day);
     if (storedDay && storedDay > runDateUtc) throw Error("discover_capture_checkpoint_changed");
-    if (captureHead && "closed" in captureHead && storedDay === runDateUtc) {
-      if (priorSnapshot?.daily_run_date === runDateUtc && priorSnapshot.capture_checkpoint_id === captureHead.closed.id &&
-          await captureBucket?.head(dailyRunMarkerKey(runDateUtc))) return priorSnapshot;
-      throw Error("discover_capture_checkpoint_changed");
+    if (captureHead && storedDay === runDateUtc) {
+      const id = "closed" in captureHead ? captureHead.closed.id : captureHead.value.id;
+      // A wholly empty capture has a durable marker/outbox but deliberately
+      // does not replace the last nonempty raw catalog. Its exact receipt is
+      // therefore also the replay witness, including a lost marker ACK.
+      const marker = await captureBucket?.get(dailyRunMarkerKey(runDateUtc));
+      if (marker?.customMetadata?.source_capture === "verified_empty") {
+        const receipt = await marker.json<Omit<DiscoverCatalogSnapshot, "items"> & {
+          run_date: string; completed_at: string; sourceSettlement?: unknown; publisherCapture?: unknown;
+          captureIntake?: { runDate: string; syncKey: string; outboxFingerprint: string; settlementDigest: string };
+          zero_background_ai?: unknown;
+        }>();
+        if (receipt.run_date !== runDateUtc || receipt.daily_run_date !== runDateUtc ||
+            receipt.capture_checkpoint_id !== id || receipt.collection_verified_empty !== true ||
+            receipt.item_count !== 0 || receipt.captureIntake?.runDate !== runDateUtc ||
+            receipt.captureIntake.syncKey !== `full:${runDateUtc}` ||
+            !/^[a-f0-9]{64}$/.test(receipt.captureIntake.outboxFingerprint) ||
+            !/^[a-f0-9]{64}$/.test(receipt.captureIntake.settlementDigest) ||
+            !await exactEmptySourceCaptureRecorded(env, receipt.captureIntake, receipt.completed_at)) {
+          throw Error("discover_capture_checkpoint_changed");
+        }
+        const { run_date, completed_at, sourceSettlement, publisherCapture, captureIntake, zero_background_ai,
+          ...stats } = receipt;
+        return { ...stats, items: [] };
+      }
+      if ("closed" in captureHead) {
+        if (priorSnapshot?.daily_run_date === runDateUtc && priorSnapshot.capture_checkpoint_id === id && marker) return priorSnapshot;
+        throw Error("discover_capture_checkpoint_changed");
+      }
     }
     const open = captureHead && "value" in captureHead ? captureHead : undefined;
     let checkpoint = storedDay === runDateUtc ? open : undefined;
@@ -4746,7 +4792,10 @@ export async function refreshDiscoverCatalog(
             state.etag = result.etag;
             state.lastModified = result.lastModified;
           }
-        } else state.continuation = undefined;
+        }
+        // A valid first page need not contain any canonical articles. Its
+        // same-source cursor still advances; absent coverage permits no
+        // conditional request and does not certify an empty full feed.
       }
     }
 
@@ -5030,12 +5079,54 @@ export async function refreshDiscoverCatalog(
     const rawAlreadyCommitted = !!checkpoint && priorSnapshot?.daily_run_date === runDateUtc &&
       priorSnapshot.capture_checkpoint_id === checkpoint.value.id;
     if (rawAlreadyCommitted) snapshot = priorSnapshot!;
-    if (snapshot.items.length > 0) {
+    const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
+    const verifiedEmpty = scheduled && !snapshot.items.length && activeSources.length > 0 &&
+      activeSources.every(source => settledBySource.get(sourceStateDigest(source))?.settlement === "verified_empty_feed");
+    if (verifiedEmpty) snapshot.collection_verified_empty = true;
+    if (snapshot.items.length || (verifiedEmpty && isDiscoverCatalogPgSyncConfigured(env))) {
       if (env.CONTENT_BUCKET) {
+        const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
+          const reference = sourceStateDigest(source);
+          const result = settledBySource.get(reference);
+          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
+          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
+            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
+            : requiresDirectoryAuthority && !lifecycle ? "unverified"
+            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+            : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
+          return {
+            source: reference, feedRef: readingDigest(source.feedUrl), publisher: publisherHost(source.domain),
+            disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
+              : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
+            observed: result?.items.map(item => item.canonical_url) ?? [],
+            rawEntries: result?.rawEntries,
+            indexEvidence: result?.indexEvidence,
+            notAttempted,
+          };
+        }), isDiscoverCatalogPgSyncConfigured(env) ? items.filter(item => item.daily_feed_key)
+          .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
+        const publisherCapture = sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined;
+        const settlementByPublisher = new Map<string, NonNullable<typeof sourceSettlement>>();
+        for (const row of sourceSettlement ?? []) {
+          const entries = settlementByPublisher.get(row.publisher) ?? [];
+          entries.push(row);
+          settlementByPublisher.set(row.publisher, entries);
+        }
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
-          run: discoverCatalogRunPayload(snapshot),
+          run: { ...discoverCatalogRunPayload(snapshot), ...(publisherCapture ? {
+            source_capture: { completion: verifiedEmpty ? "verified_empty" : "items", publishers: publisherCapture.map(row => ({
+              publisher: row.publisher, sources: row.sources, status: row.status,
+              durable_captured_distinct: row.durableCapturedDistinct,
+              incomplete_source_observations: row.incompleteSourceObservations, dispositions: row.dispositions,
+              receipts: settlementByPublisher.get(row.publisher)?.map(source => ({
+                feed_ref: source.feedRef, disposition: source.disposition, raw_entries: source.rawEntries ?? null,
+                observed_distinct: source.observedDistinct, durable_captured_distinct: source.durableCapturedDistinct,
+                ...(source.indexEvidence ? { index_evidence: source.indexEvidence } : {}),
+              })),
+            })) },
+          } : {}) },
         };
         // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
@@ -5052,7 +5143,7 @@ export async function refreshDiscoverCatalog(
         const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
         const guard = (etag?: string) => durableCapture
           ? { onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" } } : {};
-        if (!rawAlreadyCommitted) {
+        if (!rawAlreadyCommitted && !verifiedEmpty) {
           const rawCommit = await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
             ...metadata, ...guard(catalogParent),
           });
@@ -5066,25 +5157,32 @@ export async function refreshDiscoverCatalog(
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
         if (preparedMetadataTasks) await preparedMetadataTasks.send();
-        if (preparedPgSyncPayload) {
-          // The independent outbox reconciler republishes on a queue failure.
-          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
-        }
         const { items: _items, ...stats } = snapshot;
         await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
-          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at,
+          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at, sourceSettlement,
+          publisherCapture,
+          captureIntake: sourceSettlement && preparedPgSyncPayload?.items_fingerprint ? {
+            runDate: preparedPgSyncPayload.run_date, syncKey: preparedPgSyncPayload.sync_key,
+            outboxFingerprint: preparedPgSyncPayload.items_fingerprint,
+            settlementDigest: preparedPgSyncPayload.run?.source_capture_digest,
+          } : undefined,
           zero_background_ai: {
             translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
             embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,
           },
-        }), metadata);
+        }), verifiedEmpty ? { ...metadata, customMetadata: { source_capture: "verified_empty" } } : metadata);
+        if (preparedPgSyncPayload) {
+          // The marker and outbox must both be durable before the PG consumer
+          // can use a completed source settlement. Existing outbox retry stays.
+          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
         if (checkpoint) {
           // The canonical raw catalog and the existing outbox now own every
           // row. Compact only the exact finished private work checkpoint.
           await sealCaptureCheckpoint(env.CONTENT_BUCKET, runDateUtc, checkpoint.value.id).catch(() => undefined);
         }
       }
-      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
+      if (!verifiedEmpty) inMemoryCatalog = { snapshot, loadedAt: Date.now() };
     }
 
     capturePostHogEvent(

@@ -1847,3 +1847,168 @@ def test_only_explicit_revocations_for_exact_ids_not_paused_or_transient(catalog
         rows[case] for case in ("withdrawn", "preview", "real_hold")
     }
     assert catalog_sync_client.post(endpoint, headers=_AUTH, json={**request, "lane":"archive"}).status_code == 422
+
+
+@pytest.mark.parametrize("case", ["empty_dispositions", "bound_304", "failed", "unattempted", "truncated_parse", "mixed_old"])
+def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_sync_client, case):
+    receipt = {"feed_ref": "b" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+               "observed_distinct": 0, "durable_captured_distinct": 0}
+    row = {"publisher": "fixture.example.org", "sources": 1, "status": "zero_captured",
+           "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+           "dispositions": {"verified_empty_feed": 1}, "receipts": [receipt]}
+    if case == "empty_dispositions":
+        row["dispositions"] = {}
+    elif case == "mixed_old":
+        del row["receipts"]
+    else:
+        kind = {"bound_304": "conditional_unchanged", "failed": "unavailable", "unattempted": "not_attempted",
+                "truncated_parse": "parsed"}[case]
+        row["dispositions"] = {kind: 1}
+        receipt.update(disposition=kind, raw_entries=2 if case == "truncated_parse" else None,
+                       observed_distinct=1 if case == "truncated_parse" else None)
+    data = {"sync_key": "full:2026-12-16:run", "run_date": "2026-12-16", "run": {
+        "generated_at": "2026-12-16T05:02:00Z", "completion_time_source": "daily_run_marker",
+        "source_capture": {"completion": "items", "outbox_fingerprint": "a" * 64, "publishers": [row]},
+    }}
+    denied = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+    assert denied.status_code == 422
+    assert not DiscoverDailyRunLedger.objects.filter(run_date="2026-12-16").exists()
+
+
+@pytest.mark.parametrize("bounded_index", [False, True])
+def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client, bounded_index):
+    row = {
+        "publisher": "proof.example.org", "sources": 1, "status": "zero_captured",
+        "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+        "dispositions": {"verified_empty_feed": 1},
+        "receipts": [{"feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+                      "observed_distinct": 0, "durable_captured_distinct": 0}],
+    }
+    if bounded_index:
+        row.update(status="observation_incomplete", incomplete_source_observations=1, dispositions={"sampled": 1})
+        row["receipts"][0].update(
+            disposition="sampled", raw_entries=None,
+            index_evidence={"parsed": 1, "partial": 0, "malformed": 1, "unavailable": 1},
+        )
+
+    def report(char, minute, scope="run", rank="daily_run_marker", day="2026-12-16"):
+        import hashlib
+        import json
+
+        evidence = {"completion": "items" if bounded_index else "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
+        digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {
+            "sync_key": f"full:{day}:{scope}", "run_date": day,
+            "run": {"generated_at": f"2026-12-16T05:{minute:02d}:00Z", "completion_time_source": rank,
+                    "item_count": 1 if bounded_index else 0, "item_identity_fingerprint": "d" * 64,
+                    "source_capture": evidence, "source_capture_digest": digest},
+        }
+    endpoint = "/discover/catalog/upsert-batch"
+    for invalid in [report("a", 2, "chunk:0"), report("a", 2, day="2026-12-15")]:
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=invalid)
+        assert response.status_code == 400 and "X-ReaderPod-Source-Capture-Final" not in response.headers
+    assert not DiscoverDailyRunLedger.objects.exists()
+
+    newest = report("b", 3)
+    for _ in range(2):
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=newest)
+        assert response.status_code == 200
+        assert response.headers["X-ReaderPod-Source-Capture-Final"] == ("b" * 64 + ":" + newest["run"]["source_capture_digest"])
+    for stale in [report("a", 2), report("a", 4, rank="legacy_snapshot_generated_at"), report("a", 3)]:
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=stale)
+        assert response.status_code == 409 and response.json()["code"] == "source_capture_superseded"
+        assert "X-ReaderPod-Source-Capture-Final" not in response.headers
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert response.headers["X-ReaderPod-Source-Capture-Superseded"] == (
+            stale["run"]["source_capture"]["outbox_fingerprint"] + ":" + stale["run"]["source_capture_digest"]
+        )
+    stored = DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]
+    assert stored["outbox_fingerprint"] == "b" * 64
+    assert stored["publishers"][0]["receipts"] == row["receipts"]
+
+
+@pytest.mark.parametrize("ordering", [
+    "legacy_first", "edge_first", "edge_during_legacy", "unsealed_edge_first", "unsealed_edge_after",
+])
+def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sync_client, ordering):
+    import hashlib
+    import json
+
+    from apps.discovery.jev.client import JevDecisionClient
+    from apps.discovery.supply import HttpConditionalResponse, run_daily_discover_pipeline
+
+    day = "2026-12-15"
+    source = DiscoverySource.objects.create(
+        name="Synthetic legacy feed", site_domain="legacy.example.org", feed_url="https://legacy.example.org/rss",
+        is_active=True,
+    )
+    evidence = {"completion": "verified_empty", "outbox_fingerprint": "a" * 64, "publishers": [{
+        "publisher": "legacy.example.org", "sources": 1, "status": "zero_captured",
+        "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+        "dispositions": {"verified_empty_feed": 1}, "receipts": [{
+            "feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+            "observed_distinct": 0, "durable_captured_distinct": 0,
+        }],
+    }]}
+    digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    data = {
+        "sync_key": f"full:{day}:run", "run_date": day,
+        "run": {"generated_at": f"{day}T05:00:00Z", "completion_time_source": "daily_run_marker",
+                "source_count": 8, "source_capture": evidence, "source_capture_digest": digest},
+    }
+
+    def replicate():
+        reply = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+        assert reply.status_code == 200
+        assert reply.headers["X-ReaderPod-Source-Capture-Final"] == "a" * 64 + ":" + digest
+
+    legacy_fetches = 0
+
+    def fetch(*_args):
+        nonlocal legacy_fetches
+        legacy_fetches += 1
+        if ordering == "edge_during_legacy":
+            replicate()
+        return HttpConditionalResponse(status_code=304)
+
+    if ordering.startswith("unsealed_edge"):
+        old_run = {
+            "sync_key": f"full:{day}:run", "run_date": day,
+            "run": {"generated_at": f"{day}T06:00:00Z", "completion_time_source": "daily_run_marker",
+                    "source_count": 99, "item_count": 1},
+        }
+
+        def unsealed(payload):
+            reply = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=payload)
+            assert reply.status_code == 200
+            assert "X-ReaderPod-Source-Capture-Final" not in reply.headers
+
+        if ordering == "unsealed_edge_first":
+            unsealed(old_run)
+            assert DiscoverDailyRunLedger.objects.get(run_date=day).sources_eligible == 99
+        replicate()
+        unsealed(old_run)
+        old_run["run"]["generated_at"] = f"{day}T04:00:00Z"
+        unsealed(old_run)
+        # Ignoring the unsealed run metrics must not reject legitimate old
+        # clients' catalog item upserts on the same endpoint.
+        canonical = "https://www.bbc.com/news/articles/synthetic-compat-witness"
+        batch = _payload(canonical)
+        batch.update(old_run)
+        unsealed(batch)
+        assert CatalogItem.objects.filter(canonical_url=canonical).exists()
+    else:
+        if ordering == "edge_first":
+            replicate()
+        run_daily_discover_pipeline(
+            run_date=day, sources=[source], fetcher=fetch, jev_client=JevDecisionClient(api_key=""), force=True,
+        )
+        if ordering == "legacy_first":
+            replicate()
+        assert legacy_fetches == (0 if ordering == "edge_first" else 1)
+    stored = DiscoverDailyRunLedger.objects.get(run_date=day)
+    assert stored.sources_eligible == 8
+    assert stored.per_source_metrics["edge_snapshot"]["source_capture"] == evidence
+    assert "Synthetic legacy feed" not in stored.per_source_metrics
+    replicate()
+    assert DiscoverDailyRunLedger.objects.filter(run_date=day).count() == 1

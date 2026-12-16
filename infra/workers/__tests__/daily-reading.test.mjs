@@ -2708,7 +2708,11 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
   await f.execute(repeated.body);
   await f.execute(cycle);
   await assertOriginal();
-  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  const receipt=await f.read(base+"complete.json");
+  // The unchanged neighbor is retained, not recorded as a new publication.
+  assert.equal(receipt.free.reused,1);
+  assert.equal(receipt.published.articles,0);
+  assert.equal(receipt.published.retained_articles,6);
   assert.equal(f.posts.length+f.calls.length,0);
 });
 
@@ -3495,4 +3499,397 @@ test("a shortlink-only incomplete source leaves no qualifying raw rows or comple
   assert.equal(queries,1);
   assert.equal(head,2,"a real failed shortlink is retried without a second discovery query");
   assert.equal(f.posts.length,0);
+});
+
+test("completed source receipt separates actual settled fresh, empty, 304, parse failure, transport and not attempted",async t=>{
+  const f=await setup(t,[]);
+  const tests=["fresh","empty","unchanged","invalid","transport","paused"];
+  const input=tests.map(slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+    adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:slug!=="paused",
+    qualityWeight:0.8,dailyCandidateBudget:10}));
+  const previous=new Date(Date.parse(day)-86400000).toISOString().slice(0,10);
+  f.snapshot.daily_run_date=previous;
+  await f.save();
+  let priorWarmup=true;
+  const capturedUrl="https://fresh.example.org/articles/synthetic-new";
+  const seen=[];
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const u=new URL(String(value));
+    seen.push(u.host);
+    const rss = entries => new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+
+      entries+"</channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+    if(u.host==="fresh.example.org"){
+      const entry="<item><title>Independent Synthetic Astronomy Witness</title><link>"+capturedUrl+"</link>"+
+        "<description>A distinctive article synopsis safely tagged in this fixture.</description><pubDate>"+
+        new Date(now).toUTCString()+"</pubDate></item>";
+      return rss(entry+entry);
+    }
+    if(u.host==="empty.example.org")return rss("");
+    if(u.host==="unchanged.example.org"){
+      if(priorWarmup){
+        const prior=rss("<item><title>Earlier Synthetic Research Notes</title><link>https://unchanged.example.org/articles/prior</link><pubDate>"+
+          new Date(now).toUTCString()+"</pubDate></item>");
+        prior.headers.set("etag","old");
+        return prior;
+      }
+      assert.equal(new Headers(init.headers).get("If-None-Match"),"old");return new Response(null,{status:304});
+    }
+    if(u.host==="invalid.example.org")return new Response("<rss><channel><malformed>");
+    if(u.host==="transport.example.org")throw new TypeError("synthetic network error");
+    throw new Error("Unexpected network");
+  });
+  await refreshDiscoverCatalog(f.env,undefined,[input[2]],{dailyRunDate:previous});
+  priorWarmup=false;
+  seen.length=0;
+  const result=await refreshDiscoverCatalog(f.env,undefined,input,{dailyRunDate:day});
+  assert.equal(result.items.length,2);
+  const receipt=await f.read(marker);
+  const condensed=Object.fromEntries(receipt.sourceSettlement.map(row=>[row.publisher,
+    [row.disposition,row.observedDistinct,row.durableCapturedDistinct]]));
+  assert.deepEqual(condensed,{
+    "fresh.example.org":["parsed",1,1],
+    "empty.example.org":["verified_empty_feed",0,0],
+    "unchanged.example.org":["conditional_unchanged",null,0],
+    "invalid.example.org":["invalid_feed",null,0],
+    "transport.example.org":["unavailable",null,0],
+    "paused.example.org":["not_attempted",null,0],
+  });
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="paused.example.org").notAttempted,"paused");
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="empty.example.org").rawEntries,0);
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="fresh.example.org").rawEntries,2);
+  assert.deepEqual(receipt.publisherCapture.find(row=>row.publisher==="fresh.example.org"),{
+    publisher:"fresh.example.org",sources:1,durableCapturedDistinct:1,incompleteSourceObservations:1,
+    status:"captured",dispositions:{parsed:1}
+  });
+  const status=publisher=>receipt.publisherCapture.find(v=>v.publisher===publisher+".example.org").status;
+  assert.equal(status("empty"),"zero_captured");
+  for(const publisher of ["unchanged","invalid","transport","paused"])assert.equal(status(publisher),"observation_incomplete");
+  assert.equal(receipt.run_date,day);
+  assert.equal(receipt.captureIntake.runDate,day);
+  assert.equal(receipt.captureIntake.syncKey,"full:"+day);
+  const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+  assert.equal(outbox.items_fingerprint,receipt.captureIntake.outboxFingerprint);
+  const before=[...seen];
+  await scheduleDailyReading(f.env,clock("05:15"));
+  assert.deepEqual(seen,before,"the existing day marker prevents another origin poll");
+  assert.deepEqual(await f.read(marker),receipt,"duplicate scheduled delivery does not record another receipt");
+  assert.equal(seen.includes("paused.example.org"),false);
+  assert.equal(JSON.stringify(receipt.sourceSettlement).includes(capturedUrl),false);
+  assert.ok([...f.bucket.store.keys()].some(key=>key.includes("outbox")));
+});
+
+
+test("publisher capture denominators do not double count shared canonical metadata or report an uncommitted outbox",async()=>{
+  const {publisherCaptureReceipt, sourceSettlementReceipt}=await import("../discover-source-settlement.ts");
+  const url="https://same-publisher.example.org/articles/fixture";
+  const common={publisher:"same-publisher.example.org",disposition:"parsed",observed:[url],rawEntries:1};
+  const rows=[{...common,source:"official-rss",feedRef:"exact-rss"},{...common,source:"official-index",feedRef:"exact-index"}];
+  const captured=sourceSettlementReceipt(rows,[{source:"official-index",url},{source:"official-index",url}]);
+  assert.deepEqual(captured.map(row=>row.durableCapturedDistinct),[0,1]);
+  assert.equal(publisherCaptureReceipt(captured)[0].durableCapturedDistinct,1);
+  const absent=publisherCaptureReceipt(sourceSettlementReceipt(rows,null))[0];
+  assert.equal(absent.durableCapturedDistinct,null);
+  assert.equal(absent.status,"intake_unconfirmed");
+});
+
+for(const mode of ["no-matches","mixed","all-failed","match","valid-null-siblings"]){
+  test("bounded index observation stays distinct from both complete zero and fresh transport failure: "+mode,async t=>{
+    const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+    const f=await setup(t,[]);
+    const index=PUBLICATION_INDEXES[0];
+    const ordinary={slug:"fixture-feed",domain:"fixture-feed.example.org",feedUrl:"https://fixture-feed.example.org/rss",
+      adapter:"rss",name:"Synthetic Source",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:10};
+    const calls=[];
+    const rss=(entries="")=>new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+entries+"</channel></rss>");
+    t.mock.method(globalThis,"fetch",async value=>{
+      const url=new URL(String(value));
+      calls.push(url.host);
+      if(url.host==="fixture-feed.example.org")return rss(
+        "<item><title>Independent Synthetic Astronomy Witness</title><link>https://fixture-feed.example.org/articles/example</link>"+
+        "<description>Distinctive fictional article synopsis.</description><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>");
+      if(url.host==="public.api.bsky.app"){
+        if(mode==="mixed")return Response.json({feed:[null]});
+        if(mode==="all-failed")return new Response(null,{status:503});
+        const good={post:{author:{handle:index.domain},record:{createdAt:now},
+          embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}};
+        return Response.json({feed:mode==="match"?[good]:mode==="valid-null-siblings"?[null,good,{wrong_shape:true}]:[]});
+      }
+      if(url.host==="www.bing.com"){
+        if(mode==="mixed")return new Response(null,{status:503});
+        return mode==="all-failed"?new Response("<html>not a feed</html>"):rss();
+      }
+      if(url.host==="hn.algolia.com"){
+        return mode==="all-failed"?new Response(null,{status:503}):Response.json({hits:[]});
+      }
+      throw new Error("Unexpected network");
+    });
+    await refreshDiscoverCatalog(f.env,undefined,[ordinary,index],{dailyRunDate:day});
+    const receipt=await f.read(marker);
+    const source=receipt.sourceSettlement.find(x=>x.publisher===index.domain);
+    const aggregate=receipt.publisherCapture.find(x=>x.publisher===index.domain);
+    const expected={
+      "no-matches":["sampled",0,{parsed:3,partial:0,malformed:0,unavailable:0}],
+      "mixed":["sampled",0,{parsed:1,partial:0,malformed:1,unavailable:1}],
+      "all-failed":["unavailable",null,{parsed:0,partial:0,malformed:1,unavailable:2}],
+      "match":["sampled",1,{parsed:1,partial:0,malformed:0,unavailable:0}],
+      "valid-null-siblings":["sampled",1,{parsed:0,partial:1,malformed:0,unavailable:0}],
+    }[mode];
+    assert.deepEqual([source.disposition,source.observedDistinct,source.indexEvidence],expected);
+    assert.equal(aggregate.incompleteSourceObservations,1);
+    const matched=mode==="match"||mode==="valid-null-siblings";
+    assert.equal(aggregate.status,matched?"captured":"observation_incomplete");
+    assert.deepEqual(calls.filter(host=>["public.api.bsky.app","www.bing.com","hn.algolia.com"].includes(host)),
+      matched?["public.api.bsky.app"]:["public.api.bsky.app","www.bing.com","hn.algolia.com"]);
+    assert.equal(calls.includes(index.domain),false,"index discovery must not request the publisher");
+    const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+    const contract=outbox.run.source_capture.publishers.find(x=>x.publisher===index.domain).receipts[0];
+    assert.deepEqual(contract.index_evidence,expected[2]);
+    assert.equal(contract.observed_distinct,expected[1]);
+  });
+}
+test("exact still-approved stored body inside 26h lease needs no repeat origin inspection",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,0);
+  const row=from.f.items[0];
+  const key=readingKey(row.canonical_url);
+  f.bucket.store.get(key).uploaded=new Date(Date.now()-3*3600_000);
+  const oldProof=await f.bucket.get(key);
+  f.items.push(row);
+  f.snapshot.item_count=f.items.length;
+  await f.save();
+  const [job]=await startFree(f);
+  await f.execute(job.body);
+  assert.deepEqual(f.tasks,[],"a retained body adds no new publication wake");
+  await f.execute(cycle);
+  const pool=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(pool.items.some(i=>i.id===row.id&&i.jev_evidence_hash===row.jev_evidence_hash),true);
+  assert.equal(f.posts.length,0);
+  assert.equal(f.calls.length,0,"unchanged still-current approval already owns a valid body");
+  const receipt=await f.read(base+"complete.json");
+  assert.equal(receipt.free.reused,1);
+  assert.equal(receipt.published.articles,0);
+  assert.equal(receipt.published.retained_articles,1);
+  assert.equal((await f.bucket.get(key)).etag,oldProof.etag);
+  assert.equal((await f.bucket.get(key)).uploaded.getTime(),oldProof.uploaded.getTime());
+});
+
+for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection"]) {
+  test("stored approval reuse keeps required checks: "+kind,async t=>{
+    const from=await priorPool(t,1);
+    const f=await nextPool(t,from,0);
+    const old=from.f.items[0];
+    const key=readingKey(old.canonical_url);
+    f.bucket.store.get(key).uploaded=new Date(Date.now()-(kind==="expired"?27:3)*3600_000);
+    const item={...old};
+    if(kind==="changed-approved-tuple") {
+      item.title="A different assessment needs a current body";
+      await assessCatalogBatch(f.env,[item]);
+      assert.notEqual(item.jev_evidence_hash,old.jev_evidence_hash);
+    }
+    f.items.push(item);
+    f.snapshot.item_count=f.items.length;
+    await f.save();
+    const jobs=await startFree(f);
+    assert.equal(jobs.length,1);
+    if(kind==="withdrawn-after-selection") {
+      f.directory.is_active=false;
+      f.directory.is_withdrawn=true;
+    }
+    await f.execute(jobs[0].body);
+    await f.drain();
+    await f.execute(cycle);
+    assert.equal(f.posts.length,0);
+    assert.equal(f.calls.length,kind==="withdrawn-after-selection"?0:1);
+    const result=await f.read(PUBLISHED_READING_KEY);
+    if(kind==="withdrawn-after-selection") {
+      assert.ok(!(await f.read(PUBLISHED_READING_KEY)).items.some(x=>x.id===old.id));
+    } else {
+      assert.ok(result.items.some(x=>x.id===item.id&&x.jev_evidence_hash===item.jev_evidence_hash));
+      assert.ok((await f.bucket.get(key)).uploaded.getTime()>Date.now()-3600_000);
+    }
+  });
+}
+
+test("one publication invocation shares its verified raw catalog and ordinary source directory",async t=>{
+  const from=await priorPool(t,3);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  let rawReads=0,directoryReads=0;
+  const r2=f.bucket.get.bind(f.bucket);
+  f.bucket.get=async(k,...rest)=>{
+    if(k===DISCOVER_CATALOG_R2_KEY)rawReads++;
+    return r2(k,...rest);
+  };
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/source-directory")||url.endsWith("/source-states"))directoryReads++;
+    return fetch1(input,init);
+  });
+  await f.execute(projection);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,4);
+  assert.equal(rawReads,1);
+  assert.equal(directoryReads,1);
+});
+
+test("a competing publication during the single raw read still wins the pointer CAS",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  const r2=f.bucket.get.bind(f.bucket);
+  const winning={...await f.read(PUBLISHED_READING_KEY),competing_publication:true};
+  let replaced=false;
+  f.bucket.get=async(k,...rest)=>{
+    const value=await r2(k,...rest);
+    if(k===DISCOVER_CATALOG_R2_KEY&&!replaced){
+      replaced=true;
+      await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(winning));
+    }
+    return value;
+  };
+  await assert.rejects(()=>f.execute(projection),/publication_changed/);
+  assert.equal(replaced,true);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),winning);
+});
+
+test("the one publication snapshot cannot outlive its lease during a slow directory read",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  const started=Date.now();
+  let mockNow=started;
+  t.mock.method(Date,"now",()=>mockNow);
+  // Valid when read, stale by the time the current source directory returns.
+  f.snapshot.run_completed_at=new Date(started-26*3600_000+1).toISOString();
+  await f.save();
+  const existing=await f.bucket.get(PUBLISHED_READING_KEY);
+  const fetch1=globalThis.fetch;
+  let directoryReads=0;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/source-directory")||url.endsWith("/source-states")){
+      directoryReads++;
+      mockNow+=5;
+    }
+    return fetch1(input,init);
+  });
+  await assert.rejects(()=>f.execute(projection),/reading_catalog_not_current/);
+  assert.equal(directoryReads,1);
+  assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),existing);
+});
+
+for(const loseAck of [false,true]) test("verified empty ordinary collection replays its exact receipt without a raw pointer: "+loseAck,async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const origin="empty-source.example.org";
+  const source={slug:"exact-empty-feed",domain:origin,feedUrl:"https://"+origin+"/rss",
+    adapter:"rss",name:"Synthetic empty journal",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5};
+  let upstream=0, finalCalls=0;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    if(new URL(String(value)).host==="backend.example"){
+      const request=JSON.parse(init.body);
+      assert.equal(init.headers["X-Worker-Secret"],"example");
+      assert.equal(request.sync_key,"full:"+day+":run");
+      assert.deepEqual(request.items,[]);
+      finalCalls++;
+      const hash=request.run.source_capture.outbox_fingerprint+":"+request.run.source_capture_digest;
+      return Response.json({ok:true,sync_key:request.sync_key,skipped_items:0},{headers:{"X-ReaderPod-Source-Capture-Final":hash,"Cache-Control":"private, no-store"}});
+    }
+    assert.equal(new URL(String(value)).host,origin);
+    upstream++;
+    return new Response('<rss version="2.0"><channel><title>A verified empty journal</title></channel></rss>',{
+      headers:{etag:'"empty"'}
+    });
+  });
+  const rawBefore=await f.read(DISCOVER_CATALOG_R2_KEY);
+  const put=f.bucket.put.bind(f.bucket);
+  if(loseAck) f.bucket.put=async(key,...args)=>{
+    const result=await put(key,...args);
+    if(key===marker)throw Error("synthetic marker ACK lost");
+    return result;
+  };
+  const run=()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  if(loseAck) await assert.rejects(run,/synthetic marker ACK lost/);
+  else assert.equal((await run()).collection_verified_empty,true);
+  f.bucket.put=put;
+  const authoritative=await f.read(marker);
+  const fingerprint=authoritative.captureIntake.outboxFingerprint;
+  const outboxKey="discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json";
+  assert.equal((await f.read(outboxKey)).items_fingerprint,fingerprint);
+  assert.equal((await f.read(outboxKey)).run.source_capture.completion,"verified_empty");
+  assert.equal((await run()).collection_verified_empty,true);
+  assert.equal(upstream,1);
+  assert.deepEqual(await f.read(marker),authoritative);
+  assert.deepEqual(await f.read(DISCOVER_CATALOG_R2_KEY),rawBefore);
+  for (const wrong of [
+    {...authoritative,capture_checkpoint_id:"different-checkpoint"},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,syncKey:"full:wrong-day"}},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,settlementDigest:"f".repeat(64)}},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,outboxFingerprint:"e".repeat(64)}},
+  ]) {
+    await f.bucket.put(marker, JSON.stringify(wrong), {customMetadata:{source_capture:"verified_empty"}});
+    await assert.rejects(run,/discover_capture_checkpoint_changed/);
+    assert.equal(upstream,1);
+    assert.deepEqual(await f.read(marker),wrong);
+    assert.equal((await f.read(outboxKey)).items_fingerprint,fingerprint);
+  }
+  await f.bucket.put(marker,JSON.stringify(authoritative),{customMetadata:{source_capture:"verified_empty"}});
+  const pending=(await f.read(outboxKey));
+  let acked=0;
+  await worker.queue({messages:[{body:pending,attempts:1,ack(){acked++;},
+    retry(){assert.fail("unexpected verified empty intake retry");}}]},f.env,context);
+  assert.equal(acked,1);
+  assert.equal(finalCalls,1);
+  assert.equal(await f.read(outboxKey),undefined);
+  assert.equal((await run()).collection_verified_empty,true,"settled success is enough after outbox cleanup");
+  assert.equal(upstream,1);
+});
+
+test("an empty first feed page with a valid next cursor survives another source committing", async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const sources=["paged-empty","sibling"].map(slug=>({
+    slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+    adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5,
+  }));
+  const [paged,sibling]=sources;
+  const next=paged.feedUrl+"?page=2";
+  const tail="https://"+paged.domain+"/articles/synthetic-tail";
+  const kept="https://"+sibling.domain+"/articles/synthetic-ordinary";
+  const requests=[];
+  const rss=(url,cursor)=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic journal</title>'+
+    (cursor?'<atom:link rel="next" href="'+cursor+'"/>':"")+
+    (url?"<item><title>Fictional Research Witness</title><link>"+url+
+      "</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>":"")+"</channel></rss>";
+  let tailFailure=true;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const url=String(value);
+    const tag=new Headers(init.headers).get("If-None-Match");
+    requests.push([url,tag]);
+    if(url===paged.feedUrl)return new Response(rss(null,next),{headers:{etag:'"head"'}});
+    if(url===next&&tailFailure){tailFailure=false;return new Response(null,{status:503});}
+    if(url===next)return new Response(rss(tail));
+    if(url===sibling.feedUrl)return new Response(tag?null:rss(kept),{status:tag?304:200,headers:{etag:'"sibling"'}});
+    throw Error("unexpected synthetic URL");
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,sources,{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  const state=async()=>(await f.read("discover/source-state/v1.json"))[paged.slug];
+  assert.deepEqual((await run(0)).items.map(row=>row.canonical_url),[kept]);
+  assert.equal((await state()).etag,undefined);
+  assert.equal((await state()).continuation?.url,next);
+  assert.equal((await f.read(marker)).sourceSettlement.find(row=>row.publisher===paged.domain).disposition,"sampled");
+  assert.deepEqual((await run(1)).items.map(row=>row.canonical_url),[kept]);
+  assert.equal((await state()).continuation?.url,next);
+  assert.deepEqual(new Set((await run(2)).items.map(row=>row.canonical_url)),new Set([kept,tail]));
+  assert.equal((await state()).etag,'"head"');
+  assert.equal((await state()).continuation,undefined);
+  assert.deepEqual(requests.filter(([url])=>url.startsWith(paged.feedUrl)),[[paged.feedUrl,null],[next,null],[next,null]]);
 });

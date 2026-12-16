@@ -45,6 +45,7 @@ from apps.discovery.models import (
     ExternalTrendSignal,
 )
 from apps.discovery.registry import normalize_domain
+from apps.discovery.source_capture_review import preserve_source_reviews
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
@@ -968,6 +969,10 @@ def _upsert_v2_candidate(
     return item, created
 
 
+def _edge_source_settled(metrics: dict[str, Any]) -> bool:
+    return (metrics.get("edge_snapshot") or {}).get("source_capture") is not None
+
+
 def run_daily_discover_pipeline(
     *,
     run_date: str | None = None,
@@ -981,7 +986,8 @@ def run_daily_discover_pipeline(
     """Execute one idempotent 24h Discover V2 daily run with zero background generative AI."""
     target_date = run_date or timezone.now().strftime("%Y-%m-%d")
     existing_ledger = DiscoverDailyRunLedger.objects.filter(run_date=target_date).first()
-    if existing_ledger is not None and not force:
+    if existing_ledger is not None and (not force or _edge_source_settled(existing_ledger.per_source_metrics or {})):
+        # Force can rerun the legacy job, not an already settled Edge run.
         return existing_ledger
 
     if existing_ledger is not None:
@@ -1131,7 +1137,14 @@ def run_daily_discover_pipeline(
     ledger.google_ranking_calls = 0
     ledger.paid_search_calls = 0
     ledger.paid_x_api_calls = 0
-    ledger.per_source_metrics = per_source_metrics
     ledger.completed_at = timezone.now()
-    ledger.save()
+    with transaction.atomic():
+        current = DiscoverDailyRunLedger.objects.select_for_update().get(pk=ledger.pk)
+        current_metrics = current.per_source_metrics or {}
+        # Once the Edge-owned run has settled, the legacy collector cannot
+        # overwrite the same day's authoritative receipt or its counters.
+        if _edge_source_settled(current_metrics):
+            return current
+        ledger.per_source_metrics = preserve_source_reviews(per_source_metrics, current_metrics)
+        ledger.save()
     return ledger

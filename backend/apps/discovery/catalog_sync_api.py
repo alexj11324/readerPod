@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -64,6 +65,7 @@ from apps.discovery.service import (
     normalize_topics,
 )
 from apps.discovery.slugs import author_slug
+from apps.discovery.source_capture_review import SourceCaptureEvidence, preserve_source_reviews
 from apps.discovery.viewport_history_api import router as viewport_history_router
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
@@ -158,6 +160,8 @@ class DiscoverCatalogSyncRunSchema(Schema):
     jev_estimated_cost_usd: float = 0.0
     jev_last_error: str | None = None
     zero_background_ai: dict[str, int] = Field(default_factory=dict)
+    source_capture: SourceCaptureEvidence | None = None
+    source_capture_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class DiscoverCatalogSyncBatchSchema(Schema):
@@ -236,7 +240,7 @@ def _completion_time_source_rank(value: Any) -> int:
     return 1 if value in {"run_completed_at", "daily_run_marker"} else 0
 
 
-def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> None:
+def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> bool:
     """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
 
     Queue delivery is at-least-once and same-day force refreshes are legal. Trusted collection
@@ -248,6 +252,10 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
     """
     incoming_generated_at = _aware_datetime(run.generated_at)
     exact_metrics = _pydantic_json_dict(run)
+    if run.source_capture is not None:
+        # Omitted optional evidence stays omitted in older, exact receipts.
+        # Otherwise a new default null would turn a replay into a false conflict.
+        exact_metrics["source_capture"] = run.source_capture.model_dump(mode="json", exclude_unset=True)
     zero_ai = run.zero_background_ai or {}
     values = {
         "status": "completed",
@@ -298,31 +306,46 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
                 started_at=incoming_generated_at,
                 **values,
             )
-            return
+            return True
 
         metrics = ledger.per_source_metrics or {}
         edge_snapshot = metrics.get("edge_snapshot") or {}
-        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
-        incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
-        stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
-        same_projection = bool(
-            run.item_identity_fingerprint
-            and edge_snapshot.get("item_identity_fingerprint")
-            and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
-        )
-        if same_projection and incoming_source_rank < stored_source_rank:
-            return
-        if (
-            (not same_projection or incoming_source_rank == stored_source_rank)
-            and stored_generated_at is not None
-            and incoming_generated_at < stored_generated_at
-        ):
-            return
+        exact_replay = edge_snapshot == exact_metrics
+        if exact_replay:
+            return True
+        incoming_sealed = run.source_capture is not None
+        stored_sealed = edge_snapshot.get("source_capture") is not None
+        # A run without final settlement (old Worker or legacy projection)
+        # cannot erase authoritative intake regardless of its generated time.
+        # Its ordinary item upserts and legacy HTTP ACK remain unchanged.
+        if stored_sealed and not incoming_sealed:
+            return False
+        if incoming_sealed == stored_sealed:
+            stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
+            incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
+            stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
+            same_projection = bool(
+                run.item_identity_fingerprint
+                and edge_snapshot.get("item_identity_fingerprint")
+                and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
+            )
+            if same_projection and incoming_source_rank < stored_source_rank:
+                return False
+            if (
+                (not same_projection or incoming_source_rank == stored_source_rank)
+                and stored_generated_at is not None
+                and incoming_generated_at < stored_generated_at
+            ):
+                return False
+            if incoming_sealed and stored_generated_at == incoming_generated_at and incoming_source_rank <= stored_source_rank:
+                return False  # Nonidentical source facts tied at the same authoritative cutoff.
+        values["per_source_metrics"] = preserve_source_reviews(values["per_source_metrics"], metrics)
         for field, value in values.items():
             setattr(ledger, field, value)
         if ledger.started_at is None or incoming_generated_at < ledger.started_at:
             ledger.started_at = incoming_generated_at
         ledger.save()
+        return True
 
 
 
@@ -963,10 +986,10 @@ def _refresh_existing_topics(
 @router.post(
     "/catalog/upsert-batch",
     auth=worker_secret_auth,
-    response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema},
+    response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="upsertDiscoverCatalogBatch",
 )
-def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema):
+def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema, response: HttpResponse):
     """Idempotently upsert Zone A public Edge catalog metadata into the authoritative PostgreSQL catalog.
 
     The Edge R2 snapshot remains a bounded serving cache; this endpoint is the expand-only
@@ -981,6 +1004,23 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 message=f"Catalog sync batches are limited to {MAX_CATALOG_SYNC_BATCH} items.",
             ),
         )
+
+    source_capture = payload.run.source_capture if payload.run else None
+    capture_digest = None
+    if source_capture is not None:
+        capture_digest = hashlib.sha256(json.dumps(
+            [payload.run_date, source_capture.model_dump(mode="json", exclude_unset=True)],
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()).hexdigest()
+    if source_capture is not None and (
+        not payload.run or payload.run.source_capture_digest != capture_digest
+        or payload.sync_key != f"full:{payload.run_date}:run" or payload.items or payload.sources
+        or _aware_datetime(payload.run.generated_at).astimezone(UTC).date().isoformat() != payload.run_date
+        or (source_capture.completion == "verified_empty") != (payload.run.item_count == 0)
+    ):
+        return Status(400, ErrorResponseSchema(
+            code="source_capture_not_final", message="Source capture evidence requires final intake settlement.",
+        ))
 
     jev_refresh = payload.sync_key.startswith("jev-refresh:")
     reading_refresh = payload.sync_key.startswith("jev-refresh:reading:")
@@ -1338,7 +1378,16 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         refresh_editorial_facets(facet_ids)
 
     if payload.run is not None and not selective_refresh:
-        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
+        stored = _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
+        if source_capture is not None:
+            if not stored:
+                response.headers["X-ReaderPod-Source-Capture-Superseded"] = f"{source_capture.outbox_fingerprint}:{capture_digest}"
+                response.headers["Cache-Control"] = "private, no-store"
+                return Status(409, ErrorResponseSchema(
+                    code="source_capture_superseded", message="Newer authoritative source evidence is already recorded.",
+                ))
+            response.headers["X-ReaderPod-Source-Capture-Final"] = f"{source_capture.outbox_fingerprint}:{capture_digest}"
+            response.headers["Cache-Control"] = "private, no-store"
 
     return Status(
         200,
