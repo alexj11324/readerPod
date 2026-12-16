@@ -1925,3 +1925,56 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
     stored = DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]
     assert stored["outbox_fingerprint"] == "b" * 64
     assert stored["publishers"][0]["receipts"] == row["receipts"]
+
+
+@pytest.mark.parametrize("ordering", ["legacy_first", "edge_first", "edge_during_legacy"])
+def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sync_client, ordering):
+    import hashlib
+    import json
+
+    from apps.discovery.jev.client import JevDecisionClient
+    from apps.discovery.supply import HttpConditionalResponse, run_daily_discover_pipeline
+
+    day = "2026-12-15"
+    source = DiscoverySource.objects.create(
+        name="Synthetic legacy feed", site_domain="legacy.example.org", feed_url="https://legacy.example.org/rss",
+        is_active=True,
+    )
+    evidence = {"completion": "verified_empty", "outbox_fingerprint": "a" * 64, "publishers": [{
+        "publisher": "legacy.example.org", "sources": 1, "status": "zero_captured",
+        "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+        "dispositions": {"verified_empty_feed": 1}, "receipts": [{
+            "feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+            "observed_distinct": 0, "durable_captured_distinct": 0,
+        }],
+    }]}
+    digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    data = {
+        "sync_key": f"full:{day}:run", "run_date": day,
+        "run": {"generated_at": f"{day}T05:00:00Z", "completion_time_source": "daily_run_marker",
+                "source_count": 8, "source_capture": evidence, "source_capture_digest": digest},
+    }
+
+    def replicate():
+        reply = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+        assert reply.status_code == 200
+        assert reply.headers["X-ReaderPod-Source-Capture-Final"] == "a" * 64 + ":" + digest
+
+    def fetch(*_args):
+        if ordering == "edge_during_legacy":
+            replicate()
+        return HttpConditionalResponse(status_code=304)
+
+    if ordering == "edge_first":
+        replicate()
+    run_daily_discover_pipeline(
+        run_date=day, sources=[source], fetcher=fetch, jev_client=JevDecisionClient(api_key=""), force=True,
+    )
+    if ordering == "legacy_first":
+        replicate()
+    stored = DiscoverDailyRunLedger.objects.get(run_date=day)
+    assert stored.sources_eligible == 8
+    assert stored.per_source_metrics["edge_snapshot"]["source_capture"] == evidence
+    assert "Synthetic legacy feed" not in stored.per_source_metrics
+    replicate()
+    assert DiscoverDailyRunLedger.objects.filter(run_date=day).count() == 1

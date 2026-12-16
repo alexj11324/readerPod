@@ -313,7 +313,12 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         exact_replay = edge_snapshot == exact_metrics
         if exact_replay:
             return True
-        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
+        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at"))
+        # The local legacy job's wall-clock completion is not evidence about
+        # when a separately signed Edge capture settled. Keep the legacy
+        # fallback only for requests without final source evidence.
+        if stored_generated_at is None and (edge_snapshot or run.source_capture is None):
+            stored_generated_at = ledger.completed_at
         incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
         stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
         same_projection = bool(

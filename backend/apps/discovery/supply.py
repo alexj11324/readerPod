@@ -1135,6 +1135,11 @@ def run_daily_discover_pipeline(
     ledger.completed_at = timezone.now()
     with transaction.atomic():
         current = DiscoverDailyRunLedger.objects.select_for_update().get(pk=ledger.pk)
-        ledger.per_source_metrics = preserve_source_reviews(per_source_metrics, current.per_source_metrics or {})
+        current_metrics = current.per_source_metrics or {}
+        # Once the Edge-owned run has settled, the legacy collector cannot
+        # overwrite the same day's authoritative receipt or its counters.
+        if (current_metrics.get("edge_snapshot") or {}).get("source_capture") is not None:
+            return current
+        ledger.per_source_metrics = preserve_source_reviews(per_source_metrics, current_metrics)
         ledger.save()
     return ledger

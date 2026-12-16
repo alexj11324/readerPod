@@ -1,5 +1,5 @@
 import type { DiscoverSourceDef } from "./discover";
-import { parseCanonicalFeed, readFeedText, stripHtmlToPlainText } from "./feed-parser";
+import { parseCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
 const bluesky = (domain: string) =>
@@ -81,7 +81,11 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
       row => typeof row.title === "string" && typeof row.url === "string" && typeof row.created_at === "string");
     return { links: rows.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at })), partial };
   }
-  const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
+  const envelope = await readFeedEnvelope(response);
+  let rawCount = 0;
+  const feed = parseCanonicalFeed(envelope.text, endpoint, {
+    maxEntries: 40, onRawEntryCount: count => { rawCount = count; },
+  });
   if (!feed) throw new Error("invalid_index_sample");
   const links = feed.entries.map(entry => {
     // The wrapper is data only. Never request the tracking URL.
@@ -91,7 +95,7 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "",
       summary: publicDescription(entry.title, entry.summary_text) };
   });
-  return { links, partial: false };
+  return { links, partial: envelope.clipped || !!feed.next_page_url || rawCount > links.length };
 }
 
 function destination(raw: string, domain: string): string | null {

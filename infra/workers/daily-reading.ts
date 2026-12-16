@@ -199,6 +199,7 @@ export async function scheduleDailyReading(
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
     if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
+      phase?.("retraction");
       if (at.getUTCMinutes() === 0) await retractInactive(env);
       return;
     }

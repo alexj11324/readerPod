@@ -101,3 +101,18 @@ test("index fallback filters off-domain HN results and rejects arbitrary feed in
   await readPublicationLinks({ ...reuters, feedUrl: "https://other.example/rss" }, now, 2, "test");
   assert.equal(calls.length, 3);
 });
+
+test("a bounded index with an advertised continuation keeps its link but reports partial without following it", async t => {
+  const destination = "https://www.caixinglobal.com/2026/synthetic-market-brief.html";
+  const upstream = [];
+  t.mock.method(globalThis, "fetch", async value => {
+    upstream.push(value);
+    return new Response(`<feed xmlns="http://www.w3.org/2005/Atom"><title>Sampled headlines</title>
+      <link rel="next" href="https://www.bing.com/news/search?page=2"/>
+      <entry><title>${title}</title><link href="${destination}"/><published>${now}</published></entry></feed>`);
+  });
+  const result = await readPublicationLinks(caixin, now, 10, "test");
+  assert.deepEqual(result.links.map(link => link.url), [destination]);
+  assert.deepEqual(result.indexEvidence, {parsed: 0, partial: 1, malformed: 0, unavailable: 0});
+  assert.deepEqual(upstream, [caixin.feedUrl]);
+});
