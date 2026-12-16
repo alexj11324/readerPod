@@ -518,7 +518,9 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["is_withdrawn"] is True
 
 
-def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client):
+def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client, record_property):
+    from time import perf_counter
+
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
@@ -565,9 +567,23 @@ def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_v
     sql = " ".join(q["sql"].lower() for q in scoped_queries)
     assert "discovery_author_profile" not in sql and "substack" in sql
     assert catalog_sync_client.get(root + "?purpose=acquisition").status_code == 401
+    # Warm serial loopback service timing; not a production SLO or threshold.
+    samples = {"legacy": [], "acquisition": []}
+    for i in range(8):
+        modes = ("legacy", "acquisition") if i % 2 == 0 else ("acquisition", "legacy")
+        for mode in modes:
+            started = perf_counter()
+            r = catalog_sync_client.get(root if mode == "legacy" else root + "?purpose=acquisition", headers=_AUTH)
+            samples[mode].append(round((perf_counter() - started) * 1000, 3))
+            assert r.status_code == 200
+    for mode, ms in samples.items():
+        record_property(f"{mode}_warm_serial_ms", sorted(ms))
+    record_property("legacy_and_acquisition_query_counts", [len(legacy_queries), len(scoped_queries)])
 
 
-def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client):
+def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client, record_property):
+    import json
+
     from apps.discovery.public_metadata import directory_feed_key
 
     root = "/discover/catalog/source-directory?purpose=acquisition"
@@ -578,8 +594,18 @@ def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative
     right = DiscoverySource.objects.create(name="Synthetic conflicting label", feed_url=alias,
                                            site_domain="other-label.example", is_active=False, is_withdrawn=True)
     assert directory_feed_key(original) == directory_feed_key(alias)
-    assert list(DiscoverySource.objects.filter(feed_url=original).values_list("pk", flat=True)) == [left.pk]
-    assert list(DiscoverySource.objects.filter(site_domain=left.site_domain).values_list("pk", flat=True)) == [left.pk]
+    probes = {
+        "raw_feed_url": DiscoverySource.objects.filter(feed_url=original),
+        "site_domain": DiscoverySource.objects.filter(site_domain=left.site_domain),
+    }
+    for lookup, qs in probes.items():
+        ids = qs.values_list("pk", flat=True)
+        assert list(ids) == [left.pk]
+        plan = json.loads(ids.explain(format="json", analyze=True))[0]
+        record_property(lookup + "_existing_pgspec", {
+            "plan": plan["Plan"]["Node Type"], "rows": plan["Plan"]["Actual Rows"],
+            "milliseconds": plan["Execution Time"],
+        })
     scoped = catalog_sync_client.get(root, headers=_AUTH)
     assert scoped.status_code == 200 and scoped.json()["purpose"] == "acquisition"
     rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
