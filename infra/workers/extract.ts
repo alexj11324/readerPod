@@ -50,6 +50,7 @@ import {
 import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
+  isOriginRestrictionReason,
   isOriginRestrictionStatus,
   isPrivateOrBlockedHost,
   matchUrlResolverAdapter,
@@ -2630,9 +2631,12 @@ export async function extractArticleFromHtml(
     articleAccess: articleAccessMeta,
     articleTemplate: articleTemplateMeta,
     // Account controls in site chrome are not part of the article.
-    passwordWall: Array.from(origDoc.querySelectorAll('input[type="password" i]')).some(input =>
-      !origDoc.querySelector("article") || input.closest("article, main") !== null ||
-      input.closest("header, nav, footer") === null),
+    passwordWall: Array.from(origDoc.querySelectorAll('input[type="password" i]')).some(input => {
+      if (!origDoc.querySelector("article") || input.closest("article, main")) return true;
+      const dialog = input.closest("dialog");
+      if (dialog) return dialog.hasAttribute("open");
+      return input.closest("header, nav, footer") === null;
+    }),
   });
 
   if (publicOnly && jsonLd.declaredWordCount) {
@@ -3888,11 +3892,11 @@ async function fetchFirecrawlLocalFallback(
   }
 }
 
-async function fetchCfBrowserRunFallback(
+export async function fetchCfBrowserRunFallback(
   targetUrl: string,
   browserRunUrl: string,
   token?: string
-): Promise<WebExtractResponse | null> {
+): Promise<WebExtractResponse | "publisher_restricted" | "article_identity_conflict" | null> {
   if (!browserRunUrl.trim()) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CF_BROWSER_RUN_TIMEOUT_MS);
@@ -3913,21 +3917,31 @@ async function fetchCfBrowserRunFallback(
     });
     if (!resp.ok) return null;
 
-    const ct = (resp.headers.get("content-type") || "").toLowerCase();
-    let html = "";
-    if (ct.includes("application/json")) {
-      const data = (await resp.json()) as { html?: string; result?: string };
-      html = data.html || data.result || "";
-    } else {
-      html = await resp.text();
+    // Browser Run /content JSON reports the origin outcome after browser redirects.
+    // A bare HTML bridge response cannot prove the document came from targetUrl.
+    if (!(resp.headers.get("content-type") || "").toLowerCase().includes("application/json")) return null;
+    const data = (await resp.json()) as {
+      success?: boolean;
+      result?: string;
+      meta?: { finalUrl?: string; status?: number };
+    };
+    if (data?.success !== true || typeof data.meta?.finalUrl !== "string" ||
+        typeof data.meta.status !== "number") return null;
+    const final = validateSafePublicHttpUrl(data.meta.finalUrl);
+    if (!final.ok || readingArticleIdentity(final.url.href) !== readingArticleIdentity(targetUrl)) {
+      return "article_identity_conflict";
     }
-    if (!html.trim()) return null;
-    const extracted = await extractArticleFromHtml(html, targetUrl, false, true);
+    if (isOriginRestrictionStatus(data.meta.status)) return "publisher_restricted";
+    if (!Number.isInteger(data.meta.status) || data.meta.status < 200 || data.meta.status >= 300 ||
+        typeof data.result !== "string" || !data.result.trim()) return null;
+    const extracted = await extractArticleFromHtml(data.result, final.url.href, false, true);
+    if (extracted.fallback_reason === "publisher_restricted") return "publisher_restricted";
     return {
       ...extracted,
       extractor_provider: "cf_browser_run",
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof ConflictingArticleIdentityError) return "article_identity_conflict";
     return null;
   } finally {
     clearTimeout(timer);
@@ -4506,8 +4520,11 @@ export async function handleWebExtract(
         }
         if (policy.decision === "blocklisted") return buildBlocklistedResponse(resolved.hostname, resolved.href, env, ctx);
       }
-      const upstreamStatus = Number(urlResolution.fallbackReason?.match(/^http_(\d+)$/)?.[1] || 0);
-      if (isOriginRestrictionStatus(upstreamStatus)) return buildOriginUnavailableResponse(urlResolution.resolvedUrl, urlResolution);
+      const denial = urlResolution.fallbackReason;
+      if (isOriginRestrictionReason(denial)) {
+        const reason = denial?.startsWith("google_news_decode_http_") ? denial : "publisher_restricted";
+        return buildOriginUnavailableResponse(urlResolution.resolvedUrl, urlResolution, reason);
+      }
 
       if (urlResolution.status === "blocked") {
         return Response.json(
@@ -4855,6 +4872,9 @@ export async function handleWebExtract(
             browserRunUrl,
             env?.CF_BROWSER_RUN_TOKEN
           );
+          if (typeof browserResult === "string") {
+            return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, browserResult);
+          }
           bestResult = pickRicherExtraction(bestResult, browserResult);
         }
       }

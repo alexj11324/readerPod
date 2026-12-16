@@ -120,6 +120,41 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(decodeCalls, 1);
   });
 
+  it("keeps a Google News adapter refusal terminal without paid resolution", async () => {
+    const wrapperUrl = "https://news.google.com/rss/articles/testarticleid?oc=5";
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;testarticleid&quot;,1,&quot;signature&quot;]';
+    const originalFetch = globalThis.fetch;
+    let decodeCalls = 0;
+    let providerCalls = 0;
+    globalThis.fetch = async input => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === wrapperUrl) {
+        return new Response(`<html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`, {
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+        decodeCalls++;
+        return new Response("", { status: 429 });
+      }
+      providerCalls++;
+      throw new Error("No origin recovery or provider may follow the adapter denial");
+    };
+    try {
+      const result = await handleWebExtract(new Request("https://edge.example/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: wrapperUrl }),
+      }), { FIRECRAWL_API_KEY: "synthetic", ALLOW_PAID_EXTRACTION_FALLBACK: "true" });
+      const payload = await result.json();
+      assert.equal(decodeCalls, 1);
+      assert.equal(providerCalls, 0);
+      assert.equal(payload.access_state, "fetch_failed");
+      assert.equal(payload.fallback_reason, "google_news_decode_http_429");
+      assert.deepEqual(payload.blocks, []);
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
   it("handleWebExtract on Apple News WSJ returns an unbadged WSJ origin denial with verified wrapper cover/title, 0 interstitial blocks, and 0 Firecrawl calls even when WSJ returns 401 DataDome", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;

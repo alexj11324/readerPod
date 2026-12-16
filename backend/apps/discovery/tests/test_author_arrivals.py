@@ -611,7 +611,10 @@ def test_trusted_former_roster_author_feed_is_eligible_for_ordinary_body_acquisi
     }
     readback = client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"]
     assert [row["canonical_url"] for row in readback] == [url]
-    assert not readback[0].get("markdown_body"), "eligibility must not fabricate an acquired body"
+    article = CanonicalArticle.objects.get(canonical_url=url)
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert not article.content_json
+    assert not article.r2_content_key and not article.r2_markdown_key
     rows = client.post(
         READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
     ).json()["items"]

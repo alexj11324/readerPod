@@ -226,8 +226,10 @@ def test_extraction_service_respects_explicit_admin_blocklist_without_http_fetch
 
 
 @pytest.mark.parametrize("host", ["www.scmp.com", "www.wsj.com", "www.nytimes.com"])
-@pytest.mark.parametrize("kind", ["open", "chrome_account", "inline_login", "login_only", "paid", "http401", "http403", "foreign", "foreign_og", "other_article", "alias"])
-def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
+@pytest.mark.parametrize("kind", ["open", "chrome_account", "closed_dialog", "open_dialog", "inline_login", "login_only", "paid", "http401", "http403", "foreign", "foreign_og", "other_article", "alias"])
+def test_actual_publisher_restriction_is_not_a_readerpod_paywall(monkeypatch, host, kind):
+    monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
+    monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
     fetcher = _RecordingArticleFetcher()
     original = fetcher.fetch
 
@@ -236,6 +238,9 @@ def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
         account = '<form><label>Account password <input type="password"></label></form>'
         if kind == "chrome_account":
             result.html = result.html.replace("<article>", f"<header>{account}</header><article>")
+        elif kind in {"closed_dialog", "open_dialog"}:
+            opening = "<dialog open>" if kind == "open_dialog" else "<dialog>"
+            result.html = result.html.replace("<article>", f"{opening}{account}</dialog><article>")
         elif kind == "inline_login":
             result.html = result.html.replace("</article>", f"{account}</article>")
         elif kind == "login_only":
@@ -269,7 +274,7 @@ def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
     result = service.extract(f"https://{host}/article/example")
     assert result.paywall_policy == "open_web"
     assert len(fetcher.calls) == 1 and firecrawl.calls == []
-    if kind in {"open", "alias", "chrome_account"}:
+    if kind in {"open", "alias", "chrome_account", "closed_dialog"}:
         assert result.access_state == "public_full"
         assert result.blocks
     else:

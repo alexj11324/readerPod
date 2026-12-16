@@ -824,6 +824,8 @@ final class ReaderPodSnapshotTests: XCTestCase {
         let prose = "A public report documents the recent community grant and new library opening hours."
         let article = "<article><p>\(prose)</p><p>More reporting appears in the original article.</p></article>"
         XCTAssertFalse(LiveWebArticleExtractor.containsPublisherAccessWall("<header>\(account)</header>\(article)"))
+        XCTAssertFalse(LiveWebArticleExtractor.containsPublisherAccessWall("<dialog>\(account)</dialog>\(article)"))
+        XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<dialog open>\(account)</dialog>\(article)"))
         XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<main>\(account)</main>"))
         XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<article><p>\(prose)</p>\(account)</article>"))
         XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall(#"<article data-paywall="true"><p>Unavailable.</p></article>"#))
@@ -919,6 +921,18 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertFalse(ownerHold.hasOwnerPaywallBadge)
         XCTAssertTrue(ownerHold.suppressesReaderBody, "An incomplete recheck does not reauthorize the saved body")
         XCTAssertEqual(ownerHold.blocks, prose)
+
+        var authorizedSaved = sameBody
+        authorizedSaved.accessState = .authorizedFull
+        var currentAuthorization = neutral
+        currentAuthorization.accessState = .authorizedFull
+        currentAuthorization.fallbackReason = nil
+        var retainedAuthorization = currentAuthorization
+        retainedAuthorization.preserveReadableWebEdition(from: authorizedSaved, in: currentAuthorization)
+        XCTAssertEqual(retainedAuthorization.blocks, prose)
+        var noAuthorization = neutral
+        noAuthorization.preserveReadableWebEdition(from: authorizedSaved, in: neutral)
+        XCTAssertEqual(noAuthorization, neutral, "Unverified public access must not reopen an authorized copy")
 
         var denied = neutral
         denied.fallbackReason = "publisher_restricted"

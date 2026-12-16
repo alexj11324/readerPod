@@ -396,7 +396,7 @@ public extension ReaderPodAppStore {
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let newItem = LibraryItemViewModel(
+        var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: item.articleID,
             sourceType: item.sourceType,
@@ -419,7 +419,7 @@ public extension ReaderPodAppStore {
             savedAt: Date(),
             progressLocatorID: item.progressLocatorID,
             progressRatio: item.progressRatio,
-            blocks: item.blocks,
+            blocks: item.suppressesReaderBody ? [] : item.blocks,
             transcriptMetadata: item.transcriptMetadata,
             transcriptSegments: item.transcriptSegments,
             authorID: item.authorID,
@@ -428,6 +428,8 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             contentVersion: item.contentVersion
         )
+        // Preserve only this session's confirmation, never restore it from disk.
+        newItem.ownerPaywallConfirmedInSession = item.hasOwnerPaywallBadge
         items.insert(newItem, at: 0)
         rekeyAnnotations(
             fromItemID: item.id,

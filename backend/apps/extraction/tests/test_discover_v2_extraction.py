@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from apps.extraction.service import (
     CloudflareBrowserRunProvider,
@@ -244,7 +245,8 @@ def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_brow
     assert paid_stub.calls == []
 
 
-def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_fail() -> None:
+@pytest.mark.parametrize("outcome", ["same", "no_origin", "different_article", "held_origin", "origin_denied"])
+def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(outcome) -> None:
     url = "https://dynamic-app.example.org/article"
     primary = _StubFetcher(
         {
@@ -265,17 +267,23 @@ def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_
     def browser_handler(request: httpx.Request) -> httpx.Response:
         browser_calls.append(str(request.url))
         assert request.headers.get("authorization") == "Bearer br-tok"
-        return httpx.Response(
-            200,
-            json={
-                "html": (
-                    "<html><head><title>Browser Run Rendered</title></head>"
-                    "<body><article><h1>Browser Run Rendered</h1>"
-                    "<p>" + ("Comprehensive engineering essay rendered dynamically. " * 25) + "</p>"
-                    "</article></body></html>"
-                )
-            },
+        html = (
+            "<html><head><title>Browser Run Rendered</title></head>"
+            "<body><article><h1>Browser Run Rendered</h1>"
+            "<p>" + ("Comprehensive engineering essay rendered dynamically. " * 25) + "</p>"
+            "</article></body></html>"
         )
+        if outcome == "no_origin":
+            return httpx.Response(200, json={"html": html})
+        final_url = {
+            "different_article": "https://dynamic-app.example.org/other",
+            "held_origin": "https://www.ft.com/content/synthetic",
+        }.get(outcome, url)
+        return httpx.Response(200, json={
+            "success": True,
+            "result": html,
+            "meta": {"finalUrl": final_url, "status": 403 if outcome == "origin_denied" else 200},
+        })
 
     br_client = httpx.Client(transport=httpx.MockTransport(browser_handler))
     browser_provider = CloudflareBrowserRunProvider(
@@ -299,5 +307,13 @@ def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_
     assert failing_local.calls == [url]
     assert browser_calls == ["https://browser-run.internal/render"]
     assert paid_stub.calls == []
-    assert res.provider_used == "cf_browser_run"
-    assert res.access_state == "public_full"
+    if outcome == "same":
+        assert res.provider_used == "cf_browser_run"
+        assert res.access_state == "public_full"
+        assert res.blocks
+    elif outcome == "no_origin":
+        assert res.access_state != "public_full"
+    else:
+        assert res.access_state == "fetch_failed"
+        assert res.fallback_reason == ("publisher_restricted" if outcome == "origin_denied" else "article_identity_conflict")
+        assert res.blocks == []

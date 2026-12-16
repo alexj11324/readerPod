@@ -17,6 +17,7 @@ import {
 import {
   extractArticleFromHtml,
   extractXPostOrArticleViaFxTwitter,
+  fetchCfBrowserRunFallback,
   handleWebExtract,
 } from "../extract.ts";
 import { formatMarkdownToContentBlocks } from "../apify.ts";
@@ -1078,7 +1079,11 @@ it("separates an unrelated account form from a restriction on the article itself
   const ordinary = await extractArticleFromHtml(doc('<header>' + account + '</header>' + article), url);
   assert.equal(ordinary.access_state, "public_full");
   assert.ok(ordinary.blocks.some(block => block.plain_text.includes("community grant")));
+  const dormant = await extractArticleFromHtml(doc('<dialog>' + account + '</dialog>' + article), url);
+  assert.equal(dormant.access_state, "public_full");
+  assert.ok(dormant.blocks.some(block => block.plain_text.includes("community grant")));
   for (const body of [
+    '<dialog open>' + account + '</dialog>' + article,
     '<main>' + account + '<p>Sign in to continue reading</p></main>',
     article.replace('</article>', account + '</article>'),
     article.replace('<article>', '<article data-paywall="true">'),
@@ -1086,4 +1091,32 @@ it("separates an unrelated account form from a restriction on the article itself
     const restricted = await extractArticleFromHtml(doc(body), url);
     assert.notEqual(restricted.access_state, "public_full");
   }
+});
+
+it("Browser Run only promotes HTML with a matching successful origin receipt", async () => {
+  const articleUrl = "https://example.org/articles/verified";
+  const endpoint = "https://browser-run.example.net/render";
+  const html = "<article><h1>Exact rendered article</h1><p>" +
+    "A verified public report includes ordinary substantive prose and a full standalone description. ".repeat(10) +
+    "</p><p>Another paragraph finishes this example.</p></article>";
+  const originalFetch = globalThis.fetch;
+  let envelope;
+  globalThis.fetch = async input => {
+    assert.equal(typeof input === "string" ? input : input.url, endpoint);
+    return Response.json(envelope);
+  };
+  try {
+    envelope = { html };
+    assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), null);
+    envelope = { success: true, result: html, meta: { finalUrl: articleUrl, status: 200 } };
+    const exact = await fetchCfBrowserRunFallback(articleUrl, endpoint);
+    assert.equal(exact?.access_state, "public_full");
+    assert.ok(exact?.blocks.length > 0);
+    envelope.meta.status = 403;
+    assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), "publisher_restricted");
+    envelope.meta = { finalUrl: "https://www.ft.com/content/unrelated", status: 200 };
+    assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), "article_identity_conflict");
+    envelope.meta = { finalUrl: "https://example.org/articles/other", status: 200 };
+    assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), "article_identity_conflict");
+  } finally { globalThis.fetch = originalFetch; }
 });

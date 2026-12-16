@@ -816,15 +816,33 @@ class CloudflareBrowserRunProvider:
                     error_category="provider_http_error",
                     latency_ms=latency_ms,
                 )
+            # Cloudflare Browser Run's existing /content contract reports actual origin metadata.
             ct = (resp.headers.get("content-type") or "").lower()
-            html_out = resp.json().get("html", "") if "application/json" in ct else resp.text
+            data = resp.json() if "application/json" in ct else None
+            meta = data.get("meta") if isinstance(data, dict) and data.get("success") is True else None
+            final_url = meta.get("finalUrl") if isinstance(meta, dict) else None
+            status = meta.get("status") if isinstance(meta, dict) else None
+            if not isinstance(final_url, str) or not isinstance(status, int) or isinstance(status, bool):
+                return FetchedDocument(
+                    url=url, canonical_url=canonical_url, source_domain=domain, status_code=0,
+                    provider_used=self.provider_name, error_category="provider_origin_unverified",
+                    latency_ms=latency_ms,
+                )
+            final_url = assert_safe_public_url(final_url, resolve_dns=False)
+            if _article_identity(final_url) != _article_identity(canonical_url):
+                return FetchedDocument(
+                    url=url, canonical_url=canonical_url, source_domain=domain, status_code=0,
+                    provider_used=self.provider_name, error_category="article_identity_conflict",
+                    latency_ms=latency_ms,
+                )
+            html_out = data.get("result")
             return FetchedDocument(
                 url=url,
-                canonical_url=canonical_url,
-                source_domain=domain,
-                status_code=200,
+                canonical_url=final_url,
+                source_domain=(urlsplit(final_url).hostname or "").lower(),
+                status_code=status,
                 content_type="text/html",
-                html=str(html_out or ""),
+                html=html_out if 200 <= status < 300 and isinstance(html_out, str) else "",
                 provider_used=self.provider_name,
                 latency_ms=latency_ms,
                 cost_units=0.0,
@@ -1242,11 +1260,16 @@ class SemanticHTMLParser:
 
         soup = BeautifulSoup(html or "", "html.parser")
         has_article = soup.find("article") is not None
-        password_wall = any(
-            not has_article or control.find_parent(("article", "main")) is not None
-            or control.find_parent(("header", "nav", "footer")) is None
-            for control in soup.select('input[type="password" i]')
-        )
+        password_wall = False
+        for control in soup.select('input[type="password" i]'):
+            if not has_article or control.find_parent(("article", "main")) is not None:
+                password_wall = True
+                break
+            dialog = control.find_parent("dialog")
+            is_outside_chrome = control.find_parent(("header", "nav", "footer")) is None
+            if (dialog.has_attr("open") if dialog is not None else is_outside_chrome):
+                password_wall = True
+                break
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)
         title, authors, published_at, html_lang = self._extract_meta(soup, meta)
         conflicting_canonical = False
@@ -1834,6 +1857,9 @@ class ContentExtractionService:
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
+                if escalated_fetched.error_category == "article_identity_conflict":
+                    access_state, fallback_reason = "fetch_failed", "article_identity_conflict"
+                    break
                 try:
                     same_article = _article_identity(escalated_fetched.canonical_url) == _article_identity(fetched.canonical_url)
                 except (ValueError, UnsafeURLError):
@@ -1853,6 +1879,11 @@ class ContentExtractionService:
                     source_type=source_type,
                     transcript=None,
                 )
+                if esc_reason == "publisher_restricted":
+                    fetched = escalated_fetched
+                    parsed = escalated_parsed
+                    access_state, fallback_reason = esc_state, esc_reason
+                    break
                 if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
                     fetched = escalated_fetched
                     parsed = escalated_parsed

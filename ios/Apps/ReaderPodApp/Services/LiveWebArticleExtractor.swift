@@ -394,9 +394,15 @@ public enum LiveWebArticleExtractor {
                          options: patternOptions) != nil { return true }
         guard let article = html.range(of: #"<article\b[^>]*>[\s\S]*?</article\s*>"#, options: patternOptions),
               String(html[article]).range(of: passwordInput, options: patternOptions) == nil else { return true }
-        // Only narrowly ignore standalone account inputs outside the article, in site chrome.
+        // A closed account dialog or ordinary site chrome outside the article is not a reading gate.
         let outsideArticle = String(html[..<article.lowerBound]) + String(html[article.upperBound...])
-        let outsideChrome = outsideArticle.replacingOccurrences(
+        let openDialogWithPassword = #"<dialog\b[^>]*\sopen(?:\s|=|>)[^<]*(?:(?!</dialog\s*>)[\s\S])*?<input\b[^>]*type\s*=\s*["']?password\b"#
+        if outsideArticle.range(of: openDialogWithPassword, options: patternOptions) != nil { return true }
+        let outsideDormantDialogs = outsideArticle.replacingOccurrences(
+            of: #"<dialog\b(?![^>]*\sopen(?:\s|=|>))[^>]*>[\s\S]*?</dialog\s*>"#,
+            with: "", options: patternOptions
+        )
+        let outsideChrome = outsideDormantDialogs.replacingOccurrences(
             of: #"<(header|nav|footer)\b[^>]*>[\s\S]*?</\1\s*>"#, with: "", options: patternOptions
         )
         return outsideChrome.range(of: passwordInput, options: patternOptions) != nil
