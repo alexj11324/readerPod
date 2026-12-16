@@ -183,10 +183,10 @@ test("release-only native startup waits for actual HTTP; warm tickets cannot aut
     } });
     return privateReleaseProbe(request, env, "fixture-service",
       async () => { throw new Error("native release must not use legacy waitForPort"); },
-      (request, ready) => {
-        const params = structuredClone([request.url, ready, request.headers.get("X-Worker-Secret") ?? ""]);
-        assert.deepEqual(params.map(x => typeof x), ["string", "boolean", "string"]);
-        return nativeReleaseContainerFetch(container, ...params,
+      (ready, nonceForRpc, secret) => {
+        const params = structuredClone([ready, nonceForRpc, secret]);
+        assert.deepEqual(params.map(x => typeof x), ["boolean", "string", "string"]);
+        return nativeReleaseContainerFetch(container, host, ...params,
           async signal => { assert.equal(signal.aborted, false); ++started; container.running = true; },
           () => { ++renewed; });
       });
@@ -194,6 +194,11 @@ test("release-only native startup waits for actual HTTP; warm tickets cannot aut
   assert.equal((await invoke("ready", "proof")).status, 404);
   assert.equal((await invoke("native-proof", "ready")).status, 404);
   assert.equal((await invoke("proof", "ready")).status, 404);
+  for (const malformed of ["http://untrusted.test/v1/internal/release-ready", "bad?nonce=" + nonce, nonce + "&extra=1"]) {
+    const result = await nativeReleaseContainerFetch(container, host, false, malformed, "fixture-service",
+      () => assert.fail("invalid input must not start the container"), () => assert.fail("invalid input must not forward"));
+    assert.equal(result.status, 503);
+  }
   assert.equal(started, 0);
   const warm = await invoke("ready");
   assert.equal(warm.status, 200);

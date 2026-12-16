@@ -51,7 +51,7 @@ export function releaseArrivalHeaders(request: Request, env: ReleaseEnv): Header
 export async function privateReleaseProbe(
   request: Request, env: ReleaseEnv,
   workerServiceSecret: string, forward: (request: Request) => Promise<Response>,
-  nativeForward?: (request: Request, readiness: boolean) => Promise<Response>,
+  nativeForward?: (readiness: boolean, nonce: string, workerServiceSecret: string) => Promise<Response>,
 ): Promise<Response> {
   const url = new URL(request.url);
   const headers = { "Cache-Control": "private, no-store" };
@@ -71,7 +71,7 @@ export async function privateReleaseProbe(
   if (purpose !== "proof" && !nativeForward) return unready();
   if (purpose === "ready") {
     try {
-      const response = await nativeForward!(new Request(new URL("/v1/health", url), { signal: request.signal }), true);
+      const response = await nativeForward!(true, "", "");
       const body: unknown = response.status === 200 ? await response.json() : undefined;
       if (!isDjangoHttpReady(body) || request.signal.aborted) return unready();
       // This authentic receipt proves HTTP transport on this Worker, not the mounted artifact.
@@ -105,8 +105,9 @@ export async function privateReleaseProbe(
     if (stopIfAborted()) return unready();
     // Fresh request: discard every incoming credential, cookie and header.
     observe("forward_begin");
-    const forwarded = new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret }, signal: request.signal });
-    const result = await (purpose === "native-proof" ? nativeForward!(forwarded, false) : forward(forwarded));
+    const result = await (purpose === "native-proof"
+      ? nativeForward!(false, nonce, workerServiceSecret)
+      : forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret }, signal: request.signal })));
     if (stopIfAborted()) return unready();
     observe("forward_http");
     if (result.status !== 200) return reject("upstream_http");
@@ -145,14 +146,16 @@ type NativePort = { fetch(request: Request): Promise<Response> };
 type NativeContainer = { readonly running: boolean; getTcpPort(port: number): NativePort };
 
 export async function nativeReleaseContainerFetch(
-  container: NativeContainer | undefined, requestUrl: string, readiness: boolean, workerServiceSecret: string,
-  start: (signal: AbortSignal) => Promise<void>, renewActivity: () => void,
+  container: NativeContainer | undefined, operatorHost: string | undefined, readiness: boolean,
+  nonce: string, workerServiceSecret: string, start: (signal: AbortSignal) => Promise<void>, renewActivity: () => void,
 ): Promise<Response> {
   const unavailable = () => new Response(null, { status: 503, headers: { "Cache-Control": "private, no-store" } });
-  const url = new URL(requestUrl);
-  if (!container || url.protocol !== "https:" ||
-      url.pathname !== (readiness ? "/v1/health" : "/v1/internal/release-ready") ||
-      (readiness ? Boolean(url.search) : !workerServiceSecret)) return unavailable();
+  if (!container || !operatorHost || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(operatorHost) ||
+      (readiness ? nonce !== "" || workerServiceSecret !== "" : !/^[0-9a-f]{32}$/.test(nonce) || !workerServiceSecret)) {
+    return unavailable();
+  }
+  const url = new URL(readiness ? "/v1/health" : "/v1/internal/release-ready", `http://${operatorHost}`);
+  if (!readiness) url.searchParams.set("nonce", nonce);
   // RPC uses scalars on our pinned compatibility date; the deadline is local to the DO.
   const signal = AbortSignal.timeout(readiness ? 43_000 : 31_000);
   try {
@@ -160,7 +163,6 @@ export async function nativeReleaseContainerFetch(
     if (!container.running || signal.aborted) return unavailable();
     renewActivity();
     const tcp = container.getTcpPort(8000);
-    url.protocol = "http:"; // Preserve the already-authorized operator host used by Django.
     const headers = readiness ? undefined : { "X-Worker-Secret": workerServiceSecret };
     const internal = new Request(url, { headers, signal, redirect: "manual" });
     while (!signal.aborted) {

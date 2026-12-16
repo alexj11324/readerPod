@@ -3069,8 +3069,8 @@ export class DjangoBackendContainer extends Container<Env> {
       : super.fetch(request);
   }
 
-  async nativeReleaseFetch(url: string, readiness: boolean, workerServiceSecret: string): Promise<Response> {
-    return nativeReleaseContainerFetch(this.ctx.container, url, readiness, workerServiceSecret,
+  async nativeReleaseFetch(readiness: boolean, nonce: string, workerServiceSecret: string): Promise<Response> {
+    return nativeReleaseContainerFetch(this.ctx.container, this.env.RELEASE_VERIFY_HOST, readiness, nonce, workerServiceSecret,
       signal => this.start(undefined, { signal, portToCheck: this.defaultPort }),
       () => this.renewActivityTimeout());
   }
@@ -3191,8 +3191,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return privateReleaseProbe(request, env, getConfiguredWorkerSecret(env),
         (internal) => fetchDjangoContainer(env, internal),
         // The pinned Worker compatibility date cannot transfer Request.signal over RPC.
-        (internal, readiness) => getContainer(env.DJANGO_BACKEND, "primary").nativeReleaseFetch(
-          internal.url, readiness, internal.headers.get("X-Worker-Secret") ?? ""));
+        (readiness, nonce, secret) => getContainer(env.DJANGO_BACKEND, "primary").nativeReleaseFetch(readiness, nonce, secret));
     }
     if (url.pathname === "/health") {
       return Response.json({
