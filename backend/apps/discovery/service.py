@@ -72,12 +72,10 @@ EVENT_WEIGHTS: dict[str, float] = {
 }
 
 SECTION_META: dict[str, tuple[str, str | None, str]] = {
-    "top_picks": ("Worth Reading", "Curated long-form essays and reports", "carousel_hero"),
     "for_you": ("For You", "Tailored to your reading interests", "carousel_standard"),
     "because_you_read": ("Because You Read", None, "carousel_standard"),
     "trending": ("Trending", "Widely read right now", "carousel_standard"),
     "favorite_authors": ("Favorite Authors", "Recent writing from authors you read", "carousel_compact"),
-    "timeless_classics": ("Timeless Classics", "Enduring essays worth revisiting", "carousel_compact"),
 }
 
 VALID_SECTION_KEYS = tuple(SECTION_META.keys())
@@ -1562,77 +1560,6 @@ def _assemble_section_candidates(
         if recency_cache is not None:
             recency_cache[key] = rows
         return rows
-
-    if section_key == "top_picks":
-        picks = (
-            EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(
-                section_key=EditorialPick.SectionKey.TOP_PICKS,
-                is_active=True,
-                starts_at__lte=now,
-            )
-            .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")[:30]
-        )
-        candidates: list[tuple[CatalogItem, dict[str, Any]]] = []
-        for pick in picks:
-            if not suppression.is_suppressed(pick.catalog_item):
-                candidates.append(
-                    (
-                        pick.catalog_item,
-                        {
-                            "reason_type": "editorial_pick",
-                            "label": "Editorial Pick",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        return candidates, None
-
-    if section_key == "timeless_classics":
-        picks = (
-            EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(
-                section_key=EditorialPick.SectionKey.TIMELESS_CLASSICS,
-                is_active=True,
-                starts_at__lte=now,
-            )
-            .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")[:40]
-        )
-        seen: set[UUID] = set()
-        candidates = []
-        for pick in picks:
-            if not suppression.is_suppressed(pick.catalog_item):
-                seen.add(pick.catalog_item.id)
-                candidates.append(
-                    (
-                        pick.catalog_item,
-                        {
-                            "reason_type": "timeless_classic",
-                            "label": "Timeless Classic",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        for item in base_qs.filter(is_timeless_classic=True).order_by("-quality_score", "-published_at")[:60]:
-            if item.id not in seen and not suppression.is_suppressed(item):
-                candidates.append(
-                    (
-                        item,
-                        {
-                            "reason_type": "timeless_classic",
-                            "label": "Timeless Classic",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        return candidates, None
 
     if section_key == "trending":
         # Only the current signed, bounded Worker recommendation cohort

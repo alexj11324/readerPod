@@ -151,6 +151,22 @@ def _seed_cold_start_catalog():
     return picks, hn_signals
 
 
+def _seed_two_ranked_for_you_candidates():
+    from django.utils import timezone
+
+    picks, _ = _seed_cold_start_catalog()
+    first, second = [pick.catalog_item for pick in picks[:2]]
+    CatalogItem.objects.exclude(pk__in=(first.pk, second.pk)).update(is_suppressed=True)
+    now = timezone.now()
+    CatalogItem.objects.filter(pk=first.pk).update(
+        quality_score=0.97, published_at=now, discovered_at=now, topics=["ai", "strategy"],
+    )
+    CatalogItem.objects.filter(pk=second.pk).update(
+        quality_score=0.55, published_at=now - timedelta(days=7), topics=["ai", "strategy"],
+    )
+    return first, second
+
+
 @pytest.fixture
 def anon_discover_client():
     test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_discovery_anon_api")
@@ -159,7 +175,10 @@ def anon_discover_client():
 
 
 @pytest.mark.django_db
-def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client):
+def test_legacy_editorial_rows_stay_stored_but_no_longer_select_discover(anon_discover_client):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
     assert UserProfile.objects.count() == 0
 
     rss_source = DiscoverySource.objects.create(
@@ -174,33 +193,23 @@ def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client)
     assert rss_items[0].canonical_url == "https://paulgraham.com/greatwork.html"
     assert rss_items[0].authors == [{"name": "Paul Graham", "slug": "paul-graham"}]
 
-    _seed_cold_start_catalog()
-
-    # Anonymous cold-start feed works with 0 users and NO Authorization header
-    resp = anon_discover_client.get("/discover/feed")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["personalization_state"] == "cold_start_anonymous"
-
-    section_keys = [s["section_key"] for s in body["sections"]]
-    assert "top_picks" in section_keys
-    assert "trending" not in section_keys
-    assert "timeless_classics" in section_keys
-    # Personalized sections MUST be omitted for anonymous users
-    assert "for_you" not in section_keys
-    assert "because_you_read" not in section_keys
-    assert "favorite_authors" not in section_keys
-
-    # Verify truthful reason labels: zero fabricated platform_trending with 0 users
-    sections_by_key = {s["section_key"]: s for s in body["sections"]}
-    for card in sections_by_key["top_picks"]["cards"]:
-        assert card["reason"]["reason_type"] == "editorial_pick"
-        assert card["reason"]["label"] == "Editorial Pick"
-        assert card["reason"]["is_external_signal"] is False
-
-    for card in sections_by_key["timeless_classics"]["cards"]:
-        assert card["reason"]["reason_type"] == "timeless_classic"
-        assert card["reason"]["label"] == "Timeless Classic"
+    # Exercise class-marked catalog fallback independently of EditorialPick.
+    CatalogItem.objects.filter(pk=rss_items[0].pk).update(is_timeless_classic=True)
+    picks, _ = _seed_cold_start_catalog()
+    with CaptureQueriesContext(connection) as queries:
+        response = anon_discover_client.get("/discover/feed")
+        refused = [
+            anon_discover_client.get("/discover/sections/" + slug)
+            for slug in ("top_picks", "timeless_classics")
+        ]
+    assert response.status_code == 200
+    assert response.json()["personalization_state"] == "cold_start_anonymous"
+    assert response.json()["sections"] == []
+    for result in refused:
+        assert result.status_code == 404 and result.json()["code"] == "section_not_found"
+    assert not any("discovery_editorial_pick" in q["sql"].lower() for q in queries.captured_queries)
+    assert EditorialPick.objects.filter(pk__in=[pick.pk for pick in picks], is_active=True).count() == 3
+    assert CatalogItem.objects.get(pk=rss_items[0].pk).is_timeless_classic
 
 
 @pytest.mark.django_db
@@ -537,17 +546,19 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
 
 @pytest.mark.django_db
 def test_section_detail_pagination_and_404(discover_client):
-    _seed_cold_start_catalog()
+    _seed_two_ranked_for_you_candidates()
+    path = "/discover/sections/for_you?limit=1&topics=ai"
+    headers = {"Authorization": "Bearer tok-alice"}
 
-    page1 = discover_client.get("/discover/sections/top_picks?limit=1")
+    page1 = discover_client.get(path, headers=headers)
     assert page1.status_code == 200
     p1 = page1.json()
-    assert p1["section_key"] == "top_picks"
+    assert p1["section_key"] == "for_you"
     assert len(p1["cards"]) == 1
     assert p1["next_cursor"] is not None
 
     page2 = discover_client.get(
-        f"/discover/sections/top_picks?limit=1&cursor={p1['next_cursor']}"
+        path + f"&cursor={p1['next_cursor']}", headers=headers
     )
     assert page2.status_code == 200
     assert len(page2.json()["cards"]) == 1
@@ -558,7 +569,7 @@ def test_section_detail_pagination_and_404(discover_client):
     assert missing.status_code == 404
 
     # Invalid cursor -> 400
-    bad_cursor = discover_client.get("/discover/sections/top_picks?cursor=!!!bad!!!")
+    bad_cursor = discover_client.get(path + "&cursor=!!!bad!!!", headers=headers)
     assert bad_cursor.status_code == 400
 
 
@@ -568,15 +579,19 @@ def test_continuation_requires_unchanged_shelf_after_update(discover_client, use
     import base64
     import json
 
-    picks, _ = _seed_cold_start_catalog()
+    from django.utils import timezone
+
+    a, b = _seed_two_ranked_for_you_candidates()
     alice = users["alice"]
-    a, b = [pick.catalog_item for pick in picks[:2]]
     headers = {"Authorization": "Bearer tok-alice"}
 
     def request(cursor=""):
-        return discover_client.get(f"/discover/sections/top_picks?limit=1&cursor={cursor}", headers=headers)
+        return discover_client.get(
+            f"/discover/sections/for_you?limit=1&topics=ai&cursor={cursor}", headers=headers,
+        )
 
     page = request().json()
+    assert page["cards"][0]["canonical_url"] == a.canonical_url
     token = page["next_cursor"]
     assert token.startswith("pg.1.")
     assert request(token).json()["cards"][0]["canonical_url"] == b.canonical_url
@@ -595,7 +610,9 @@ def test_continuation_requires_unchanged_shelf_after_update(discover_client, use
     elif change == "withdraw":
         DiscoverySource.objects.filter(pk=b.source_id).update(is_withdrawn=True)
     else:
-        EditorialPick.objects.filter(id=picks[1].id).update(priority=0)
+        now = timezone.now()
+        CatalogItem.objects.filter(pk=a.pk).update(quality_score=0.22, published_at=now - timedelta(days=60))
+        CatalogItem.objects.filter(pk=b.pk).update(quality_score=1, published_at=now)
     for stale in (old, token):
         denied = request(stale)
         assert denied.status_code == 400 and denied.json()["code"] == "invalid_cursor"
@@ -635,7 +652,7 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     path = "/discover/feed?refresh=1"
     full = discover_client.get(path, headers=auth).json()
     rails = [s for s in full["sections"] if s["section_key"] in ("for_you", "because_you_read")]
-    assert len(rails) == 2 and len(full["sections"]) > 2
+    assert len(rails) == 2
     assert any(c["is_saved"] for s in rails for c in s["cards"])
 
     recall = service._sql_bounded_candidate_recall
@@ -658,7 +675,9 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     assert len([q for q in sql if "discovery_recommendation_snapshot" in q]) == 1
     scopes = DiscoverRecommendationSnapshot.objects.filter(user=alice)
     assert scopes.count() == 2
-    assert "top_picks" in scopes.get(snapshot_scope_key=f"user:{alice.id}:limit:10").payload_json["section_keys"]
+    assert not {"top_picks", "timeless_classics"}.intersection(
+        scopes.get(snapshot_scope_key=f"user:{alice.id}:limit:10").payload_json["section_keys"]
+    )
     assert scopes.get(snapshot_scope_key__endswith=":personalized").payload_json["section_keys"] == [
         "for_you", "because_you_read"
     ]
@@ -676,7 +695,7 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     bob = discover_client.get(path, headers={"Authorization": "Bearer tok-bob"} | hint).json()
     assert bob["sections"] == [] and bob["dismissed_article_urls"] == []
     anonymous = discover_client.get(path, headers=hint).json()
-    assert "top_picks" in [s["section_key"] for s in anonymous["sections"]]
+    assert anonymous["sections"] == []
     invalid = discover_client.get(path, headers={"Authorization": "Bearer bad-token"} | hint)
     assert invalid.status_code == 401
 
@@ -721,19 +740,20 @@ def test_checked_top_window_has_only_scoped_ordinals_and_no_other_work(discover_
     for candidate in (headers, headers | {"Authorization": "Bearer invalid-token"}):
         denied = discover_client.get(path, headers=candidate)
         assert denied.status_code == 401 and receipt not in denied.headers
-    ordinary = discover_client.get(path, headers=auth)
-    assert ordinary.status_code == 200 and receipt not in ordinary.headers
+    for slug in ("top_picks", "timeless_classics"):
+        ordinary = discover_client.get(f"/discover/sections/{slug}", headers=auth)
+        assert ordinary.status_code == 404 and ordinary.json()["code"] == "section_not_found"
+        assert receipt not in ordinary.headers
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("key", ["top_picks", "for_you"])
-def test_cursor_scope_survives_identical_order_without_crossing_user_or_filter(discover_client, users, key):
+def test_cursor_scope_survives_identical_order_without_crossing_user_or_filter(discover_client, users):
     _seed_cold_start_catalog()
 
     def request(scope="alice", topics="ai", lang="en", cursor="0"):
         headers = {"Authorization": f"Bearer tok-{scope}"} if scope else {}
         return discover_client.get(
-            f"/discover/sections/{key}?limit=1&topics={topics}&preferred_lang={lang}&cursor={cursor}", headers=headers
+            f"/discover/sections/for_you?limit=1&topics={topics}&preferred_lang={lang}&cursor={cursor}", headers=headers
         )
 
     first = request()
@@ -778,9 +798,8 @@ def test_authoritative_personal_response_carries_no_identity_or_read_receipt(dis
 
 @pytest.mark.django_db
 def test_confirmed_read_before_preview_and_shelf_limits_only(discover_client, users):
-    picks, _ = _seed_cold_start_catalog()
+    first, second = _seed_two_ranked_for_you_candidates()
     alice = users["alice"]
-    first, second = [p.catalog_item for p in picks[:2]]
     completed = LibraryItem.objects.create(user=alice, article=first.article, progress_ratio=1.0)
     LibraryItem.objects.create(user=alice, article=second.article, progress_ratio=0.97, state="archive")
     path = "/discover/feed?topics=ai"
@@ -793,7 +812,7 @@ def test_confirmed_read_before_preview_and_shelf_limits_only(discover_client, us
     feed = discover_client.get(path, headers=auth)
     assert first.canonical_url not in urls(feed)
     assert second.canonical_url in urls(feed)
-    detail = discover_client.get("/discover/sections/top_picks?limit=1", headers=auth)
+    detail = discover_client.get("/discover/sections/for_you?limit=1&topics=ai", headers=auth)
     assert detail.status_code == 200
     assert [c["canonical_url"] for c in detail.json()["cards"]] == [second.canonical_url]
     assert detail.json()["next_cursor"] is None
@@ -916,7 +935,7 @@ def test_discover_unresolved_review_never_fills_fresh_or_archive_cards(discover_
 
     def results():
         home = discover_client.get("/discover/feed?topics=ai", headers=headers)
-        detail = discover_client.get("/discover/sections/top_picks", headers=headers)
+        detail = discover_client.get("/discover/sections/for_you?topics=ai", headers=headers)
         related = discover_client.get("/discover/related?article_id=" + str(anchor.article_id), headers=headers)
         assert home.status_code == detail.status_code == related.status_code == 200
 
@@ -1214,11 +1233,11 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
-    picks, _ = _seed_cold_start_catalog()
-    target, other = [p.catalog_item for p in picks[:2]]
+    target, other = _seed_two_ranked_for_you_candidates()
     alice = {"Authorization": "Bearer tok-alice"}
     bob = {"Authorization": "Bearer tok-bob"}
-    first = "/discover/sections/top_picks?limit=1"
+    first = "/discover/sections/for_you?limit=1&topics=ai"
+    completed_window_path = "/discover/sections/top_picks"
     card_window = {
         "X-ReaderPod-Discover-Projection-Version": "3",
         "X-ReaderPod-Discover-Projection": "completed",
@@ -1232,8 +1251,8 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
         feed = {card["canonical_url"] for shelf in response.json()["sections"] for card in shelf["cards"]}
         response = discover_client.get(first, headers=headers)
         assert response.status_code == 200
-        top = response.json()["cards"][0]["canonical_url"]
-        return target.canonical_url in feed, target.canonical_url == top
+        cards = response.json()["cards"]
+        return target.canonical_url in feed, bool(cards and target.canonical_url == cards[0]["canonical_url"])
 
     def signal(kind, seconds):
         response = discover_client.post(
@@ -1245,17 +1264,20 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
 
     def proof(headers):
         with CaptureQueriesContext(connection) as queries:
-            res = discover_client.get(first, headers=headers | card_window)
+            res = discover_client.get(completed_window_path, headers=headers | card_window)
         assert res.status_code == 204 and not res.content
         assert len(queries.captured_queries) == 1
         return res[receipt]
 
-    assert not signal("valid_read", None)
-    assert not signal("valid_read", 14)
-    assert signal("valid_read", 15)
     assert visible(alice) == (True, True) and proof(alice) == "-"
     old_next = discover_client.get(first, headers=alice).json()["next_cursor"]
     assert old_next
+    assert not signal("valid_read", None)
+    assert not signal("valid_read", 14)
+    assert signal("valid_read", 15)
+    # Personal recall skips candidates it already used as a reading signal.
+    # Top Picks uses completion only, so this good read must not mark it read.
+    assert proof(alice) == "-" and proof(bob) == "-"
     assert signal("completion", 120) and signal("completion", 120)
     assert not LibraryItem.objects.filter(user=users["alice"]).exists()
     assert proof(alice) == "1" and proof(bob) == "-"
