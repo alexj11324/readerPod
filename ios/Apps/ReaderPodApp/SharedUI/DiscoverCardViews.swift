@@ -132,7 +132,8 @@ public struct DiscoverEditorialCardView: View {
     public let onToggleOriginal: () -> Void
     public let onLike: (() -> Void)?
     public let onShowSimilar: () -> Void
-    public let onNotInterested: (NotInterestedTarget) -> Void
+    public let onHide: (() -> Void)?
+    @State private var failedCover: String?
     public let onCoverFailed: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -151,7 +152,7 @@ public struct DiscoverEditorialCardView: View {
         onToggleOriginal: @escaping () -> Void,
         onLike: (() -> Void)? = nil,
         onShowSimilar: @escaping () -> Void = {},
-        onNotInterested: @escaping (NotInterestedTarget) -> Void,
+        onHide: (() -> Void)? = nil,
         onCoverFailed: (() -> Void)? = nil
     ) {
         self.card = card
@@ -166,7 +167,7 @@ public struct DiscoverEditorialCardView: View {
         self.onToggleOriginal = onToggleOriginal
         self.onLike = onLike
         self.onShowSimilar = onShowSimilar
-        self.onNotInterested = onNotInterested
+        self.onHide = onHide
         self.onCoverFailed = onCoverFailed
     }
 
@@ -242,13 +243,11 @@ public struct DiscoverEditorialCardView: View {
     private var badgeDescriptor: (icon: String, text: String, tint: Color)? {
         let trimmed = card.reasonLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        let host = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
-
-        if AuthorIdentityMatcher.isXHost(host) {
-            return ("flame", "Trending on X", .indigo)
-        }
-        if host == "podcasts.apple.com" || host == "open.spotify.com" {
+        if card.isPodcast {
             return ("headphones", "Podcast Episode", .purple)
+        }
+        if card.normalizedContentKind == "x_article" {
+            return ("doc.text", "X Article", .indigo)
         }
         if sectionSlug == "deep_reads" || card.reasonKind == .timelessClassic {
             return ("book.pages", "Deep Read", .teal)
@@ -259,7 +258,7 @@ public struct DiscoverEditorialCardView: View {
         if sectionSlug == "rising" || card.reasonKind == .externalTrending {
             return ("flame.fill", "Fresh Pick", .orange)
         }
-        if lower.hasPrefix("matches ") || lower.hasPrefix("in ") {
+        if card.reasonKind == .topicMatch && (lower.hasPrefix("matches ") || lower.hasPrefix("in ")) {
             return ("sparkle", trimmed, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
@@ -271,34 +270,39 @@ public struct DiscoverEditorialCardView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             // 1. Unobstructed artwork framed cleanly to its natural orientation
-            Button(action: onOpen) {
-                FixedAspectImage(
-                    url: card.coverImageURL.flatMap(URL.init(string:)),
-                    aspectRatio: artworkAspectRatio,
-                    cornerRadius: artworkCornerRadius,
-                    contentMode: .fill,
-                    onFailure: onCoverFailed,
-                    placeholder: {
-                        DiscoverImageSkeletonView()
-                    },
-                    failure: {
-                        DesignTokens.Colors.groupedSurface
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
-                        .strokeBorder(
-                            DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
-                            lineWidth: colorSchemeContrast == .increased
-                                ? DesignTokens.Border.highContrast
-                                : DesignTokens.Border.hairline
-                        )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous))
+            if card.hasValidCoverImageURL && failedCover != card.coverImageURL {
+                Button(action: onOpen) {
+                    FixedAspectImage(
+                        url: card.coverImageURL.flatMap(URL.init(string:)),
+                        aspectRatio: artworkAspectRatio,
+                        cornerRadius: artworkCornerRadius,
+                        contentMode: .fill,
+                        onFailure: {
+                            failedCover = card.coverImageURL
+                            onCoverFailed?()
+                        },
+                        placeholder: {
+                            DiscoverImageSkeletonView()
+                        },
+                        failure: {
+                            DesignTokens.Colors.groupedSurface
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
+                                lineWidth: colorSchemeContrast == .increased
+                                    ? DesignTokens.Border.highContrast
+                                    : DesignTokens.Border.hairline
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open \(displayedTitle)")
+                .contextMenu { cardMenuItems }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open \(displayedTitle)")
-            .contextMenu { cardMenuItems }
 
             // 2. Clean typography directly below artwork (zero muddy gradient overlays)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
@@ -369,12 +373,14 @@ public struct DiscoverEditorialCardView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text("· \(max(1, card.readingTimeMinutes)) min")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
+                    if !card.isPodcast {
+                        Text("· \(max(1, card.readingTimeMinutes)) min")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .fixedSize()
+                    }
 
                     Spacer(minLength: 2)
 
@@ -388,7 +394,7 @@ public struct DiscoverEditorialCardView: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.vertical, -12)
-                        .accessibilityLabel(isSaved ? "Remove \(card.title) from Queue" : "Save \(card.title) to Queue")
+                        .accessibilityLabel(isSaved ? "Archive \(card.title)" : "Save \(card.title) to Queue")
                     }
 
                     Menu {
@@ -437,8 +443,8 @@ public struct DiscoverEditorialCardView: View {
             onSave()
         } label: {
             Label(
-                isSaved ? "Remove from Queue" : "Save to Queue",
-                systemImage: isSaved ? "bookmark.slash" : "bookmark"
+                isSaved ? "Archive" : "Save to Queue",
+                systemImage: isSaved ? "archivebox" : "bookmark"
             )
         }
 
@@ -461,30 +467,12 @@ public struct DiscoverEditorialCardView: View {
             }
         }
 
-        Divider()
-
-        Menu {
-            Button(role: .destructive) {
-                onNotInterested(.article(card.id))
-            } label: {
-                Label("Hide This Article", systemImage: "hand.thumbsdown")
+        if let onHide {
+            Divider()
+            Button(action: onHide) {
+                Label("Hide This Item", systemImage: "eye.slash")
             }
-
-            if !card.authors.isEmpty {
-                Button(role: .destructive) {
-                    onNotInterested(.author(card.primaryAuthor))
-                } label: {
-                    Label("Less from \(card.primaryAuthor)", systemImage: "person.slash")
-                }
-            }
-
-            Button(role: .destructive) {
-                onNotInterested(.source(card.sourceDomain))
-            } label: {
-                Label("Less from \(card.sourceDomain)", systemImage: "globe.badge.chevron.backward")
-            }
-        } label: {
-            Label("Not Interested", systemImage: "hand.thumbsdown")
+            .accessibilityIdentifier("discover.hideItem")
         }
     }
 }

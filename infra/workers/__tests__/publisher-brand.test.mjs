@@ -1,3 +1,6 @@
+import { verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
+import { directOwnerReply, mountDirectHome, withDistinctPublishers } from "./fixtures/direct-home.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -487,7 +490,7 @@ RGB: 226, 18, 33
 
     try {
       // 1st request -> MISS -> Layer 1 + Layer 2 Firecrawl BYOK -> permanent R2 save
-      const firstResp = await worker.fetch(
+      const firstResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(
         new Request("https://api.readerpod.app/v1/publishers/brand?domain=www.theverge.com"),
         env,
         ctx
@@ -519,7 +522,7 @@ RGB: 226, 18, 33
 
       // 2nd request -> PURE R2 HIT with ZERO outbound Brandfetch/Firecrawl fetches!
       outboundCalls.length = 0;
-      const secondResp = await worker.fetch(
+      const secondResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(
         new Request("https://api.readerpod.app/v1/publishers/brand?domain=theverge.com"),
         env,
         ctx
@@ -841,12 +844,19 @@ RGB: 226, 18, 33
       assert.equal(brandEnrichMsgs[0].trigger, "discover_refresh");
       assert.equal(brandEnrichMsgs[0].siteName, "Vetted New Journal");
 
-      // Verify /v1/discover/feed hydrates DiscoverCard with R2 brand fields
-      const feedResp = await handleDiscoverFeed(
-        new Request("https://api.readerpod.app/v1/discover/feed?topics=science,engineering"),
-        env,
-        ctx
-      );
+      // Confirm brand hydration after actual direct Home authority and proof.
+      const direct = await mountDirectHome(bucket,withDistinctPublishers(snapshot));
+      const previousFetch=globalThis.fetch;
+      globalThis.fetch=direct.grant.verify;
+      let feedResp;
+      try {
+        feedResp = await handleDiscoverFeed(
+          new Request("https://api.readerpod.app/v1/discover/feed?topics=science,engineering&limit_per_section=20&user_id=owner-fixture", {headers:{Authorization:"Bearer clerk-fixture-local"}}),
+          {...env,...direct.env},ctx,
+          async()=>directOwnerReply(new Request("https://owner.fixture.invalid", {headers:{"X-ReaderPod-Discover-Projection":"owner-window"}})),
+          undefined,false,undefined,async cards=>({selected:cards.map((_,i)=>i),tail:[]})
+        );
+      } finally { globalThis.fetch=previousFetch; }
       await ctx.flush();
       assert.equal(feedResp.status, 200);
       const feedData = await feedResp.json();
@@ -985,32 +995,32 @@ RGB: 226, 18, 33
     });
 
     // PNG GET
-    const pngResp = await worker.fetch(
+    const pngResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(
       new Request(`https://api.readerpod.app/v1/publishers/asset/${pngKey}`),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()
     );
     assert.equal(pngResp.status, 200);
     assert.equal(pngResp.headers.get("Content-Type"), "image/png");
-    assert.equal(pngResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL);
+    assert.equal(pngResp.headers.get("Cache-Control"), "private, no-store");
     assert.equal(pngResp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.equal(pngResp.headers.get("Content-Security-Policy"), null);
     const pngOut = new Uint8Array(await pngResp.arrayBuffer());
     assert.equal(pngOut.byteLength, VALID_PNG_BYTES.byteLength);
 
     // SVG GET + HEAD with mandatory sandbox CSP
-    const svgResp = await worker.fetch(
+    const svgResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(
       new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()
     );
     assert.equal(svgResp.status, 200);
     assert.equal(svgResp.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
-    assert.equal(svgResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL);
+    assert.equal(svgResp.headers.get("Cache-Control"), "private, no-store");
     assert.equal(svgResp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.equal(svgResp.headers.get("Content-Security-Policy"), PUBLISHER_SVG_CSP);
 
-    const svgHeadResp = await worker.fetch(
+    const svgHeadResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(
       new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`, { method: "HEAD" }),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()

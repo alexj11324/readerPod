@@ -8,10 +8,14 @@ public enum SourceType: String, Codable, CaseIterable, Sendable {
     case wechat
     case youtube
     case podcast
+    case newsletter
+    case pdf
+    case epub
 }
 
 public enum AccessState: String, Codable, CaseIterable, Sendable {
     case publicFull = "public_full"
+    case metadataOnly = "metadata_only"
     case authorizedFull = "authorized_full"
     case paywallPreview = "paywall_preview"
     case partialExtraction = "partial_extraction"
@@ -30,6 +34,10 @@ public enum SavedVia: String, Codable, CaseIterable, Sendable {
     case shareExtension = "share_extension"
     case authorizedWeb = "authorized_web"
     case rss
+    case newsletterForwarding = "newsletter_forwarding"
+    case gmailOAuth = "gmail_oauth"
+    case browserExtension = "browser_extension"
+    case fileImport = "file_import"
 }
 
 public enum XSaveMode: String, Codable, CaseIterable, Sendable {
@@ -60,6 +68,132 @@ public enum ReadStatus: String, Codable, CaseIterable, Sendable {
     case read
 }
 
+/// A position is not an explicit read command. Only an exact legacy completion
+/// is inferred when the server has not supplied a completion fact.
+public enum ReadingProjection {
+    public static func status(completed: Bool?, ratio: Double, sourceType: SourceType? = nil) -> ReadStatus {
+        // Historic media ratios are cue position, not evidence of reading.
+        // Don't silently upgrade them to a completion on restore or a filter switch.
+        if sourceType == .podcast || sourceType == .youtube { return completed == true ? .read : .unread }
+        if completed ?? (ratio == 1) { return .read }
+        return ratio.isFinite && ratio > 0 ? .inProgress : .unread
+    }
+
+    /// A local comparison key, never a credential or a request parameter.
+    public static func ownerKey(_ principal: String?) -> String? {
+        guard let principal, !principal.isEmpty else { return nil }
+        return LocatorBuilder.sha256Hex("readerpod.reading.scope.v1:" + principal)
+    }
+}
+
+/// An immutable foreground observation or an explicit status command.
+/// The local hash scopes storage; the actual authorization still comes from
+/// the already-bound bearer. Only an approved public preview carries a URL.
+public struct ReadingIntent: Codable, Equatable, Sendable {
+    public let id: String
+    public let acknowledgementID: String
+    /// Nil for library rows and all existing unbound, immutable journal entries.
+    public let publicationEdition: PublishedReadingEdition?
+    public let ownerKey: String
+    public let itemID: String?
+    public let articleID: String?
+    public let canonicalURL: String?
+    public let contentVersion: Int?
+    public let observedRevision: Int?
+    public let desiredCompletion: Bool?
+    public let archiveAfter: Bool
+    public let duration: Int?
+    public let occurredAt: Date
+    // The first wire instant stays fixed across retries, restoration and formatter updates.
+    // Older pending intents have no stamp and continue to use their original Date.
+    let observationStamp: String?
+    // A validated rejection ends this immutable status intent. A fresh
+    // inventory must reconcile it before another user action can be queued.
+    // Legacy rows lack these local-only keys and retain their original wire.
+    public internal(set) var rejectedStatusID: String?
+    public internal(set) var requiresReadEdition: Bool?
+    public var isAwaitingStatusRefresh: Bool { rejectedStatusID != nil }
+
+    /// Historical unbound status is local evidence of an old intent, not
+    /// permission to send it under today's owner or content edition.
+    public var isUnboundLegacyStatus: Bool {
+        itemID != nil && desiredCompletion != nil && requiresReadEdition != true
+    }
+
+
+    public init?(
+        ownerKey: String, itemID: String? = nil, articleID: String? = nil,
+        canonicalURL: String? = nil, contentVersion: Int? = nil, observedRevision: Int? = nil,
+        desiredCompletion: Bool? = nil, archiveAfter: Bool = false,
+        duration: Int? = nil, occurredAt: Date = Date(), publicationEdition: PublishedReadingEdition? = nil
+    ) {
+        if let publicationEdition {
+            guard let canonicalURL, publicationEdition.matches(canonicalURL) else { return nil }
+        }
+        guard !ownerKey.isEmpty, duration.map({ (15...86400).contains($0) }) ?? true,
+              !archiveAfter || desiredCompletion == true,
+              duration != nil || desiredCompletion != nil,
+              duration == nil || desiredCompletion != false else { return nil }
+        if let canonicalURL {
+            guard itemID == nil, articleID == nil, observedRevision == nil,
+                  duration != nil, !archiveAfter, let url = URL(string: canonicalURL),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil,
+                  url.user == nil, url.password == nil else { return nil }
+        } else {
+            guard let itemID, UUID(uuidString: itemID) != nil,
+                  let articleID, UUID(uuidString: articleID) != nil,
+                  let contentVersion, contentVersion > 0, let observedRevision,
+                  observedRevision >= 0, observedRevision < Int.max else { return nil }
+        }
+        self.id = UUID().uuidString.lowercased()
+        self.acknowledgementID = UUID().uuidString.lowercased()
+        self.publicationEdition = publicationEdition
+        self.ownerKey = ownerKey
+        self.itemID = itemID
+        self.articleID = articleID
+        self.canonicalURL = canonicalURL
+        self.contentVersion = contentVersion
+        self.observedRevision = observedRevision
+        // Only newly created status commands carry edition authority. The
+        // synthesized decoder leaves this nil for legacy immutable envelopes.
+        self.requiresReadEdition = itemID != nil && desiredCompletion != nil ? true : nil
+        self.desiredCompletion = desiredCompletion
+        self.archiveAfter = archiveAfter
+        self.duration = duration
+        self.occurredAt = occurredAt
+        self.observationStamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(occurredAt)
+    }
+}
+
+public struct RecentReadEntry: Identifiable, Decodable, Equatable, Sendable {
+    public let id: String
+    public let articleID: String
+    public let libraryItemID: String?
+    public let title: String?
+    public let canonicalURL: String?
+    public let occurredAt: Date
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case articleID = "article_id"
+        case libraryItemID = "library_item_id"
+        case canonicalURL = "canonical_url"
+        case occurredAt = "occurred_at"
+    }
+}
+
+public struct RecentReadPage: Decodable, Sendable {
+    public let entityType: String
+    public let cursor: Int64
+    public let next: String?
+    public let items: [RecentReadEntry]
+    enum CodingKeys: String, CodingKey {
+        case items
+        case entityType = "entity_type"
+        case cursor = "snapshot_cursor"
+        case next = "next_page_token"
+    }
+}
+
 public enum LibrarySortOrder: String, Codable, CaseIterable, Sendable {
     case manual
     case dateAdded = "date_added"
@@ -73,6 +207,7 @@ public enum TranscriptSourceKind: String, Codable, CaseIterable, Sendable {
     case rssTranscript = "rss_transcript"
     case authorizedProvider = "authorized_provider"
     case stt
+    case unknown
 }
 
 public enum FeedSubscriptionStatus: String, Codable, CaseIterable, Sendable {
@@ -225,18 +360,6 @@ public struct RichSpan: Codable, Hashable, Sendable {
     }
 }
 
-public struct MarkdownTableData: Codable, Hashable, Sendable {
-    public let headers: [String]
-    public let rows: [[String]]
-    public let alignments: [String]
-
-    public init(headers: [String], rows: [[String]], alignments: [String] = []) {
-        self.headers = headers
-        self.rows = rows
-        self.alignments = alignments
-    }
-}
-
 public struct MarkdownSidecarBlock: Codable, Hashable, Sendable {
     public let locatorID: String
     public let position: Int
@@ -373,6 +496,21 @@ public struct MarkdownSidecar: Codable, Hashable, Sendable {
     }
 }
 
+public struct PodcastCueTiming: Codable, Equatable, Sendable {
+    public let startMS: Int
+    public let endMS: Int
+
+    enum CodingKeys: String, CodingKey {
+        case startMS = "start_ms"
+        case endMS = "end_ms"
+    }
+
+    public init(startMS: Int, endMS: Int) {
+        self.startMS = startMS
+        self.endMS = endMS
+    }
+}
+
 public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
     public var id: String { locatorID }
     public let locatorID: String
@@ -382,6 +520,8 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
     public let plainText: String
     public let mediaRef: String?
     public let richSpans: [RichSpan]?
+    public let podcastCueTiming: PodcastCueTiming?
+    public let tableData: MarkdownTableData?
 
     enum CodingKeys: String, CodingKey {
         case locatorID = "locator_id"
@@ -391,6 +531,8 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         case plainText = "plain_text"
         case mediaRef = "media_ref"
         case richSpans = "rich_spans"
+        case podcastCueTiming = "podcast_cue_timing"
+        case tableData = "media_meta"
     }
 
     public init(
@@ -400,7 +542,9 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         level: Int? = nil,
         plainText: String,
         mediaRef: String? = nil,
-        richSpans: [RichSpan]? = nil
+        richSpans: [RichSpan]? = nil,
+        podcastCueTiming: PodcastCueTiming? = nil,
+        tableData: MarkdownTableData? = nil
     ) {
         self.locatorID = locatorID
         self.position = position
@@ -409,6 +553,8 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         self.plainText = plainText
         self.mediaRef = mediaRef
         self.richSpans = richSpans
+        self.podcastCueTiming = podcastCueTiming
+        self.tableData = blockType == "table" ? tableData?.matching(plainText) : nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -420,6 +566,10 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         self.plainText = try container.decode(String.self, forKey: .plainText)
         self.mediaRef = try container.decodeIfPresent(String.self, forKey: .mediaRef)
         self.richSpans = try container.decodeIfPresent([RichSpan].self, forKey: .richSpans)
+        self.podcastCueTiming = try container.decodeIfPresent(PodcastCueTiming.self, forKey: .podcastCueTiming)
+        self.tableData = blockType == "table"
+            ? (try? container.decode(MarkdownTableData.self, forKey: .tableData))?.matching(plainText)
+            : nil
     }
 }
 
@@ -491,6 +641,15 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
     public let detectedLanguage: String
     public let blocks: [ContentBlock]
     public let transcript: TranscriptPayload?
+    // Absence is explicit. Legacy nil, incomplete data and processing are
+    // not proof that a cloud transcription is needed or permitted.
+    public let transcriptStatus: String?
+    public let generationAllowed: Bool?
+    public let allowedSTTModelKeys: [String]?
+    // Network observation only. It must not enter Codable output, document
+    // projections or persisted library content, even while still unexpired.
+    public let transcriptionOffer: FirstTranscriptOffer?
+    private enum LiveOnly: String, CodingKey { case offer = "transcription_offer" }
     public let contentFormat: String?
     public let markdownBody: String?
     public let contentSha256: String?
@@ -503,6 +662,9 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         case detectedLanguage = "detected_language"
         case blocks
         case transcript
+        case transcriptStatus = "transcript_status"
+        case generationAllowed = "generation_allowed"
+        case allowedSTTModelKeys = "allowed_stt_model_keys"
         case contentFormat = "content_format"
         case markdownBody = "markdown_body"
         case contentSha256 = "content_sha256"
@@ -516,6 +678,9 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         detectedLanguage: String,
         blocks: [ContentBlock],
         transcript: TranscriptPayload? = nil,
+        transcriptStatus: String? = nil,
+        generationAllowed: Bool? = nil,
+        allowedSTTModelKeys: [String]? = nil,
         contentFormat: String? = nil,
         markdownBody: String? = nil,
         contentSha256: String? = nil,
@@ -527,6 +692,10 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         self.detectedLanguage = detectedLanguage
         self.blocks = blocks
         self.transcript = transcript
+        self.transcriptStatus = transcriptStatus
+        self.generationAllowed = generationAllowed
+        self.allowedSTTModelKeys = allowedSTTModelKeys
+        self.transcriptionOffer = nil
         self.contentFormat = contentFormat
         self.markdownBody = markdownBody
         self.contentSha256 = contentSha256
@@ -541,6 +710,16 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.blocks = try container.decodeIfPresent([ContentBlock].self, forKey: .blocks) ?? []
         self.transcript = try container.decodeIfPresent(TranscriptPayload.self, forKey: .transcript)
+        self.transcriptStatus = try container.decodeIfPresent(String.self, forKey: .transcriptStatus)
+        self.generationAllowed = try container.decodeIfPresent(Bool.self, forKey: .generationAllowed)
+        self.allowedSTTModelKeys = try container.decodeIfPresent([String].self, forKey: .allowedSTTModelKeys)
+        if transcriptStatus == "none", transcript == nil, generationAllowed == false,
+           allowedSTTModelKeys == [] {
+            let live = try decoder.container(keyedBy: LiveOnly.self)
+            self.transcriptionOffer = try? live.decode(FirstTranscriptOffer.self, forKey: .offer)
+        } else {
+            self.transcriptionOffer = nil
+        }
         self.contentFormat = try container.decodeIfPresent(String.self, forKey: .contentFormat)
         self.markdownBody = try container.decodeIfPresent(String.self, forKey: .markdownBody)
         self.contentSha256 = try container.decodeIfPresent(String.self, forKey: .contentSha256)
@@ -552,6 +731,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let sourceType: SourceType
     public let canonicalURL: String
+    public let audioEnclosureURL: String?
     public let sourceDomain: String
     public let title: String
     public let authors: [String]
@@ -569,6 +749,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         case id
         case sourceType = "source_type"
         case canonicalURL = "canonical_url"
+        case audioEnclosureURL = "audio_enclosure_url"
         case sourceDomain = "source_domain"
         case title
         case authors
@@ -587,6 +768,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         id: String,
         sourceType: SourceType,
         canonicalURL: String,
+        audioEnclosureURL: String? = nil,
         sourceDomain: String,
         title: String,
         authors: [String] = [],
@@ -603,6 +785,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.id = id
         self.sourceType = sourceType
         self.canonicalURL = canonicalURL
+        self.audioEnclosureURL = audioEnclosureURL
         self.sourceDomain = sourceDomain
         self.title = title
         self.authors = authors
@@ -622,6 +805,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.id = try container.decode(String.self, forKey: .id)
         self.sourceType = try container.decode(SourceType.self, forKey: .sourceType)
         self.canonicalURL = try container.decode(String.self, forKey: .canonicalURL)
+        self.audioEnclosureURL = try container.decodeIfPresent(String.self, forKey: .audioEnclosureURL)
         self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
         self.title = try container.decode(String.self, forKey: .title)
         self.authors = try container.decodeIfPresent([String].self, forKey: .authors) ?? []
@@ -648,12 +832,19 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
     public let note: String
     public let progressLocatorID: String?
     public let progressRatio: Double
+    public let readCompleted: Bool?
+    public let readRevision: Int?
     public let savedVia: SavedVia
     public let importStatus: ImportStatus
     public let savedAt: Date
     public let article: ArticleSummaryDTO
 
+    public private(set) var saveMode: String?
+    public private(set) var guardedPublishedBody: Bool = false
+
     enum CodingKeys: String, CodingKey {
+        case saveMode = "save_mode"
+        case guardedPublishedBody = "guarded_published_body"
         case id
         case articleID = "article_id"
         case state
@@ -664,6 +855,8 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         case note
         case progressLocatorID = "progress_locator_id"
         case progressRatio = "progress_ratio"
+        case readCompleted = "is_completed"
+        case readRevision = "read_revision"
         case savedVia = "saved_via"
         case importStatus = "import_status"
         case savedAt = "saved_at"
@@ -681,6 +874,8 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         note: String = "",
         progressLocatorID: String? = nil,
         progressRatio: Double = 0,
+        readCompleted: Bool? = nil,
+        readRevision: Int? = nil,
         savedVia: SavedVia = .manual,
         importStatus: ImportStatus = .ready,
         savedAt: Date = Date(),
@@ -696,6 +891,8 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         self.note = note
         self.progressLocatorID = progressLocatorID
         self.progressRatio = progressRatio
+        self.readCompleted = readCompleted
+        self.readRevision = readRevision
         self.savedVia = savedVia
         self.importStatus = importStatus
         self.savedAt = savedAt
@@ -714,10 +911,37 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         self.note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
         self.progressLocatorID = try container.decodeIfPresent(String.self, forKey: .progressLocatorID)
         self.progressRatio = try container.decodeIfPresent(Double.self, forKey: .progressRatio) ?? 0
+        let completed = try container.decodeIfPresent(Bool.self, forKey: .readCompleted)
+        let revision = try container.decodeIfPresent(Int.self, forKey: .readRevision)
+        guard (completed == nil) == (revision == nil), (revision ?? 0) >= 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .readRevision, in: container, debugDescription: "Incomplete or invalid reading authority"
+            )
+        }
+        self.readCompleted = completed
+        self.readRevision = revision
         self.savedVia = try container.decode(SavedVia.self, forKey: .savedVia)
         self.importStatus = try container.decode(ImportStatus.self, forKey: .importStatus)
         self.savedAt = try container.decode(Date.self, forKey: .savedAt)
         self.article = try container.decode(ArticleSummaryDTO.self, forKey: .article)
+        self.saveMode = try container.decodeIfPresent(String.self, forKey: .saveMode)
+        self.guardedPublishedBody = try container.decodeIfPresent(Bool.self, forKey: .guardedPublishedBody) ?? false
+        if saveMode == "link_only" && !isDiscoverLink {
+            throw DecodingError.dataCorruptedError(
+                forKey: .saveMode, in: container, debugDescription: "Invalid link-only bookmark"
+            )
+        }
+        if guardedPublishedBody {
+            let savedShell = importStatus == .fallback && article.accessState == .metadataOnly
+            let saveReceipt = importStatus == .ready && article.accessState == .publicFull
+            guard saveMode == nil, savedVia == .manual, readRevision != nil,
+                  ![.podcast, .youtube, .pdf, .epub, .newsletter].contains(article.sourceType),
+                  savedShell || saveReceipt else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .guardedPublishedBody, in: container, debugDescription: "Invalid guarded save"
+                )
+            }
+        }
     }
 }
 
@@ -725,17 +949,29 @@ public struct ImportResponseDTO: Codable, Equatable, Sendable {
     public let deduplicated: Bool
     public let importJobID: String?
     public let libraryItem: LibraryItemDTO
+    public let importReceipt: ImportReceiptDTO?
+    public let publicationVersion: String?
+
+    public private(set) var saveMode: String?
 
     enum CodingKeys: String, CodingKey {
+        case saveMode = "save_mode"
         case deduplicated
         case importJobID = "import_job_id"
         case libraryItem = "library_item"
+        case importReceipt = "import_receipt"
+        case publicationVersion = "publication_version"
     }
 
-    public init(deduplicated: Bool, importJobID: String? = nil, libraryItem: LibraryItemDTO) {
+    public init(
+        deduplicated: Bool, importJobID: String? = nil, libraryItem: LibraryItemDTO,
+        importReceipt: ImportReceiptDTO? = nil, publicationVersion: String? = nil
+    ) {
         self.deduplicated = deduplicated
         self.importJobID = importJobID
         self.libraryItem = libraryItem
+        self.importReceipt = importReceipt
+        self.publicationVersion = publicationVersion
     }
 }
 
@@ -847,7 +1083,14 @@ public struct APIErrorResponse: Codable, Equatable, Sendable {
     public let message: String
     public let requestID: String?
 
+    public private(set) var saveMode: String?
+    public private(set) var publicationVersion: String?
+    public private(set) var canonicalURL: String?
+
     enum CodingKeys: String, CodingKey {
+        case saveMode = "save_mode"
+        case publicationVersion = "publication_version"
+        case canonicalURL = "canonical_url"
         case code
         case message
         case requestID = "request_id"

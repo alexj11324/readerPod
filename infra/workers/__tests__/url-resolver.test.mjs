@@ -1,3 +1,5 @@
+import { linkedReceiptForSyntheticActor, verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -254,6 +256,8 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
 
     const captured = [];
     setContainerFetchForTests(async (req) => {
+      const setup = await linkedReceiptForSyntheticActor(req,{secret:"real-edge-secret-999"});
+      if (setup) return setup;
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -274,7 +278,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
           saved_via: "share_extension",
         }),
       });
-      const resp = await worker.fetch(
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{token:"clerk-user-jwt"})(
         req,
         { WORKER_SHARED_SECRET: "real-edge-secret-999" },
         { waitUntil() {} }

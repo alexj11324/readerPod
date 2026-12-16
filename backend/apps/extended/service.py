@@ -374,16 +374,20 @@ def issue_browser_extension_token(
 
 
 def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
-    token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    if re.fullmatch(r"rp_ext_[A-Za-z0-9_-]{43}", raw_token) is None:
+        return None
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     token_obj = (
         BrowserExtensionToken.objects.select_related("user")
         .filter(token_hash=token_hash, revoked_at__isnull=True)
         .first()
     )
-    if token_obj is None:
+    if token_obj is None or token_obj.scopes != ["import:write"]:
         return None
-    token_obj.last_used_at = timezone.now()
-    token_obj.save(update_fields=["last_used_at"])
+    if not BrowserExtensionToken.objects.filter(
+        pk=token_obj.pk, token_hash=token_hash, scopes=["import:write"], revoked_at__isnull=True
+    ).update(last_used_at=timezone.now()):
+        return None
     return token_obj.user
 
 

@@ -32,6 +32,15 @@ class TranscriptDocument(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
+    @classmethod
+    def readable_by(cls, user_id: uuid.UUID | None):
+        """Filter before ordering: one user's newer transcript must not shadow another's."""
+        zone = CanonicalArticle.VisibilityZone
+        visible = models.Q(visibility_zone=zone.PUBLIC, owner_user__isnull=True)
+        if user_id is not None:
+            visible |= models.Q(visibility_zone=zone.PRIVATE, owner_user_id=user_id)
+        return cls.objects.filter(visible).order_by("-created_at", "-id")
+
     class Meta:
         db_table = "extraction_transcript_document"
 

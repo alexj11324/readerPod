@@ -16,8 +16,19 @@ import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVer
 export type CatalogLane = "recent" | "priority" | "archive";
 export type HistoryCursors = Record<Exclude<CatalogLane, "recent">, string>;
 
+export interface CurrentCatalogBinding {
+  id: string;
+  source_id: string;
+  content_version: number;
+  catalog_feed_sha256: string;
+  guarded_reader_copy: boolean;
+}
+
 export interface PublicCatalogRow {
   id: string;
+  content_version?: number;
+  catalog_feed_sha256?: string;
+  guarded_reader_copy?: boolean;
   source_id: string;
   canonical_url: string;
   title: string;
@@ -82,29 +93,43 @@ export async function activeReadingSources(
   }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
     .filter(s => s.sourceCategory !== "substack" && !discoverOwnerPaywallHeld(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
-  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
-    // The same label or host can designate a replacement feed. A stale
-    // selection cannot acquire, authorize recovery or survive withdrawal.
-    if (s.slug !== item.source_slug || sourceStateDigest(s) !== item.daily_feed_key) return false;
-    if (item.content_kind === "podcast_episode") {
-      return s.adapter === "apple_podcasts_episodes" && s.kind === "podcast" &&
-        s.domain === item.source_domain && chartEpisode(item);
-    }
-    if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
-        reviewedArticle(item.canonical_url))) return true;
-    return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
-  });
+  // Slug narrows the existing authority; exact feed digest and unchanged
+  // source checks still decide. Hash only source slugs this request observes.
+  const bySlug = new Map<string, typeof sources>();
+  for (const source of sources) {
+    const matches = bySlug.get(source.slug);
+    if (matches) matches.push(source);
+    else bySlug.set(source.slug, [source]);
+  }
+  const digests = new Map<(typeof sources)[number], string>();
+  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) &&
+    (bySlug.get(item.source_slug) ?? []).some(s => {
+      let key = digests.get(s);
+      if (!key) {
+        key = sourceStateDigest(s);
+        digests.set(s, key);
+      }
+      if (key !== item.daily_feed_key) return false;
+      if (item.content_kind === "podcast_episode") {
+        return s.adapter === "apple_podcasts_episodes" && s.kind === "podcast" &&
+          s.domain === item.source_domain && chartEpisode(item);
+      }
+      if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
+          reviewedArticle(item.canonical_url))) return true;
+      return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
+    });
 }
 
 export async function postReadingCatalog(
   env: DiscoverEnv, route: "author-arrivals" | "reading-candidates" | "upsert-batch", body: object,
-  traceServingVerify = false,
+  traceServingVerify = false, signal?:AbortSignal,
 ) {
   const secret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!secret || (!env.BACKEND_ORIGIN && !env.DJANGO_BACKEND)) throw new Error("reading_directory_not_configured");
   const path = "/v1/discover/catalog/" + route;
+  const timeout=AbortSignal.timeout(route === "upsert-batch" ? 60_000 : 25_000);
   const init: RequestInit = {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(route === "upsert-batch" ? 60_000 : 25_000),
+    method: "POST", redirect: "manual", signal: signal ? AbortSignal.any([timeout,signal]) : timeout,
     headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
     body: JSON.stringify(body),
   };
@@ -120,12 +145,12 @@ export async function postReadingCatalog(
 async function readPage(env: DiscoverEnv, request:
   { lane: CatalogLane; cursor: string; limit: number; purpose?: "metadata" }
   | { lane: "verify"; ids: string[]; purpose?: "metadata" | "revocations" },
-  facts: ReadonlySet<string>, traceServingVerify = false): Promise<PublicPage> {
+  facts: ReadonlySet<string>, traceServingVerify = false, signal?:AbortSignal): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
   const exclude_domains = [...facts].slice(0, 100);
   const response = await postReadingCatalog(
-    env, "reading-candidates", { ...request, exclude_domains }, request.lane === "verify" && traceServingVerify,
+    env, "reading-candidates", { ...request, exclude_domains }, request.lane === "verify" && traceServingVerify, signal,
   );
   if (request.purpose === "revocations" &&
       response.headers.get("X-ReaderPod-Reading-Revocations") !== "v1") {
@@ -225,7 +250,7 @@ function strongCatalogObject(value: R2Object): value is R2Object & { version: st
 
 export function acquisitionEvidence(env: DiscoverEnv, day: string, item: DiscoverCatalogArticle) {
   const pin: CatalogPin = {};
-  return async () => (await verifyArticles(env, day, [item], undefined, pin, false, undefined, "acquisition"))
+  return async () => (await verifyArticles(env, day, [item], undefined, pin, false, undefined, undefined, undefined, "acquisition"))
     .has(item.canonical_url);
 }
 
@@ -297,9 +322,10 @@ export async function explicitlyRevokedArticles(env: DiscoverEnv, items: Discove
 
 export async function revalidateArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
-  directory?: Awaited<ReturnType<typeof activeReadingSources>>, traceServingVerify = false,
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>, traceServingVerify = false, signal?:AbortSignal,
+  saveBindings?: Map<string,CurrentCatalogBinding>,
 ) {
-  return verifyArticles(env, day, articles, directory, undefined, traceServingVerify);
+  return verifyArticles(env, day, articles, directory, undefined, traceServingVerify, signal, saveBindings);
 }
 
 // The caller already read and validated this day's snapshot in this Worker
@@ -318,13 +344,14 @@ export function publicationReadingEvidence(env: DiscoverEnv, day: string, snapsh
   const evidence = { current, facts, directory };
   return {
     directory, verify: (items: DiscoverCatalogArticle[]) =>
-      verifyArticles(env, day, items, undefined, undefined, false, evidence),
+      verifyArticles(env, day, items, undefined, undefined, false, undefined, undefined, evidence),
   };
 }
 
 async function verifyArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
-  directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false,
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false, signal?:AbortSignal,
+  saveBindings?: Map<string,CurrentCatalogBinding>,
   publication?: {
     current: () => ReadonlyMap<string, DiscoverCatalogArticle>;
     facts: () => ReturnType<typeof rssOnlyOrigins>;
@@ -340,7 +367,14 @@ async function verifyArticles(
     const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
     const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", undefined, purpose)) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
-    const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
+    const current = publication?.current() ?? (() => {
+      const wanted = new Set(candidates.filter(item => !item.catalog_source_id).map(item => item.canonical_url));
+      const rows = new Map<string, DiscoverCatalogArticle>();
+      // Preserve the last exact URL witness without indexing unrelated items
+      // on each ordinary serving or Save check.
+      for (const item of snapshot!.items) if (wanted.has(item.canonical_url)) rows.set(item.canonical_url, item);
+      return rows;
+    })();
     for (const item of candidates) {
       if (item.catalog_source_id || !canReadLink(item, env) || !active(item)) continue;
       const latest = current.get(item.canonical_url);
@@ -357,14 +391,22 @@ async function verifyArticles(
   }
   for (let i = 0; i < imported.length; i += 200) {
     const group = imported.slice(i, i + 200);
-    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) }, facts, traceServingVerify);
+    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) }, facts, traceServingVerify, signal);
     const byId = new Map(page.items.map(row => [row.id, row]));
     for (const item of group) {
       const row = byId.get(item.id);
       if (!row || row.source_id !== item.catalog_source_id || row.canonical_url !== item.canonical_url) continue;
       const current = fromRow(row, "archive");
       if (canReadLink(current, env) && firstPartyArticle(row.canonical_url, row.source_domain) &&
-          await matchesCatalogJevEvidence(current, item)) valid.add(item.canonical_url);
+          await matchesCatalogJevEvidence(current, item)) {
+        valid.add(item.canonical_url);
+        if (saveBindings && typeof row.catalog_feed_sha256 === "string" && /^[a-f0-9]{64}$/.test(row.catalog_feed_sha256) &&
+            typeof row.content_version === "number" && Number.isSafeInteger(row.content_version) && row.content_version > 0) {
+          saveBindings.set(item.canonical_url, { id: row.id, source_id: row.source_id,
+            content_version: row.content_version, catalog_feed_sha256: row.catalog_feed_sha256,
+            guarded_reader_copy: row.guarded_reader_copy === true });
+        }
+      }
     }
   }
   return valid;

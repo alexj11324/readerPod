@@ -1,3 +1,4 @@
+import { currentBodyReceipt } from "./publication-body-receipt";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
@@ -145,49 +146,83 @@ export async function readingFilter(env: ReadingEnv, snapshot?: DiscoverCatalogS
 // Return business status even when no diagnostic observer is registered.
 export async function prepareReadingFilter(
   env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot,
-  observation?: { listStarted(): void; listed(n: number): void; proofFailed(error?: unknown): void },
-): Promise<{ ready: boolean; eligible: ReadingFilter }> {
+  observation?: { listStarted(): void; listed(n: number): void; proofReady?(): void; proofFailed(error?: unknown): void },
+  // Only an exact ordered window from the current publication may use keyed
+  // probes. Refresh does not walk every object in the shared body namespace.
+  window?: readonly DiscoverCatalogArticle[],
+): Promise<{
+  ready: boolean; eligible: ReadingFilter;
+  receipt?: (card: Parameters<ReadingFilter>[0], verifiedOwner: string) => string | null;
+}> {
   const ownerPermits: ReadingFilter = card =>
     !(typeof card.source_domain === "string" && discoverOwnerPaywallHeld(card.source_domain)) &&
     !(typeof (card.canonical_url || card.url) === "string" && discoverOwnerPaywallUrl(String(card.canonical_url || card.url)));
   if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: ownerPermits };
   let ready = false;
   const keys = new Set<string>();
+  // Existing bounded HEAD metadata only, not a persistent or global index.
+  const objects = new Map<string, R2Object>();
+  let receiptWindow: { snapshot: DiscoverCatalogSnapshot; rows: DiscoverCatalogArticle[] } | undefined;
   const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
   let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
   if (bucket) {
     try {
       const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);
+      if (window && (!current?.automated || window.length > 96)) throw new Error("invalid_reading_proof_window");
       if (current) {
-        approved = new Set(current.items.filter(isAcceptedReading).map(i => i.canonical_url));
+        const urls = window && new Set(window.map(item => item.canonical_url));
+        const rows = urls ? current.items.filter(item => urls.has(item.canonical_url)) : current.items;
+        const acceptedRows = rows.filter(isAcceptedReading);
+        approved = new Set(acceptedRows.map(i => i.canonical_url));
+        if (window) receiptWindow = { snapshot: current, rows: acceptedRows };
         if (episodes && currentEdition(current)) {
-          for (const item of current.items) {
+          for (const item of rows) {
             if (chartEpisode(item) && !approved.has(item.canonical_url)) episodes.add(item.canonical_url);
           }
         }
       }
-      let cursor: string | undefined;
-      const visited = new Set<string>();
-      do {
-        observation?.listStarted();
-        const page = await bucket.list({prefix: READING_PREFIX, cursor});
-        observation?.listed(page.objects.length);
-        for (const item of page.objects) {
-          if (isFreshProof(item.uploaded)) keys.add(item.key);
+      if (window) {
+        if (!approved || !receiptWindow) throw new Error("missing_reading_proof_window");
+        const requested = [...new Set([...approved].map(readingKey))];
+        const now = Date.now();
+        // Worker's simultaneous open connections are limited; don't launch
+        // 96 independent body checks or download any body JSON at once.
+        for (let at = 0; at < requested.length; at += 6) {
+          const group = requested.slice(at, at + 6);
+          const results = await Promise.all(group.map(key => bucket.head(key)));
+          for (const [i, proof] of results.entries()) {
+            if (proof === null) continue;
+            if (proof.key !== group[i] || !(proof.uploaded instanceof Date)) throw new Error("invalid_reading_proof");
+            if (isFreshProof(proof.uploaded, now)) objects.set(proof.key, proof);
+          }
         }
-        if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
-        cursor = page.truncated ? page.cursor : undefined;
-        if (page.truncated) {
-          if (typeof cursor !== "string" || !cursor || visited.has(cursor)) throw new Error("invalid_proof_cursor");
-          visited.add(cursor);
-        }
-      } while (cursor);
+        observation?.proofReady?.();
+      } else {
+        let cursor: string | undefined;
+        const visited = new Set<string>();
+        do {
+          observation?.listStarted();
+          const page = await bucket.list({prefix: READING_PREFIX, cursor});
+          observation?.listed(page.objects.length);
+          for (const item of page.objects) {
+            if (isFreshProof(item.uploaded)) keys.add(item.key);
+          }
+          if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
+          cursor = page.truncated ? page.cursor : undefined;
+          if (page.truncated) {
+            if (typeof cursor !== "string" || !cursor || visited.has(cursor)) throw new Error("invalid_proof_cursor");
+            visited.add(cursor);
+          }
+        } while (cursor);
+      }
       ready = true;
     } catch (error) {
       observation?.proofFailed(error);
       console.warn("discover_public_reading_unavailable");
       keys.clear();
+      objects.clear();
+      receiptWindow = undefined;
       episodes?.clear();
     }
   } else {
@@ -200,8 +235,16 @@ export async function prepareReadingFilter(
       return !episodes || (typeof url === "string" && episodes.has(url) && (!card.url || card.url === url));
     }
     return typeof url === "string" && (approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url)) &&
-      keys.has(readingKey(url)) &&
+      (keys.has(readingKey(url)) || objects.has(readingKey(url))) &&
       (!card.url || card.url === url);
   };
-  return { ready, eligible };
+  const receipt = (card: Parameters<ReadingFilter>[0], verifiedOwner: string) => {
+    const url = card.canonical_url;
+    if (!ready || !receiptWindow || card.content_kind === "podcast_episode" || typeof url !== "string" || !eligible(card)) return null;
+    const exact = receiptWindow.rows.filter(row => row.canonical_url === url);
+    if (exact.length !== 1) return null;
+    const key = readingKey(url), object = objects.get(key);
+    return object ? currentBodyReceipt(receiptWindow.snapshot, exact[0], key, object, verifiedOwner) : null;
+  };
+  return { ready, eligible, ...(receiptWindow ? { receipt } : {}) };
 }

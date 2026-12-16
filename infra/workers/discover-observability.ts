@@ -152,6 +152,7 @@ export class DiscoverResponseObservation {
   #start: number;
   #ended = false;
   #kind: FeedObservation["request_kind"];
+  #catalogTimedOut = false;
   #cache: FeedObservation["catalog_cache"] = "unavailable";
   #projection: Projection = "not_requested";
   #proof: FeedObservation["public_proof"] = "not_requested";
@@ -206,6 +207,9 @@ export class DiscoverResponseObservation {
       state === "MISS" ? "miss" : "unavailable";
   }
 
+  catalogFailed(error: unknown) { this.#catalogTimedOut = timedOut(error); }
+  proofReady() { this.#proof = "available"; }
+
   listStarted() {
     this.#lists = this.#count(this.#lists + 1);
     this.#proof = "available";
@@ -248,7 +252,7 @@ export class DiscoverResponseObservation {
       const degraded = this.#projection === "invalid" || this.#projection === "timeout" ||
         this.#projection === "unavailable" || this.#projection === "requested";
       const timeout = status === 408 || status === 504 || (status === undefined && timedOut(error)) ||
-        this.#proof === "timeout" || (this.#projection === "timeout" && !this.#visible);
+        this.#catalogTimedOut || this.#proof === "timeout" || (this.#projection === "timeout" && !this.#visible);
       const outcome = timeout ? "timeout" :
         !final || this.#proof === "unavailable" || (degraded && !this.#visible) ? "error" :
         this.#visible === 0 ? this.#pending ? "pending" : "empty" : "success";

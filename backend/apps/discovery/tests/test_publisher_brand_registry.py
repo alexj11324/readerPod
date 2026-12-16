@@ -242,18 +242,20 @@ def test_resolve_or_upsert_publisher_partial_merge_preserves_verified_fields():
 
 
 def test_get_publisher_brand_endpoint_hit_miss_and_validation(publisher_api_client):
-    # 400 on missing or invalid domain
-    assert publisher_api_client.get("/publishers/brand").status_code == 400
-    assert publisher_api_client.get("/publishers/brand?domain=").status_code == 400
-    assert publisher_api_client.get("/publishers/brand?domain=not-a-domain").status_code == 400
-    assert publisher_api_client.get("/publishers/brand?domain=127.0.0.1").status_code == 400
+    auth = {"Authorization": "Bearer tok-alice"}
+    assert publisher_api_client.get("/publishers/brand").status_code == 401
+    # 400 on missing or invalid domain after authentication.
+    assert publisher_api_client.get("/publishers/brand",headers=auth).status_code == 400
+    assert publisher_api_client.get("/publishers/brand?domain=",headers=auth).status_code == 400
+    assert publisher_api_client.get("/publishers/brand?domain=not-a-domain",headers=auth).status_code == 400
+    assert publisher_api_client.get("/publishers/brand?domain=127.0.0.1",headers=auth).status_code == 400
 
     # 404 on valid domain not yet stored in Postgres
-    miss = publisher_api_client.get("/publishers/brand?domain=unknown-outlet.example")
+    miss = publisher_api_client.get("/publishers/brand?domain=unknown-outlet.example",headers=auth)
     assert miss.status_code == 404
     assert miss.json()["code"] == "publisher_not_found"
 
-    # Seed record and verify 200 hit (anonymous access allowed via optional_clerk_auth)
+    # Seed record and verify a qualified signed 200
     resolve_or_upsert_publisher(
         domain="wired.com",
         display_name="WIRED",
@@ -266,7 +268,7 @@ def test_get_publisher_brand_endpoint_hit_miss_and_validation(publisher_api_clie
     )
 
     hit = publisher_api_client.get(
-        "/publishers/brand?domain=https://WWW.WIRED.COM/story/ai-chips"
+        "/publishers/brand?domain=https://WWW.WIRED.COM/story/ai-chips", headers=auth
     )
     assert hit.status_code == 200
     data = hit.json()

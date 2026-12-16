@@ -75,6 +75,9 @@ struct ArticlePublicationMastheadView: View {
         case .xArticle: return "X Article"
         case .xPost: return "X"
         case .wechat: return "WeChat"
+        case .newsletter: return "Newsletter"
+        case .pdf: return "PDF"
+        case .epub: return "EPUB"
         case .youtube: return "YouTube"
         case .podcast: return "Podcast"
         case .web:
@@ -493,23 +496,42 @@ struct ArticleReaderHeaderView: View {
     let authorProfile: AuthorEntityProfile?
     var authorID: String? = nil
     var preResolvedAvatarURL: URL? = nil
-    let formattedPublishDate: String
+    let formattedPublishDate: String?
     var showReadingTime: Bool = true
+    var publisherByline: Bool = false
     var isSummaryExpanded: Bool = false
     var isTranslating: Bool = false
     let onTapAuthor: () -> Void
     var onTapSummary: (() -> Void)? = nil
     var onToggleTranslate: (() -> Void)? = nil
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private let headingSize: CGFloat = 32 // pairedTitleAttributed applies the text style once.
+    private let subtitleSize: CGFloat = 21
+
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
 
+    private var authorMetadata: String {
+        [formattedPublishDate, showReadingTime ? "\(max(1, item.estimatedMinutes)) min read" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var authorAccessibility: String {
+        let name = publisherByline ? "Publisher: \(authorDisplayName)" : "Author: \(authorDisplayName)"
+        let duration = showReadingTime ? "\(max(1, item.estimatedMinutes)) minute read" : nil
+        return [name, formattedPublishDate, duration].compactMap { $0 }.joined(separator: ", ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onTapAuthor) {
-                HStack(spacing: 12) {
+                let byline = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                    : AnyLayout(HStackLayout(spacing: 12))
+                byline {
                     let effectiveDomain = item.effectivePublisherDomain
                     let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
                     let resolvedAvatarURL = remotePortraitURL
@@ -530,27 +552,21 @@ struct ArticleReaderHeaderView: View {
                         Text(authorDisplayName)
                             .font(.headline)
                             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
-                        Text(
-                            showReadingTime
-                                ? "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read"
-                                : formattedPublishDate
-                        )
-                            .font(.subheadline)
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        if !authorMetadata.isEmpty {
+                            Text(authorMetadata)
+                                .font(.subheadline)
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    Spacer(minLength: 0)
+                    if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                 }
                 .frame(minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(
-                showReadingTime
-                    ? "Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read"
-                    : "Publisher: \(authorDisplayName), \(formattedPublishDate)"
-            )
+            .accessibilityLabel(authorAccessibility)
             .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(authorDisplayName)") {
                 remotePortraitURL = nil
                 let effectiveDomain = item.effectivePublisherDomain
@@ -585,11 +601,11 @@ struct ArticleReaderHeaderView: View {
                 let translatedTitle = LiveTranslationCache.shared.translatedTitle(
                     for: item.articleID,
                     originalTitle: item.title,
-                    targetLanguage: targetLanguage
+                    targetLanguage: targetLanguage, scope: item.textScope
                 ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
 
                 let primaryTitle = languageMode == .fullTranslation ? translatedTitle : item.title
-                Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
+                Text(appearance.pairedTitleAttributed(primaryTitle, size: headingSize))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .multilineTextAlignment(.center)
                     .lineSpacing(2)
@@ -600,7 +616,7 @@ struct ArticleReaderHeaderView: View {
                 if languageMode == .bilingual
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
                     && translatedTitle != item.title {
-                    Text(appearance.pairedTitleAttributed(translatedTitle, size: 21))
+                    Text(appearance.pairedTitleAttributed(translatedTitle, size: subtitleSize))
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -610,38 +626,15 @@ struct ArticleReaderHeaderView: View {
                 let offersInlineTranslate = onToggleTranslate != nil
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
                 if onTapSummary != nil || offersInlineTranslate {
-                    HStack(spacing: 10) {
-                        if let onTapSummary {
-                            Button(action: onTapSummary) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "text.alignleft")
-                                        .font(.footnote.weight(.semibold))
-                                    Text("Summary")
-                                        .font(.subheadline.weight(.medium))
-                                    Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                                }
-                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                    Group {
+                        if typeSize.isAccessibilitySize {
+                            VStack(spacing: 12) { actions(translate: offersInlineTranslate) }
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) { actions(translate: offersInlineTranslate) }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                VStack(spacing: 12) { actions(translate: offersInlineTranslate) }
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
-                        }
-
-                        if offersInlineTranslate, let onToggleTranslate {
-                            ReaderHeaderTranslatePill(
-                                languageMode: languageMode,
-                                isTranslating: isTranslating,
-                                primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
-                                secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
-                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
-                                onToggleTranslate: onToggleTranslate
-                            )
                         }
                     }
                     .padding(.top, 4)
@@ -651,6 +644,41 @@ struct ArticleReaderHeaderView: View {
         }
         .padding(.bottom, 8)
     }
+
+    @ViewBuilder private func actions(translate offersInlineTranslate: Bool) -> some View {
+        if let onTapSummary {
+            Button(action: onTapSummary) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.alignleft")
+                        .font(.footnote.weight(.semibold))
+                    Text("Summary")
+                        .font(.subheadline.weight(.medium))
+                    Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                }
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
+        }
+
+        if offersInlineTranslate, let onToggleTranslate {
+            ReaderHeaderTranslatePill(
+                languageMode: languageMode,
+                isTranslating: isTranslating,
+                primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
+                secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
+                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                onToggleTranslate: onToggleTranslate
+            )
+        }
+    }
 }
 
 struct ReaderMoreOptionsMenu: View {
@@ -658,11 +686,14 @@ struct ReaderMoreOptionsMenu: View {
     let title: String
     let isFavorite: Bool
     let isPersistedInLibrary: Bool
+    let completed: Bool?
+    let onToggleRead: () -> Void
     let isArchived: Bool
     let onAppearance: () -> Void
     let onFindInArticle: () -> Void
     let onNotebook: () -> Void
     let onViewOriginal: () -> Void
+    let onReportIssue: () -> Void
     let onToggleFavorite: () -> Void
     let onEditTags: () -> Void
     let onToggleArchive: () -> Void
@@ -679,13 +710,23 @@ struct ReaderMoreOptionsMenu: View {
                 if let shareURL = URL(string: canonicalURL) {
                     ShareLink(item: shareURL, subject: Text(title)) { Label("Share", systemImage: "square.and.arrow.up") }
                 }
-                Button(action: onViewOriginal) { Label("View Original", systemImage: "safari") }
+                Button(action: onViewOriginal) { Label("Open Publisher Website", systemImage: "safari") }
+                Button(action: onReportIssue) { Label("Report article issue", systemImage: "exclamationmark.bubble") }
                 Button(action: onToggleFavorite) {
                     Label(isFavorite ? "Remove Favorite" : "Favorite", systemImage: isFavorite ? "star.fill" : "star")
                 }
             }
             if isPersistedInLibrary {
                 Section {
+                    if let completed {
+                        Button(action: onToggleRead) {
+                            Label(completed ? "Mark as Unread" : "Mark as Read",
+                                  systemImage: completed ? "envelope.badge" : "checkmark.circle")
+                        }
+                    } else {
+                        Label("Read status pending sync", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(.secondary)
+                    }
                     Button(action: onEditTags) { Label("Edit Tags", systemImage: "tag") }
                     Button(action: onToggleArchive) {
                         Label(isArchived ? "Move to Queue" : "Archive", systemImage: isArchived ? "tray.and.arrow.down" : "archivebox")

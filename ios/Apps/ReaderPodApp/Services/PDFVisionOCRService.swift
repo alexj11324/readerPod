@@ -245,7 +245,7 @@ public enum PDFVisionOCRService: Sendable {
         do {
             rawData = try Data(contentsOf: url, options: .mappedIfSafe)
         } catch {
-            logger.error("Failed reading PDF file bytes: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed reading PDF file bytes: \(error.localizedDescription, privacy: .private)")
             throw PDFVisionOCRError.invalidPDF(filename)
         }
         return try await extractDocument(

@@ -4539,7 +4539,8 @@ export function withheldReading(allowed: false | null) {
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  verifiedOwner?: string,
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4547,8 +4548,20 @@ export async function handleWebExtract(
       html?: string;
       force_refresh?: boolean;
       context?: "discover" | "reader" | "import";
+      publication_version?: unknown;
     };
     const isDiscoverContext = body.context === "discover";
+    const pin = body.publication_version;
+    if (pin !== undefined && (!verifiedOwner || !isDiscoverContext ||
+        typeof pin !== "string" || !/^[a-f0-9]{64}$/.test(pin) ||
+        body.force_refresh === true || (typeof body.html === "string" && !!body.html.trim()))) {
+      return Response.json({ code:"INVALID_REQUEST" }, {
+        status:422, headers:{"Cache-Control":"private, no-store"},
+      });
+    }
+    if (pin !== undefined && (env?.DISCOVER_PUBLIC_READING !== "true" || env.DISCOVER_AUTOMATIC_READING !== "true")) {
+      return withheldReading(false);
+    }
     const rawUrl = (body.url || "").trim();
     if (!rawUrl) {
       return Response.json({ code: "INVALID_REQUEST", message: "url is required" }, { status: 400 });
@@ -4578,6 +4591,7 @@ export async function handleWebExtract(
 
     // Enforce Admin Blocklist & Paywall Allowlist Policy BEFORE any scraping/Firecrawl/Exa/Apify calls
     let activePolicy = evaluatePaywallPolicy(parsedUrl.hostname, env);
+    if (pin !== undefined && activePolicy.decision !== "open") return withheldReading(false);
     if (activePolicy.decision === "blocklisted") {
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
@@ -4599,15 +4613,30 @@ export async function handleWebExtract(
           const article = await stored.json<WebExtractResponse>().catch(() => null);
           if (automatic ? validPublicText(article, rawUrl)
             : article?.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
+            const headers = { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" };
             if (automatic) {
-              // The same cached text also backs ordinary opens and public
-              // library imports. A failed check must not start a paid retry.
+              // No extra object GET/HEAD and no ordinary extraction fallback.
+              if (isDiscoverContext && verifiedOwner && article) {
+                const { verifiedReadingBody } = await import("./current-published-body");
+                try {
+                  const verified = await verifiedReadingBody(env, rawUrl, stored, pin, undefined, {
+                    verifiedOwner, article,
+                  });
+                  if (!verified) return withheldReading(false);
+                  return Response.json(verified.article, { headers: {
+                    ...headers, "X-ReaderPod-Discover-Edition": verified.publication_version,
+                    Vary:"Authorization",
+                  }});
+                } catch {
+                  return withheldReading(null);
+                }
+              }
               const { bodyAuthority } = await import("./serving-authority");
               const allowed = await publishedReading(env).then(current =>
                 bodyAuthority(env, current, rawUrl)).catch(() => null);
               if (!allowed) return withheldReading(allowed);
             }
-            return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
+            return Response.json(article, { headers });
           }
         }
         if (automatic && stored) return withheldReading(false);

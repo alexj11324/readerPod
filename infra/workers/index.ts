@@ -1,3 +1,8 @@
+import { prepareCurrentDiscoverSave, signDiscoverImportWitness } from "./current-discover-save";
+import { isCurrentSavedBodyPath, resolveCurrentSavedBody } from "./current-saved-body";
+import { ingestPublisherCaptions, type PublisherCaptionMessage } from "./publisher-captions";
+import { preferenceCommand, preferencePath, preferenceWitness } from "./discover-preferences";
+import { isReaderPodWorkerService, privateReaderPodProductResponse, productSignInRequired, readerPodLocalProductNeedsActiveOwner, readerPodPersonalTokenAccess, requiresReaderPodProductUser } from "./product-access";
 import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
@@ -9,6 +14,7 @@ import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registr
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
+import { DISCOVER_EXPOSURE_PROOF, finalDiscoverExposurePort } from "./discover-exposure";
 import {
   READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
 } from "./reading-verify-observation";
@@ -48,10 +54,10 @@ import {
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
-import { readingKey } from "./public-reading";
+import { canonicalizeUrl } from "./article-identity";
+import { publicArticleUrl, readingDigest, readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
-  extractPersonalApiToken,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
   retiredIntegration,
@@ -85,7 +91,6 @@ import type { ModelMessage } from "ai";
 import { generateBlockTranslationsStructured, streamBlockTranslationsStructured } from "./ai/translation";
 import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
-import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
@@ -93,14 +98,8 @@ import {
   publishedReadingEventKey,
   handleDiscoverFeed,
   handleDiscoverRelated,
-  handleDiscoverSectionPage,
-  isEdgeSectionCursor,
-  isBackendSectionCursor,
-  invalidDiscoverCursor,
   handleDiscoverSignals,
   isDiscoverSignal,
-  normalizeBackendDiscoverSectionPayload,
-  sectionProjectionFilter,
   DISCOVER_POLICY,
   confirmsPersonalSelection,
   CURATED_DISCOVER_SOURCES,
@@ -186,6 +185,10 @@ export interface Env
   RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  CLERK_AUDIENCE?: string;
+  CLERK_AUTHORIZED_PARTIES?: string;
+  READERPOD_CLERK_SOURCE_ISSUER?: string;
+  READERPOD_DISCOVER_PREFERENCE_COMMANDS_ENABLED?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   CLOUDFLARE_R2_ENDPOINT?: string;
   CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
@@ -337,6 +340,20 @@ function discoverViewportHistoryPort(env: Env, effective: Request, actor: string
   };
 }
 
+function discoverExposurePort(env: Env, effective: Request, subject: string) {
+  const secret = getConfiguredWorkerSecret(env);
+  return finalDiscoverExposurePort(secret, subject, async (body, proof, signal) => {
+    const url = new URL(effective.url);
+    url.search = "";
+    const forwarded = buildContainerForwardRequest(new Request(url,{method:"POST"}), {
+      pathname:"/v1/discover/catalog/viewport-history", attachWorkerSecret:true, workerSecret:secret, bodyOverride:body,
+    });
+    const headers = new Headers(forwarded.headers);
+    headers.set(DISCOVER_EXPOSURE_PROOF, proof);
+    return fetchPairedDiscoverBackend(env,new Request(forwarded,{headers,signal}));
+  });
+}
+
 function getConfiguredWorkerSecret(
   env: Pick<Env, "WORKER_SHARED_SECRET" | "INTERNAL_WORKER_SECRET">
 ): string {
@@ -363,6 +380,33 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   // A private ready probe can race a Container replacement. Check the
   // mounted artifact on every successful signed Discover backend response.
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
+}
+
+async function activeLinkedProductOwner(request:Request, env:Env, owner:string):Promise<"ready"|"denied"|"unavailable"> {
+  const secret=getConfiguredWorkerSecret(env);
+  const bearer=request.headers.get("Authorization");
+  if (!bearer || !secret || env.RELEASE_PAIR_MODE!=="artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT ||
+      (!env.DJANGO_BACKEND && !containerFetchOverride)) return "unavailable";
+  const headers=new Headers({
+    "Authorization":bearer,"Content-Type":"application/json","Content-Length":"2",
+    "X-Worker-Secret":secret,"X-ReaderPod-Api-User-Id":owner,
+  });
+  const origin=request.headers.get("Origin");
+  if(origin!==null)headers.set("Origin",origin);
+  const forwarded=new Request(new URL("/v1/internal/users/session/initialize-v1",request.url),{
+    method:"POST",headers,body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+  });
+  const receipt=await fetchPairedDiscoverBackend(env,forwarded).catch(()=>null);
+  if(!receipt || receipt.status!==200)return receipt?.status===401?"denied":"unavailable";
+  try {
+    const raw=await readBoundedBytes(receipt,129,8000);
+    if(raw.length>128)return "unavailable";
+    const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(raw));
+    if (!value || value.policy!=="readerpod-account-v1" || value.ready!==true ||
+        Object.keys(value).length!==2 ||
+        !receipt.headers.get("Cache-Control")?.split(",").some(v=>v.trim().toLowerCase()==="no-store")) return "unavailable";
+    return "ready";
+  } catch { return "unavailable"; }
 }
 
 function hasValidWorkerSecret(request: Request, env: Env): boolean {
@@ -420,21 +464,23 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireProductUser = false,
 ): Promise<
   | {
       ok: true;
       trustedWorker: boolean;
       userId?: string;
+      personalTokenScopes?: string[];
       authType?: "worker_secret" | "personal_api_token" | "bearer" | "anonymous";
     }
   | { ok: false; response: Response }
 > {
-  if (hasValidWorkerSecret(request, env)) {
+  if (!requireProductUser && hasValidWorkerSecret(request, env)) {
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireProductUser || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -478,6 +524,7 @@ export async function verifyOptionalEdgeAuth(
         ok: true,
         trustedWorker: false,
         userId: verified.userId,
+        personalTokenScopes: verified.scopes,
         authType: "personal_api_token",
       };
     }
@@ -519,7 +566,7 @@ export async function verifyOptionalEdgeAuth(
     return {
       ok: false,
       response: Response.json(
-        { code: "UNAUTHORIZED", message: "Bearer token or X-Worker-Secret is required" },
+        { code: "UNAUTHORIZED", message: requireProductUser ? "Verified account bearer token is required" : "Bearer token or X-Worker-Secret is required" },
         { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
       ),
     };
@@ -535,7 +582,7 @@ export function buildContainerForwardRequest(
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
-    discoverProjection?: "personalized" | "completed";
+    discoverProjection?: "personalized" | "completed" | "owner-window";
     discoverWindow?: string;
     bodyOverride?: string;
   } = {}
@@ -546,7 +593,12 @@ export function buildContainerForwardRequest(
   }
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
-    if (key.replaceAll("_", "-") === READING_VERIFY_TRACE) headers.delete(key);
+    const normalized = key.replaceAll("_", "-");
+    if (normalized === "x-worker-secret" || normalized === "x-readerpod-api-user-id" ||
+        normalized === "x-readerpod-expected-django-artifact" || normalized === "x-readerpod-saved-body" ||
+        normalized === READING_VERIFY_TRACE || normalized === DISCOVER_EXPOSURE_PROOF.toLowerCase() ||
+        normalized === preferenceWitness.toLowerCase() ||
+        normalized === "x-readerpod-import-witness" || normalized === "x-readerpod-import-origin") headers.delete(key);
   }
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
@@ -554,6 +606,10 @@ export function buildContainerForwardRequest(
   headers.delete("X-ReaderPod-Discover-Window");
   headers.delete("X-ReaderPod-Discover-Completed");
   headers.delete("X-ReaderPod-Discover-Completed-V3");
+  headers.delete("X-ReaderPod-Discover-Excluded");
+  headers.delete("X-ReaderPod-Discover-Owner-Window");
+  headers.delete("X-ReaderPod-Discover-Read-History-Policy");
+  headers.delete("X-ReaderPod-Discover-Read-History-V1");
   headers.delete("X-ReaderPod-Discover-Projection-Version");
   headers.delete("X-ReaderPod-Discover-Scan");
   // Ephemeral viewport receipts belong to this Edge consumer, not Django, an analytics service, or another route.
@@ -562,7 +618,7 @@ export function buildContainerForwardRequest(
   headers.delete(DISCOVER_POLICY);
   if (options.discoverProjection) {
     // A completion-only lookup needs neither the caller's URL query nor reader ID.
-    if (options.discoverProjection === "completed") targetUrl.search = "";
+    if (options.discoverProjection !== "personalized") targetUrl.search = "";
     headers.set("X-ReaderPod-Discover-Projection", options.discoverProjection);
     headers.set("X-ReaderPod-Discover-Projection-Version", "3");
     if (options.discoverWindow) headers.set("X-ReaderPod-Discover-Window", options.discoverWindow);
@@ -608,10 +664,10 @@ async function resolveDiscoverSignalUserId(
 }
 
 
-async function handleReadingEvent(request: Request, env: Env, verifiedApiUserId?: string): Promise<Response> {
+async function handleReadingEvent(request: Request, env: Env, verifiedReaderId?: string): Promise<Response> {
   const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
   const reject = (status: number) => Response.json({ code: "reading_event_not_confirmed" }, { status, headers });
-  const actor = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+  const actor = verifiedReaderId;
   if (!actor) return reject(401);
   const secret = getConfiguredWorkerSecret(env);
   if (!secret || !(env.DJANGO_BACKEND || containerFetchOverride)) return reject(503);
@@ -621,15 +677,17 @@ async function handleReadingEvent(request: Request, env: Env, verifiedApiUserId?
     const bytes = await readBoundedBytes(new Response(request.body), 4097, 5000);
     if (bytes.length > 4096) return reject(422);
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || ![3, 5].includes(Object.keys(parsed).length)) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || ![3, 5, 6].includes(Object.keys(parsed).length)) {
       return reject(422);
     }
     body = parsed as Record<string, unknown>;
   } catch {
     return reject(422);
   }
-  const { item_url, event_type, dwell_seconds, session_id, occurred_at } = body;
-  const withHistory = Object.keys(body).length === 5;
+  const { item_url, event_type, dwell_seconds, session_id, occurred_at, publication_version } = body;
+  const withHistory = Object.keys(body).length >= 5;
+  const pinned = Object.keys(body).length === 6;
+  if (pinned && (typeof publication_version !== "string" || !/^[0-9a-f]{64}$/.test(publication_version))) return reject(422);
   if (withHistory && (typeof session_id !== "string" || typeof occurred_at !== "string" ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(session_id) ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(occurred_at) ||
@@ -639,23 +697,43 @@ async function handleReadingEvent(request: Request, env: Env, verifiedApiUserId?
     return reject(422);
   }
   try {
-    const digest = await publishedReadingEventKey(env, item_url);
-    if (!digest) return reject(409);
-    const upstream = await fetchPairedDiscoverBackend(env, buildContainerForwardRequest(request, {
-      pathname: "/v1/discover/reading-receipts-v1",
-      verifiedApiUserId: actor, workerSecret: secret,
-      discoverProjection: "completed", discoverWindow: digest,
-      bodyOverride: JSON.stringify({ event_type, dwell_seconds, ...(withHistory ? {session_id, occurred_at} : {}) }),
+    const path = "/v1/discover/reading-receipts-v1";
+    const canonical = publicArticleUrl(item_url) && canonicalizeUrl(item_url);
+    if (!canonical) return reject(409);
+    const key = readingDigest(canonical);
+    const pin = pinned ? publication_version as string : undefined;
+    const fields = { event_type, ...(withHistory ? {session_id} : {}), ...(pin ? { publication_version: pin } : {}) };
+    const accepted = () => Response.json({ accepted: true, ...fields }, { status: 202, headers });
+    const send = (pathname: string) => fetchPairedDiscoverBackend(env, buildContainerForwardRequest(request, {
+      pathname, verifiedApiUserId: actor, workerSecret: secret,
+      discoverProjection: "completed", discoverWindow: key,
+      bodyOverride: JSON.stringify({ ...fields, dwell_seconds, ...(withHistory ? {occurred_at} : {}) }),
     }));
+    // An exact committed receipt is a fact, not permission to read a body.
+    // Never send to the mutating endpoint until current authorization succeeds.
+    if (pin) {
+      const lookup = await send(path + "/lookup");
+      if (lookup?.status === 401 || lookup?.status === 403) return reject(lookup.status);
+      if (lookup?.status !== 200 || !confirmsPersonalSelection(lookup)) return reject(503);
+      const record = await lookup.json() as Record<string, unknown>;
+      if (record.session_id !== session_id || record.publication_version !== pin) return reject(503);
+      if (record.status === "matched") return accepted();
+      if (record.status === "conflict") return reject(409);
+      if (record.status !== "missing") return reject(503);
+    }
+    const digest = await publishedReadingEventKey(env, item_url, pin, pin ? occurred_at as string : undefined, actor);
+    if (digest !== key) return reject(409);
+    const upstream = await send(path);
     if (!upstream) return reject(503);
-    if (upstream.status === 401) return reject(401);
+    if (upstream.status === 401 || upstream.status === 403 || upstream.status === 409) return reject(upstream.status);
     if (upstream.status !== 202 || !confirmsPersonalSelection(upstream)) return reject(503);
     const result = await upstream.json() as Record<string, unknown>;
     if (result.content_source !== "published_public_prose_v1") return reject(503);
     if (result.event_type !== event_type || typeof result.accepted !== "boolean") return reject(503);
     if (!result.accepted) return reject(409);
     if (withHistory && result.session_id !== session_id) return reject(503);
-    return Response.json({ accepted: true, event_type, ...(withHistory ? {session_id} : {}) }, { status: 202, headers });
+    if (pin && result.publication_version !== pin) return reject(503);
+    return accepted();
   } catch {
     return reject(503);
   }
@@ -728,7 +806,8 @@ export async function handleLibraryImportWithEdgeSSOT(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
-  verifiedApiUserId?: string
+  verifiedApiUserId?: string,
+  verifiedOwner?: string,
 ): Promise<Response> {
   const workerSecret = getConfiguredWorkerSecret(env);
   const rawBody = await request.text();
@@ -754,6 +833,30 @@ export async function handleLibraryImportWithEdgeSSOT(
   }
 
   const callerIsTrustedWorker = hasValidWorkerSecret(request, env);
+  // Discover saves never enter ordinary origin scraping/capture. Only an
+  // independently authenticated interactive actor can use this path.
+  const prepared = await prepareCurrentDiscoverSave(
+    request, env, callerIsTrustedWorker || verifiedApiUserId ? undefined : verifiedOwner,
+    parsedBody, workerSecret,
+  );
+  if (prepared instanceof Response) return prepared;
+  if (prepared.kind !== "ordinary") {
+    const unavailable = () => Response.json({code:"discover_sync_pending"}, {
+      status:503, headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+    });
+    if (env.RELEASE_PAIR_MODE !== "artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT) return unavailable();
+    const bytes = prepared.kind === "verified-save" ? prepared.body : rawBody;
+    const signature = prepared.kind === "verified-save" ? prepared.signature :
+      await signDiscoverImportWitness(request,bytes,workerSecret,"edge-discover-v1").catch(() => null);
+    if (!signature) return unavailable();
+    const forwarded = buildContainerForwardRequest(request, {
+      workerSecret, attachWorkerSecret:true, bodyOverride:bytes,
+    });
+    forwarded.headers.set("X-ReaderPod-Import-Origin", signature);
+    const result = await fetchPairedDiscoverBackend(env, forwarded).catch(() => null);
+    if (!result || !matchesPairedDjango(env,result.headers.get("X-ReaderPod-Django-Artifact"))) return unavailable();
+    return result;
+  }
   if (!callerIsTrustedWorker && "preextracted_content" in parsedBody) {
     // Never trust client-supplied Zone A preextracted payloads from public callers
     delete parsedBody.preextracted_content;
@@ -1036,7 +1139,8 @@ export async function computeTranslationCacheKeys(params: {
   articleContext?: string;
   promptVersion?: string;
   model?: string;
-}): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
+  stableLeaf?: { revision: string; locatorId: string; verifiedOwner: string };
+}): Promise<{ v2Key: string; v1Key: string; contextDigest: string; leafDigest?: string }> {
   const contentFormat: TranslationContentFormat =
     params.contentFormat === "markdown_v1" ? "markdown_v1" : "plain";
   const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
@@ -1049,6 +1153,19 @@ export async function computeTranslationCacheKeys(params: {
       ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
       : "none";
 
+  if (params.stableLeaf) {
+    const { verifiedOwner, revision, locatorId } = params.stableLeaf;
+    const leafDigest = await sha256Hex(JSON.stringify([
+      verifiedOwner, revision, locatorId, contentFormat, promptVersion, model, params.targetLang,
+      params.articleTitle || "", (params.articleContext || "").slice(0, 2000), params.text,
+    ]));
+    return {
+      v2Key: `cache/translations/stable-leaf-v1/${leafDigest}.json`,
+      v1Key: "",
+      contextDigest,
+      leafDigest,
+    };
+  }
   const v2Hash = await sha256Hex(
     `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
   );
@@ -1100,14 +1217,16 @@ async function lookupTranslationCacheWithFallback(params: {
   v2Key: string;
   v1Key: string;
   allowV1Fallback: boolean;
+  leafDigest?: string;
 }): Promise<string | null> {
-  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key, allowV1Fallback } = params;
+  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key, allowV1Fallback, leafDigest } = params;
 
   // 1. Primary v2 key lookup
   try {
     const cachedV2 = await bucket.get(v2Key);
     if (cachedV2) {
-      const parsed = (await cachedV2.json()) as { translated_text?: string };
+      const parsed = (await cachedV2.json()) as { translated_text?: string; leaf_digest?: string };
+      if (leafDigest && parsed.leaf_digest !== leafDigest) return null;
       const candidate = (parsed.translated_text || "").trim();
       const validated = resolveValidatedTranslation(block.text, candidate, targetLang, contentFormat);
       if (validated.ok) {
@@ -1156,7 +1275,8 @@ async function translateBlocksOnce(
   articleTitle: string,
   articleContext: string,
   strictSingleRetry: boolean = false,
-  contentFormat: TranslationContentFormat = "plain"
+  contentFormat: TranslationContentFormat = "plain",
+  requireCompleteBatch = false
 ): Promise<Map<string, string>> {
   const systemInstruction = buildBlockTranslationSystemInstruction({
     targetLang,
@@ -1171,6 +1291,7 @@ async function translateBlocksOnce(
     instructions: systemInstruction,
     userPrompt,
     blockCount: blocks.length,
+    singleStaticAttempt: requireCompleteBatch,
   });
 
   const result = new Map<string, string>();
@@ -1179,24 +1300,70 @@ async function translateBlocksOnce(
   for (const item of translations) {
     const locatorId = item.locator_id.trim();
     const translatedText = item.translated_text.trim();
-    if (!validIds.has(locatorId) || seenIds.has(locatorId) || !translatedText) continue;
+    if (!validIds.has(locatorId) || seenIds.has(locatorId) || !translatedText) {
+      if (requireCompleteBatch) return new Map();
+      continue;
+    }
     seenIds.add(locatorId);
     result.set(locatorId, translatedText);
   }
-  return result;
+  return requireCompleteBatch && result.size !== validIds.size ? new Map() : result;
 }
 
+
+type TranslationLocatorMode = "legacy" | "stable" | "negotiated";
+
+const STABLE_TRANSLATION_LOCATOR = /^[A-Za-z0-9._:-]{1,160}$/;
+
+function translationLocatorContract(body: {
+  locator_contract?: unknown;
+  locator_revision?: unknown;
+  blocks?: unknown;
+} | null, mode: TranslationLocatorMode): { revision: string | null; error?: Response } {
+  const invalid = (message: string) => ({
+    revision: null,
+    error: Response.json({ code: "BAD_REQUEST", message }, {
+      status: 400, headers: { "Cache-Control": "no-store" },
+    }),
+  });
+  if (!body || typeof body !== "object" || Array.isArray(body)) return invalid("Invalid translation body");
+  if (mode === "legacy") return { revision: null };
+  if (body.locator_contract === undefined && body.locator_revision === undefined) {
+    return mode === "stable" ? invalid("Stable leaf translation contract required") : { revision: null };
+  }
+  if (body.locator_contract !== "stable_leaf_v1" ||
+      typeof body.locator_revision !== "string" || !STABLE_TRANSLATION_LOCATOR.test(body.locator_revision)) {
+    return invalid("Invalid translation locator contract or revision");
+  }
+  if (!Array.isArray(body.blocks) || body.blocks.length < 1 || body.blocks.length > 12) {
+    return invalid("Stable leaf translation requires 1 to 12 blocks");
+  }
+  const ids = new Set<string>();
+  for (const block of body.blocks) {
+    if (!block || typeof block !== "object" || typeof block.locator_id !== "string" ||
+        !STABLE_TRANSLATION_LOCATOR.test(block.locator_id) || ids.has(block.locator_id) ||
+        typeof block.text !== "string" || !block.text.trim()) {
+      return invalid("Stable leaf translation requires unique locator IDs and non-empty text");
+    }
+    ids.add(block.locator_id);
+  }
+  return { revision: body.locator_revision };
+}
 
 export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  verifiedCacheOwner?: string,
+  locatorMode: TranslationLocatorMode = "negotiated"
 ): Promise<Response> {
   let body: {
     target_lang?: string;
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
+    locator_contract?: unknown;
+    locator_revision?: unknown;
     blocks?: Array<{ locator_id: string; text: string }>;
   };
   try {
@@ -1208,6 +1375,9 @@ export async function handleLiveBlockTranslationStream(
     );
   }
 
+  const { revision, error } = translationLocatorContract(body, locatorMode);
+  if (error) return error;
+  const locatorReceipt = revision === null ? {} : { locator_revision: revision };
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
@@ -1257,7 +1427,8 @@ export async function handleLiveBlockTranslationStream(
           return;
         }
 
-        const bucket = env.CONTENT_BUCKET;
+        const bucket = revision === null || verifiedCacheOwner ? env.CONTENT_BUCKET : undefined;
+        const leafDigests = new Map<string, string>();
         const blockWriteKeys = new Map<string, string>();
         const verified = new Map<string, string>();
         const missBlocks: Array<{ locator_id: string; text: string }> = [];
@@ -1273,8 +1444,12 @@ export async function handleLiveBlockTranslationStream(
                 articleTitle,
                 articleContext,
                 model: translationModelId(env),
+                stableLeaf: revision !== null && verifiedCacheOwner
+                  ? { revision, locatorId: block.locator_id, verifiedOwner: verifiedCacheOwner }
+                  : undefined,
               });
               blockWriteKeys.set(block.locator_id, keys.v2Key);
+              if (keys.leafDigest) leafDigests.set(block.locator_id, keys.leafDigest);
               const cachedText = await lookupTranslationCacheWithFallback({
                 bucket,
                 ctx,
@@ -1283,7 +1458,8 @@ export async function handleLiveBlockTranslationStream(
                 contentFormat,
                 v2Key: keys.v2Key,
                 v1Key: keys.v1Key,
-                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
+                leafDigest: keys.leafDigest,
+                allowV1Fallback: revision === null && canUseLegacyTranslationV1Cache(env),
               });
               return { block, cachedText };
             })
@@ -1296,6 +1472,7 @@ export async function handleLiveBlockTranslationStream(
               safeEnqueue(
                 sseLine({
                   type: "block",
+                  ...locatorReceipt,
                   locator_id: entry.block.locator_id,
                   translated_text: entry.cachedText,
                   cached: true,
@@ -1322,28 +1499,37 @@ export async function handleLiveBlockTranslationStream(
           const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
           const missBlockById = new Map(missBlocks.map((block) => [block.locator_id, block]));
           const seenStreamIds = new Set<string>();
+          const pendingStable = new Map<string, string>();
+          let malformedStableBatch = false;
 
-          const commitTranslatedItem = (locatorId: string, rawTranslatedText: string) => {
-            const block = missBlockById.get(locatorId);
-            if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) return;
-            seenStreamIds.add(locatorId);
-            const validated = resolveValidatedTranslation(
-              block.text,
-              rawTranslatedText.trim(),
-              targetLang,
-              contentFormat
-            );
-            if (!validated.ok) return;
-            verified.set(locatorId, validated.text);
-            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
+          const publishTranslatedItem = (locatorId: string, text: string) => {
+            verified.set(locatorId, text);
+            newlyVerified.push({ locator_id: locatorId, translated_text: text });
             safeEnqueue(
               sseLine({
                 type: "block",
+                ...locatorReceipt,
                 locator_id: locatorId,
-                translated_text: validated.text,
+                translated_text: text,
                 cached: false,
               })
             );
+          };
+
+          const receiveTranslatedItem = (locatorId: string, rawTranslatedText: string) => {
+            const block = missBlockById.get(locatorId);
+            if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) {
+              malformedStableBatch = revision !== null;
+              return;
+            }
+            seenStreamIds.add(locatorId);
+            const validated = resolveValidatedTranslation(block.text, rawTranslatedText.trim(), targetLang, contentFormat);
+            if (!validated.ok) {
+              malformedStableBatch = revision !== null;
+              return;
+            }
+            if (revision === null) publishTranslatedItem(locatorId, validated.text);
+            else pendingStable.set(locatorId, validated.text);
           };
 
           try {
@@ -1353,10 +1539,11 @@ export async function handleLiveBlockTranslationStream(
               userPrompt,
               blockCount: missBlocks.length,
               abortSignal: upstreamAbort.signal,
+              singleStaticAttempt: revision !== null,
             });
             for await (const item of result.elementStream) {
               if (closed) break;
-              commitTranslatedItem(item.locator_id.trim(), item.translated_text);
+              receiveTranslatedItem(item.locator_id.trim(), item.translated_text);
             }
 
             if (!closed) {
@@ -1364,15 +1551,18 @@ export async function handleLiveBlockTranslationStream(
               if (finishReason !== "stop") {
                 throw new Error(`AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`);
               }
+              // Stable results are final only after a clean stop and a whole exact batch.
+              if (!closed && revision !== null && !malformedStableBatch && pendingStable.size === missBlocks.length) {
+                for (const [locatorId, text] of pendingStable) publishTranslatedItem(locatorId, text);
+              }
             }
           } catch (err) {
             if (err instanceof EdgeBudgetAdmissionError) throw err;
-            // Fall through to bounded individual retries for blocks that remain unverified.
           }
 
-          // Bounded individual fallback for any blocks missed or failing quality/marker validation
+          // Keep the legacy fallback only. For stable, an unverified send can already have incurred cost.
           const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
-          if (!closed && failedBlocks.length > 0) {
+          if (revision === null && !closed && failedBlocks.length > 0) {
             const retryTargets = failedBlocks.slice(0, 4);
             await Promise.all(
               retryTargets.map(async (block) => {
@@ -1400,6 +1590,7 @@ export async function handleLiveBlockTranslationStream(
                     safeEnqueue(
                       sseLine({
                         type: "block",
+                        ...locatorReceipt,
                         locator_id: block.locator_id,
                         translated_text: validated.text,
                         cached: false,
@@ -1428,6 +1619,7 @@ export async function handleLiveBlockTranslationStream(
                   prompt_version: TRANSLATION_PROMPT_VERSION,
                   provider_model: translationModelId(env),
                   cached_at: cachedAt,
+                  ...(revision === null ? {} : { leaf_digest: leafDigests.get(item.locator_id) }),
                 }),
                 { httpMetadata: { contentType: "application/json; charset=utf-8" } }
               );
@@ -1440,6 +1632,8 @@ export async function handleLiveBlockTranslationStream(
           sseLine({
             type: "done",
             validated_count: verified.size,
+            ...locatorReceipt,
+            ...(revision === null ? {} : { unresolved_locator_ids: blocks.filter((b) => !verified.has(b.locator_id)).map((b) => b.locator_id) }),
             cache_hits: cacheHits,
             cache_misses: cacheMisses,
           })
@@ -1449,7 +1643,8 @@ export async function handleLiveBlockTranslationStream(
         safeEnqueue(
           sseLine({
             type: "error",
-            message: err instanceof Error ? err.message : String(err),
+            ...locatorReceipt,
+            message: revision !== null ? "Translation could not finish" : err instanceof Error ? err.message : String(err),
           })
         );
         safeClose();
@@ -1465,7 +1660,7 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": revision === null ? "no-cache, no-transform" : "private, no-store, no-transform",
       "X-Accel-Buffering": "no",
     },
   });
@@ -1474,7 +1669,9 @@ export async function handleLiveBlockTranslationStream(
 export async function handleLiveBlockTranslation(
   request: Request,
   env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  verifiedCacheOwner?: string,
+  locatorMode: TranslationLocatorMode = "negotiated"
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -1482,8 +1679,13 @@ export async function handleLiveBlockTranslation(
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
+      locator_contract?: unknown;
+      locator_revision?: unknown;
       blocks?: Array<{ locator_id: string; text: string }>;
     };
+    const { revision, error } = translationLocatorContract(body, locatorMode);
+    if (error) return error;
+    const locatorReceipt = revision === null ? {} : { locator_revision: revision };
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
@@ -1502,7 +1704,8 @@ export async function handleLiveBlockTranslation(
       });
     }
 
-    const bucket = env.CONTENT_BUCKET;
+    const bucket = revision === null || verifiedCacheOwner ? env.CONTENT_BUCKET : undefined;
+    const leafDigests = new Map<string, string>();
     const blockWriteKeys = new Map<string, string>();
     const verified = new Map<string, string>();
     const missBlocks: Array<{ locator_id: string; text: string }> = [];
@@ -1518,8 +1721,12 @@ export async function handleLiveBlockTranslation(
             articleTitle,
             articleContext,
             model: translationModelId(env),
+            stableLeaf: revision !== null && verifiedCacheOwner
+              ? { revision, locatorId: block.locator_id, verifiedOwner: verifiedCacheOwner }
+              : undefined,
           });
           blockWriteKeys.set(block.locator_id, keys.v2Key);
+          if (keys.leafDigest) leafDigests.set(block.locator_id, keys.leafDigest);
           const cachedText = await lookupTranslationCacheWithFallback({
             bucket,
             ctx,
@@ -1528,7 +1735,8 @@ export async function handleLiveBlockTranslation(
             contentFormat,
             v2Key: keys.v2Key,
             v1Key: keys.v1Key,
-            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
+            leafDigest: keys.leafDigest,
+            allowV1Fallback: revision === null && canUseLegacyTranslationV1Cache(env),
           });
           return { block, cachedText };
         })
@@ -1559,12 +1767,11 @@ export async function handleLiveBlockTranslation(
           articleTitle,
           articleContext,
           false,
-          contentFormat
+          contentFormat,
+          revision !== null
         );
       } catch (err) {
         if (err instanceof EdgeBudgetAdmissionError) throw err;
-        // Structured batch generation can fail as a whole; bounded single-block retries below
-        // still give independent paragraphs a chance without caching malformed output.
       }
       const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
       const failedBlocks: Array<{ locator_id: string; text: string }> = [];
@@ -1573,15 +1780,16 @@ export async function handleLiveBlockTranslation(
         const rawCandidate = batchMap.get(b.locator_id) || "";
         const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
         if (validated.ok) {
-          verified.set(b.locator_id, validated.text);
           newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
         } else {
           failedBlocks.push(b);
         }
       }
+      if (revision !== null && failedBlocks.length > 0) newlyVerified.length = 0;
+      for (const { locator_id, translated_text } of newlyVerified) verified.set(locator_id, translated_text);
 
-      // Batch-split fallback: retry failed/missing paragraphs individually (up to 4)
-      if (failedBlocks.length > 0) {
+      // Keep the legacy fallback only; a stable ambiguous provider request is terminal.
+      if (revision === null && failedBlocks.length > 0) {
         const retryTargets = failedBlocks.slice(0, 4);
         retriedCount = retryTargets.length;
         const retryResults = await Promise.all(
@@ -1635,6 +1843,7 @@ export async function handleLiveBlockTranslation(
               prompt_version: TRANSLATION_PROMPT_VERSION,
               provider_model: translationModelId(env),
               cached_at: cachedAt,
+              ...(revision === null ? {} : { leaf_digest: leafDigests.get(item.locator_id) }),
             }),
             { httpMetadata: { contentType: "application/json; charset=utf-8" } }
           );
@@ -1651,6 +1860,14 @@ export async function handleLiveBlockTranslation(
       }));
 
     if (orderedOutput.length === 0 && cacheMisses > 0) {
+      if (revision !== null) return Response.json({
+        code: "TRANSLATION_UPSTREAM_ERROR",
+        message: "Translation could not finish",
+        ...locatorReceipt,
+        validated_count: 0,
+        retried_count: 0,
+        unresolved_locator_ids: blocks.map((b) => b.locator_id),
+      }, { status: 502, headers: { "Cache-Control": "no-store" } });
       throw new Error("Translation upstream failed for every requested block");
     }
 
@@ -1659,6 +1876,8 @@ export async function handleLiveBlockTranslation(
         target_lang: targetLang,
         provider_model: translationModelId(env),
         validated_count: orderedOutput.length,
+        ...locatorReceipt,
+        ...(revision === null ? {} : { unresolved_locator_ids: blocks.filter((b) => !verified.has(b.locator_id)).map((b) => b.locator_id) }),
         retried_count: retriedCount,
         cache_hits: cacheHits,
         cache_misses: cacheMisses,
@@ -1666,6 +1885,7 @@ export async function handleLiveBlockTranslation(
       },
       {
         headers: {
+          ...(revision === null ? {} : { "Cache-Control": "private, no-store" }),
           "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
         },
       }
@@ -3086,6 +3306,14 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      ...(env.CLERK_AUDIENCE ? { CLERK_AUDIENCE: env.CLERK_AUDIENCE } : {}),
+      ...(env.CLERK_AUTHORIZED_PARTIES ? { CLERK_AUTHORIZED_PARTIES: env.CLERK_AUTHORIZED_PARTIES } : {}),
+      ...(env.READERPOD_CLERK_SOURCE_ISSUER
+        ? { READERPOD_CLERK_SOURCE_ISSUER: env.READERPOD_CLERK_SOURCE_ISSUER }
+        : {}),
+      ...(env.READERPOD_DISCOVER_PREFERENCE_COMMANDS_ENABLED === "true"
+        ? { READERPOD_DISCOVER_PREFERENCE_COMMANDS_ENABLED: "true" }
+        : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
       ...(env.CLOUDFLARE_R2_ACCESS_KEY_ID
@@ -3153,7 +3381,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     try {
       const requestId = resolveSafeRequestId(request);
       const response = await this.handleFetch(request, env, ctx, observation);
-      const result = withRequestIdHeader(response, requestId);
+      const result = withRequestIdHeader(privateReaderPodProductResponse(request,response), requestId);
       observation?.finish(ctx, result.status);
       return result;
     } catch (error) {
@@ -3178,6 +3406,23 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
+    if (endpointPath === "/v1/discover/reading-receipts-v1" ||
+        endpointPath === "/v1/discover/reading-receipts-v1/lookup") {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store"}});
+    }
+    if (endpointPath === "/v1/sync/internal/push-v1" || endpointPath === "/v1/sync/internal/snapshot-v1" ||
+        endpointPath === "/v1/sync/sync/push" || endpointPath === "/v1/sync/sync/snapshot") {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store"}});
+    }
+    if (endpointPath === "/v1/extended/internal/extensions/imports-v1") {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store"}});
+    }
+    if (endpointPath.startsWith("/v1/internal/publisher-captions/")) {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store"}});
+    }
+    if (endpointPath === "/v1/internal/users/session/initialize-v1") {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store"}});
+    }
     if (endpointPath === "/v1/internal/release-ready") {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
@@ -3214,40 +3459,94 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         { status: 410, headers: { "Cache-Control": "no-store" } }
       );
     }
-    if (!isBackendReservedPath(url.pathname)) {
+    if (!isBackendReservedPath(endpointPath)) {
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
     }
 
-    let verifiedApiUserId: string | undefined;
-    if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
-      const verified = await verifyPersonalApiToken(request, env);
-      if (!verified.ok || !verified.userId) {
-        return Response.json(
-          { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token" },
-          {
-            status: 401,
-            headers: {
-              "WWW-Authenticate": 'Bearer error="invalid_token"',
-              "Cache-Control": "no-store",
-            },
-          }
-        );
+    if (endpointPath === "/v1/extended/extensions/imports") {
+      // Single existing public browser-extension operation. Token syntax only
+      // chooses the private authenticator; the exact paired backend owns the
+      // hashed, active import:write credential, and old Django has no target.
+      if (request.method !== "POST") return productSignInRequired();
+      const raw = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "")?.[1];
+      if (!raw || !/^rp_ext_[A-Za-z0-9_-]{43}$/.test(raw)) return productSignInRequired();
+      const unavailable = () => Response.json({code:"extension_import_unavailable"},{
+        status:503,headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+      });
+      const secret=getConfiguredWorkerSecret(env);
+      if (!secret || (!env.DJANGO_BACKEND && !containerFetchOverride))return unavailable();
+      const forward=buildContainerForwardRequest(request,{pathname:"/v1/extended/internal/extensions/imports-v1",
+        attachWorkerSecret:true,workerSecret:secret});
+      const target=new URL(forward.url);
+      target.search="";
+      const headers=new Headers({"Authorization": "Bearer "+raw,"X-Worker-Secret": secret,
+        "X-Request-Id":resolveSafeRequestId(request)});
+      for(const name of ["Content-Type","Idempotency-Key"]){
+        const value=forward.headers.get(name);
+        if(value!==null)headers.set(name,value);
       }
-      verifiedApiUserId = verified.userId;
+      const paired=new Request(new Request(target,forward),{headers});
+      const reply = await fetchPairedDiscoverBackend(env,paired).catch(()=>null);
+      if (reply?.status===401)return productSignInRequired();
+      if (reply?.status===404 || !reply)return unavailable();
+      const replyHeaders=new Headers(reply.headers);
+      replyHeaders.delete("X-ReaderPod-Django-Artifact");
+      replyHeaders.set("Cache-Control","private, no-store");
+      replyHeaders.append("Vary","Authorization");
+      return new Response(reply.body,{status:reply.status,headers:replyHeaders});
     }
+
+    const workerService = isReaderPodWorkerService(request.method, endpointPath) &&
+      hasValidWorkerSecret(request, env);
+    let productSession: Extract<Awaited<ReturnType<typeof verifyOptionalEdgeAuth>>, {ok:true}> | undefined;
+    if (requiresReaderPodProductUser(request.method, endpointPath) && !workerService) {
+      const checked = await verifyOptionalEdgeAuth(request, env, undefined, true);
+      if (!checked.ok || !checked.userId) return productSignInRequired();
+      if (checked.authType === "personal_api_token" &&
+          !readerPodPersonalTokenAccess(request.method, endpointPath, checked.personalTokenScopes)) {
+        return Response.json({code:"insufficient_scope"}, {status:403, headers:{
+          "WWW-Authenticate":'Bearer error="insufficient_scope"', "Cache-Control":"private, no-store", Vary:"Authorization",
+        }});
+      }
+      productSession = checked;
+    }
+    // A client Home refresh never starts catalog acquisition.
+    if (request.method === "GET" && endpointPath === "/v1/discover/feed" &&
+        (url.searchParams.get("refresh")?.trim().toLowerCase() === "catalog" ||
+         ["1", "true"].includes(url.searchParams.get("force_sync") ?? ""))) {
+      return Response.json({code:"discover_force_sync_retired"}, {
+        status:410, headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+      });
+    }
+    // The mounted predecessor formerly claimed provider deletion without proof.
+    // Until real issuer-backed erasure is commissioned, don't give it a POST
+    // during any Worker/Django mismatch. Token-bound historical GET is separate.
+    if (request.method==="POST" && endpointPath==="/v1/sync/account/erasure-requests") {
+      if (productSession?.authType!=="bearer" || !productSession.userId) return productSignInRequired();
+      return Response.json({
+        error_code:"account_erasure_unavailable",
+        message:"Account deletion is currently unavailable. Your request did not start.",
+      },{status:503,headers:{"Cache-Control":"private, no-store",Vary:"Authorization"}});
+    }
+    const verifiedApiUserId = productSession?.authType === "personal_api_token" ? productSession.userId : undefined;
+    // The verified request-local product identity is reused; OPTIONAL auth is
+    // retained only by existing service paths with their own authority.
+    const routeAuth = () => productSession ?? verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+    const discoverActor = () => productSession?.userId ?? resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
 
     if (RETIRED_EXPORT.test(endpointPath) ||
         endpointPath === "/v1/integrations/kindle/send" ||
         endpointPath === "/v1/integrations/sync/notion" ||
-        endpointPath === "/v1/integrations/sync/notion/import" ||
-        endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
-      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
-      return retiredIntegration();
+        endpointPath === "/v1/integrations/sync/notion/import") return retiredIntegration();
+    if (productSession?.authType==="bearer" && productSession.userId &&
+        readerPodLocalProductNeedsActiveOwner(request.method,endpointPath)) {
+      const linked=await activeLinkedProductOwner(request,env,productSession.userId);
+      if(linked!=="ready")return linked==="denied"?productSignInRequired():
+        Response.json({code:"account_initialization_unavailable"},{status:503,headers:{
+          "Cache-Control":"private, no-store",Vary:"Authorization",
+        }});
     }
+    if(endpointPath===EXPORT_DIRECTORY)return activeExportDirectory(request, env, verifiedApiUserId);
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
@@ -3284,7 +3583,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
         );
       }
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
 
       if (!env.DJANGO_BACKEND && !containerFetchOverride) {
@@ -3314,25 +3613,33 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
     }
-    if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
-      const limited = checkEdgeRateLimit(request, env, "translation");
-      if (limited) return limited;
-      return handleLiveBlockTranslationStream(request, env, ctx);
+    if (request.method === "GET" && url.pathname === "/v1/translations/blocks/capabilities") {
+      // Signed protocol metadata only; does not confer entitlement or call a provider.
+      return Response.json({
+        locator_contract: "stable_leaf_v1", revision_echo: true, max_blocks: 12, transport: ["json", "sse"],
+      }, { headers: { "Cache-Control": "private, no-store", Vary: "Authorization" } });
     }
-    if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+    const legacyTranslation = "/v1/translations/blocks";
+    const stableTranslation = "/v1/translations/blocks/stable";
+    const stableStream = url.pathname === `${stableTranslation}/stream`;
+    const stableJson = url.pathname === stableTranslation;
+    if (request.method === "POST" &&
+        (url.pathname === `${legacyTranslation}/stream` || url.pathname === legacyTranslation ||
+         stableStream || stableJson)) {
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env, ctx);
+      if (stableStream || url.pathname === `${legacyTranslation}/stream`) {
+        return handleLiveBlockTranslationStream(request, env, ctx, auth.userId, stableStream ? "stable" : "legacy");
+      }
+      return handleLiveBlockTranslation(request, env, ctx, auth.userId, stableJson ? "stable" : "legacy");
     }
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
@@ -3342,7 +3649,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
@@ -3385,7 +3692,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleAuthorColdStartRun(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "authors");
       if (limited) return limited;
@@ -3432,35 +3739,35 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePublisherAssetServe(request, assetKey, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/publishers/brand/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "publishers");
       if (limited) return limited;
       return handlePublisherBrandEnrichPost(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "entities");
       if (limited) return limited;
       return handleEntityResolve(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
-      return handleWebExtract(request, env, ctx);
+      return handleWebExtract(request, env, ctx, productSession?.userId);
     }
     if (request.method === "POST" && url.pathname === "/v1/feeds/fetch") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
       return handleFeedFetch(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await routeAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "classify");
       if (limited) return limited;
@@ -3470,14 +3777,16 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         status: 410, headers: { "Cache-Control": "private, no-store" },
       });
     }
+    if (endpointPath === "/v1/integrations/gmail" || endpointPath.startsWith("/v1/integrations/gmail/")) {
+      // Do not start, exchange or reuse a Gmail credential without an
+      // owner-bound continuation and owner-scoped native credential custody.
+      return Response.json({code:"gmail_connection_unavailable"}, {
+        status:503, headers:{"Cache-Control":"private, no-store", Vary:"Authorization"},
+      });
+    }
     if (url.pathname.startsWith("/v1/integrations/")) {
-      const normalizedPath = url.pathname.replace(/\/+$/, "");
-      const isPublicOAuthCallback =
-        request.method === "GET" && normalizedPath === "/v1/integrations/gmail/callback";
-      if (!isPublicOAuthCallback) {
-        const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-        if (!auth.ok) return auth.response;
-      }
+      const auth = await routeAuth();
+      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "integrations");
       if (limited) return limited;
       const integrationResp = await handleIntegrationsRoute(request, env);
@@ -3486,166 +3795,149 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
       return handleDiscoverySearch(request, env);
     }
-    if (
-      request.method === "GET" &&
-      (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
-    ) {
-      const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
-      const forceCatalogSync =
-        refreshParam === "catalog" ||
-        url.searchParams.get("force_sync") === "1" ||
-        url.searchParams.get("force_sync") === "true";
-      if (forceCatalogSync && !hasValidWorkerSecret(request, env)) {
-        return Response.json(
-          {
-            code: "UNAUTHORIZED",
-            message: "X-Worker-Secret is required for Discover catalog force sync",
-          },
-          { status: 401, headers: { "Cache-Control": "no-store" } }
-        );
-      }
-      if (forceCatalogSync) {
-        return Response.json({ code: "discover_force_sync_retired" }, {
-          status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
-        });
-      }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+    if (request.method === "GET" && endpointPath.startsWith("/v1/discover/sections/")) {
+      return Response.json({ code:"discover_section_retired", replacement:"/v1/discover/feed" }, {
+        status:410, headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+      });
+    }
+    if (request.method === "GET" && endpointPath === "/v1/discover/feed") {
+      const verifiedDiscoverUserId = await discoverActor();
+      if (!verifiedDiscoverUserId || productSession?.authType !== "bearer") return productSignInRequired();
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
-      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
-      const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
-        ? decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "")
-        : "";
-      const rawCursor = url.searchParams.get("cursor");
-      const continuation = sectionSlug && rawCursor !== "0" ? rawCursor : null;
-      const edgeContinuation = isEdgeSectionCursor(continuation);
-      const backendOwnsSection = !edgeContinuation && (sectionSlug === "for_you" || sectionSlug === "because_you_read");
-      if (continuation && (edgeContinuation
-        ? sectionSlug === "because_you_read" || (sectionSlug === "for_you" && hasUserCredential)
-        : !backendOwnsSection || !isBackendSectionCursor(continuation))) {
-        return invalidDiscoverCursor();
-      }
-      const checkEdgeReads = !!sectionSlug && !backendOwnsSection && hasUserCredential;
-      if (checkEdgeReads && !verifiedDiscoverUserId) {
-        return Response.json({ code: "discover_access_denied" }, {
-          status: 401, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
-        });
-      }
-      const canUseBackend =
-        hasUserCredential &&
-        Boolean(env.DJANGO_BACKEND || containerFetchOverride) &&
-        (url.pathname === "/v1/discover/feed" || backendOwnsSection || checkEdgeReads);
-      const loadProjection = (discoverWindow?: string) =>
+      const canUseBackend = Boolean(env.DJANGO_BACKEND || containerFetchOverride);
+      const loadProjection = (discoverWindow?: string, _ownerWindow?:boolean, signal?:AbortSignal) =>
         fetchPairedDiscoverBackend(
           env,
-          buildContainerForwardRequest(effectiveRequest, {
-            verifiedApiUserId,
-            workerSecret: getConfiguredWorkerSecret(env),
-            // One established private completion route for every Edge-owned
-            // section. Its bodyless receipt is scoped to this one shortlist.
-            pathname: checkEdgeReads ? "/v1/discover/sections/top_picks" : undefined,
-            discoverProjection: checkEdgeReads ? "completed"
-              : url.pathname === "/v1/discover/feed" ? "personalized" : undefined,
+          new Request(buildContainerForwardRequest(effectiveRequest,{
+            verifiedApiUserId:verifiedDiscoverUserId,
+            workerSecret:getConfiguredWorkerSecret(env),
+            pathname:"/v1/discover/feed",
+            discoverProjection:"owner-window",
             discoverWindow,
-          })
+          }),{signal}),
         ).catch(error => {
           observation?.projectionException(error);
           return null;
         });
-
-      if (url.pathname === "/v1/discover/feed") {
-        const hasViewportAck = request.headers.has("X-ReaderPod-Discover-Viewport");
-        // Advertised decoding support is not authority or membership.
-        const viewportOffered = request.headers.get("X-ReaderPod-Discover-Viewport-Accepts") === "imp5";
-        const wantsViewport = hasViewportAck || viewportOffered;
-        const pairedViewport = wantsViewport && canUseBackend && !!verifiedDiscoverUserId &&
-          !verifiedApiUserId && env.DISCOVER_VIEWPORT_OWNER_MODE === VIEWPORT_OWNER_PROTOCOL &&
-          !!getConfiguredWorkerSecret(env);
-        const fixtureViewport = !pairedViewport && hasViewportAck && canUseBackend &&
-          !!discoverViewportFixtureHistory && await permitsDiscoverViewport(
-            verifiedDiscoverUserId, !!containerFetchOverride, discoverViewportFixtureMembership,
-          );
-        const viewportReady = pairedViewport || fixtureViewport;
-        const viewportHistory = pairedViewport && verifiedDiscoverUserId
-          ? discoverViewportHistoryPort(env, effectiveRequest, verifiedDiscoverUserId)
-          : fixtureViewport ? discoverViewportFixtureHistory : undefined;
-        if (hasViewportAck && !viewportReady) {
-          return Response.json({ code: "discover_viewport_unavailable" }, {
-            status: verifiedDiscoverUserId ? 503 : 401,
-            headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
-          });
-        }
-        let selectedRequest = effectiveRequest;
-        if (pairedViewport && viewportOffered && !hasViewportAck) {
-          const first = new URL(effectiveRequest.url);
-          // Start from a positively checked cohort, not a caller-provided offset.
-          first.searchParams.delete("top_reserve");
-          if (first.searchParams.get("refresh") === "true" || first.searchParams.get("refresh") === "1") {
-            first.searchParams.delete("refresh");
-          }
-          const headers = new Headers(effectiveRequest.headers);
-          headers.set("X-ReaderPod-Discover-Viewport", "start");
-          selectedRequest = new Request(first, { method: "GET", headers });
-        }
-        return handleDiscoverFeed(
-          selectedRequest, env, ctx, canUseBackend ? loadProjection : undefined, observation, viewportReady,
-          viewportHistory,
+      const hasViewportAck = request.headers.has("X-ReaderPod-Discover-Viewport");
+      // Advertised decoding support is not authority or membership.
+      const viewportOffered = request.headers.get("X-ReaderPod-Discover-Viewport-Accepts") === "imp5";
+      const wantsViewport = hasViewportAck || viewportOffered;
+      const pairedViewport = wantsViewport && canUseBackend && !!verifiedDiscoverUserId &&
+        !verifiedApiUserId && env.DISCOVER_VIEWPORT_OWNER_MODE === VIEWPORT_OWNER_PROTOCOL &&
+        !!getConfiguredWorkerSecret(env);
+      const fixtureViewport = !pairedViewport && hasViewportAck && canUseBackend &&
+        !!discoverViewportFixtureHistory && await permitsDiscoverViewport(
+          verifiedDiscoverUserId, !!containerFetchOverride, discoverViewportFixtureMembership,
         );
+      const viewportReady = pairedViewport || fixtureViewport;
+      const viewportHistory = pairedViewport && verifiedDiscoverUserId
+        ? discoverViewportHistoryPort(env, effectiveRequest, verifiedDiscoverUserId)
+        : fixtureViewport ? discoverViewportFixtureHistory : undefined;
+      if (hasViewportAck && !viewportReady) {
+        return Response.json({ code: "discover_viewport_unavailable" }, {
+          status: verifiedDiscoverUserId ? 503 : 401,
+          headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
       }
-
-      const slug = sectionSlug;
-      // A missing backend or a signed-out client must never restart a page
-      // using the fallback sort after receiving a backend continuation.
-      if (continuation && backendOwnsSection && !canUseBackend) return invalidDiscoverCursor();
-      if (backendOwnsSection && hasUserCredential) {
-        const backendResp = canUseBackend ? await loadProjection() : null;
-        const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
-        if (backendResp?.status === 200 && confirmsPersonalSelection(backendResp)) {
-          try {
-            const raw = (await backendResp.json()) as Record<string, unknown>;
-            const next = raw.next_cursor;
-            const offset = (cursor: string) => Number(cursor.slice(cursor.lastIndexOf(".") + 1));
-            const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
-              && (!continuation || offset(next) > offset(continuation)));
-            if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
-              const filter = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
-              if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
-              // [] with a null cursor is authoritative exhaustion, not a provider failure.
-              const payload = normalizeBackendDiscoverSectionPayload(raw, filter);
-              // A backend continuation promises another candidate window, not
-              // another public, undisputed article. Never turn a short page
-              // into an implicit end or advertise an unverified aggregate.
-              delete payload.total_count;
-              delete payload.has_more;
-              payload.continuation_state = next ? "scan" : "end";
-              if (!next) {
-                payload.has_more = false;
-                if (!continuation && Array.isArray(payload.cards)) payload.total_count = payload.cards.length;
-              }
-              return Response.json(payload, {
-                status: 200,
-                headers: { ...headers, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
-              });
-            }
-          } catch {
-            // Unknown status cannot become either a guest first page or a continuation.
-          }
+      let selectedRequest = effectiveRequest;
+      if (pairedViewport && viewportOffered && !hasViewportAck) {
+        const first = new URL(effectiveRequest.url);
+        // Start from a positively checked cohort, not a caller-provided offset.
+        first.searchParams.delete("top_reserve");
+        if (first.searchParams.get("refresh") === "true" || first.searchParams.get("refresh") === "1") {
+          first.searchParams.delete("refresh");
         }
-        if (backendResp && backendResp.status >= 400 && backendResp.status < 500) {
-          return Response.json(
-            { code: backendResp.status === 400 ? "invalid_cursor" : "section_unavailable" },
-            { status: backendResp.status, headers }
-          );
-        }
-        return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+        const headers = new Headers(effectiveRequest.headers);
+        headers.set("X-ReaderPod-Discover-Viewport", "start");
+        selectedRequest = new Request(first, { method: "GET", headers });
       }
-      const completion = checkEdgeReads ? (canUseBackend ? loadProjection : async () => null) : undefined;
-      return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx, completion);
+      return handleDiscoverFeed(
+        selectedRequest, env, ctx, canUseBackend ? loadProjection : undefined, observation, viewportReady,
+        viewportHistory, discoverExposurePort(env,effectiveRequest,verifiedDiscoverUserId),
+      );
+    }
+    if (endpointPath === "/v1/users/session/initialize") {
+      if (productSession?.authType !== "bearer" || !productSession.userId) return productSignInRequired();
+      const headers={"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+      if (request.method!=="POST") return Response.json({code:"method_not_allowed"},{
+        status:405,headers:{...headers,Allow:"POST"},
+      });
+      const invalid=()=>Response.json({code:"invalid_account_initialization"},{status:400,headers});
+      if (url.search || request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase()!=="application/json")
+        return invalid();
+      try {
+        const raw=await readBoundedBytes(new Response(request.body),65,8000);
+        if (!raw.length || raw.length>64 ||
+            !/^\s*\{\s*\}\s*$/.test(new TextDecoder("utf-8",{fatal:true}).decode(raw))) return invalid();
+      } catch { return invalid(); }
+      const unavailable=()=>Response.json({code:"account_initialization_unavailable"},{status:503,headers});
+      const status=await activeLinkedProductOwner(request,env,productSession.userId);
+      if(status!=="ready")return status==="denied"?productSignInRequired():unavailable();
+      return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+    }
+    if (endpointPath === "/v1/users/session/owner") {
+      if (!productSession?.userId || request.method !== "GET" || url.search) return productSignInRequired();
+      const headers={"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+      const unavailable=()=>Response.json({code:"clerk_owner_unavailable"},{status:503,headers});
+      if (env.RELEASE_PAIR_MODE!=="artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT ||
+          (!env.DJANGO_BACKEND && !containerFetchOverride)) return unavailable();
+      const credential=request.headers.get("Authorization");
+      if (!credential) return productSignInRequired();
+      const target=new URL("/v1/users/session/owner",url);
+      const privateHeaders=new Headers({Authorization:credential});
+      const origin=request.headers.get("Origin");
+      if (origin!==null) privateHeaders.set("Origin",origin);
+      const reply=await fetchPairedDiscoverBackend(env,new Request(target,{
+        method:"GET",headers:privateHeaders,redirect:"manual",
+      })).catch(()=>null);
+      if (!reply || reply.status!==200) return reply?.status===401 ? productSignInRequired() : unavailable();
+      try {
+        const bytes=await readBoundedBytes(reply,1025,8000);
+        if (bytes.length>1024) return unavailable();
+        const owner=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)) as Record<string,unknown>;
+        if (owner.policy!=="readerpod-identity-v1" || typeof owner.owner_handle!=="string" ||
+            !/^rp_owner_[0-9a-f]{64}$/.test(owner.owner_handle) ||
+            typeof owner.billing_identity!=="string" ||
+            (owner.billing_identity!==owner.owner_handle && owner.billing_identity!==productSession.userId) ||
+            !reply.headers.get("Cache-Control")?.split(",").some(v=>v.trim().toLowerCase()==="no-store")) return unavailable();
+        return Response.json({policy:owner.policy,owner_handle:owner.owner_handle,billing_identity:owner.billing_identity},{headers});
+      } catch { return unavailable(); }
+    }
+    if (endpointPath === "/v1/sync/push" || endpointPath === "/v1/sync/snapshot") {
+      const signed = productSession?.userId;
+      const command = endpointPath === "/v1/sync/push";
+      if (!signed) return productSignInRequired();
+      const method=command?"POST":"GET";
+      if (request.method!==method) return Response.json({code:"method_not_allowed"},{
+        status:405,headers:{"Cache-Control":"private, no-store",Vary:"Authorization",Allow:method},
+      });
+      const unavailable = () => Response.json({code:"sync_pair_unavailable"},{
+        status:503,headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+      });
+      const secret=getConfiguredWorkerSecret(env);
+      if (env.RELEASE_PAIR_MODE!=="artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT ||
+          !secret || (!env.DJANGO_BACKEND && !containerFetchOverride)) return unavailable();
+      const forwarded=buildContainerForwardRequest(request,{
+        pathname:command?"/v1/sync/internal/push-v1":"/v1/sync/internal/snapshot-v1",
+        verifiedApiUserId:signed,workerSecret:secret,
+      });
+      const receipt=await fetchPairedDiscoverBackend(env,forwarded).catch(()=>null);
+      if (!receipt || receipt.status===404) return unavailable();
+      if (receipt.status===401) return productSignInRequired();
+      const headers=new Headers(receipt.headers);
+      headers.delete("X-ReaderPod-Django-Artifact");
+      return new Response(receipt.body,{status:receipt.status,headers});
+    }
+    if (endpointPath === preferencePath) {
+      return preferenceCommand(request, productSession?.userId, getConfiguredWorkerSecret(env),
+        internal => fetchPairedDiscoverBackend(env, internal));
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/reading-events") {
-      return handleReadingEvent(request, env, verifiedApiUserId);
+      return handleReadingEvent(request, env, productSession?.userId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = await discoverActor();
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -3707,31 +3999,70 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = await discoverActor();
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
+    }
+    if (isCurrentSavedBodyPath(request)) {
+      if (!productSession?.userId || verifiedApiUserId) return productSignInRequired();
+      const unavailable = () => Response.json({code:"content_verification_pending"},{status:503,headers:{
+        "Cache-Control":"private, no-store",Vary:"Authorization",
+      }});
+      if (env.RELEASE_PAIR_MODE !== "artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT) return unavailable();
+      const workerSecret = getConfiguredWorkerSecret(env);
+      const witness = await signDiscoverImportWitness(request,"",workerSecret,"edge-discover-read-v1").catch(() => null);
+      if (!witness) return unavailable();
+      const forwarded = buildContainerForwardRequest(request,{workerSecret,attachWorkerSecret:true});
+      forwarded.headers.set("X-ReaderPod-Import-Origin",witness);
+      const upstream = await fetchPairedDiscoverBackend(env,forwarded).catch(() => null);
+      if (!upstream || !matchesPairedDjango(env,upstream.headers.get("X-ReaderPod-Django-Artifact"))) return unavailable();
+      return resolveCurrentSavedBody(env,request,upstream,productSession.userId);
     }
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/library/imports" || url.pathname === "/v1/library/imports/")
     ) {
-      return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId);
+      return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId, productSession?.userId);
     }
-    if (
-      request.method === "POST" &&
-      (url.pathname === "/v1/stt/transcribe" || url.pathname === "/v1/reader-audio/audio/transcribe")
-    ) {
-      return handleCachedSttTranscribe(request, env, ctx, (forwarded) =>
-        fetchDjangoContainer(
-          env,
-          buildContainerForwardRequest(forwarded, {
-            pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId,
-            workerSecret: getConfiguredWorkerSecret(env),
-          })
-        )
-      );
+    if (endpointPath === "/v1/stt/transcribe") {
+      return Response.json({code:"not_found"},{status:404,headers:{"Cache-Control":"private, no-store",Vary:"Authorization"}});
+    }
+    if (endpointPath === "/v1/reader-audio/audio/transcribe") {
+      const session = productSession?.authType === "bearer" ? productSession : undefined;
+      if (!session?.userId) return productSignInRequired();
+      const headers={"Cache-Control":"private, no-store",Vary:"Authorization"};
+      const unavailable = () => Response.json({
+        code:"transcript_unavailable",message:"Transcription is unavailable.",
+      },{status:503,headers});
+      const invalid = () => Response.json({code:"transcript_changed",message:"Refresh this episode."},{status:409,headers});
+      if (request.method !== "POST" || url.search || !request.body ||
+          request.headers.get("Content-Type")?.split(";",1)[0].trim().toLowerCase() !== "application/json") return invalid();
+      const secret=getConfiguredWorkerSecret(env);
+      if (env.RELEASE_PAIR_MODE!=="artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT ||
+          !secret || (!env.DJANGO_BACKEND && !containerFetchOverride)) return unavailable();
+      let command: { library_item_id:string; article_id:string; content_version:number };
+      try {
+        const bytes = await readBoundedBytes(new Response(request.body),8193,5000);
+        if (bytes.length>8192) return invalid();
+        const value=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)) as Record<string,unknown>;
+        const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+        if (!value || Array.isArray(value) || typeof value.library_item_id!=="string" || !uuid.test(value.library_item_id) ||
+            typeof value.article_id!=="string" || !uuid.test(value.article_id) ||
+            typeof value.content_version!=="number" || !Number.isSafeInteger(value.content_version) || value.content_version<=0) return invalid();
+        command={library_item_id:value.library_item_id,article_id:value.article_id,content_version:value.content_version};
+      } catch { return invalid(); }
+      // Never forward an audio URL, model choice or unauthenticated consent.
+      // The prior raw backend requires audio_url, so a mixed install cannot dispatch.
+      const forwarded=buildContainerForwardRequest(request,{
+        pathname:"/v1/reader-audio/audio/transcribe",
+        verifiedApiUserId:session.userId,workerSecret:secret,bodyOverride:JSON.stringify(command),
+      });
+      const reply=await fetchPairedDiscoverBackend(env,forwarded).catch(()=>null);
+      if (!reply || !matchesPairedDjango(env,reply.headers.get("X-ReaderPod-Django-Artifact"))) return unavailable();
+      const resultHeaders=new Headers(reply.headers);
+      resultHeaders.delete("X-ReaderPod-Django-Artifact");
+      return new Response(reply.body,{status:reply.status,headers:resultHeaders});
     }
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     return fetchDjangoContainer(
@@ -3739,6 +4070,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       buildContainerForwardRequest(request, {
         verifiedApiUserId,
         workerSecret: getConfiguredWorkerSecret(env),
+        attachWorkerSecret: workerService,
       })
     );
   },
@@ -3857,6 +4189,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | DiscoverMetadataEnrichQueueMessage
       | DiscoverCatalogPgSyncQueueMessage
       | DiscoverUserSignalQueueMessage
+      | PublisherCaptionMessage
     >,
     env: Env,
     ctx: ExecutionContext
@@ -3873,7 +4206,25 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
-      if (body?.kind === "author_registry_sync") {
+      if (body?.kind === "publisher_captions") {
+        const outcome = await ingestPublisherCaptions(
+          (message.body as PublisherCaptionMessage).articleId,
+          async (path, fields, signal) => {
+            const secret = getConfiguredWorkerSecret(env);
+            if (!secret || env.RELEASE_PAIR_MODE !== "artifact-v1" || !env.RELEASE_EXPECTED_DJANGO_ARTIFACT) {
+              throw new Error("caption_pair_unavailable");
+            }
+            const internal = new Request("https://internal.readerpod.local" + path, {
+              method: "POST", body: JSON.stringify(fields), signal,
+              headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
+            });
+            const response = await fetchPairedDiscoverBackend(env, internal);
+            if (!response) throw new Error("caption_pair_unavailable");
+            return response;
+          });
+        if (outcome.status === "unavailable") message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
+        else message.ack();
+      } else if (body?.kind === "author_registry_sync") {
         try {
           await replayDjangoAuthorSync(env, (message.body as AuthorSyncMessage).authorId);
           message.ack();

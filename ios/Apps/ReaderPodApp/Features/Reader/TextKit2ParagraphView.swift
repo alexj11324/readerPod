@@ -218,6 +218,8 @@ extension ReaderAppearanceSettings {
 /// 5. **Leaf-Only Observation**: Subscribes to `audioTickState?.activeSpokenRange` only when
 ///    this paragraph is actively being spoken.
 struct TextKit2ParagraphView: UIViewRepresentable {
+    @Environment(\.openURL) private var openURL
+
     struct ResolvedHighlight: Equatable {
         let annotation: ReaderAnnotation?
         let quote: String
@@ -260,6 +262,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+        var openURL: OpenURLAction?
         var lastBaseSignature: Int = 0
         var lastSpokenRange: NSRange?
         var lastResolvedHighlights: [ResolvedHighlight] = []
@@ -431,6 +434,26 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         }
 
         func textView(
+            _ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction
+        ) -> UIAction? {
+            guard case let .link(url) = textItem.content else { return defaultAction }
+            guard ReaderInlineLinks.target(url.absoluteString) == url else { return nil }
+            let range = textItem.range
+            let locator = lastLocatorID
+            let version = lastContentVersion
+            let track = lastTrack
+            return UIAction(title: defaultAction.title, image: defaultAction.image) { [weak self, weak textView] _ in
+                guard let self, let textView,
+                      lastLocatorID == locator, lastContentVersion == version, lastTrack == track,
+                      let attributes = textView.attributedText, range.location < attributes.length,
+                      range.length <= attributes.length - range.location,
+                      attributes.attribute(.link, at: range.location, effectiveRange: nil) as? URL == url
+                else { return }
+                openURL?(url)
+            }
+        }
+
+        func textView(
             _ textView: UITextView,
             editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
@@ -535,6 +558,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         context.coordinator.onRemoveSpecificHighlight = onRemoveSpecificHighlight
         context.coordinator.onListenFromHere = onListenFromHere
         context.coordinator.onTap = onTap
+        context.coordinator.openURL = openURL
         context.coordinator.lastLocatorID = locatorID
         context.coordinator.lastTrack = track
         context.coordinator.lastViewLanguage = viewLanguage
@@ -846,7 +870,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let maxLength = attributed.length
         guard maxLength > 0, !richSpans.isEmpty else { return }
 
-        for span in richSpans {
+        let verified = ReaderInlineLinks.verified(in: attributed.string, spans: richSpans)
+        for span in richSpans.filter({ $0.kind != "link" }) + verified {
             let start = max(0, min(span.start, maxLength))
             let end = max(start, min(span.end, maxLength))
             let length = end - start
@@ -899,8 +924,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 )
 
             case "link":
-                if let safeHref = MarkdownBlockProjector.sanitizedLinkURL(span.href),
-                   let url = URL(string: safeHref) {
+                if let url = ReaderInlineLinks.target(span.href) {
                     attributed.addAttributes(
                         [
                             .link: url,

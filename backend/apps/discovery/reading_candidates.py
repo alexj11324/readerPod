@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
@@ -14,7 +15,13 @@ from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
 from apps.discovery import metadata_policy
-from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    AuthorIdentity,
+    AuthorProfile,
+    CatalogItem,
+    DiscoverySource,
+)
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
     SUBSTACK_RSS_LAYER,
@@ -80,6 +87,9 @@ class ReadingCandidateRequest(_PublicReadingWindow):
 
 class ReadingCandidate(Schema):
     id: UUID
+    content_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    catalog_feed_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    guarded_reader_copy: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     canonical_url: str
     title: str
     summary: str
@@ -133,7 +143,7 @@ def reading_text(title: str, summary: str) -> tuple[str, str]:
     return title.strip()[:500], summary[:420]
 
 
-def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
+def _candidate(row: dict, excluded: set[str], *, include_body_witness: bool = False) -> ReadingCandidate | None:
     url = row["canonical_url"]
     domain = public_host(url)
     # Source names may be publisher aliases or author registry labels. The active
@@ -156,8 +166,25 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
         author = author.get("name", "")
     topics = row["topics"] if isinstance(row["topics"], list) else []
     cover = row["cover_image_url"]
+    feed = row["source__feed_url"]
+    existing_version = row.get("content_version")
+    positive_direct_feed = (
+        include_body_witness
+        and row.get("source__discovery_method") not in {None, AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD}
+        and isinstance(feed, str) and feed.startswith("https://") and bool(public_host(feed))
+        and type(existing_version) is int and existing_version > 0
+        and row.get("article__content_version") == existing_version
+    )
     return ReadingCandidate(
         id=row["id"],
+        content_version=existing_version if positive_direct_feed else None,
+        catalog_feed_sha256=hashlib.sha256(feed.encode()).hexdigest() if positive_direct_feed else None,
+        guarded_reader_copy=(
+            row["rights_state"] == CatalogItem.RightsState.METADATA_ONLY
+            and row["rights_basis"] == "edge_discover_metadata_only"
+            and row["article__access_state"] == CanonicalArticle.AccessState.METADATA_ONLY
+            if positive_direct_feed else None
+        ),
         canonical_url=url,
         title=title,
         summary=summary,
@@ -389,11 +416,14 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
         if payload.cursor:
             rows = rows.filter(pk__gt=payload.cursor)
     limit = len(payload.ids) if payload.lane == "verify" else payload.limit
-    return _public_page(rows, excluded, limit=limit, paged=paged)
+    return _public_page(
+        rows, excluded, limit=limit, paged=paged,
+        include_body_witness=payload.lane == "verify" and payload.purpose != "metadata",
+    )
 
 
 def _public_page(
-    rows: QuerySet[CatalogItem], excluded: set[str], *, limit: int, paged: bool
+    rows: QuerySet[CatalogItem], excluded: set[str], *, limit: int, paged: bool, include_body_witness: bool = False
 ) -> ReadingCandidatePage:
     scan_limit = limit + 1 if paged else limit
     page = list(
@@ -407,7 +437,13 @@ def _public_page(
             "source_id",
             "source__site_domain",
             "source__feed_url",
+            "source__discovery_method",
             "article__source_domain",
+            "article__content_version",
+            "article__access_state",
+            "content_version",
+            "rights_state",
+            "rights_basis",
             "authors",
             "published_at",
             "discovered_at",
@@ -427,7 +463,9 @@ def _public_page(
             _rolling_publications({normalize_domain(row["source_domain"]) for row in page})
         )
     return ReadingCandidatePage(
-        items=[item for row in page if (item := _candidate(row, excluded))],
+        items=[
+            item for row in page if (item := _candidate(row, excluded, include_body_witness=include_body_witness))
+        ],
         next_cursor=next_cursor,
         scanned=len(page),
     )

@@ -14,6 +14,9 @@ class CanonicalArticle(models.Model):
         WECHAT = "wechat", "WeChat Official Account"
         YOUTUBE = "youtube", "YouTube Video"
         PODCAST = "podcast", "Podcast Episode"
+        NEWSLETTER = "newsletter", "Newsletter"
+        PDF = "pdf", "PDF"
+        EPUB = "epub", "EPUB"
 
     class VisibilityZone(models.TextChoices):
         PUBLIC = "public", "Zone A (Public)"
@@ -60,6 +63,21 @@ class CanonicalArticle(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def permits_full_content(self) -> bool:
+        """Current classification, not a stored object key, grants full-text use.
+
+        Tenant checks still apply. A private capture can never authorize a
+        shared copy, and a terminal import status alone is not a read grant.
+        """
+        if self.visibility_zone == self.VisibilityZone.PUBLIC and self.owner_user_id is None:
+            return self.access_state == self.AccessState.PUBLIC_FULL
+        return bool(
+            self.visibility_zone == self.VisibilityZone.PRIVATE
+            and self.owner_user_id is not None
+            and self.access_state in {self.AccessState.PUBLIC_FULL, self.AccessState.AUTHORIZED_FULL}
+        )
+
     class Meta:
         db_table = "library_canonical_article"
         constraints = [
@@ -90,6 +108,10 @@ class LibraryItem(models.Model):
         SHARE_EXTENSION = "share_extension", "Share Extension"
         AUTHORIZED_WEB = "authorized_web", "Authorized Web Capture"
         RSS = "rss", "RSS Subscription"
+        NEWSLETTER_FORWARDING = "newsletter_forwarding", "Newsletter Forwarding"
+        GMAIL_OAUTH = "gmail_oauth", "Gmail"
+        BROWSER_EXTENSION = "browser_extension", "Browser Extension"
+        FILE_IMPORT = "file_import", "File Import"
 
     class ImportStatus(models.TextChoices):
         QUEUED = "queued", "Queued"
@@ -112,6 +134,11 @@ class LibraryItem(models.Model):
     read_completed = models.BooleanField(null=True, blank=True)
     read_revision = models.PositiveBigIntegerField(null=True, blank=True)
     progress_observed_at = models.DateTimeField(null=True, blank=True)
+    marked_unread_at = models.DateTimeField(null=True, blank=True)
+    marked_unread_revision = models.PositiveBigIntegerField(null=True, blank=True)
+    # No article body, credentials or general entitlement. Fallback remains
+    # the safe legacy projection; a current read needs two distinct checks.
+    discover_read_grant = models.JSONField(null=True, editable=False)
     saved_via = models.CharField(max_length=24, choices=SavedVia.choices, default=SavedVia.MANUAL)
     import_status = models.CharField(
         max_length=24, choices=ImportStatus.choices, default=ImportStatus.READY
@@ -119,6 +146,43 @@ class LibraryItem(models.Model):
     idempotency_key = models.CharField(max_length=128, null=True, blank=True, db_index=True)
     saved_at = models.DateTimeField(auto_now_add=True)
     archived_at = models.DateTimeField(null=True, blank=True)
+
+    @classmethod
+    def readable_by(cls, user: UserProfile):
+        zone = CanonicalArticle.VisibilityZone
+        return cls.objects.select_related("article").filter(
+            Q(article__visibility_zone=zone.PUBLIC, article__owner_user__isnull=True)
+            | Q(article__visibility_zone=zone.PRIVATE, article__owner_user_id=user.pk),
+            user=user,
+        )
+
+    @property
+    def is_discover_link(self) -> bool:
+        return isinstance(self.discover_read_grant, dict) and self.discover_read_grant.get("save_mode") == "link_only"
+
+    @property
+    def permits_full_content(self) -> bool:
+        return (
+            not self.is_discover_link and self.import_status == self.ImportStatus.READY
+            and self.article.permits_full_content
+        )
+
+    @property
+    def permits_preview(self) -> bool:
+        # A fallback import may expose its classified excerpt, never a stale
+        # full body, an independent transcript, or generated derivatives.
+        article = self.article
+        return (
+            self.discover_read_grant is None and self.import_status == self.ImportStatus.FALLBACK
+            and article.access_state in {
+                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+            }
+            and isinstance(article.content_json, dict)
+            and article.content_json.get("excerpt_kind") == article.access_state
+            and article.content_json.get("article_id") == str(article.pk)
+            and article.content_json.get("content_version") == article.content_version
+        )
 
     @property
     def is_completed(self) -> bool:

@@ -50,7 +50,11 @@ from apps.library.storage import (
     content_store,
 )
 from apps.sync.models import ListeningProgress
-from apps.sync.service import initiate_and_execute_erasure, search_user_library
+from apps.sync.service import (
+    ErasureOperationallyUnavailable,
+    initiate_and_execute_erasure,
+    search_user_library,
+)
 from apps.translation.models import TranslationArtifact, TranslationSegment
 from apps.translation.service import (
     SegmentTranslationResult,
@@ -523,20 +527,17 @@ def test_zone_c_privacy_isolation_and_gdpr_erasure_purges_markdown_in_local_r2_d
         locator_parity_ok=True,
     )
 
-    # GDPR Erasure MUST purge .md, .sidecar.json, .json from LOCAL_R2_DIR AND Zone C ledger rows
-    alice_id = alice.id
-    _, receipt, _ = initiate_and_execute_erasure(
-        user=alice,
-        confirmation_phrase="DELETE MY ACCOUNT",
-        recent_auth_token="fresh-step-up-token-2026",
-    )
-    assert receipt.r2_verified_empty is True
-    assert receipt.pg_rows_deleted_json.get("content_migration_ledger") == 1
-    assert ContentMigrationLedger.objects.filter(owner_user_id=alice_id).count() == 0
+    # Missing issuer authority holds deletion before PG or LOCAL_R2_DIR.
+    with pytest.raises(ErasureOperationallyUnavailable):
+        initiate_and_execute_erasure(
+            user=alice,
+            confirmation_phrase="DELETE MY ACCOUNT",
+            recent_auth_token="fresh-step-up-token-2026",
+        )
+    assert ContentMigrationLedger.objects.filter(owner_user_id=alice.id).count() == 1
     assert ContentMigrationLedger.objects.filter(id=pub_ledger.id).exists()
-    assert content_store.list_prefix(f"private/{alice_id}/") == []
-    assert not (tmp_path / priv_article.r2_markdown_key).exists()
-    assert not (tmp_path / priv_article.r2_sidecar_key).exists()
+    assert (tmp_path / priv_article.r2_markdown_key).exists()
+    assert (tmp_path / priv_article.r2_sidecar_key).exists()
     # Public Zone A Markdown & sidecar remain intact!
     assert (tmp_path / pub_article.r2_markdown_key).exists()
     assert (tmp_path / pub_article.r2_sidecar_key).exists()

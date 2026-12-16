@@ -8,7 +8,7 @@ import UIKit
 /// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
 /// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
 /// Tags half-sheet, Import a library sheet, Desktop/Phone save modals,
-/// and Bulk Select mode with Send to Kindle setup.
+/// and bulk selection for library actions.
 public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -32,8 +32,6 @@ public struct QueueListView: View {
         case importLibrary
         case phoneSetup
         case desktopSetup
-        case kindleSetup
-        case kindleExport(KindleExportPayload)
 
         var id: String {
             switch self {
@@ -47,21 +45,12 @@ public struct QueueListView: View {
                 return "phoneSetup"
             case .desktopSetup:
                 return "desktopSetup"
-            case .kindleSetup:
-                return "kindleSetup"
-            case .kindleExport(let payload):
-                return "kindleExport-\(payload.id.uuidString)"
             }
         }
     }
 
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: QueueActiveSheet? = nil
-    @State private var shouldExitBulkSelectOnSheetDismiss: Bool = false
-    @State private var shouldSendSelectedToKindleAfterSetup: Bool = false
-    @State private var isSendingBulkKindle: Bool = false
-    @State private var kindleExportErrorMessage: String? = nil
-    @State private var statusToastMessage: String? = nil
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
@@ -76,9 +65,9 @@ public struct QueueListView: View {
         let base = store.filteredItems(for: .queue, filter: store.queueFilter, sort: store.queueSort)
         switch selectedSegment {
         case .unread:
-            return base.filter { $0.progressRatio < 0.95 }
+            return base.filter { !$0.isCompleted }
         case .read:
-            return base.filter { $0.progressRatio >= 0.95 }
+            return base.filter { $0.isCompleted }
         }
     }
 
@@ -88,14 +77,6 @@ public struct QueueListView: View {
 
     private var hasActiveChips: Bool {
         store.queueSort != .manual || store.queueFilter.isActive
-    }
-
-    private var approvedKindleSender: String {
-        let configured = store.kindleDeliveryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configured.isEmpty || configured.lowercased().hasPrefix("kindle_delivery_") {
-            return "kindle@getreaderpod.app"
-        }
-        return configured
     }
 
     private func highlightCount(for item: LibraryItemViewModel) -> Int {
@@ -110,13 +91,8 @@ public struct QueueListView: View {
             queueListContent(items: items)
         }
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
@@ -131,8 +107,6 @@ public struct QueueListView: View {
                     )
                 } else if store.isAddingArticleToastVisible {
                     DarkStatusToast(message: "Saving to Queue…")
-                } else if let statusToastMessage {
-                    DarkStatusToast(message: statusToastMessage)
                 }
 
                 if isBulkSelecting {
@@ -141,7 +115,6 @@ public struct QueueListView: View {
                         showMoveToQueue: false,
                         onMoveToQueue: {},
                         onTag: { isShowingBulkTagPrompt = true },
-                        onKindle: { handleBulkSendToKindle() },
                         onArchive: {
                             store.bulkArchive(selectedIDs)
                             exitBulkSelect()
@@ -185,6 +158,19 @@ public struct QueueListView: View {
                     }
                 }
             } else {
+                if !usesSplitDetailSelection {
+                    // The split view already exposes its own Save Link toolbar item.
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            store.isPresentingSaveLinkSheet = true
+                        } label: {
+                            Label("Save Link", systemImage: "plus")
+                        }
+                        .accessibilityIdentifier("queue.saveLink")
+                        .accessibilityHint("Enter a link to add it to your Queue.")
+                    }
+                }
+
                 ToolbarItem(placement: .principal) {
                     Picker("Queue View", selection: $selectedSegment) {
                         ForEach(QueueSegment.allCases) { segment in
@@ -228,13 +214,12 @@ public struct QueueListView: View {
                 }
             }
         }
-        .sheet(item: $activeSheet, onDismiss: {
-            shouldSendSelectedToKindleAfterSetup = false
-            if shouldExitBulkSelectOnSheetDismiss {
-                shouldExitBulkSelectOnSheetDismiss = false
-                exitBulkSelect()
-            }
-        }) { sheet in
+        .onChange(of: store.relatedSession?.epoch) { _, _ in
+            activeSheet = nil
+            activeReaderItem = nil
+            exitBulkSelect()
+        }
+        .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .tags:
                 QueueTagsSheet(
@@ -276,44 +261,8 @@ public struct QueueListView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-            case .kindleSetup:
-                KindleSetupSheet(
-                    approvedSender: approvedKindleSender,
-                    kindleEmail: $store.userKindleEmail,
-                    onSaved: {
-                        let shouldAutoSend = shouldSendSelectedToKindleAfterSetup && isBulkSelecting && !selectedIDs.isEmpty
-                        shouldSendSelectedToKindleAfterSetup = false
-                        activeSheet = nil
-                        if shouldAutoSend {
-                            handleBulkSendToKindle()
-                        } else {
-                            showTemporaryToast("Kindle email saved")
-                        }
-                    }
-                )
-                .presentationDetents([.large])
-            case .kindleExport(let payload):
-                KindleExportShareSheet(payload: payload)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
         }
-        .background(
-            Color.clear
-                .alert(
-                    "Kindle Export Failed",
-                    isPresented: Binding(
-                        get: { kindleExportErrorMessage != nil },
-                        set: { if !$0 { kindleExportErrorMessage = nil } }
-                    )
-                ) {
-                    Button("OK", role: .cancel) {
-                        kindleExportErrorMessage = nil
-                    }
-                } message: {
-                    Text(kindleExportErrorMessage ?? "Could not prepare the selected articles for Kindle.")
-                }
-        )
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
                 .textInputAutocapitalization(.never)
@@ -341,10 +290,7 @@ public struct QueueListView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
-        }
-        .task {
-            await store.backfillMissingAutoTagsIfNeeded()
+            Text("Selected items and any notes or highlights attached to them will be removed from your library. If Undo appears, use it right away.")
         }
     }
 
@@ -361,15 +307,75 @@ public struct QueueListView: View {
         }
         switch selectedSegment {
         case .unread: return "You're all caught up"
-        case .read: return "No read articles yet"
+        case .read: return "No items marked as read"
         }
     }
 
     // MARK: - Queue List Content
 
     @ViewBuilder
+    private func discoverLinkAction(
+        _ choice: DiscoverLinkChoice, item: LibraryItemViewModel, epoch: UUID
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.title).font(.headline)
+            Text(choice.isRetry
+                 ? "The link save hasn’t been confirmed. Retry checks the same request."
+                 : "Only the publisher link can sync. No article copy will be saved.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button(choice.isRetry ? "Retry Link Save" : "Save Link Only") {
+                Task { await store.confirmDiscoverLink(choice, epoch: epoch) }
+            }
+            .buttonStyle(.bordered)
+            .accessibilityHint(Text("Saves a link to \(item.title), not the article."))
+            .accessibilityIdentifier("queue.discoverLinkOnly")
+            .disabled(store.discoverSaveSyncBusy || store.isOfflineMode)
+        }
+        .listRowBackground(surfaceBackground)
+        .selectionDisabled(true)
+    }
+
+    @ViewBuilder
     private func queueListContent(items: [LibraryItemViewModel]) -> some View {
+        let epoch = store.relatedSession?.epoch
         List(selection: $selectedIDs) {
+            if store.hasUnverifiedDeviceSaves, !isBulkSelecting {
+                Label {
+                    Text("Some older saves have no verified owner and remain hidden. Save the original link or file again on this device.")
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "lock")
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("queue.unverifiedSaves")
+                .listRowSeparator(.hidden)
+                .selectionDisabled(true)
+            }
+
+            if !isBulkSelecting, let epoch = store.readingEpoch {
+                ForEach(store.discoverLinkChoices) { choice in
+                    if let item = items.first(where: { $0.id == choice.id }),
+                       choice.belongs(to: store.signedReadingOwner), store.isVisibleLibraryItem(item) {
+                        discoverLinkAction(choice, item: item, epoch: epoch)
+                    }
+                }
+            }
+
+            if let notice = store.discoverSaveNotice, !isBulkSelecting {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(notice).font(.subheadline).foregroundStyle(.secondary)
+                    if store.discoverSaveCanRetry {
+                        Button("Retry Discover saves") {
+                            Task { await store.refreshLibrary(forceInventory: true, retryDiscoverSaves: true) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.discoverSaveSyncBusy || store.isOfflineMode)
+                    }
+                }
+                .listRowBackground(surfaceBackground)
+                .selectionDisabled(true)
+            }
             if hasActiveChips && !isBulkSelecting {
                 activeFilterChipsRow
                     .listRowBackground(surfaceBackground)
@@ -426,90 +432,70 @@ public struct QueueListView: View {
                 .selectionDisabled(true)
             } else {
                 ForEach(items) { item in
-                    rowContainer(for: item)
+                    let selection = ReaderPodAppStore.QueueSelection(item, epoch: epoch)
+                    rowContainer(for: item, selection: selection)
+                        .tag(item.id)
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            let isRead = item.progressRatio >= 0.95
+                            let isRead = item.isCompleted
+                            let snapshot = selection?.identity.epoch == store.relatedSession?.epoch ? store.readSelection(item) : nil
                             Button {
-                                store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                store.toggleReadStatus(snapshot)
                             } label: {
                                 Label(
                                     isRead ? "Unread" : "Read",
                                     systemImage: isRead ? "envelope.badge" : "checkmark.circle"
                                 )
                             }
+                            .disabled(snapshot == nil)
                             .tint(.blue)
 
                             Button {
-                                store.togglePin(item.id)
+                                store.performQueueCommand(.pin, on: selection)
                             } label: {
                                 Label(item.isPinned ? "Unpin" : "Pin", systemImage: item.isPinned ? "pin.slash" : "pin")
                             }
                             .tint(.orange)
                         }
-                        .contextMenu {
-                            let isRead = item.progressRatio >= 0.95
-                            Button {
-                                store.setReadStatus(itemID: item.id, isRead: !isRead)
-                            } label: {
-                                Label(
-                                    isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
-                                )
-                            }
-                            Button {
-                                store.togglePin(item.id)
-                            } label: {
-                                Label(item.isPinned ? "Unpin" : "Pin to Top", systemImage: item.isPinned ? "pin.slash" : "pin")
-                            }
-                            Button {
-                                store.toggleFavorite(item.id)
-                            } label: {
-                                Label(item.isFavorite ? "Unfavorite" : "Favorite", systemImage: item.isFavorite ? "star.slash" : "star")
-                            }
-                            Button {
-                                activeSheet = .editTags(item)
-                            } label: {
-                                Label("Edit Tags", systemImage: "tag")
-                            }
-                            Button {
-                                store.moveItem(item.id, to: .archive)
-                            } label: {
-                                Label("Archive", systemImage: "archivebox")
-                            }
-                            Divider()
-                            Button(role: .destructive) {
-                                store.deleteItem(item.id)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button {
-                                store.moveItem(item.id, to: .archive)
+                                store.performQueueCommand(.archive, on: selection)
                             } label: {
                                 Label("Archive", systemImage: "archivebox")
                             }
                             .tint(.indigo)
 
                             Button(role: .destructive) {
-                                store.deleteItem(item.id)
+                                store.performQueueCommand(.delete, on: selection)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
                             .tint(DesignTokens.Colors.destructive)
                         }
                 }
-                .onMove(perform: (store.queueSort == .manual && !isBulkSelecting) ? { handleMove(from: $0, to: $1) } : nil)
+                .onMove(perform: (items.count > 1 && store.queueSort == .manual && !isBulkSelecting) ? { handleMove(from: $0, to: $1) } : nil)
             }
+        }
+        // Let List arbitrate activation, multi-selection, drag and long press.
+        // A Button competing with the cell's context interaction could push a
+        // reader beneath its menu when the finger was released.
+        .contextMenu(forSelectionType: String.self) { ids in
+            if !isBulkSelecting, ids.count == 1, let id = ids.first,
+               let item = items.first(where: { $0.id == id }) {
+                rowActions(item, selection: .init(item, epoch: epoch))
+            }
+        } primaryAction: { ids in
+            guard ids.count == 1, let id = ids.first,
+                  let item = items.first(where: { $0.id == id }) else { return }
+            openQueueItem(.init(item, epoch: epoch))
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(surfaceBackground)
         .refreshable {
-            await store.refreshFromCloud()
+            await store.refreshFromCloud(retryDiscoverSaves: store.discoverSaveCanRetry)
         }
         .readerPodSoftScrollEdges()
         .environment(\.editMode, $editMode)
@@ -570,6 +556,9 @@ public struct QueueListView: View {
         case .xPost: return "X Posts"
         case .xArticle: return "X Articles"
         case .wechat: return "WeChat"
+        case .newsletter: return "Newsletter"
+        case .pdf: return "PDF"
+        case .epub: return "EPUB"
         case .youtube: return "YouTube"
         case .podcast: return "Podcasts"
         }
@@ -623,38 +612,83 @@ public struct QueueListView: View {
         .buttonStyle(.plain)
     }
 
+    private func openQueueItem(_ selection: ReaderPodAppStore.QueueSelection?) {
+        guard !isBulkSelecting, let item = store.currentQueueItem(selection) else { return }
+        if usesSplitDetailSelection { store.selectedArticleID = item.id }
+        else { activeReaderItem = item }
+    }
+
     @ViewBuilder
-    private func rowContainer(for item: LibraryItemViewModel) -> some View {
-        let count = highlightCount(for: item)
-        let artworkRev = store.artworkRevision
-        if usesSplitDetailSelection {
-            if isBulkSelecting {
-                LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
-                    .id("\(item.id)-\(artworkRev)")
-            } else {
-                Button {
-                    store.selectedArticleID = item.id
-                } label: {
-                    LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
-                        .id("\(item.id)-\(artworkRev)")
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("queue.article.row")
-            }
+    private func rowActions(
+        _ item: LibraryItemViewModel, selection: ReaderPodAppStore.QueueSelection?
+    ) -> some View {
+        let isRead = item.isCompleted
+        let snapshot = selection?.identity.epoch == store.relatedSession?.epoch ? store.readSelection(item) : nil
+        Button {
+            store.toggleReadStatus(snapshot)
+        } label: {
+            Label(
+                isRead ? "Mark as Unread" : "Mark as Read",
+                systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+            )
+        }
+        .disabled(snapshot == nil)
+        Button {
+            store.performQueueCommand(.pin, on: selection)
+        } label: {
+            Label(item.isPinned ? "Unpin" : "Pin to Top", systemImage: item.isPinned ? "pin.slash" : "pin")
+        }
+        Button {
+            store.performQueueCommand(.favorite, on: selection)
+        } label: {
+            Label(item.isFavorite ? "Unfavorite" : "Favorite", systemImage: item.isFavorite ? "star.slash" : "star")
+        }
+        Button {
+            if let current = store.currentQueueItem(selection) { activeSheet = .editTags(current) }
+        } label: {
+            Label("Edit Tags", systemImage: "tag")
+        }
+        Button {
+            store.performQueueCommand(.archive, on: selection)
+        } label: {
+            Label("Archive", systemImage: "archivebox")
+        }
+        Divider()
+        Button(role: .destructive) {
+            store.performQueueCommand(.delete, on: selection)
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private func rowContainer(
+        for item: LibraryItemViewModel, selection: ReaderPodAppStore.QueueSelection?
+    ) -> some View {
+        let row = LibraryRowView(
+            player: store.audioPlayer, item: item, previewStyle: store.previewStyle,
+            highlightCount: highlightCount(for: item),
+            confirmedLink: store.isConfirmedLibraryLink(item)
+        )
+        .id("\(item.id)-\(store.artworkRevision)")
+        if isBulkSelecting {
+            row
         } else {
-            if isBulkSelecting {
-                LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
-                    .id("\(item.id)-\(artworkRev)")
-            } else {
-                Button {
-                    activeReaderItem = item
-                } label: {
-                    LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
-                        .id("\(item.id)-\(artworkRev)")
+            HStack(alignment: .top, spacing: 2) {
+                row.frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .accessibilityIdentifier("queue.article.row")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(.default) { openQueueItem(selection) }
+
+                Menu { rowActions(item, selection: selection) } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("queue.article.row")
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("queue.article.actions")
+                .accessibilityLabel("Actions for \(item.title)")
             }
         }
     }
@@ -664,206 +698,9 @@ public struct QueueListView: View {
         store.reorderQueueItems(visibleIDs: ids, from: source, to: destination)
     }
 
-    private func handleBulkSendToKindle() {
-        guard !isSendingBulkKindle else { return }
-        let kindleEmail = store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard KindleEmailValidator.isValidKindleEmail(kindleEmail) else {
-            shouldSendSelectedToKindleAfterSetup = true
-            activeSheet = .kindleSetup
-            return
-        }
-        let selectedItems = visibleItems.filter { selectedIDs.contains($0.id) }
-        guard !selectedItems.isEmpty else { return }
-
-        isSendingBulkKindle = true
-        statusToastMessage = selectedItems.count == 1
-            ? "Sending to Kindle…"
-            : "Sending 1 of \(selectedItems.count) to Kindle…"
-
-        Task { @MainActor in
-            defer { isSendingBulkKindle = false }
-            var sentCount = 0
-            var failedItems: [LibraryItemViewModel] = []
-            var lastErrorMessage: String?
-
-            for (index, item) in selectedItems.enumerated() {
-                if selectedItems.count > 1 {
-                    statusToastMessage = "Sending \(index + 1) of \(selectedItems.count) to Kindle…"
-                }
-                let paragraphs = item.blocks.map(\.plainText).filter { !$0.isEmpty }
-                let effectiveParagraphs = paragraphs.isEmpty
-                    ? [item.summary].filter { !$0.isEmpty }
-                    : paragraphs
-                let html = KindleHTMLFormatter.buildHTML(
-                    title: item.title,
-                    author: item.authors.joined(separator: ", "),
-                    url: item.canonicalURL,
-                    paragraphs: effectiveParagraphs
-                )
-                do {
-                    _ = try await IntegrationsService.shared.sendToKindle(
-                        email: kindleEmail,
-                        title: item.title,
-                        author: item.authors.joined(separator: ", "),
-                        url: item.canonicalURL,
-                        htmlContent: html
-                    )
-                    sentCount += 1
-                } catch {
-                    failedItems.append(item)
-                    lastErrorMessage = error.localizedDescription
-                }
-            }
-
-            if failedItems.isEmpty {
-                exitBulkSelect()
-                let confirmation = sentCount == 1
-                    ? "Sent to \(kindleEmail)"
-                    : "Sent \(sentCount) articles to \(kindleEmail)"
-                showTemporaryToast(confirmation)
-            } else if sentCount > 0 {
-                exitBulkSelect()
-                showTemporaryToast("Sent \(sentCount) of \(selectedItems.count) to \(kindleEmail)")
-                let noun = failedItems.count == 1 ? "article" : "articles"
-                kindleExportErrorMessage = "Sent \(sentCount) of \(selectedItems.count) articles to \(kindleEmail). \(failedItems.count) \(noun) couldn’t be delivered right now."
-            } else {
-                statusToastMessage = nil
-                do {
-                    let fileURL = try Self.exportKindleHTML(items: selectedItems, kindleEmail: kindleEmail)
-                    shouldExitBulkSelectOnSheetDismiss = true
-                    activeSheet = .kindleExport(
-                        KindleExportPayload(
-                            fileURL: fileURL,
-                            kindleEmail: kindleEmail,
-                            itemCount: selectedItems.count,
-                            fallbackReason: lastErrorMessage
-                        )
-                    )
-                } catch {
-                    kindleExportErrorMessage = lastErrorMessage ?? error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private static func exportKindleHTML(items: [LibraryItemViewModel], kindleEmail: String) throws -> URL {
-        func escapeHTML(_ raw: String) -> String {
-            raw
-                .replacingOccurrences(of: "&", with: "&amp;")
-                .replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-                .replacingOccurrences(of: "\"", with: "&quot;")
-        }
-
-        let sections = items.map { item -> String in
-            let bodyParagraphs: [String]
-            if !item.blocks.isEmpty {
-                bodyParagraphs = item.blocks.map { "<p>\(escapeHTML($0.plainText))</p>" }
-            } else if !item.summary.isEmpty {
-                bodyParagraphs = ["<p>\(escapeHTML(item.summary))</p>"]
-            } else {
-                bodyParagraphs = []
-            }
-            return """
-            <article>
-              <h1>\(escapeHTML(item.title))</h1>
-              <p><em>\(escapeHTML(item.authorsDisplay))</em> — <a href="\(escapeHTML(item.canonicalURL))">\(escapeHTML(item.canonicalURL))</a></p>
-              \(bodyParagraphs.joined(separator: "\n  "))
-            </article>
-            """
-        }.joined(separator: "\n<hr/>\n")
-
-        let title = items.count == 1 ? items[0].title : "ReaderPod Digest (\(items.count) articles)"
-        let html = """
-        <!doctype html>
-        <html lang="en">
-        <head>
-          <meta charset="utf-8" />
-          <title>\(escapeHTML(title))</title>
-        </head>
-        <body>
-          <p><small>Prepared for Kindle (\(escapeHTML(kindleEmail)))</small></p>
-          \(sections)
-        </body>
-        </html>
-        """
-
-        let filename = "ReaderPod-Kindle-\(Int(Date().timeIntervalSince1970)).html"
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        try html.write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL
-    }
-
-    private func showTemporaryToast(_ message: String) {
-        statusToastMessage = message
-        Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            if statusToastMessage == message {
-                statusToastMessage = nil
-            }
-        }
-    }
-
     private func exitBulkSelect() {
         selectedIDs.removeAll()
         editMode = .inactive
-    }
-}
-
-private struct KindleExportPayload: Identifiable {
-    let id = UUID()
-    let fileURL: URL
-    let kindleEmail: String
-    let itemCount: Int
-    let fallbackReason: String?
-}
-
-private struct KindleExportShareSheet: View {
-    let payload: KindleExportPayload
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    Text(
-                        payload.fallbackReason != nil
-                            ? "Cloud delivery to \(payload.kindleEmail) isn’t available right now. Share this formatted file directly to the Kindle app instead."
-                            : (payload.itemCount == 1
-                                ? "Ready to share this article with \(payload.kindleEmail)."
-                                : "Ready to share your digest with \(payload.kindleEmail).")
-                    )
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    ShareLink(
-                        item: payload.fileURL,
-                        subject: Text("Send to Kindle (\(payload.kindleEmail))")
-                    ) {
-                        Label("Share to Kindle", systemImage: "square.and.arrow.up")
-                            .font(.headline)
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 50)
-                            .background(Color.primary, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 20)
-            }
-            .navigationTitle("Send to Kindle")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -953,4 +790,3 @@ struct GetStartedChecklistCard: View {
         }
     }
 }
-

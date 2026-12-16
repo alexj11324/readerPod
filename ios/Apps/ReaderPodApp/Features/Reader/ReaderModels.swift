@@ -13,6 +13,136 @@ struct ReaderEndScrollSnapshot: Equatable {
     let overscroll: CGFloat
     let isScrolledPastTop: Bool
     let viewportHeight: CGFloat
+    var progressBand: Int = 0
+    var fits: Bool = false
+}
+
+/// A position is not a read. This object has no durable side effects. Each
+/// instance represents a single foreground exposure to visible prose; sheets,
+/// backgrounding, changing reader, edition or account end that exposure.
+final class ForegroundReadingVisit {
+    struct Work: Equatable {
+        let id: String
+        let articleID: String
+        let owner: String
+        let epoch: UUID
+        let version: Int
+        let revision: Int?
+        let previewURL: String?
+        var publicationEdition: PublishedReadingEdition? = nil
+    }
+
+    struct Evidence: Equatable {
+        let seconds: Int
+        let completed: Bool
+    }
+
+    /// A partial observation is not a terminal latch. Continue in the same
+    /// scope after a sheet, a momentary loss of visible prose, or background.
+    /// Carry coverage, never wall time, from that scope. A previously emitted
+    /// duration is not counted a second time. A real close discards the journey.
+    struct Journey {
+        private var interrupted: Work?
+        private var bands = Set<Int>()
+        private var unrecorded: TimeInterval = 0
+        private var physicalScroll = false
+        private var reachedEnd = false
+        private var completed: Work?
+
+        mutating func resume(_ work: Work, now: TimeInterval) -> ForegroundReadingVisit? {
+            if let completed, completed.id == work.id, completed.articleID == work.articleID,
+               completed.epoch == work.epoch, completed.owner == work.owner,
+               completed.version == work.version, completed.previewURL == work.previewURL,
+               completed.publicationEdition == work.publicationEdition { return nil }
+            let fresh = ForegroundReadingVisit(work: work, now: now)
+            if interrupted == work {
+                fresh.bands = bands
+                fresh.unrecorded = unrecorded
+                fresh.hasMoved = physicalScroll
+                fresh.atEndByHand = reachedEnd
+            }
+            self = Self()
+            return fresh
+        }
+
+        mutating func pause(_ current: ForegroundReadingVisit, proof: Evidence?, now: TimeInterval) {
+            self = Self()
+            if proof?.completed == true {
+                completed = current.work
+                return
+            }
+            interrupted = current.work
+            bands = current.bands
+            if proof == nil {
+                unrecorded = min(86_400, current.unrecorded + max(0, now - current.began))
+                physicalScroll = current.hasMoved
+                reachedEnd = current.atEndByHand
+            }
+        }
+    }
+
+    let id = UUID()
+    let work: Work
+    private let began: TimeInterval
+    private var bands = Set<Int>()
+    private var unrecorded: TimeInterval = 0
+    private var atEndByHand = false
+    // A flick belongs to this visit only. A programmatic scroll, geometry
+    // update, new account or resumed view cannot inherit its deceleration.
+    private(set) var userMotion = false
+    private var manualTerminalBand = false
+    private var terminalVisible = false
+
+    func transition(from old: ScrollPhase, to new: ScrollPhase) {
+        userMotion = new == .interacting ||
+            (old == .interacting && new == .decelerating && userMotion)
+        if new == .animating || new == .tracking { manualTerminalBand = false }
+    }
+
+    /// Scroll offsets alone don't prove that the prose was actually shown.
+    /// Geometry and phase callbacks can be delivered in either order.
+    func observeLastLine(_ visible: Bool) {
+        terminalVisible = visible
+        if visible && manualTerminalBand { atEndByHand = true }
+    }
+
+    private var fits = false
+    private var hasMoved = false
+    private var previousBand: Int?
+    private var firstFullyVisibleAt: TimeInterval?
+
+    init(work: Work, now: TimeInterval) {
+        self.work = work
+        began = now
+    }
+
+    func observe(band: Int, short: Bool, manual: Bool, now: TimeInterval) {
+        let measured = max(0, min(100, band))
+        if short != fits { firstFullyVisibleAt = short ? now : nil }
+        fits = short
+        if manual && !short {
+            let moved = previousBand.map { $0 != measured } ?? false
+            if moved {
+                hasMoved = true
+                bands.insert(measured / 10)
+            }
+            if moved && measured >= 95 {
+                manualTerminalBand = true
+                if terminalVisible { atEndByHand = true }
+            }
+        }
+        if measured < 95 || short { manualTerminalBand = false }
+        previousBand = measured
+    }
+
+    func evidence(at now: TimeInterval) -> Evidence? {
+        let interval = unrecorded + now - began
+        guard interval.isFinite, interval >= 15 else { return nil }
+        let shortRead = fits && firstFullyVisibleAt.map { now - $0 >= 15 } == true
+        guard shortRead || hasMoved else { return nil }
+        return Evidence(seconds: Int(min(86_400, interval)),
+                        completed: shortRead || (atEndByHand && bands.count >= 5))
+    }
 }
 
 public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
@@ -81,22 +211,6 @@ public enum DiscoverReasonKind: String, Sendable {
     }
 }
 
-public enum NotInterestedTarget: Equatable, Hashable, Sendable {
-    case article(String)
-    case author(String)
-    case source(String)
-    case topic(String)
-
-    public var label: String {
-        switch self {
-        case .article: return "This article"
-        case .author(let name): return "Author: \(name)"
-        case .source(let domain): return "Source: \(domain)"
-        case .topic(let topic): return "Topic: #\(topic)"
-        }
-    }
-}
-
 public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let articleID: String
@@ -133,6 +247,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let publisherIconURL: String?
     public let bodyCompleteness: BodyCompleteness
     public let contentVersion: Int
+    public let advertisedPublicationVersion: String?
 
     public init(
         id: String,
@@ -169,7 +284,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         publisherLogoSVGURL: String? = nil,
         publisherIconURL: String? = nil,
         bodyCompleteness: BodyCompleteness? = nil,
-        contentVersion: Int = 1
+        contentVersion: Int = 1, advertisedPublicationVersion: String? = nil
     ) {
         self.id = id
         self.articleID = articleID
@@ -204,6 +319,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
+        self.advertisedPublicationVersion = advertisedPublicationVersion
         if let bodyCompleteness {
             self.bodyCompleteness = bodyCompleteness
         } else {
@@ -226,7 +342,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     /// Normalized content kind (`"article"`, `"podcast"`, `"newsletter"`, `"x_article"`, `"video"`).
     public var normalizedContentKind: String {
         if let raw = contentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty {
-            return raw
+            return raw == "podcast_episode" ? "podcast" : raw
         }
         if let audio = audioURL?.trimmingCharacters(in: .whitespacesAndNewlines), !audio.isEmpty {
             return "podcast"
@@ -280,17 +396,20 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         hasher.combine(id)
     }
 
-    public func toLibraryItemViewModel() -> LibraryItemViewModel {
-        let resolvedSourceType: ReaderPodCore.SourceType = switch normalizedContentKind {
+    var discoverSourceType: ReaderPodCore.SourceType {
+        switch normalizedContentKind {
         case "podcast": .podcast
         case "x_article": .xArticle
         case "video": .youtube
         default: .web
         }
+    }
+
+    public func toLibraryItemViewModel() -> LibraryItemViewModel {
         return LibraryItemViewModel(
             id: "discover-\(id)",
             articleID: articleID,
-            sourceType: resolvedSourceType,
+            sourceType: discoverSourceType,
             canonicalURL: canonicalURL,
             sourceDomain: sourceDomain,
             title: title,
@@ -306,7 +425,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
             fallbackReason: nil,
             importStatus: "ready",
             estimatedMinutes: readingTimeMinutes,
-            publishedAt: publishedAt,
+            publishedAt: publishedAt == .distantPast ? nil : publishedAt,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
@@ -706,17 +825,17 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .charter:
             return .custom("Charter-Roman", size: size, relativeTo: .body)
         case .newYork:
-            return .system(size: size, weight: .regular, design: .serif)
+            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size), weight: .regular, design: .serif)
         case .inter:
             return .custom("Inter-Regular", size: size, relativeTo: .body)
         case .sfPro:
-            return .system(size: size, weight: .regular, design: .default)
+            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size), weight: .regular, design: .default)
         case .avenirNext:
             return .custom("AvenirNext-Regular", size: size, relativeTo: .body)
         case .atkinson:
             return .custom("AtkinsonHyperlegible-Regular", size: size, relativeTo: .body)
         case .mono:
-            return .system(size: size, weight: .regular, design: .monospaced)
+            return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size), weight: .regular, design: .monospaced)
         case .lxgwWenKai:
             return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .body)
         case .notoSerifSC:
@@ -747,17 +866,17 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .charter:
             return .custom("Charter-Bold", size: size, relativeTo: .title)
         case .newYork:
-            return .system(size: size, weight: .bold, design: .serif)
+            return .system(size: UIFontMetrics(forTextStyle: .title1).scaledValue(for: size), weight: .bold, design: .serif)
         case .inter:
             return .custom("Inter-Regular_Bold", size: size, relativeTo: .title)
         case .sfPro:
-            return .system(size: size, weight: .bold, design: .default)
+            return .system(size: UIFontMetrics(forTextStyle: .title1).scaledValue(for: size), weight: .bold, design: .default)
         case .avenirNext:
             return .custom("AvenirNext-DemiBold", size: size, relativeTo: .title)
         case .atkinson:
             return .custom("AtkinsonHyperlegible-Bold", size: size, relativeTo: .title)
         case .mono:
-            return .system(size: size, weight: .bold, design: .monospaced)
+            return .system(size: UIFontMetrics(forTextStyle: .title1).scaledValue(for: size), weight: .bold, design: .monospaced)
         case .lxgwWenKai:
             return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .title).weight(.bold)
         case .notoSerifSC:
@@ -995,14 +1114,9 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
     }
 }
 
-public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
-    case yellow
-    case blue
-    case green
-    case pink
+public typealias HighlightColor = ReaderPodCore.HighlightColor
 
-    public var id: String { rawValue }
-
+extension ReaderPodCore.HighlightColor {
     public var label: String {
         rawValue.capitalized
     }
@@ -1013,6 +1127,7 @@ public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
         case .blue: return Color.blue
         case .green: return Color.green
         case .pink: return Color.pink
+        case .purple: return Color.purple
         }
     }
 
@@ -1255,7 +1370,7 @@ public final class ArticleDocumentProjectionCache {
         } else if let md = payload.markdownBody, !md.isEmpty {
             resolvedSha = LocatorBuilder.sha256Hex(md)
         } else {
-            resolvedSha = "v1-\(payload.blocks.count)"
+            resolvedSha = Self.blockFingerprint(payload.blocks)
         }
         let key = CacheKey(
             articleID: payload.articleID,
@@ -1305,6 +1420,15 @@ public final class ArticleDocumentProjectionCache {
         return projected
     }
 
+    // Scope local memoization by the actual representation, not a block
+    // count. This fingerprint is never sent as the server content version.
+    private static func blockFingerprint(_ blocks: [ContentBlock]) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(blocks) else { return UUID().uuidString }
+        return "blocks:" + LocatorBuilder.sha256Hex(String(decoding: data, as: UTF8.self))
+    }
+
     public func cacheExtracted(
         articleID: String,
         contentVersion: Int = 1,
@@ -1316,15 +1440,17 @@ public final class ArticleDocumentProjectionCache {
         locatorAliases: [String: String] = [:]
     ) {
         let sha = (contentSha256?.isEmpty == false ? contentSha256 : nil)
-            ?? (markdownBody.map(LocatorBuilder.sha256Hex) ?? "ext-\(blocks.count)")
+            ?? (markdownBody.map(LocatorBuilder.sha256Hex) ?? Self.blockFingerprint(blocks))
         let key = CacheKey(
             articleID: articleID,
             contentVersion: contentVersion,
             contentSha256: "ext:\(sha)"
         )
-        var resolvedTables = tables
-        for block in blocks where block.blockType == "table" && resolvedTables[block.locatorID] == nil {
-            if let parsed = MarkdownBlockProjector.parseTableData(from: block.plainText) {
+        var resolvedTables: [String: MarkdownTableData] = [:]
+        for block in blocks where block.blockType == "table" {
+            if let parsed = block.tableData
+                ?? tables[block.locatorID]?.matching(block.plainText)
+                ?? MarkdownBlockProjector.parseTableData(from: block.plainText) {
                 resolvedTables[block.locatorID] = parsed
             }
         }
@@ -1355,6 +1481,17 @@ public final class ArticleDocumentProjectionCache {
 
     public func tableData(for articleID: String, locatorID: String) -> MarkdownTableData? {
         cachedDocument(for: articleID)?.tablesByLocator[locatorID]
+    }
+
+    public func tableData(for articleID: String, contentVersion: Int, block: ContentBlock) -> MarkdownTableData? {
+        if let table = block.tableData { return table }
+        guard let key = latestKeyByArticleID[articleID], key.contentVersion == contentVersion,
+              let shape = entriesByKey[key]?.projected.tablesByLocator[block.locatorID]?.matching(block.plainText) else {
+            return nil
+        }
+        // Old snapshots can borrow matching geometry, never another
+        // representation's links. The current block or source AST owns them.
+        return MarkdownTableData(headers: shape.headers, rows: shape.rows, alignments: shape.alignments)
     }
 
     public func codeLanguage(for articleID: String, locatorID: String) -> String? {
@@ -1403,13 +1540,16 @@ public final class LiveTranslationCache {
     private static let legacyStorageKey = "readerpod.liveTranslationCache.v1"
     private static let maxCachedArticles = 100
     private nonisolated static let maxArticleContextChars = 2000
-    private nonisolated static let noTranslationNeededSentinel = "NO_TRANSLATION_NEEDED"
     private nonisolated static let maxRateLimitRetriesPerBatch = 2
     private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
 
     private struct ArticleTranslationBucket: Codable { var lastAccessedAt: Date; var blocks: [String: String] }
     private struct DiskTranslationEnvelope: Codable { var schemaVersion: Int; var articles: [String: ArticleTranslationBucket] }
     private struct PendingTranslationRequest: Equatable, Sendable {
+        let lease: ReaderTextLease
+        let sources: [String: String]
+        let leafParents: [String: String]
+        let leavesByParent: [String: [String]]
         let blocks: [ContentBlock]
         let articleTitle: String
         let priorityLocatorID: String?
@@ -1433,26 +1573,15 @@ public final class LiveTranslationCache {
         let article_title: String
         let article_context: String
         let blocks: [EdgeBlockInputDTO]
-    }
-
-    private struct EdgeBlockTranslationDTO: Decodable, Sendable {
-        let locator_id: String
-        let translated_text: String?
-    }
-
-    private struct EdgeTranslationResponseDTO: Decodable, Sendable {
-        let blocks: [EdgeBlockTranslationDTO]
-    }
-
-    private struct EdgeStreamEventDTO: Decodable, Sendable {
-        let type: String?
-        let locator_id: String?
-        let translated_text: String?
+        var locator_contract: String? = nil
+        var locator_revision: String? = nil
     }
 
     private struct BatchStreamConfig: Sendable {
+        let lease: ReaderTextLease
         let streamURL: URL
         let fallbackURL: URL
+        let structure: StableTranslationContract?
         let bearerToken: String?
         let articleID: String
         let articleTitle: String
@@ -1469,65 +1598,64 @@ public final class LiveTranslationCache {
         let rateLimitRetryAfter: TimeInterval?
     }
 
+    private enum ViewportBatchEvent: Sendable {
+        case result(BatchStreamResult)
+        case pivot
+    }
+
+    private struct ViewportPivot {
+        let signal: AsyncStream<Void>.Continuation
+        let protectedLocators: Set<String>
+    }
+
     public private(set) var translations: [String: String]
     public private(set) var streamingTranslations: [String: String] = [:]
     public private(set) var inFlightArticleKeys: Set<String> = []
     public private(set) var failedArticleKeys: Set<String> = []
+    private var stableAttempts = StableTranslationAttempts()
+
+    func hasUnconfirmedTranslation(scope: ReaderTextScope, target: SupportedLanguage) -> Bool {
+        guard scope.isCurrent else { return false }
+        return stableAttempts.hasPending(for: StableTranslationAttempts.key(scope: scope, target: target))
+    }
+
     private var activeRequestByFlightKey: [String: PendingTranslationRequest] = [:]
     private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
     private var activeTasksByFlightKey: [String: Task<Void, Never>] = [:]
     private var activeTaskTokensByFlightKey: [String: UUID] = [:]
     private var streamingKeysByFlightKey: [String: Set<String>] = [:]
+    private var viewportPivotByFlightKey: [String: ViewportPivot] = [:]
     private var articleBuckets: [String: ArticleTranslationBucket] = [:]
+    @ObservationIgnored private var plans: [String: (block: ContentBlock, plan: ReaderStructuredTranslation?)] = [:]
 
     private static var cacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
     }
 
-    private static func scrubPoisonedLegacyLocators(
-        in buckets: [String: ArticleTranslationBucket]
-    ) -> (buckets: [String: ArticleTranslationBucket], didModify: Bool) {
-        var didModify = false
-        var cleaned: [String: ArticleTranslationBucket] = [:]
-        for (articleKey, var bucket) in buckets {
-            let beforeCount = bucket.blocks.count
-            bucket.blocks = bucket.blocks.filter { !$0.key.hasSuffix("::blk_0001_summary") }
-            if bucket.blocks.count != beforeCount {
-                didModify = true
-            }
-            if !bucket.blocks.isEmpty {
-                cleaned[articleKey] = bucket
-            }
+    public init() {
+        // v1 keys did not prove principal, work or source. Do not guess how
+        // to assign old entries, including the legacy UserDefaults format.
+        if let data = try? Data(contentsOf: Self.cacheFileURL),
+           let envelope = try? JSONDecoder().decode(DiskTranslationEnvelope.self, from: data),
+           envelope.schemaVersion == 2 {
+            let buckets = Self.pruneBuckets(envelope.articles)
+            articleBuckets = buckets
+            translations = Self.flattenBuckets(buckets)
+        } else {
+            translations = [:]
         }
-        return (cleaned, didModify)
     }
 
-    public init() {
-        let fileURL = Self.cacheFileURL
-        if let data = try? Data(contentsOf: fileURL),
-           let envelope = try? JSONDecoder().decode(DiskTranslationEnvelope.self, from: data) {
-            let scrubbed = Self.scrubPoisonedLegacyLocators(in: Self.pruneBuckets(envelope.articles))
-            self.articleBuckets = scrubbed.buckets
-            self.translations = Self.flattenBuckets(scrubbed.buckets)
-            if scrubbed.didModify {
-                Self.persistBuckets(scrubbed.buckets)
-            }
-        } else if let saved = UserDefaults.standard.dictionary(forKey: Self.legacyStorageKey) as? [String: String],
-                  !saved.isEmpty {
-            let cleanSaved = saved.filter { !$0.key.hasSuffix("::blk_0001_summary") }
-            let migrated: [String: ArticleTranslationBucket] = [
-                "legacy": ArticleTranslationBucket(lastAccessedAt: Date(), blocks: cleanSaved)
-            ]
-            self.articleBuckets = migrated
-            self.translations = cleanSaved
-            Self.persistBuckets(migrated)
-            UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
-        } else {
-            self.articleBuckets = [:]
-            self.translations = [:]
-        }
+    #if DEBUG
+    /// Synthetic fixtures do not touch the user's cache or any provider.
+    init(memoryOnly translations: [String: String]) { self.translations = translations }
+
+    func installFixture(_ values: [String: String]) {
+        guard ReaderPodIsolatedAcceptance.requested else { return }
+        translations.merge(values) { _, updated in updated }
     }
+    #endif
 
     private static func pruneBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: ArticleTranslationBucket] {
         guard buckets.count > maxCachedArticles else { return buckets }
@@ -1545,16 +1673,16 @@ public final class LiveTranslationCache {
         let fileURL = cacheFileURL
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(DiskTranslationEnvelope(schemaVersion: 1, articles: buckets))
+            let data = try JSONEncoder().encode(DiskTranslationEnvelope(schemaVersion: 2, articles: buckets))
             try data.write(to: fileURL, options: .atomic)
         } catch {
-            logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .private)")
         }
     }
 
     public static func isTranslatableBlock(_ block: ContentBlock) -> Bool {
         block.blockType != "code"
-            && block.blockType != "table"
+            && (block.blockType != "table" || block.tableData != nil)
             && block.blockType != "formula"
             && block.blockType != "divider"
             && block.blockType != "image"
@@ -1563,7 +1691,6 @@ public final class LiveTranslationCache {
             && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String { "\(targetLanguage.rawValue)::\(locatorID)" }
     public func titleLocatorID(for articleID: String, originalTitle: String? = nil) -> String {
         TranslationViewportPlanner.titleCacheLocatorID(articleID: articleID, originalTitle: originalTitle)
     }
@@ -1571,37 +1698,86 @@ public final class LiveTranslationCache {
     public func translatedTitle(
         for articleID: String,
         originalTitle: String? = nil,
-        targetLanguage: SupportedLanguage
+        targetLanguage: SupportedLanguage,
+        scope: ReaderTextScope,
+        committedOnly: Bool = false
     ) -> String? {
-        let key = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
-        return translations[key] ?? streamingTranslations[key]
+        guard scope.isCurrent else { return nil }
+        let title = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = scope.key(locatorID: titleLocatorID(for: articleID, originalTitle: title),
+                            source: title, targetLanguage: targetLanguage)
+        return translations[key] ?? (committedOnly ? nil : streamingTranslations[key])
     }
 
-    public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
-        let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
-        return translations[key] ?? streamingTranslations[key]
+    /// A rendered table or rich paragraph is all-or-original. Rebuild it
+    /// synchronously from the verified source structure and committed text
+    /// only, never from streaming ranges or a translated URL.
+    private func structure(_ block: ContentBlock, scope: ReaderTextScope) -> ReaderStructuredTranslation? {
+        guard block.tableData != nil || !(block.richSpans ?? []).isEmpty else { return nil }
+        let key = scope.namespace + ":" + block.locatorID
+        if let entry = plans[key], entry.block == block,
+           entry.block.plainText.utf8.elementsEqual(block.plainText.utf8) {
+            return entry.plan
+        }
+        let plan = ReaderStructuredTranslation(block, scope: scope.namespace)
+        if plans.count >= 1024 { plans.removeAll(keepingCapacity: true) }
+        plans[key] = (block, plan)
+        return plan
     }
 
-    /// Returns only finalized, committed translations (never partial streaming deltas),
-    /// suitable for TTS playback and persisted lookups.
-    public func committedTranslatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
-        return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+    public func structuredText(
+        for block: ContentBlock, targetLanguage: SupportedLanguage, scope: ReaderTextScope
+    ) -> ReaderStructuredTranslation.Rendered? {
+        guard scope.isCurrent, Self.isTranslatableBlock(block),
+              let plan = structure(block, scope: scope) else { return nil }
+        return plan.render { leaf in
+            translations[scope.key(locatorID: leaf.id, source: leaf.text, targetLanguage: targetLanguage)]
+        }
     }
 
-    public func isStreaming(block: ContentBlock, targetLanguage: SupportedLanguage) -> Bool {
-        let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
-        return translations[key] == nil && streamingTranslations[key] != nil
+    private func committedValue(
+        _ block: ContentBlock, targetLanguage: SupportedLanguage, scope: ReaderTextScope
+    ) -> String? {
+        if let structure = structuredText(for: block, targetLanguage: targetLanguage, scope: scope) {
+            return structure.text
+        }
+        // A legacy receipt may keep an unambiguous unchanged label, never
+        // displace a table or steal a link from another occurrence.
+        let key = scope.key(block: block, targetLanguage: targetLanguage)
+        guard block.blockType != "table", let legacy = translations[key] else { return nil }
+        let links = ReaderInlineLinks.verified(in: block.plainText, spans: block.richSpans)
+        if !links.isEmpty,
+           ReaderInlineLinks.translated(from: block.plainText, to: legacy, spans: links).count != links.count {
+            return nil
+        }
+        return legacy
+    }
+
+    public func translatedText(
+        for block: ContentBlock, targetLanguage: SupportedLanguage, scope: ReaderTextScope
+    ) -> String? {
+        guard scope.isCurrent, Self.isTranslatableBlock(block) else { return nil }
+        if let final = committedValue(block, targetLanguage: targetLanguage, scope: scope) { return final }
+        guard block.tableData == nil, (block.richSpans ?? []).isEmpty else { return nil }
+        return streamingTranslations[scope.key(block: block, targetLanguage: targetLanguage)]
+    }
+
+    /// Only committed blocks may be spoken or counted as an offline translation.
+    public func committedTranslatedText(
+        for block: ContentBlock, targetLanguage: SupportedLanguage, scope: ReaderTextScope
+    ) -> String? {
+        guard scope.isCurrent, Self.isTranslatableBlock(block) else { return nil }
+        return committedValue(block, targetLanguage: targetLanguage, scope: scope)
     }
 
     public func viewportDescriptors(
         for blocks: [ContentBlock],
-        targetLanguage: SupportedLanguage
+        targetLanguage: SupportedLanguage,
+        scope: ReaderTextScope
     ) -> [TranslationViewportBlockDescriptor] {
         blocks.map { block in
             let isTranslatable = Self.isTranslatableBlock(block)
-            let committed = translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+            let committed = committedTranslatedText(for: block, targetLanguage: targetLanguage, scope: scope)
             let isTranslated = !isTranslatable
                 || committed != nil
                 || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
@@ -1668,6 +1844,8 @@ public final class LiveTranslationCache {
         translations = [:]
         streamingTranslations = [:]
         articleBuckets = [:]
+        plans = [:]
+        stableAttempts = StableTranslationAttempts()
         inFlightArticleKeys = []
         failedArticleKeys = []
         try? FileManager.default.removeItem(at: Self.cacheFileURL)
@@ -1688,14 +1866,15 @@ public final class LiveTranslationCache {
             blocks.firstIndex(where: { $0.locatorID == id })
         } ?? 0
         let windowStart = anchorIdx
-        let descriptors = viewportDescriptors(for: blocks, targetLanguage: targetLanguage)
+        let descriptors = viewportDescriptors(for: blocks, targetLanguage: targetLanguage, scope: request.lease.scope)
         let viewportPlan = TranslationViewportPlanner.plan(blocks: descriptors, anchorIndex: windowStart)
         let targetLocatorSet = Set(viewportPlan.locatorIDsToTranslate)
         let untranslatedBlocks = blocks[windowStart...].filter { targetLocatorSet.contains($0.locatorID) }
         let trimmedTitle = request.articleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let titleLocator = titleLocatorID(for: articleID, originalTitle: trimmedTitle)
-        let titleKey = cacheKey(locatorID: titleLocator, targetLanguage: targetLanguage)
+        let titleKey = request.lease.scope.key(locatorID: titleLocator, source: trimmedTitle, targetLanguage: targetLanguage)
         let needsTitleTranslation = !trimmedTitle.isEmpty
+            && !ReaderStructuredTranslation.isLocalLiteral(trimmedTitle)
             && translations[titleKey] == nil
             && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
         return ViewportExecutionPlan(
@@ -1709,6 +1888,8 @@ public final class LiveTranslationCache {
 
     public func requestArticleTranslation(
         articleID: String,
+        contentVersion: Int,
+        onPermissionDeclined: @MainActor () -> Void,
         blocks: [ContentBlock],
         targetLanguage: SupportedLanguage,
         articleTitle: String = "",
@@ -1724,12 +1905,62 @@ public final class LiveTranslationCache {
         guard !blocks.isEmpty else { return }
 
         let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        let scope = ReaderTextScope.current(articleID: articleID, contentVersion: contentVersion)
+        let permission = ReaderCloudSharing.Request(.translate, documentID: articleID, revision: contentVersion)
+        let title = articleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sources: [String: String] = [:]
+        if !title.isEmpty { sources[titleLocatorID(for: articleID, originalTitle: title)] = title }
+        var leafParents: [String: String] = [:]
+        var leavesByParent: [String: [String]] = [:]
+        var originals: Set<String> = []
+        for block in blocks where Self.isTranslatableBlock(block) {
+            guard originals.insert(block.locatorID).inserted, sources[block.locatorID] == nil else {
+                failedArticleKeys.insert(flightKey)
+                return
+            }
+            if let plan = structure(block, scope: scope) {
+                leavesByParent[block.locatorID] = plan.leaves.map(\.id)
+                for leaf in plan.leaves {
+                    guard !originals.contains(leaf.id), sources.updateValue(leaf.text, forKey: leaf.id) == nil else {
+                        failedArticleKeys.insert(flightKey)
+                        return
+                    }
+                    leafParents[leaf.id] = block.locatorID
+                }
+                continue
+            }
+            guard block.blockType != "table", (block.richSpans ?? []).isEmpty,
+                  sources.updateValue(block.plainText, forKey: block.locatorID) == nil else {
+                failedArticleKeys.insert(flightKey)
+                return
+            }
+        }
         let request = PendingTranslationRequest(
+            lease: .init(scope: scope, permission: permission, sharing: .shared),
+            sources: sources,
+            leafParents: leafParents,
+            leavesByParent: leavesByParent,
             blocks: blocks,
             articleTitle: articleTitle,
             priorityLocatorID: priorityLocatorID,
             sourceLanguage: detectedSource
         )
+
+        guard !Task.isCancelled else { return }
+        let initialPlan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
+        guard !Task.isCancelled else { return }
+        guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
+            failedArticleKeys.remove(flightKey)
+            return
+        }
+
+        // Reading a cached translation never shares content. If network
+        // generation is needed, re-check the worker after awaiting consent:
+        // other viewport requests can reach this point during the prompt.
+        guard await ReaderCloudSharing.shared.authorize(permission), request.lease.isAuthorized else {
+            if !Task.isCancelled { onPermissionDeclined() }
+            return
+        }
 
         // If a worker is already running for this (article, language), save the full fresh request
         // (updated blocks, title, and anchor — even when priorityLocatorID is nil) so newly extracted
@@ -1737,16 +1968,18 @@ public final class LiveTranslationCache {
         if let existingTask = activeTasksByFlightKey[flightKey] {
             if pendingRequestByFlightKey[flightKey] != nil || activeRequestByFlightKey[flightKey] != request {
                 pendingRequestByFlightKey[flightKey] = request
+                // Stop obsolete lookahead only for a real newly visible anchor.
+                // Overlapping/metadata-only updates let current paid work settle.
+                if let anchor = request.priorityLocatorID,
+                   let active = activeRequestByFlightKey[flightKey],
+                   let pivot = viewportPivotByFlightKey[flightKey],
+                   request.lease.scope.namespace == active.lease.scope.namespace,
+                   anchor != active.priorityLocatorID,
+                   !pivot.protectedLocators.contains(anchor) {
+                    pivot.signal.yield(())
+                }
             }
             await existingTask.value
-            return
-        }
-
-        guard !Task.isCancelled else { return }
-        let initialPlan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
-        guard !Task.isCancelled else { return }
-        guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
-            failedArticleKeys.remove(flightKey)
             return
         }
 
@@ -1770,15 +2003,18 @@ public final class LiveTranslationCache {
             }
 
             var currentRequest: PendingTranslationRequest? = request
+            var dispatchedIdentities: Set<String> = []
             while let activeReq = currentRequest {
+                guard activeReq.lease.isAuthorized else { break }
                 if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
                 self.activeRequestByFlightKey[flightKey] = activeReq
-                await self.executeSingleViewportCycle(
+                dispatchedIdentities = await self.executeSingleViewportCycle(
                     flightKey: flightKey,
                     articleID: articleID,
                     request: activeReq,
                     targetLanguage: targetLanguage,
-                    workerToken: workerToken
+                    workerToken: workerToken,
+                    previouslyDispatched: dispatchedIdentities
                 )
                 if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
                 currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: flightKey)
@@ -1797,7 +2033,9 @@ public final class LiveTranslationCache {
         workerToken: UUID
     ) {
         guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
-        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+        guard let request = activeRequestByFlightKey[flightKey], request.lease.isAuthorized,
+              let source = request.sources[locatorID] else { return }
+        let key = request.lease.scope.key(locatorID: locatorID, source: source, targetLanguage: targetLanguage)
         guard translations[key] == nil else { return }
         streamingTranslations[key] = rawText
         streamingKeysByFlightKey[flightKey, default: []].insert(key)
@@ -1814,7 +2052,8 @@ public final class LiveTranslationCache {
         var next = streamingTranslations
         var didRemove = false
         for locatorID in locatorIDs {
-            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+            guard let request = activeRequestByFlightKey[flightKey], let source = request.sources[locatorID] else { continue }
+            let key = request.lease.scope.key(locatorID: locatorID, source: source, targetLanguage: targetLanguage)
             if next.removeValue(forKey: key) != nil {
                 didRemove = true
             }
@@ -1834,15 +2073,22 @@ public final class LiveTranslationCache {
     ) -> Bool {
         guard !Task.isCancelled,
               activeTaskTokensByFlightKey[flightKey] == workerToken,
+              let request = activeRequestByFlightKey[flightKey], request.lease.isAuthorized,
               !pairs.isEmpty else {
             return false
         }
         var updated = translations
-        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        let bucketKey = request.lease.scope.namespace
+        var bucket = articleBuckets[bucketKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
         var didAdd = false
         var keysToClearFromStreaming: [String] = []
+        var verified: [String] = []
         for (locatorID, rawText) in pairs {
-            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+            guard let source = request.sources[locatorID],
+                  request.leafParents[locatorID] == nil || ReaderStructuredTranslation.accepts(rawText) else {
+                return false
+            }
+            let key = request.lease.scope.key(locatorID: locatorID, source: source, targetLanguage: targetLanguage)
             if streamingTranslations[key] != nil {
                 keysToClearFromStreaming.append(key)
             }
@@ -1851,9 +2097,13 @@ public final class LiveTranslationCache {
                 didAdd = true
             }
             bucket.blocks[key] = rawText
+            verified.append(key)
         }
+        stableAttempts.verified(
+            verified, for: StableTranslationAttempts.key(scope: request.lease.scope, target: targetLanguage)
+        )
         bucket.lastAccessedAt = Date()
-        articleBuckets[flightKey] = bucket
+        articleBuckets[bucketKey] = bucket
         // Commit finalized translations BEFORE clearing streaming entries so readers never observe a nil gap.
         if didAdd {
             translations = updated
@@ -1873,15 +2123,13 @@ public final class LiveTranslationCache {
     }
 
     private func buildArticleContext(articleID: String, blocks: [ContentBlock]) -> String {
-        if let cachedMarkdown = ArticleDocumentProjectionCache.shared.cachedMarkdown(for: articleID) {
-            let trimmed = cachedMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return String(trimmed.prefix(Self.maxArticleContextChars))
-            }
-        }
+        // Cached Markdown can contain hidden links, media references and
+        // code. Only use visible prose as context for a plain-text request.
         var chunks: [String] = []
         var totalChars = 0
         for block in blocks where Self.isTranslatableBlock(block) {
+            guard !ReaderStructuredTranslation.isLocalLiteral(block.plainText),
+                  block.richSpans?.contains(where: { $0.kind == "code" }) != true else { continue }
             let line: String
             switch block.blockType {
             case "heading":
@@ -1912,7 +2160,7 @@ public final class LiveTranslationCache {
         _ batch: [EdgeBlockInputDTO],
         config: BatchStreamConfig
     ) async -> (pairs: [(String, String)], failed: Bool, rateLimitRetryAfter: TimeInterval?) {
-        if Task.isCancelled { return ([], false, nil) }
+        guard config.structure == nil, !Task.isCancelled, await config.lease.isAuthorized else { return ([], false, nil) }
         var req = URLRequest(url: config.fallbackURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 30
@@ -1922,11 +2170,6 @@ public final class LiveTranslationCache {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         let targetLangCode = config.targetLanguage.rawValue
-        let fallbackPrefix = "[\(targetLangCode)] "
-        let sourceTextByLocatorID = Dictionary(
-            batch.map { ($0.locator_id, $0.text) },
-            uniquingKeysWith: { first, _ in first }
-        )
         let payload = EdgeTranslationRequestDTO(
             target_lang: targetLangCode,
             article_title: config.articleTitle,
@@ -1947,31 +2190,35 @@ public final class LiveTranslationCache {
             guard (200...299).contains(http.statusCode) else {
                 return ([], !Task.isCancelled, nil)
             }
-            let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
-            let pairs: [(String, String)] = decoded.blocks.compactMap { block in
-                guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawText.isEmpty,
-                      !rawText.hasPrefix(fallbackPrefix) else {
-                    return nil
-                }
-                if rawText == Self.noTranslationNeededSentinel {
-                    guard let sourceText = sourceTextByLocatorID[block.locator_id], !sourceText.isEmpty else {
-                        return nil
-                    }
-                    return (block.locator_id, sourceText)
-                }
-                return (block.locator_id, rawText)
-            }
-            return (pairs, !batch.isEmpty && pairs.isEmpty, nil)
+            guard let receipt = TranslationDelivery(
+                batch: batch.map { ($0.locator_id, $0.text) }, language: targetLangCode
+            ) else { return ([], true, nil) }
+            let verified = receipt.decodeJSON(data)
+            return (verified.pairs, !verified.complete, nil)
         } catch is CancellationError {
             return ([], false, nil)
         } catch let urlError as URLError where urlError.code == .cancelled {
             return ([], false, nil)
         } catch {
             if Task.isCancelled { return ([], false, nil) }
-            Self.logger.error("Edge block translation fallback failed for \(config.articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Translation fallback could not be verified.")
             return ([], true, nil)
         }
+    }
+
+    /// Reserve at the last app-owned dispatch point, not when scheduling
+    /// lookahead. An interrupted observer cannot prove a request wasn't sent.
+    private func reserveStableAttempt(_ batch: [EdgeBlockInputDTO], config: BatchStreamConfig) -> Bool {
+        guard !Task.isCancelled, config.lease.isAuthorized,
+              activeTaskTokensByFlightKey[config.flightKey] == config.workerToken,
+              let current = activeRequestByFlightKey[config.flightKey],
+              current.lease == config.lease,
+              batch.allSatisfy({ current.sources[$0.locator_id] == $0.text }) else { return false }
+        let scope = config.lease.scope
+        let units = batch.map {
+            scope.key(locatorID: $0.locator_id, source: $0.text, targetLanguage: config.targetLanguage)
+        }
+        return stableAttempts.reserve(units, for: StableTranslationAttempts.key(scope: scope, target: config.targetLanguage))
     }
 
     private nonisolated func streamSingleBatch(
@@ -1979,7 +2226,7 @@ public final class LiveTranslationCache {
         batch: [EdgeBlockInputDTO],
         config: BatchStreamConfig
     ) async -> BatchStreamResult {
-        if Task.isCancelled {
+        guard !Task.isCancelled, await config.lease.isAuthorized else {
             return BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: false, rateLimitRetryAfter: nil)
         }
         var req = URLRequest(url: config.streamURL)
@@ -1991,91 +2238,78 @@ public final class LiveTranslationCache {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         let targetLangCode = config.targetLanguage.rawValue
-        let fallbackPrefix = "[\(targetLangCode)] "
-        let sourceTextByLocatorID = Dictionary(
-            batch.map { ($0.locator_id, $0.text) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let outbound = batch.map { input in
+            EdgeBlockInputDTO(
+                locator_id: config.structure?.identifier(for: input.locator_id) ?? input.locator_id,
+                text: input.text
+            )
+        }
+        let batchLocatorIDs = batch.map(\.locator_id)
+        guard var receipt = TranslationDelivery(
+            batch: outbound.map { ($0.locator_id, $0.text) }, language: targetLangCode, revision: config.structure?.revision
+        ) else { return BatchStreamResult(batchIndex: batchIndex, failed: true, didModify: false, rateLimitRetryAfter: nil) }
         let payload = EdgeTranslationRequestDTO(
             target_lang: targetLangCode,
             article_title: config.articleTitle,
             article_context: config.articleContext,
-            blocks: batch
+            blocks: outbound,
+            locator_contract: config.structure == nil ? nil : StableTranslationContract.name,
+            locator_revision: config.structure?.revision
         )
         guard let bodyData = try? JSONEncoder().encode(payload) else {
             return BatchStreamResult(batchIndex: batchIndex, failed: true, didModify: false, rateLimitRetryAfter: nil)
         }
         req.httpBody = bodyData
 
-        let batchLocatorIDs = batch.map(\.locator_id)
-        var receivedBlocks = 0
         var didModify = false
-        let decoder = JSONDecoder()
 
-        func processEvent(_ sseEvent: SSEEvent) async throws -> Bool {
-            let trimmedData = sseEvent.data.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedData.isEmpty, trimmedData != "[DONE]",
-                  let data = trimmedData.data(using: .utf8),
-                  let event = try? decoder.decode(EdgeStreamEventDTO.self, from: data) else {
-                return false
-            }
-            let eventType = event.type ?? sseEvent.event
-            if eventType == "done" {
+        func processEvent(_ sseEvent: SSEEvent) async -> Bool {
+            let data = Data(sseEvent.data.utf8)
+            switch receipt.ingest(data, eventName: sseEvent.event) {
+            case .failed:
                 return true
-            }
-            if eventType == "error" {
-                if receivedBlocks == 0 {
-                    throw ResilientHTTPClientError.invalidHTTPResponse
-                }
-                return true
-            }
-            if eventType == "delta",
-               let locatorID = event.locator_id,
-               let text = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty,
-               text != Self.noTranslationNeededSentinel,
-               !text.hasPrefix(fallbackPrefix) {
+            case .preview(let locatorID, let text):
                 await applyStreamingDelta(
-                    locatorID: locatorID,
-                    rawText: text,
+                    locatorID: locatorID, rawText: text,
                     targetLanguage: config.targetLanguage,
-                    flightKey: config.flightKey,
-                    workerToken: config.workerToken
+                    flightKey: config.flightKey, workerToken: config.workerToken
                 )
-            } else if eventType == "block",
-                      let locatorID = event.locator_id,
-                      let rawText = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawText.isEmpty,
-                      !rawText.hasPrefix(fallbackPrefix) {
-                let resolvedText: String
-                if rawText == Self.noTranslationNeededSentinel {
-                    guard let original = sourceTextByLocatorID[locatorID], !original.isEmpty else {
-                        return false
-                    }
-                    resolvedText = original
-                } else {
-                    resolvedText = rawText
+            case .commit(let entries):
+                let pairs = zip(batchLocatorIDs, outbound).compactMap { parent, wire in
+                    entries[wire.locator_id].map { (parent, $0) }
                 }
-                receivedBlocks += 1
                 let committed = await commitBatchPairs(
-                    [(locatorID, resolvedText)],
+                    pairs,
                     targetLanguage: config.targetLanguage,
                     flightKey: config.flightKey,
                     workerToken: config.workerToken,
                     persistNow: true
                 )
                 if committed { didModify = true }
+            case nil:
+                break
             }
-            return false
+            return receipt.isComplete || receipt.failed
         }
 
+        var supportsOnlyJSON = false
         let result: BatchStreamResult
         do {
+            if config.structure != nil {
+                guard await reserveStableAttempt(batch, config: config) else {
+                    return BatchStreamResult(batchIndex: batchIndex, failed: true, didModify: false, rateLimitRetryAfter: nil)
+                }
+            }
             let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: req)
             guard let http = response as? HTTPURLResponse else {
                 throw ResilientHTTPClientError.invalidHTTPResponse
             }
-            if http.statusCode == 429 {
+            if config.structure != nil && http.url != config.streamURL {
+                throw ResilientHTTPClientError.invalidHTTPResponse
+            }
+            // Unlike legacy pre-admission responses, a generic 429 is not
+            // a signed negative dispatch receipt for a structured request.
+            if http.statusCode == 429, config.structure == nil {
                 let delay = Self.resolveRateLimitDelay(from: http)
                 await clearStreamingKeys(
                     for: batchLocatorIDs,
@@ -2090,7 +2324,10 @@ public final class LiveTranslationCache {
                     rateLimitRetryAfter: delay
                 )
             }
-            guard (200...299).contains(http.statusCode) else {
+            guard (200...299).contains(http.statusCode), http.mimeType == "text/event-stream" else {
+                // Only retry an explicitly unsupported transport. Reposting a
+                // failed, partial or interrupted AI job may charge it twice.
+                supportsOnlyJSON = config.structure == nil && [404, 405, 406, 415].contains(http.statusCode)
                 throw ResilientHTTPClientError.invalidHTTPResponse
             }
             var parser = SSEEventParser()
@@ -2101,7 +2338,7 @@ public final class LiveTranslationCache {
                     break
                 }
                 if let sseEvent = parser.feed(byte) {
-                    if try await processEvent(sseEvent) {
+                    if await processEvent(sseEvent) {
                         finishedStream = true
                         break
                     }
@@ -2109,14 +2346,14 @@ public final class LiveTranslationCache {
             }
             if !finishedStream && !Task.isCancelled {
                 for sseEvent in parser.finish() {
-                    if try await processEvent(sseEvent) {
+                    if await processEvent(sseEvent) {
                         break
                     }
                 }
             }
             result = BatchStreamResult(
                 batchIndex: batchIndex,
-                failed: !Task.isCancelled && !batch.isEmpty && receivedBlocks == 0,
+                failed: !Task.isCancelled && !receipt.isComplete,
                 didModify: didModify,
                 rateLimitRetryAfter: nil
             )
@@ -2127,10 +2364,10 @@ public final class LiveTranslationCache {
         } catch {
             if Task.isCancelled {
                 result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
-            } else if receivedBlocks > 0 {
-                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
+            } else if !supportsOnlyJSON {
+                result = BatchStreamResult(batchIndex: batchIndex, failed: true, didModify: didModify, rateLimitRetryAfter: nil)
             } else {
-                // Transparent fallback to non-streaming JSON endpoint if SSE route is temporarily unreachable
+                // Existing verified blocks are kept; a user retry replans only missing locators.
                 let fallback = await translateBatchJSONFallback(batch, config: config)
                 if !Task.isCancelled && !fallback.pairs.isEmpty {
                     let committed = await commitBatchPairs(
@@ -2165,30 +2402,32 @@ public final class LiveTranslationCache {
         articleID: String,
         request: PendingTranslationRequest,
         targetLanguage: SupportedLanguage,
-        workerToken: UUID
-    ) async {
+        workerToken: UUID,
+        previouslyDispatched: Set<String>
+    ) async -> Set<String> {
         // Check cancellation token BEFORE cache lookup so cancelled sessions never inspect or dispatch stale work.
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return previouslyDispatched }
         let blocks = request.blocks
-        guard !blocks.isEmpty else { return }
+        guard !blocks.isEmpty else { return previouslyDispatched }
 
         let plan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
         // Re-check cancellation token AFTER cache lookup.
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return previouslyDispatched }
         guard !plan.untranslatedBlocks.isEmpty || plan.needsTitleTranslation else {
             failedArticleKeys.remove(flightKey)
-            return
+            return previouslyDispatched
         }
 
-        // Canonical Markdown article context (up to 2,000 chars) for cross-batch terminology consistency.
+        // Visible text only (up to 2,000 chars) for cross-batch terminology consistency.
         let articleContext = buildArticleContext(articleID: articleID, blocks: blocks)
 
         let streamURL = LiveServicesManager.apiBaseURL
             .appending(path: "translations/blocks/stream")
         let fallbackURL = LiveServicesManager.apiBaseURL
             .appending(path: "translations/blocks")
-        let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        let bearerToken = request.lease.scope.requiresSignedAccess
+            ? try? await ClerkAuthTokenProvider().bearerToken() : nil
+        guard !Task.isCancelled, request.lease.isAuthorized, activeTaskTokensByFlightKey[flightKey] == workerToken else { return previouslyDispatched }
 
         // Read Frog small-batch sizing (`<=4` paragraphs, `<=1000` chars per batch) so first-paragraph
         // SSE streaming renders in ~1.5-3s instead of stalling 10-20s on giant monolithic JSON batches.
@@ -2202,22 +2441,76 @@ public final class LiveTranslationCache {
             currentChars += plan.trimmedTitle.count
         }
         for block in plan.untranslatedBlocks {
-            let len = block.plainText.count
-            let hasOnlyTitle = plan.needsTitleTranslation && batches.isEmpty && currentBatch.count == 1
-            if !hasOnlyTitle && !currentBatch.isEmpty && (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
-                batches.append(currentBatch); currentBatch = []; currentChars = 0
+            let units = request.leavesByParent[block.locatorID] ?? [block.locatorID]
+            for locator in units {
+                guard let text = request.sources[locator] else { continue }
+                let key = request.lease.scope.key(locatorID: locator, source: text, targetLanguage: targetLanguage)
+                guard translations[key] == nil else { continue }
+                let len = text.utf16.count
+                let hasOnlyTitle = plan.needsTitleTranslation && batches.isEmpty && currentBatch.count == 1
+                if !hasOnlyTitle && !currentBatch.isEmpty &&
+                    (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
+                    batches.append(currentBatch); currentBatch = []; currentChars = 0
+                }
+                currentBatch.append(EdgeBlockInputDTO(locator_id: locator, text: text))
+                currentChars += len
             }
-            currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
-            currentChars += len
         }
         if !currentBatch.isEmpty { batches.append(currentBatch) }
 
+        func identity(_ block: EdgeBlockInputDTO) -> String {
+            request.lease.scope.key(locatorID: block.locator_id, source: block.text, targetLanguage: targetLanguage)
+        }
+        let requested = batches.flatMap { $0 }
+        // Reconcile only unresolved identities against authoritative local commits.
+        // A partial/EOF may already have reached the provider; don't repost that
+        // transport automatically. Only pre-admission HTTP 429 can retry here.
+        let stableKey = StableTranslationAttempts.key(scope: request.lease.scope, target: targetLanguage)
+        batches = batches.map { batch in
+            batch.filter {
+                let key = identity($0)
+                return !previouslyDispatched.contains(key) && !stableAttempts.contains(key, for: stableKey)
+            }
+        }.filter { !$0.isEmpty }
+        if batches.isEmpty {
+            if requested.contains(where: { translations[identity($0)] == nil }) {
+                failedArticleKeys.insert(flightKey)
+            }
+            return previouslyDispatched
+        }
+
+        // A legacy endpoint can otherwise accept a new body, bill for it,
+        // and return no structural proof. Negotiate without sharing text,
+        // then use only namespaced routes even across a Worker rollback.
+        let structure: StableTranslationContract?
+        if !request.leavesByParent.isEmpty {
+            guard StableTranslationContract.canDispatch(scope: request.lease.scope, bearerToken: bearerToken),
+                  request.lease.isAuthorized, !Task.isCancelled,
+                  let revision = StableTranslationContract.revision(
+                    scope: request.lease.scope, title: request.articleTitle, language: targetLanguage, blocks: blocks
+                  ),
+                  let supported = await StableTranslationContract.negotiate(
+                    base: LiveServicesManager.apiBaseURL, revision: revision, bearerToken: bearerToken
+                  ),
+                  !Task.isCancelled, request.lease.isAuthorized,
+                  activeTaskTokensByFlightKey[flightKey] == workerToken else {
+                if !Task.isCancelled, request.lease.isAuthorized, activeTaskTokensByFlightKey[flightKey] == workerToken {
+                    failedArticleKeys.insert(flightKey)
+                }
+                return previouslyDispatched
+            }
+            structure = supported
+        } else {
+            structure = nil
+        }
         let config = BatchStreamConfig(
-            streamURL: streamURL,
-            fallbackURL: fallbackURL,
+            lease: request.lease,
+            streamURL: structure?.stream ?? streamURL,
+            fallbackURL: structure?.json ?? fallbackURL,
+            structure: structure,
             bearerToken: bearerToken,
             articleID: articleID,
-            articleTitle: request.articleTitle,
+            articleTitle: ReaderStructuredTranslation.isLocalLiteral(request.articleTitle) ? "" : request.articleTitle,
             articleContext: articleContext,
             targetLanguage: targetLanguage,
             flightKey: flightKey,
@@ -2227,72 +2520,106 @@ public final class LiveTranslationCache {
         var didModifyAny = false
         var anyBatchFailed = false
 
-        // Bounded concurrency (`maxConcurrent = 2`) with HTTP 429 pause-and-retry that preserves
-        // queued batches instead of mass-failing the entire viewport cycle.
         let maxConcurrentBatches = 2
         var pendingBatchIndices = Array(batches.indices)
         var rateLimitRetriesByBatch: [Int: Int] = [:]
-        var dispatchedCount = 0
+        var running: Set<Int> = []
+        var dispatched = previouslyDispatched
+        let (pivots, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer {
+            signal.finish()
+            if activeTaskTokensByFlightKey[flightKey] == workerToken {
+                viewportPivotByFlightKey.removeValue(forKey: flightKey)
+            }
+        }
 
-        await withTaskGroup(of: BatchStreamResult.self) { group in
+        await withTaskGroup(of: ViewportBatchEvent.self) { group in
+            @MainActor
+            func listenForPivot() {
+                group.addTask {
+                    for await _ in pivots { return .pivot }
+                    return .pivot
+                }
+            }
+            listenForPivot()
+
             @MainActor
             func enqueueNext() {
-                guard !pendingBatchIndices.isEmpty,
-                      !Task.isCancelled,
+                guard !pendingBatchIndices.isEmpty, request.lease.isAuthorized,
+                      !Task.isCancelled, pendingRequestByFlightKey[flightKey] == nil,
                       activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
-                let hasPendingPivot = pendingRequestByFlightKey[flightKey] != nil
-                if dispatchedCount > 0 && hasPendingPivot { return }
                 let batchIndex = pendingBatchIndices.removeFirst()
-                dispatchedCount += 1
                 let batch = batches[batchIndex]
+                running.insert(batchIndex)
+                for block in batch { dispatched.insert(identity(block)) }
+                viewportPivotByFlightKey[flightKey] = .init(
+                    signal: signal,
+                    protectedLocators: Set(running.flatMap { index in
+                        batches[index].map { request.leafParents[$0.locator_id] ?? $0.locator_id }
+                    })
+                )
                 group.addTask { [self] in
-                    await self.streamSingleBatch(batchIndex: batchIndex, batch: batch, config: config)
+                    .result(await self.streamSingleBatch(batchIndex: batchIndex, batch: batch, config: config))
                 }
             }
 
-            for _ in 0..<min(maxConcurrentBatches, batches.count) {
-                enqueueNext()
-            }
-
-            while let result = await group.next() {
-                if Task.isCancelled || activeTaskTokensByFlightKey[flightKey] != workerToken {
-                    group.cancelAll()
-                    break
+            for _ in 0..<min(maxConcurrentBatches, batches.count) { enqueueNext() }
+            while !running.isEmpty, let event = await group.next() {
+                guard !Task.isCancelled, request.lease.isAuthorized,
+                      activeTaskTokensByFlightKey[flightKey] == workerToken else { break }
+                guard case .result(let result) = event else {
+                    // Fire only for an anchor outside in-flight work. A newer
+                    // overlapping request may have replaced the queued pivot.
+                    let latest = pendingRequestByFlightKey[flightKey]?.priorityLocatorID
+                    let current = viewportPivotByFlightKey[flightKey]?.protectedLocators ?? []
+                    if let latest, !current.contains(latest) { break }
+                    listenForPivot()
+                    continue
                 }
+                running.remove(result.batchIndex)
+                viewportPivotByFlightKey[flightKey] = .init(
+                    signal: signal,
+                    protectedLocators: Set(running.flatMap { index in
+                        batches[index].map { request.leafParents[$0.locator_id] ?? $0.locator_id }
+                    })
+                )
                 if result.didModify { didModifyAny = true }
                 if let retryDelay = result.rateLimitRetryAfter {
                     let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
                     rateLimitRetriesByBatch[result.batchIndex] = attempts
                     if attempts <= Self.maxRateLimitRetriesPerBatch {
+                        // Respect the server's Retry-After even on viewport changes.
                         pendingBatchIndices.insert(result.batchIndex, at: 0)
                         try? await Task.sleep(for: .seconds(retryDelay))
-                        if Task.isCancelled || activeTaskTokensByFlightKey[flightKey] != workerToken {
-                            group.cancelAll()
-                            break
-                        }
+                        for block in batches[result.batchIndex] { dispatched.remove(identity(block)) }
+                        if Task.isCancelled || !request.lease.isAuthorized ||
+                            activeTaskTokensByFlightKey[flightKey] != workerToken { break }
                     } else {
                         anyBatchFailed = true
                     }
                 } else if result.failed {
                     anyBatchFailed = true
                 }
-                if pendingRequestByFlightKey[flightKey] == nil {
-                    enqueueNext()
-                }
+                enqueueNext()
             }
+            group.cancelAll()
         }
 
-        let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[flightKey] == workerToken
+        let isCurrentWorker = !Task.isCancelled && request.lease.isAuthorized && activeTaskTokensByFlightKey[flightKey] == workerToken
         if isCurrentWorker {
             clearStreamingKeys(for: flightKey)
-            if anyBatchFailed {
+            let hasUnresolvedDispatch = requested.contains {
+                (dispatched.contains(identity($0)) || stableAttempts.contains(identity($0), for: stableKey))
+                    && translations[identity($0)] == nil
+            }
+            if pendingRequestByFlightKey[flightKey] == nil && (anyBatchFailed || hasUnresolvedDispatch) {
                 failedArticleKeys.insert(flightKey)
             } else {
                 failedArticleKeys.remove(flightKey)
             }
         }
 
-        if didModifyAny {
+        if isCurrentWorker && didModifyAny {
             let pruned = Self.pruneBuckets(articleBuckets)
             if pruned.count != articleBuckets.count {
                 articleBuckets = pruned
@@ -2300,6 +2627,7 @@ public final class LiveTranslationCache {
             }
             Self.persistBuckets(articleBuckets)
         }
+        return dispatched
     }
 }
 
@@ -2603,5 +2931,3 @@ final class ReaderOpenTelemetryTracker {
         return .full
     }
 }
-
-

@@ -8,7 +8,7 @@ from typing import Any
 from ninja import Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.discovery.api import optional_clerk_auth
+from apps.discovery.api import discovery_user_auth
 from apps.discovery.author_api import worker_or_clerk_auth
 from apps.discovery.models import PublisherProfile
 from apps.discovery.registry import (
@@ -84,7 +84,7 @@ class PublisherBrandUpsertSchema(Schema):
 
 @router.get(
     "/brand",
-    auth=optional_clerk_auth,
+    auth=discovery_user_auth,
     response={
         200: PublisherBrandProfileSchema,
         400: ErrorResponseSchema,

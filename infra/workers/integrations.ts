@@ -3137,7 +3137,11 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleGmailSync(request, env);
   }
   if (request.method === "GET" && path === "/v1/integrations/forwarding/inbox") {
-    return handleForwardingInbox(request, env);
+    // Legacy device-issued aliases have no verified account binding.
+    return new Response(JSON.stringify({ code: "forwarding_inbox_unavailable" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store", Vary: "Authorization" },
+    });
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/notion") {
     return retiredIntegration();

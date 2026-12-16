@@ -70,6 +70,88 @@ private func makeHTTPResponse(
 
 @Suite("ResilientHTTPClient Chaos & Retry Tests")
 struct ResilientHTTPClientTests {
+    private actor InteractiveTransport: HTTPTransport {
+        let code: Int
+        private(set) var attempts = 0
+
+        init(_ code: Int) { self.code = code }
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            attempts += 1
+            guard code != 0 else { throw URLError(.timedOut) }
+            return (Data(), makeHTTPResponse(url: request.url!, statusCode: code))
+        }
+    }
+
+    @Test("Only anonymous read requests can outlive their caller through implicit backoff")
+    func noImplicitScopedOrMutationReplay() async throws {
+        let url = try #require(URL(string: "https://example.invalid/contents"))
+        for (method, field, safe) in [
+            ("GET", "", true), ("HEAD", "", true), ("GET", "Authorization", false),
+            ("GET", "Cookie", false), ("GET", "X-ReaderPod-Discover-Viewport", false),
+            ("GET", "Idempotency-Key", false), ("GET", "X-API-Key", false),
+            ("POST", "", false), ("PUT", "", false), ("PATCH", "", false), ("DELETE", "", false)
+        ] {
+            var request = URLRequest(url: url)
+            request.httpMethod = method
+            if !field.isEmpty { request.setValue("synthetic", forHTTPHeaderField: field) }
+            for code in [429, 503, 0] {
+                let transport = InteractiveTransport(code)
+                let client = ResilientHTTPClient(transport: transport, sleeper: { _ in })
+                do {
+                    let (_, response) = try await client.data(for: request)
+                    #expect((response as? HTTPURLResponse)?.statusCode == code)
+                } catch let error as URLError {
+                    #expect(code == 0 && error.code == .timedOut)
+                }
+                let attempts = await transport.attempts
+                #expect(attempts == (safe ? 3 : 1))
+            }
+        }
+    }
+
+    @Test("Explicit interactive attempts stop after one; default policy is unchanged")
+    func interactiveAttemptsAndSharedDefaults() async throws {
+        let request = URLRequest(url: URL(string: "https://example.invalid/discover/feed")!)
+        for code in [429, 502, 503, 504, 0] {
+            let transport = InteractiveTransport(code)
+            let client = ResilientHTTPClient(transport: transport, sleeper: { _ in })
+            do {
+                let (_, response) = try await client.dataOnce(for: request)
+                #expect((response as? HTTPURLResponse)?.statusCode == code)
+            } catch let error as URLError {
+                #expect(code == 0 && error.code == .timedOut)
+            }
+            let first = await transport.attempts
+            #expect(first == 1)
+            do {
+                _ = try await client.data(for: request)
+            } catch let error as URLError {
+                #expect(code == 0 && error.code == .timedOut)
+            }
+            let total = await transport.attempts
+            #expect(total == 4)
+        }
+    }
+
+    @Test("Cancellation before an interactive call performs no network work")
+    func cancelledInteractiveAttempt() async {
+        let transport = InteractiveTransport(503)
+        let client = ResilientHTTPClient(transport: transport)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try await client.dataOnce(for: URLRequest(url: URL(string: "https://example.invalid/feed")!))
+        }
+        do {
+            try await task.value
+            Issue.record("Cancelled attempt unexpectedly succeeded")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        let attempts = await transport.attempts
+        #expect(attempts == 0)
+    }
+
     private struct SimplePayload: Decodable, Equatable, Sendable {
         let ok: Bool
         let message: String

@@ -152,9 +152,19 @@ struct DatabaseMigrationAndStressTests {
         #expect(pending[0].isArchived == false)
         #expect(pending[0].savedVia == "share_extension")
 
-        // 5. Verify rebuilt FTS5 index searches both legacy metadata and newly saved content blocks.
-        let legacyMatches = try upgraded.searchOffline(query: "Great Work")
-        #expect(legacyMatches.map(\.id) == ["legacy-item-1"])
+        // A v1 row has no owner proof. Its original FTS data is intact but
+        // cannot appear in the device or a later signed account's results.
+        func rawMatches(_ query: String) throws -> [String] {
+            try upgraded.dbWriter.read { db in
+                try String.fetchAll(db, sql: """
+                    SELECT l.id FROM local_library_items l JOIN local_search_fts f ON l.rowid=f.rowid
+                    WHERE local_search_fts MATCH ?
+                    """, arguments: [query])
+            }
+        }
+        #expect(try rawMatches("Great Work") == ["legacy-item-1"])
+        #expect(try upgraded.searchOffline(query: "Great Work").isEmpty)
+        #expect(try upgraded.scopedLibrary(.device).hasUnverifiedDeviceSaves)
 
         try upgraded.saveContentBlocks(
             articleID: "legacy-art-1",
@@ -167,8 +177,9 @@ struct DatabaseMigrationAndStressTests {
                 )
             ]
         )
-        let blockMatches = try upgraded.searchOffline(query: "frontier discovery")
-        #expect(blockMatches.map(\.id) == ["legacy-item-1"])
+        #expect(try rawMatches("frontier discovery") == ["legacy-item-1"])
+        #expect(try upgraded.searchOffline(query: "frontier discovery").isEmpty)
+        #expect(try upgraded.searchOffline(query: "frontier discovery", owner: "next-owner").isEmpty)
 
         // 6. Verify v2 + v6_highlight_anchor_context tables work post-migration with UTF-16 anchor metadata.
         let highlight = HighlightRecord(

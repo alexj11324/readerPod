@@ -86,6 +86,7 @@ public final class ReaderDocumentFindController {
     /// Builds and applies a cached `ReaderDocumentFindSnapshot` for an article's displayed blocks.
     public func updateArticleSnapshot(
         signature: String,
+        scope: ReaderTextScope,
         blocks: [ContentBlock],
         languageMode: ReaderLanguageMode,
         targetLanguage: SupportedLanguage
@@ -102,7 +103,7 @@ public final class ReaderDocumentFindController {
             blocks: blocks,
             displayMode: displayMode,
             translatedTextForBlock: { block in
-                LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
+                LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage, scope: scope)
                     ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
             }
         )

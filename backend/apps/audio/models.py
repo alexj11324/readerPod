@@ -44,6 +44,8 @@ class Highlight(models.Model):
     start_offset = models.PositiveIntegerField(default=0)
     end_offset = models.PositiveIntegerField(default=0)
     quoted_text = models.TextField(blank=True, default="")
+    # Native selection metadata only. Null means legacy offsets with unknown units.
+    selection = models.JSONField(null=True, blank=True)
     note_body = models.TextField(blank=True, default="")
     color = models.CharField(max_length=16, choices=Color.choices, default=Color.YELLOW)
     view_language = models.CharField(max_length=16, default="en")

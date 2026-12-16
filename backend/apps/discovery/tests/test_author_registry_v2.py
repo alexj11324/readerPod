@@ -1570,18 +1570,19 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert substack_identity.profile_url == "https://substack.com/@hannahwohl"
     assert substack_identity.feed_url == "https://hannahwohl.substack.com/feed"
 
-    # 3. GET /authors/{author_id} (O(1) Registry read, anonymous allowed)
-    by_id_resp = author_api_client.get(f"/authors/{deterministic_id}")
+    # 3. GET /authors/{author_id}: only a signed user can read the registry.
+    assert author_api_client.get(f"/authors/{deterministic_id}").status_code == 401
+    by_id_resp = author_api_client.get(f"/authors/{deterministic_id}", headers={"Authorization": "Bearer tok-alice"})
     assert by_id_resp.status_code == 200
     assert by_id_resp.json()["author_id"] == str(deterministic_id)
     assert by_id_resp.json()["display_name"] == "Hannah Wohl"
 
-    missing_id_resp = author_api_client.get(f"/authors/{uuid.uuid4()}")
+    missing_id_resp = author_api_client.get(f"/authors/{uuid.uuid4()}", headers={"Authorization": "Bearer tok-alice"})
     assert missing_id_resp.status_code == 404
 
     # 4. GET /authors/resolve works with empty optional query params & strict isolation
     hannah_resolve = author_api_client.get(
-        "/authors/resolve?domain=news-hub.example&author=Hannah+Wohl&author_id=&url=&refresh="
+        "/authors/resolve?domain=news-hub.example&author=Hannah+Wohl&author_id=&url=&refresh=", headers={"Authorization": "Bearer tok-alice"}
     )
     assert hannah_resolve.status_code == 200
     hannah_data = hannah_resolve.json()
@@ -1591,7 +1592,7 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
 
     # CRITICAL: Oliver Bullough on the SAME domain MUST NOT get Hannah Wohl's profile or articles!
     oliver_resolve = author_api_client.get(
-        "/authors/resolve?domain=news-hub.example&author=Oliver+Bullough&author_id=&url=&refresh="
+        "/authors/resolve?domain=news-hub.example&author=Oliver+Bullough&author_id=&url=&refresh=", headers={"Authorization": "Bearer tok-alice"}
     )
     assert oliver_resolve.status_code == 200
     oliver_data = oliver_resolve.json()
@@ -1603,8 +1604,8 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert oliver_data["article_count"] == 0
 
     # Validation errors on missing identifiers or bad UUID
-    assert author_api_client.get("/authors/resolve").status_code == 400
-    assert author_api_client.get("/authors/resolve?author_id=not-a-uuid").status_code == 400
+    assert author_api_client.get("/authors/resolve", headers={"Authorization": "Bearer tok-alice"}).status_code == 400
+    assert author_api_client.get("/authors/resolve?author_id=not-a-uuid", headers={"Authorization": "Bearer tok-alice"}).status_code == 400
 
 
 def test_authors_api_worker_snapshot_reconciles_stale_articles_and_identities(author_api_client):
@@ -1912,7 +1913,7 @@ def test_authors_api_enrich_endpoint_with_clerk_auth_and_idempotency(author_api_
 
     # GET /authors/resolve?refresh=true triggers enrich_author and returns refreshed 19-key schema
     refreshed = author_api_client.get(
-        "/authors/resolve?domain=compiler-notes.example&author=Grace+Hopper&refresh=true"
+        "/authors/resolve?domain=compiler-notes.example&author=Grace+Hopper&refresh=true", headers={"Authorization": "Bearer tok-alice"}
     )
     assert refreshed.status_code == 200
     refreshed_body = refreshed.json()
@@ -2184,20 +2185,11 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
     assert unenriched_card["authors"][0]["author_id"] is None
     assert unenriched_card["authors"][0]["avatar_url"] is None
 
-    # 2. HTTP /discover/feed wire JSON
-    http_feed = author_api_client.get("/discover/feed")
-    assert http_feed.status_code == 200
-    http_cards = {
-        c["title"]: c
-        for s in http_feed.json()["sections"]
-        for c in s["cards"]
-    }
-    assert http_cards["Art Market Institutions"]["primary_author_id"] == str(hannah.id)
-    assert (
-        http_cards["Art Market Institutions"]["author_avatar_url"]
-        == "https://cdn.global-review.example/avatars/hannah.jpg"
-    )
-    assert http_cards["Offshore Finance Networks"]["primary_author_id"] == str(oliver.id)
+    # Edge is the single Home renderer; Django only projects an authenticated owner window.
+    assert author_api_client.get("/discover/feed").status_code == 401
+    signed = {"Authorization": "Bearer tok-alice"}
+    assert author_api_client.get("/discover/feed", headers=signed).status_code == 403
+    assert author_api_client.get("/discover/sections/top_picks", headers=signed).status_code == 410
 
     # 3. Section detail pagination & related cards also hydrate authors
     sec_page = get_discover_section_page(section_key="top_picks", user=None, now=now)
@@ -2236,13 +2228,13 @@ def test_academic_book_chapter_rows_remain_articles_in_kind_filter(author_api_cl
         content_kind="article",
     )
 
-    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article", headers={"Authorization": "Bearer tok-alice"})
     assert article_resp.status_code == 200
     article_page = article_resp.json()
     assert article_page["articles"][0]["content_kind"] == "article"
     assert article_page["articles"][0]["url"] == canonical_url
 
-    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book", headers={"Authorization": "Bearer tok-alice"})
     assert book_resp.status_code == 200
     assert book_resp.json()["articles"] == []
 
@@ -2264,14 +2256,14 @@ def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_cl
         content_kind="article",  # legacy pre-classification stored kind
     )
 
-    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book", headers={"Authorization": "Bearer tok-alice"})
     assert book_resp.status_code == 200
     book_page = book_resp.json()
     assert book_page["returned_count"] == 1
     assert book_page["articles"][0]["url"] == canonical_url
     assert book_page["articles"][0]["content_kind"] == "book"
 
-    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article", headers={"Authorization": "Bearer tok-alice"})
     assert article_resp.status_code == 200
     article_page = article_resp.json()
     assert article_page["returned_count"] == 0
@@ -2386,7 +2378,7 @@ def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_a
 
     # Page 2 via GET /authors/{author_id}/articles?cursor=20&limit=20&kind=all
     page2_resp = author_api_client.get(
-        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all"
+        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all", headers={"Authorization": "Bearer tok-alice"}
     )
     assert page2_resp.status_code == 200
     page2 = page2_resp.json()
@@ -2406,7 +2398,7 @@ def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_a
 
     # Filter kind=podcast returns strictly podcasts with audio_url and has_more=False
     pod_resp = author_api_client.get(
-        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=podcast"
+        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=podcast", headers={"Authorization": "Bearer tok-alice"}
     )
     assert pod_resp.status_code == 200
     pod_page = pod_resp.json()
@@ -2418,7 +2410,7 @@ def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_a
 
     # Filter kind=x_article
     x_resp = author_api_client.get(
-        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=x_article"
+        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=x_article", headers={"Authorization": "Bearer tok-alice"}
     )
     assert x_resp.status_code == 200
     x_page = x_resp.json()
@@ -2444,16 +2436,16 @@ def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_a
 
     # Now cursor=20 exhausts pagination cleanly (has_more=False, next_cursor=None)
     exhausted = author_api_client.get(
-        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all"
+        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all", headers={"Authorization": "Bearer tok-alice"}
     ).json()
     assert exhausted["has_more"] is False
     assert exhausted["next_cursor"] is None
 
     # Validation guards (400 / 404)
-    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=abc").status_code == 400
-    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=-5").status_code == 400
-    assert author_api_client.get(f"/authors/{deterministic_id}/articles?kind=bogus").status_code == 400
-    assert author_api_client.get(f"/authors/{uuid.uuid4()}/articles").status_code == 404
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=abc", headers={"Authorization": "Bearer tok-alice"}).status_code == 400
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=-5", headers={"Authorization": "Bearer tok-alice"}).status_code == 400
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?kind=bogus", headers={"Authorization": "Bearer tok-alice"}).status_code == 400
+    assert author_api_client.get(f"/authors/{uuid.uuid4()}/articles", headers={"Authorization": "Bearer tok-alice"}).status_code == 404
 
 
 def test_author_upsert_accepts_edge_worker_nullable_fields(author_api_client):

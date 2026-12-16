@@ -32,12 +32,14 @@ export async function generateBlockTranslationsStructured(params: {
   userPrompt: string;
   blockCount: number;
   preAdmission?: EdgeLiveAdmissionHandle;
+  singleStaticAttempt?: boolean;
 }): Promise<TranslatedBlockOutput[]> {
   const result = await generateText({
     model: createReaderPodLanguageModel(params.env, {
       action: "translation:blocks_structured",
       trigger: "user_tap_translate",
       preAdmission: params.preAdmission,
+      gatewayHandling: params.singleStaticAttempt ? "single_static_attempt" : undefined,
     }),
     instructions: params.instructions,
     prompt: params.userPrompt,
@@ -59,6 +61,7 @@ export function streamBlockTranslationsStructured(params: {
   userPrompt: string;
   blockCount: number;
   preAdmission?: EdgeLiveAdmissionHandle;
+  singleStaticAttempt?: boolean;
   abortSignal?: AbortSignal;
 }) {
   return streamText({
@@ -66,6 +69,7 @@ export function streamBlockTranslationsStructured(params: {
       action: "translation:blocks_structured_stream",
       trigger: "user_tap_translate",
       preAdmission: params.preAdmission,
+      gatewayHandling: params.singleStaticAttempt ? "single_static_attempt" : undefined,
     }),
     instructions: params.instructions,
     prompt: params.userPrompt,

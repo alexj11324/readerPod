@@ -107,7 +107,7 @@ public struct MainTabView: View {
         TabView(selection: $store.selectedPrimaryTab) {
             Tab(PrimaryDestination.discover.title, systemImage: PrimaryDestination.discover.systemImage, value: PrimaryDestination.discover) {
                 NavigationStack {
-                    DiscoverView(store: store)
+                    DiscoverView(store: store, isSelected: store.selectedPrimaryTab == .discover)
                         .navigationDestination(item: $discoverAudioJumpItem) { item in
                             audioJumpReaderView(for: item)
                         }
@@ -128,15 +128,9 @@ public struct MainTabView: View {
                     QueueListView(store: store)
                         .navigationDestination(item: $store.selectedArticleID) { articleID in
                             if let item = store.item(for: articleID) {
-                                if item.isTranscriptItem {
-                                    TranscriptReaderView(item: item, store: store)
-                                        .id(articleID)
-                                        .toolbarVisibility(.hidden, for: .tabBar)
-                                } else {
-                                    ArticleReaderView(item: item, store: store)
-                                        .id(articleID)
-                                        .toolbarVisibility(.hidden, for: .tabBar)
-                                }
+                                ReaderContentDestination(item: item, store: store)
+                                    .id(articleID)
+                                    .toolbarVisibility(.hidden, for: .tabBar)
                             } else {
                                 ContentUnavailableView {
                                     Label("Article Unavailable", systemImage: "doc.questionmark")
@@ -161,7 +155,7 @@ public struct MainTabView: View {
                 }
             }
 
-            Tab(PrimaryDestination.search.title, systemImage: PrimaryDestination.search.systemImage, value: PrimaryDestination.search, role: .search) {
+            Tab(PrimaryDestination.search.title, systemImage: PrimaryDestination.search.systemImage, value: PrimaryDestination.search) {
                 NavigationStack {
                     LibrarySearchView(store: store)
                         .navigationDestination(item: $searchAudioJumpItem) { item in
@@ -175,15 +169,9 @@ public struct MainTabView: View {
 
     @ViewBuilder
     private func audioJumpReaderView(for item: LibraryItemViewModel) -> some View {
-        if item.isTranscriptItem {
-            TranscriptReaderView(item: item, store: store)
-                .id(item.id)
-                .toolbarVisibility(.hidden, for: .tabBar)
-        } else {
-            ArticleReaderView(item: item, store: store)
-                .id(item.id)
-                .toolbarVisibility(.hidden, for: .tabBar)
-        }
+        ReaderContentDestination(item: item, store: store)
+            .id(item.id)
+            .toolbarVisibility(.hidden, for: .tabBar)
     }
 }
 
@@ -366,6 +354,11 @@ struct SignInSheet: View {
 
     private func finishSignIn() {
         store.completeSignIn()
+        guard store.hasCurrentProductAccount else {
+            alertPresentation = .init(title: "Sign In Not Confirmed",
+                message: "ReaderPod couldn’t confirm an active account. Try signing in again.", recovery: .retry)
+            return
+        }
         onSignedIn()
         dismiss()
     }

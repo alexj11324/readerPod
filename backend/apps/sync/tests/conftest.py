@@ -65,7 +65,7 @@ def sync_users(db):
 
 
 @pytest.fixture
-def sync_client(monkeypatch, sync_users):
+def sync_client(monkeypatch, sync_users, settings):
     token_map = {
         "tok-alice": sync_users["alice"],
         "tok-bob": sync_users["bob"],
@@ -75,6 +75,19 @@ def sync_client(monkeypatch, sync_users):
         return token_map.get(token)
 
     monkeypatch.setattr(ClerkBearerAuth, "authenticate", fake_authenticate)
+    settings.WORKER_SHARED_SECRET = "synthetic-sync-fixture"
+    monkeypatch.setattr("apps.sync.api._source_pinned", lambda: True)
+    monkeypatch.setattr(
+        "readerpod.release_readiness.mounted_artifact_id", lambda: "d" * 64,
+    )
+    monkeypatch.setattr(
+        "apps.sync.api._valid_clerk_session",
+        lambda payload, **kwargs: isinstance(payload.get("sub"), str),
+    )
+    monkeypatch.setattr(
+        ClerkBearerAuth, "verified_clerk_payload",
+        staticmethod(lambda token: {"sub": token_map[token].clerk_user_id} if token in token_map else {}),
+    )
 
     test_api = NinjaAPI(urls_namespace="test_sync_api", auth=ClerkBearerAuth())
     test_api.add_router("", sync_router)

@@ -526,11 +526,20 @@ def _invalidate_user_snapshots(user: UserProfile | None) -> None:
 def record_published_reading_event(
     *, user: UserProfile, digest: str, event_type: str, dwell_seconds: int,
     session_id: UUID | None = None, occurred_at: datetime | None = None,
+    publication_version: str | None = None,
 ) -> bool:
     """Bind a single Worker-approved article to its canonical DB identity, not to the display id."""
-    from apps.sync.service import append_published_session, lock_change_stream
+    from apps.sync.service import (
+        append_published_session,
+        lock_change_stream,
+        lookup_published_read_session,
+    )
 
     if (session_id is None) != (occurred_at is None):
+        return False
+    if publication_version is not None and (
+        session_id is None or not re.fullmatch(r"[a-f0-9]{64}", publication_version)
+    ):
         return False
     if (
         not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -541,6 +550,13 @@ def record_published_reading_event(
         return False
     if session_id is not None:
         lock_change_stream(user)
+        if publication_version is not None and occurred_at is not None:
+            existing = lookup_published_read_session(
+                user=user, digest=digest, edition=publication_version, session_id=session_id, occurred_at=occurred_at,
+                duration=dwell_seconds, completed=event_type == UserSignal.EventType.COMPLETION,
+            )
+            if existing != "missing":
+                return existing == "matched"
     try:
         item = _active_discover_base_qs().select_for_update(of=("self", "article")).get(
             url_hash=digest, article__url_hash=digest,
@@ -552,10 +568,17 @@ def record_published_reading_event(
     except CatalogItem.DoesNotExist:
         return False
 
-    # A preview may have been saved or explicitly reset in the meantime.
-    # Its Library status must then go through the normal revisioned command.
-    if LibraryItem.objects.filter(user=user, article_id=item.article_id).exists():
-        return False
+    # A real saved copy uses the existing revisioned Library read path. A
+    # matching link-only bookmark does not create a copy or change its read flag.
+    saved = LibraryItem.objects.filter(user=user, article_id=item.article_id).first()
+    if saved is not None:
+        if not publication_version:
+            return False
+        from apps.library.discover_binding import same_published_bookmark
+
+        saved.article = item.article
+        if not same_published_bookmark(saved, item):
+            return False
     accepted = _record_engagement_event(
         user=user, catalog_item_id=item.id, event_type=event_type, dwell_seconds=dwell_seconds,
         published_body_verified=True,
@@ -565,6 +588,7 @@ def record_published_reading_event(
     if not append_published_session(
         user=user, article=item.article, session_id=session_id, occurred_at=occurred_at, duration=dwell_seconds,
         completed=event_type == UserSignal.EventType.COMPLETION,
+        proof=(digest, publication_version) if publication_version is not None else None,
     ):
         # Neither timeline nor engagement can get ahead of the other on failure.
         transaction.set_rollback(True)
@@ -850,7 +874,13 @@ def submit_feedback(
         raise ValueError(f"Unsupported feedback action: {action}")
 
     occurred_at = event_at or timezone.now()
+    from apps.discovery.preference_command_models import DiscoverPreferenceEpoch
+    from apps.sync.service import lock_change_stream
+
     with transaction.atomic():
+        lock_change_stream(user)
+        if DiscoverPreferenceEpoch.objects.filter(user=user).exists():
+            return False
         feedback, created = UserDiscoveryFeedback.objects.get_or_create(
             user=user,
             target_type=target_type,
@@ -882,8 +912,20 @@ def submit_feedback(
     return True
 
 
-def reset_personalization(user: UserProfile, scope: str) -> UserPreference:
-    """Clear personalization history and/or dismissals without touching LibraryItems."""
+@transaction.atomic
+def reset_personalization(user: UserProfile, scope: str) -> UserPreference | None:
+    """Keep the installed command epoch authoritative once used."""
+    from apps.discovery.preference_command_models import DiscoverPreferenceEpoch
+    from apps.sync.service import lock_change_stream
+
+    lock_change_stream(user)
+    if DiscoverPreferenceEpoch.objects.filter(user=user).exists():
+        return None
+    return _reset_preference_values(user, scope)
+
+
+def _reset_preference_values(user: UserProfile, scope: str) -> UserPreference:
+    """Clear recommendation history/dismissals without erasing Library or reading history."""
     pref = get_or_create_preferences(user)
     now = timezone.now()
     with transaction.atomic():
@@ -1407,17 +1449,58 @@ def _completion_keys(user: UserProfile, *, url_hashes: list[str] | None = None) 
     )
 
 
-def completed_window_positions(user: UserProfile, window: str) -> str | None:
-    """Return only the overlap with this request's bounded public shortlist."""
+def _reading_window_keys(window: str) -> list[str] | None:
     if not window or len(window) > 96 * 65 - 1:
         return None
     keys = window.split(",")
     if len(set(keys)) != len(keys) or not all(re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
         return None
-    matches = set(
-        _completion_keys(user, url_hashes=keys)
-    )
+    return keys
+
+
+def completed_window_positions(user: UserProfile, window: str) -> str | None:
+    """Return only the overlap with this request's bounded public shortlist."""
+    keys = _reading_window_keys(window)
+    if keys is None:
+        return None
+    matches = set(_completion_keys(user, url_hashes=keys))
     return ",".join(str(index) for index, key in enumerate(keys) if key in matches)
+
+
+def home_owner_window(user: UserProfile, window: str | None) -> dict[str, Any] | None:
+    """Project existing owner state into Edge's one ordered public window.
+
+    Never select, page, or create an independent recommendation snapshot.
+    The Worker separately owns current public eligibility, ordering and display.
+    """
+    keys = [] if window is None else _reading_window_keys(window)
+    if keys is None:
+        return None
+    pref = UserPreference.objects.filter(user=user).first()
+    signals = _get_user_recent_signals(user, pref) if pref else []
+    state = determine_personalization_state(user, pref, signals)
+    topics = normalize_topics(pref.preferred_topics)[:20] if pref and pref.personalization_enabled else []
+    from apps.sync.reading_evidence import discover_recent_visits
+
+    # The same owner-scoped foreground facts as Recently Read. A navigation,
+    # seek or audio playback is not a meaningful written read.
+    read_keys = set(_completion_keys(user, url_hashes=keys)) if keys else set()
+    history_keys = set(discover_recent_visits(user)
+                       .filter(verified_article__url_hash__in=keys)
+                       .order_by().values_list("verified_article__url_hash", flat=True)) if keys else set()
+    hidden_keys = set()
+    if keys:
+        suppression = _load_suppression_filter(user)
+        if suppression.articles or suppression.authors or suppression.sources or suppression.topics:
+            matching = CatalogItem.objects.filter(article__url_hash__in=keys).select_related("article")
+            hidden_keys = {item.article.url_hash for item in matching if suppression.is_suppressed(item)}
+    return {
+        "personalization_state": state,
+        "preferred_topics": topics,
+        "completed": ",".join(str(i) for i, key in enumerate(keys) if key in read_keys) or "-",
+        "history": ",".join(str(i) for i, key in enumerate(keys) if key in history_keys) or "-",
+        "excluded": ",".join(str(i) for i, key in enumerate(keys) if key in hidden_keys) or "-",
+    }
 
 
 def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:

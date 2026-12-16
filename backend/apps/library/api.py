@@ -10,13 +10,16 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.accounts.auth import _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
+from apps.audio.episode_transcript import Presence, transcript_presence
+from apps.discovery.paired_rpc import confirmed, verified_mount
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
     LOCATOR_ANY_RE,
@@ -28,14 +31,20 @@ from apps.extraction.markdown_content import (
     CONTENT_FORMAT_MARKDOWN_V1,
     sha256_text,
 )
-from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.models import ImportJob
+from apps.extraction.reader_transcripts import terminal_transcript_restrictions
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
     canonicalize_url,
     detect_source_type,
 )
+from apps.library.discover_binding import PublishedProof, may_try_saved_body, project_saved_binding
+from apps.library.discover_bookmark import episode_article_ids, episodes_for
+from apps.library.discover_import import save_discover_item
+from apps.library.discover_save_witness import trusted_witness
 from apps.library.import_processing import article_has_stored_content, mark_import_job_extracted
+from apps.library.metadata import ArticleSummarySchema, SourceTypeLiteral, serialize_saved_article
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
     ProgressConflict,
@@ -46,9 +55,8 @@ from apps.library.reading import (
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
-    assert_can_read_article,
-    content_store,
 )
+from apps.library.text_matching import search_key, tag_key
 from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
 router = Router(tags=["library"])
@@ -57,10 +65,12 @@ READING_WPM = 225
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
 
-SourceTypeLiteral = Literal["web", "x_post", "x_article", "wechat", "youtube", "podcast"]
 LibraryStateLiteral = Literal["inbox", "queue", "archive"]
-SavedViaRequestLiteral = Literal["manual", "share_extension", "authorized_web"]
-SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss"]
+SavedViaRequestLiteral = Literal["manual", "share_extension", "authorized_web",
+                                 "discover_verified_v1", "discover_verified_link_v1"]
+SavedViaLiteral = Literal[
+    "manual", "share_extension", "authorized_web", "rss", "file_import", "browser_extension", "newsletter_forwarding",
+]
 ImportStatusLiteral = Literal["queued", "processing", "ready", "fallback", "failed"]
 ImportJobStatusLiteral = Literal["queued", "fetching", "parsing", "completed", "fallback", "failed"]
 AccessStateLiteral = Literal[
@@ -104,22 +114,6 @@ class ErrorResponseSchema(Schema):
     request_id: str | None = None
 
 
-class ArticleSummarySchema(Schema):
-    id: UUID
-    source_type: SourceTypeLiteral
-    canonical_url: str
-    source_domain: str
-    title: str
-    authors: list[str]
-    published_at: datetime | None = None
-    detected_language: str
-    access_state: AccessStateLiteral
-    fallback_reason: str | None = None
-    word_count: int
-    duration_seconds: int | None = None
-    content_version: int
-
-
 class LibraryItemSchema(Schema):
     id: UUID
     article_id: UUID
@@ -135,6 +129,8 @@ class LibraryItemSchema(Schema):
     read_revision: int
     saved_via: SavedViaLiteral
     import_status: ImportStatusLiteral
+    save_mode: Literal["link_only"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    guarded_published_body: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     saved_at: datetime
     article: ArticleSummarySchema
 
@@ -186,9 +182,20 @@ class ImportRequestSchema(Schema):
     x_save_mode: Literal["post", "linked_article"] | None = None
     original_url: str | None = None
     preextracted_content: PreextractedContentSchema | None = None
+    from_discover: bool = False
+    publication_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    discover_proof: PublishedProof | None = None
+
+
+class ImportConflictSchema(ErrorResponseSchema):
+    save_mode: Literal["link_only"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    publication_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    canonical_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ImportResponseSchema(Schema):
+    publication_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    save_mode: Literal["link_only"] | None = Field(default=None, exclude_if=lambda value: value is None)
     deduplicated: bool
     import_job_id: UUID | None = None
     library_item: LibraryItemSchema
@@ -265,6 +272,9 @@ class ArticleContentPayloadSchema(Schema):
     detected_language: str
     blocks: list[ContentBlockSchema]
     transcript: TranscriptPayloadSchema | None = None
+    transcript_status: Literal["none", "ready", "processing", "unavailable"] = "unavailable"
+    generation_allowed: bool = False
+    allowed_stt_model_keys: list[str] = Field(default_factory=list)
     content_format: str | None = None
     markdown_body: str | None = None
     content_sha256: str | None = None
@@ -554,25 +564,14 @@ def _normalize_authors(raw_authors: Any) -> list[str]:
     return result
 
 
-def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
-    return ArticleSummarySchema(
-        id=article.id,
-        source_type=article.source_type,  # type: ignore[arg-type]
-        canonical_url=article.canonical_url,
-        source_domain=article.source_domain,
-        title=article.title,
-        authors=_normalize_authors(article.authors),
-        published_at=article.published_at,
-        detected_language=article.detected_language,
-        access_state=article.access_state,  # type: ignore[arg-type]
-        fallback_reason=article.fallback_reason or None,
-        word_count=article.word_count,
-        duration_seconds=article.duration_seconds,
-        content_version=article.content_version,
-    )
-
-
-def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
+def _serialize_library_item(item: LibraryItem, *, verified: bool = False, episodes=None) -> LibraryItemSchema:
+    article = serialize_saved_article(item, episodes=episodes)
+    guarded = may_try_saved_body(item)
+    if guarded:
+        article = article.model_copy(update={"access_state": "metadata_only", "word_count": 0})
+    if verified and not item.is_discover_link:
+        article = article.model_copy(update={"access_state": "public_full"})
+    status = "ready" if verified and not item.is_discover_link else item.import_status
     return LibraryItemSchema(
         id=item.id,
         article_id=item.article_id,
@@ -586,9 +585,11 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         progress_ratio=item.progress_ratio,
         **completion_fields(item),
         saved_via=item.saved_via,  # type: ignore[arg-type]
-        import_status=item.import_status,  # type: ignore[arg-type]
+        import_status=status,  # type: ignore[arg-type]
+        save_mode="link_only" if item.is_discover_link else None,
+        guarded_published_body=True if guarded else None,
         saved_at=item.saved_at,
-        article=_serialize_article(item.article),
+        article=article,
     )
 
 
@@ -631,15 +632,12 @@ def _estimated_minutes(article: CanonicalArticle) -> float:
 
 def _matches_query(item: LibraryItem, query_lower: str) -> bool:
     article = item.article
-    if query_lower in (article.title or "").lower():
-        return True
-    if query_lower in (article.source_domain or "").lower():
-        return True
-    if query_lower in (item.note or "").lower():
-        return True
-    if any(query_lower in tag.lower() for tag in (item.tags or [])):
-        return True
-    return any(query_lower in author.lower() for author in _normalize_authors(article.authors))
+    labels = [
+        article.title or "", article.source_domain or "", item.note or "",
+        *[tag for tag in (item.tags or []) if isinstance(tag, str)],
+        *_normalize_authors(article.authors),
+    ]
+    return any(query_lower in search_key(label) for label in labels)
 
 
 def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile) -> None:
@@ -657,11 +655,12 @@ def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile
 
 @router.post(
     "/imports",
-    response={200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema},
+    response={200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema, 409: ImportConflictSchema},
     operation_id="importContentUrl",
 )
 def import_content_url(
     request: Any,
+    response: HttpResponse,
     payload: ImportRequestSchema,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -681,6 +680,25 @@ def import_content_url(
         canonical_url, url_hash = canonicalize_url(safe_url)
     except UnsafeURLError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_url", message=str(exc)))
+
+    if payload.from_discover:
+        response["Cache-Control"] = "private, no-store"
+        response["Vary"] = "Authorization"
+        if trusted_witness(request, user, idempotency_key) != "edge-discover-v1":
+            return Status(409, ImportConflictSchema(code="discover_unavailable", message="This item cannot be saved."))
+        # Exact mounted artifact before the first possible mutation. A proxy
+        # detecting the mismatch after a commit cannot mean safety.
+        confirmed(response, verified_mount(request))
+        status, result = save_discover_item(
+            request,user,payload,idempotency_key,canonical_url,url_hash,_normalize_tags(payload.tags),_serialize_library_item,
+        )
+        return Status(status,result)
+    if (
+        payload.publication_version or payload.discover_proof
+        or payload.saved_via in {"discover_verified_v1","discover_verified_link_v1"}
+        or idem_key.startswith("discover-link-")
+    ):
+        return Status(400, ErrorResponseSchema(code="invalid_discover_request", message="Invalid Discover save."))
 
     source_type = detect_source_type(canonical_url)
     normalized_tags = _normalize_tags(payload.tags)
@@ -867,10 +885,14 @@ def list_library_items(
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
 
-    qs = LibraryItem.objects.select_related("article").filter(user=user)
+    qs = LibraryItem.readable_by(user)
     if state is not None:
         qs = qs.filter(state=state)
-    if source_type is not None:
+    if source_type == CanonicalArticle.SourceType.PODCAST:
+        qs = qs.filter(Q(article__source_type=source_type) | Q(article_id__in=episode_article_ids()))
+    elif source_type == CanonicalArticle.SourceType.WEB:
+        qs = qs.filter(article__source_type=source_type).exclude(article_id__in=episode_article_ids())
+    elif source_type is not None:
         qs = qs.filter(article__source_type=source_type)
     if favorite is not None:
         qs = qs.filter(is_favorite=favorite)
@@ -887,11 +909,13 @@ def list_library_items(
         items = [item for item in items if _estimated_minutes(item.article) <= float(max_minutes)]
 
     if tag is not None and tag.strip():
-        target_tag = tag.strip().lower()
-        items = [item for item in items if target_tag in [t.lower() for t in (item.tags or [])]]
+        target_tag = tag_key(tag.strip())
+        items = [item for item in items if any(
+            isinstance(t, str) and target_tag == tag_key(t) for t in (item.tags or [])
+        )]
 
     if q is not None and q.strip():
-        query_lower = q.strip().lower()
+        query_lower = search_key(q.strip())
         items = [item for item in items if _matches_query(item, query_lower)]
 
     if sort == "manual":
@@ -919,10 +943,11 @@ def list_library_items(
     page = items[offset : offset + limit]
     next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
 
+    episodes = episodes_for(row.article for row in page if not row.is_discover_link)
     return Status(
         200,
         LibraryItemListResponseSchema(
-            items=[_serialize_library_item(item) for item in page],
+            items=[_serialize_library_item(item, episodes=episodes) for item in page],
             next_cursor=next_cursor,
         ),
     )
@@ -1062,30 +1087,64 @@ def delete_library_item(request: Any, item_id: UUID):
 def get_article_content(
     request: Any,
     item_id: UUID,
+    response: HttpResponse,
     format: str | None = Query(default=None),
 ):
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
     user = _get_current_user(request)
+    checking = request.headers.get("X-ReaderPod-Saved-Copy") == "check"
+    if checking:
+        if trusted_witness(request, user, request.path) != "edge-discover-read-v1":
+            return Status(404, ErrorResponseSchema(code="not_found", message="Article content not found."))
+        mounted = verified_mount(request)
+        confirmed(response, mounted)
+    else:
+        mounted = None
     item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
-    article = item.article
-    try:
-        raw_payload = article_content_repo.read_article_content(
-            article, requesting_user_id=user.id
-        )
-    except TenantIsolationError:
-        return Status(
-            404, ErrorResponseSchema(code="not_found", message="Article content not found.")
-        )
+    if item.is_discover_link:
+        return Status(404, ErrorResponseSchema(code="not_found", message="This bookmark has no saved copy."))
 
+    if checking:
+        binding = project_saved_binding(user, item)
+        if binding is None:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Article content not found."))
+        return confirmed(JsonResponse(
+            {"discover_binding": binding}, status=409,
+            headers={"X-ReaderPod-Saved-Body": "v1", "Vary": "Authorization"},
+        ), mounted)
+    if may_try_saved_body(item):
+        return Status(404, ErrorResponseSchema(code="not_found", message="Open this saved item in the reader."))
+    article = item.article
+    if terminal_transcript_restrictions([article.pk]).exists():
+        # An explicit recording/caption takedown is distinct from source drift.
+        # Return the existing typed unavailable response with no cached or R2 text.
+        raw_payload = {"blocks": []}
+        detail = Presence()
+    else:
+        try:
+            raw_payload = article_content_repo.read_library_content(
+                item, requesting_user_id=user.id, allow_preview=True,
+            )
+        except TenantIsolationError:
+            return Status(
+                404, ErrorResponseSchema(code="not_found", message="Article content not found.")
+            )
+        detail = transcript_presence(user, item)
     if raw_payload is None:
-        return Status(
-            404,
-            ErrorResponseSchema(
-                code="content_not_ready", message="Article content has not been extracted yet."
-            ),
-        )
+        # A licensed episode can consist entirely of timed speech. An article
+        # extraction is not a prerequisite for an authorized transcript.
+        if (detail.transcript or detail.recording) and item.permits_full_content:
+            raw_payload = {"blocks": []}
+        else:
+            return Status(
+                404, ErrorResponseSchema(
+                    code="content_not_ready", message="Article content has not been extracted yet."
+                ),
+            )
 
     header_fmt = _extract_header(
         request, "X-ReaderPod-Content-Format", "HTTP_X_READERPOD_CONTENT_FORMAT"
@@ -1112,41 +1171,6 @@ def get_article_content(
         for blk in raw_payload.get("blocks", [])
     ]
 
-    transcript_payload: TranscriptPayloadSchema | None = None
-    transcript_doc = (
-        TranscriptDocument.objects.filter(article=article)
-        .order_by("-created_at")
-        .first()
-    )
-    if transcript_doc is not None:
-        try:
-            assert_can_read_article(
-                visibility_zone=transcript_doc.visibility_zone,
-                owner_user_id=transcript_doc.owner_user_id,
-                requesting_user_id=user.id,
-            )
-            raw_transcript = content_store.get_json(transcript_doc.r2_transcript_key)
-            if raw_transcript is not None:
-                segments = [
-                    TranscriptSegmentSchema(
-                        locator_id=seg["locator_id"],
-                        start_ms=int(seg["start_ms"]),
-                        end_ms=int(seg["end_ms"]),
-                        speaker=seg.get("speaker"),
-                        text=seg.get("text", ""),
-                    )
-                    for seg in raw_transcript.get("segments", [])
-                ]
-                transcript_payload = TranscriptPayloadSchema(
-                    audio_language=transcript_doc.audio_language,
-                    transcript_language=transcript_doc.transcript_language,
-                    source_kind=transcript_doc.source_kind,  # type: ignore[arg-type]
-                    is_translated_track=transcript_doc.is_translated_track,
-                    segments=segments,
-                )
-        except TenantIsolationError:
-            transcript_payload = None
-
     return Status(
         200,
         ArticleContentPayloadSchema(
@@ -1155,7 +1179,10 @@ def get_article_content(
             content_version=int(raw_payload.get("content_version", article.content_version)),
             detected_language=str(raw_payload.get("detected_language", article.detected_language)),
             blocks=blocks,
-            transcript=transcript_payload,
+            transcript=detail.transcript,
+            transcript_status=detail.status,
+            generation_allowed=detail.allowed,
+            allowed_stt_model_keys=list(detail.selected_keys),
             content_format=(
                 CONTENT_FORMAT_MARKDOWN_V1 if include_markdown else CONTENT_FORMAT_JSON_V1
             ),

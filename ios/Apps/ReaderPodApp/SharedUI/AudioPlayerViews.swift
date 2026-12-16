@@ -86,7 +86,9 @@ private struct MiniPlayerRow: View {
     var body: some View {
         HStack(spacing: isInline ? 6 : DesignTokens.Spacing.sm) {
             Button {
-                if controller.playbackErrorMessage != nil {
+                if controller.shouldChooseAlternateVoice {
+                    onOpenVoicePicker()
+                } else if controller.playbackErrorMessage != nil {
                     controller.retryPlayback()
                 } else {
                     onExpand()
@@ -118,12 +120,12 @@ private struct MiniPlayerRow: View {
                                 HStack(spacing: DesignTokens.Spacing.xs) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.caption2)
-                                    Text("Couldn't play · Tap to retry")
+                                    Text(controller.shouldChooseAlternateVoice ? "Choose another voice" : "Couldn't play · Tap to retry")
                                         .font(.caption2.weight(.medium))
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(.orange)
-                                .accessibilityLabel("Playback error. Tap to retry.")
+                                .accessibilityLabel(controller.shouldChooseAlternateVoice ? "Choose another voice" : "Playback error. Tap to retry.")
                             } else {
                                 Text(controller.remainingMinutesLabel)
                                     .font(.caption2.monospacedDigit())
@@ -139,12 +141,13 @@ private struct MiniPlayerRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(
                 controller.playbackErrorMessage != nil
-                    ? "Playback error for \(item.title). Tap to retry."
+                    ? (controller.shouldChooseAlternateVoice ? "Choose another voice for \(item.title)" : "Playback error for \(item.title). Tap to retry.")
                     : "Open audio player for \(item.title)"
             )
 
             Button {
-                controller.togglePlayPause()
+                if controller.shouldChooseAlternateVoice { onOpenVoicePicker() }
+                else { controller.togglePlayPause() }
             } label: {
                 Group {
                     if controller.isBuffering {
@@ -160,7 +163,7 @@ private struct MiniPlayerRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                controller.isBuffering
+                controller.shouldChooseAlternateVoice ? "Choose another voice" : controller.isBuffering
                     ? "Loading audio"
                     : (controller.isPlaying ? "Pause audio" : "Play audio")
             )
@@ -234,6 +237,9 @@ public struct FullAudioPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @State private var followTranscript = true
     @State private var isShowingLiveTranscript: Bool = false
     @State private var isPresentingVoicePicker: Bool = false
     @State private var isChaptersExpanded: Bool = false
@@ -406,8 +412,9 @@ public struct FullAudioPlayerSheet: View {
                     }
 
                     if let errorMessage = controller.playbackErrorMessage {
-                        AudioPlayerErrorBannerView(message: errorMessage) {
-                            controller.retryPlayback()
+                        AudioPlayerErrorBannerView(message: errorMessage, chooseVoice: controller.shouldChooseAlternateVoice) {
+                            if controller.shouldChooseAlternateVoice { isPresentingVoicePicker = true }
+                            else { controller.retryPlayback() }
                         }
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
                         .padding(.bottom, DesignTokens.Spacing.sm)
@@ -685,35 +692,6 @@ public struct FullAudioPlayerSheet: View {
         .sheet(isPresented: $isPresentingVoicePicker) {
             VoicePickerSheet(controller: controller)
         }
-        .alert(
-            controller.transcriptGenerationError?.title ?? "",
-            isPresented: Binding(
-                get: { controller.transcriptGenerationError != nil },
-                set: { if !$0 { controller.transcriptGenerationError = nil } }
-            ),
-            presenting: controller.transcriptGenerationError
-        ) { error in
-            switch error {
-            case .authRequired:
-                Button("Sign In") {
-                    controller.transcriptGenerationError = nil
-                    dismiss()
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(350))
-                        NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
-                    }
-                }
-                Button("Cancel", role: .cancel) { controller.transcriptGenerationError = nil }
-            case .retryable:
-                Button("Retry") {
-                    controller.transcriptGenerationError = nil
-                    controller.generateTranscriptForActiveItem()
-                }
-                Button("Cancel", role: .cancel) { controller.transcriptGenerationError = nil }
-            }
-        } message: { error in
-            Text(error.message)
-        }
         .onAppear {
             controller.applyAudioSessionPreferences()
             controller.refreshRemoteCommandPreferences()
@@ -950,49 +928,30 @@ public struct FullAudioPlayerSheet: View {
             || item.sourceType == .podcast
             || item.sourceType == .youtube
         if isAudioOrVideoItem {
-            if item.transcriptSegments.isEmpty {
-                AudioPlayerEmptyTranscriptView(controller: controller)
+            if !item.hasUsableTranscript {
+                if let store = ReaderPodAppStore.current {
+                    ScrollView {
+                        EpisodeTranscriptPanel(item: item, store: store)
+                            .padding()
+                    }
+                } else {
+                    Text("Transcript unavailable").foregroundStyle(.secondary)
+                }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 20) {
                             Spacer(minLength: 24)
-                            ForEach(item.transcriptSegments, id: \.locatorID) { segment in
-                                let isCurrent = controller.activeLocatorID == segment.locatorID
-                                Button {
-                                    controller.seekToLocator(segment.locatorID)
-                                    onSelectLocator?(segment.locatorID)
-                                    if !controller.isPlaying {
-                                        controller.togglePlayPause()
-                                    }
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 8) {
-                                            Text(formatTime(Double(max(0, segment.startMS)) / 1000.0))
-                                                .font(.caption.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(isCurrent ? primaryInk : secondaryInk)
-                                            if let speaker = segment.speaker, !speaker.isEmpty {
-                                                Text(speaker)
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(secondaryInk)
-                                            }
-                                        }
-                                        Text(segment.text)
-                                            .font(.system(.title2, design: .serif, weight: .semibold))
-                                            .foregroundStyle(isCurrent ? primaryInk : primaryInk.opacity(0.64))
-                                            .lineSpacing(6)
-                                            .multilineTextAlignment(.leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                    .animation(.easeInOut(duration: 0.2), value: isCurrent)
+                            let generation = controller.recordingGeneration
+                            ForEach(item.transcriptSegments) { segment in
+                                let action = controller.cueAction(segment, in: item)
+                                TranscriptSegmentRow(segment: segment, isSelected: controller.activeLocatorID == segment.locatorID,
+                                                     action: action, playerStyle: true) {
+                                    guard let action, let current = controller.activeItem else { return }
+                                    followTranscript = true
+                                    controller.activateCue(segment, displayed: item, current: current,
+                                                           generation: generation, action: action)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(
-                                    "\(formatTime(Double(max(0, segment.startMS)) / 1000.0)). \(segment.text)"
-                                )
-                                .accessibilityAddTraits(isCurrent ? .isSelected : [])
                                 .id(segment.locatorID)
                             }
                             Spacer(minLength: 36)
@@ -1004,9 +963,12 @@ public struct FullAudioPlayerSheet: View {
                             proxy.scrollTo(activeID, anchor: .center)
                         }
                     }
+                    .onScrollPhaseChange { _, phase in
+                        if phase == .interacting { followTranscript = false }
+                    }
                     .onChange(of: controller.activeLocatorID) { _, newID in
-                        guard let newID else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
+                        guard let newID, followTranscript, !voiceOverEnabled else { return }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
                             proxy.scrollTo(newID, anchor: .center)
                         }
                     }

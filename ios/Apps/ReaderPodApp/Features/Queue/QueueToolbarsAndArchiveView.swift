@@ -94,7 +94,6 @@ public struct BulkActionToolbar: View {
     public let showMoveToQueue: Bool
     public let onMoveToQueue: () -> Void
     public let onTag: () -> Void
-    public let onKindle: (() -> Void)?
     public let onArchive: () -> Void
     public let onDelete: () -> Void
     public let onDone: () -> Void
@@ -106,7 +105,6 @@ public struct BulkActionToolbar: View {
         showMoveToQueue: Bool,
         onMoveToQueue: @escaping () -> Void,
         onTag: @escaping () -> Void,
-        onKindle: (() -> Void)? = nil,
         onArchive: @escaping () -> Void,
         onDelete: @escaping () -> Void,
         onDone: @escaping () -> Void
@@ -115,7 +113,6 @@ public struct BulkActionToolbar: View {
         self.showMoveToQueue = showMoveToQueue
         self.onMoveToQueue = onMoveToQueue
         self.onTag = onTag
-        self.onKindle = onKindle
         self.onArchive = onArchive
         self.onDelete = onDelete
         self.onDone = onDone
@@ -155,15 +152,6 @@ public struct BulkActionToolbar: View {
                 tint: .primary,
                 action: onTag
             )
-
-            if let onKindle {
-                circularActionButton(
-                    systemImage: "book.closed",
-                    label: "Send to Kindle",
-                    tint: .primary,
-                    action: onKindle
-                )
-            }
 
             circularActionButton(
                 systemImage: "archivebox",
@@ -283,7 +271,7 @@ public struct ArchiveListView: View {
                 List {
                     ForEach(items) { item in
                         let highlightCount = store.annotationCount(for: item.id)
-                        let isRead = item.progressRatio >= 0.95
+                        let isRead = item.isCompleted
                         let artworkRev = store.artworkRevision
                         Group {
                             if usesSplitDetailSelection {
@@ -291,9 +279,11 @@ public struct ArchiveListView: View {
                                     store.selectedArticleID = item.id
                                 } label: {
                                     LibraryRowView(
+                                        player: store.audioPlayer,
                                         item: item,
                                         previewStyle: store.previewStyle,
-                                        highlightCount: highlightCount
+                                        highlightCount: highlightCount,
+                                        confirmedLink: store.isConfirmedLibraryLink(item)
                                     )
                                     .id("\(item.id)-\(artworkRev)")
                                 }
@@ -303,9 +293,11 @@ public struct ArchiveListView: View {
                                     activeReaderItem = item
                                 } label: {
                                     LibraryRowView(
+                                        player: store.audioPlayer,
                                         item: item,
                                         previewStyle: store.previewStyle,
-                                        highlightCount: highlightCount
+                                        highlightCount: highlightCount,
+                                        confirmedLink: store.isConfirmedLibraryLink(item)
                                     )
                                     .id("\(item.id)-\(artworkRev)")
                                     .contentShape(Rectangle())
@@ -376,13 +368,8 @@ public struct ArchiveListView: View {
         .navigationTitle("Archive")
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
     }
 }

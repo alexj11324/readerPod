@@ -1,4 +1,5 @@
 import test from "node:test";
+import {directOwnerReply} from "./fixtures/direct-home.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { CURATED_DISCOVER_SOURCES, parseApplePodcastsTopEpisodesJson, parseRssOrAtomFeed, assessCatalogBatch, buildSectionItems, handleDiscoverFeed, handleDiscoverSectionPage, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
@@ -16,6 +17,17 @@ const plans = "ops/firecrawl-recovery/v1/" + day + "/";
 const marker = "discover/daily-run/v1/" + day + ".json";
 const clock = (time="05:00") => new Date(day+"T"+time+":00Z");
 const context = {waitUntil(){}};
+// Capture the real pre-presentation authority output while keeping sparse
+// offers unavailable. Mounted owner, entitlement and quota wire are tested
+// independently; this fixture isolates daily admission and read boundaries.
+async function observeSignedHome(env,{query="",offer=()=>{}}={}) {
+  return handleDiscoverFeed(new Request("https://api.example/v1/discover/feed?user_id=daily-owner-fixture"+(query?"&"+query:""),{
+    headers:{Authorization:"Bearer clerk-fixture-daily-owner"},
+  }),env,context,async()=>directOwnerReply(new Request("https://owner.fixture.invalid",{
+    headers:{"X-ReaderPod-Discover-Projection":"owner-window"},
+  })),undefined,false,undefined,async cards=>{offer(cards);return {selected:[],tail:[]};});
+}
+
 const site = "research-journal.example.org";
 const article = (key, fields={}) => ({
   canonical_url:"https://"+site+"/articles/"+key,
@@ -456,20 +468,20 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
   f.directoryRows = [f.directory, chart.directory];
   f.items.push({...chart.episodes[0],published_at:aged(11)});
   await f.save();
-  const readFeed=async()=> (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
-  // Do not rely on an unverified legacy snapshot to authorize the chart.
+  let offered=[];
+  const readFeed=()=>observeSignedHome(f.env,{offer:cards=>{offered=cards;}});
+  // A raw snapshot alone cannot authorize either article or chart membership.
   const legacy=await readFeed();
-  assert.equal(legacy.item_count,4);
-  assert.equal(legacy.podcast_item_count,0);
+  assert.equal(legacy.status,503);
+  assert.deepEqual(await legacy.json(),{code:"discover_selection_unavailable"});
   await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
     ...f.snapshot,items:f.items,item_count:5,automated:true,podcast_sources_checked:true,
   }));
   const feed=await readFeed();
-  assert.equal(feed.item_count,5);
-  assert.equal(feed.podcast_item_count,1);
-  // A fresh article used by a previous preview must not be duplicated. Check
-  // the actual dedicated Rising endpoint for temporal membership instead.
-  const visible=feed.sections.flatMap(s=>s.cards.map(c=>c.canonical_url));
+  assert.equal(feed.status,409);
+  assert.equal(offered.length,5);
+  assert.equal(offered.filter(card=>card.content_kind==="podcast_episode").length,1);
+  const visible=offered.map(c=>c.canonical_url);
   assert.equal(visible.filter(url=>url===f.items[2].canonical_url).length,1);
   const rising=await (await handleDiscoverSectionPage(
     new Request("https://api.example/v1/discover/sections/rising"),"rising",f.env,context
@@ -719,12 +731,12 @@ test("overlapping scheduled deliveries collect one real RSS feed, approve it, an
   await f.drain();
   assert.equal(f.posts.length,1);
   assert.equal((await f.read(base+"complete.json")).published.articles,2);
-  for(const param of ["","refresh=1","refresh=catalog","force_sync=true"]){
-    const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed?"+param), f.env, context);
-    const feed=await response.json();
-    assert.equal(feed.item_count,2);
-    assert.equal(response.headers.get("cache-control"),"no-store");
-    assert.ok(feed.sections.flatMap(s=>s.cards).length>0);
+  for(const param of ["","refresh=1"]){
+    let offered=[];
+    const response=await observeSignedHome(f.env,{query:param,offer:cards=>{offered=cards;}});
+    assert.equal(response.status,409);
+    assert.equal(response.headers.get("cache-control"),"private, no-store");
+    assert.equal(offered.length,2);
   }
   assert.equal(runs(),1);
   assert.equal(f.posts.length,1);
@@ -1692,17 +1704,18 @@ test("D-A05 old edition requires positive source recheck without refreshing its 
 
 test("D-A05 a missing public projection cannot leave a phantom episode count",async t=>{
   const {f,save}=await podcastEdition(t);
-  const list=f.bucket.list;
-  const fetchFeed=()=>handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
-  f.bucket.list=async()=>{throw Error("offline fixture");};
+  const get=f.bucket.get;
+  let offered=[];
+  const fetchFeed=()=>observeSignedHome(f.env,{offer:cards=>{offered=cards;}});
+  f.bucket.get=async key=>{ if(key===PUBLISHED_READING_KEY) throw Error("offline fixture"); return get(key); };
   const missing=await fetchFeed();
   assert.equal(missing.status,503);
   assert.equal(missing.headers.get("Cache-Control"),"private, no-store");
   assert.deepEqual(await missing.json(),{code:"discover_selection_unavailable"});
-  f.bucket.list=list;
+  f.bucket.get=get;
   const restored=await fetchFeed();
-  assert.equal(restored.status,200);
-  assert.equal((await restored.json()).podcast_item_count,1);
+  assert.equal(restored.status,409);
+  assert.equal(offered.filter(card=>card.content_kind==="podcast_episode").length,1);
   await save([]);
   const present=await fetchFeed();
   assert.equal(present.status,200);
@@ -1971,11 +1984,13 @@ for(const mode of ["steady","withdrawn","rebound","blocked","fragment"])test("da
  const allowed=mode==="steady" || mode==="fragment";
  assert.equal(report.selected,2);
  if(allowed){
-   const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+   let offered=[];
+   const response=await observeSignedHome(f.env,{offer:cards=>{offered=cards;}});
    const feed=await response.json();
-   assert.equal(feed.item_count,2);
+   assert.equal(response.status,409);
+   assert.equal(offered.length,2);
    assert.ok(!JSON.stringify(feed).includes("daily_feed_key"));
-   assert.ok(!JSON.stringify(feed).includes(planned.items[0].daily_feed_key));
+   assert.ok(!JSON.stringify(offered).includes(planned.items[0].daily_feed_key));
  }
  assert.deepEqual([f.calls.length,f.posts.length,report.published.articles],allowed?[3,1,2]:[0,0,0]);
 });
@@ -2177,23 +2192,23 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   if(mode==="alias-veto" || mode==="directory-withdrawn")assert.equal(stats.metadata,1);
 });
 
-test("the hourly revoke after an approved acquisition reaches feed, Top Picks and direct reading together",async t=>{
+test("the hourly revoke after an approved acquisition reaches signed Home and direct reading together",async t=>{
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
   assert.ok(measured.metadata>0);
   async function result(){
-    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
-    const home=await req("feed"), top=await req("sections/top_picks?limit=4");
+    let offered=[];
+    const home=await observeSignedHome(f.env,{offer:cards=>{offered=cards;}});
     const link=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",body:JSON.stringify({
       context:"discover",url:f.items[0].canonical_url})}),f.env);
-    return [home.status,(await home.json()).item_count,top.status,(await top.json()).cards.length,link.status];
+    return [home.status,offered.length,link.status];
   }
-  assert.deepEqual(await result(),[200,2,200,2,200]);
+  assert.deepEqual(await result(),[409,2,200]);
   const before=[f.calls.length,f.posts.length];
   f.directoryRows=[f.directory,{...f.directory,feed_url:f.directory.feed_url+"#retired",slug:"retired",is_active:false}];
   await scheduleDailyReading(f.env,clock("06:00"));
-  assert.deepEqual(await result(),[200,0,200,0,404]);
+  assert.deepEqual(await result(),[200,0,404]);
   assert.deepEqual([f.calls.length,f.posts.length],before);
 });
 
@@ -2736,7 +2751,7 @@ test("a daily source can revoke an exact published cache hit before the schedule
   assert.equal((await open()).status,200);
   f.directory.is_withdrawn=true;
   assert.equal((await open()).status,404);
-  const home=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+  const home=await observeSignedHome(f.env);
   assert.equal(home.status,200);
   assert.equal((await home.json()).item_count,0);
   f.directory.is_withdrawn=false;
@@ -2762,82 +2777,64 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const open=async item=>(await handleWebExtract(new Request("https://api.example/v1/extract",{
     method:"POST",body:JSON.stringify({url:item.canonical_url,context:"discover"}),
   }),f.env)).status;
-  const display=async(expected,sectionExpected=expected)=>{
-    for(const path of ["feed","sections/top_picks?limit=8"]){
-      const expectedRows=path==="feed"?expected:sectionExpected;
-      const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path),f.env,context);
-      if(!expectedRows){
-        assert.equal(response.status,503);
-        continue;
-      }
-      assert.equal(response.status,200);
-      const data=await response.json();
-      const rows=data.sections?.flatMap(s=>s.cards)??data.cards;
-      assert.deepEqual([...new Set(rows.map(r=>r.canonical_url))].sort(),expectedRows.map(r=>r.canonical_url).sort());
-    }
-  };
-  await display([daily,imported]);
-  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
-  const baseline=count();
-  const signed=async (done,expected)=>{
+  const signed=async (done,expected,status)=>{
+    let offered=[];
     const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed?user_id=fixture-sparse",{
-      headers:{Authorization:"Bearer synthetic-only","X-ReaderPod-Discover-Scan":"start"},
+      headers:{Authorization:"Bearer synthetic-only","X-ReaderPod-Discover-Scan":"start.lossless"},
     }),f.env,undefined,async window=>{
       const keys=window.split(",");
-      assert.equal(keys.length,2);
-      const hidden=done.map(i=>keys.indexOf(readingDigest(i.canonical_url)));
-      assert.ok(hidden.every(i=>i>=0));
-      return Response.json({sections:[]},{headers:{
-        "X-ReaderPod-Discover-Policy":"completed-v3",
-        "X-ReaderPod-Discover-Completed-V3":hidden.join(",")||"-",
-      }});
-    });
+      assert(keys.length>0&&keys.length<=2);
+      const hidden=done.map(i=>keys.indexOf(readingDigest(i.canonical_url))).filter(i=>i>=0).sort((a,b)=>a-b);
+      return directOwnerReply(new Request("https://owner.fixture.invalid",{
+        headers:{"X-ReaderPod-Discover-Projection":"owner-window"},
+      }),{completed:hidden.join(",")||"-"});
+    },undefined,false,undefined,async cards=>{offered=cards;return {selected:[],tail:[]};});
     assert.equal(response.headers.get("Cache-Control"),"private, no-store");
     assert.equal(response.headers.get("Vary"),"Authorization");
+    assert.equal(response.status,status);
+    assert.deepEqual(offered.map(c=>c.canonical_url).sort(),expected.map(r=>r.canonical_url).sort());
     const data=await response.json();
-    if(!expected){
-      assert.equal(response.status,503);
-      assert.deepEqual(data,{code:"discover_selection_unavailable"});
-      return;
-    }
-    assert.equal(response.status,200);
-    assert.equal(data.home_scan.state,"end");
-    assert.deepEqual([...new Set(data.sections.flatMap(s=>s.cards).map(c=>c.canonical_url))].sort(),
-      expected.map(r=>r.canonical_url).sort());
+    if(status===200)assert.deepEqual(data.home_scan,{state:"end",next_cursor:null});
+    else assert.deepEqual(data,{code:status===409?"discover_insufficient_diversity":"discover_selection_unavailable"});
   };
-  await signed([imported],[daily]);
+  await signed([],[daily,imported],409);
+  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
+  const baseline=count();
+  await signed([imported],[daily],409);
   const previousDay=f.snapshot.daily_run_date;
   f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
   await f.save();
-  await display([imported],null);
-  await signed([],[imported]);
-  await signed([imported],null);
-  await signed([daily,imported],[]);
+  // The independent imported article remains positively authorized. Two
+  // rows cannot satisfy the final quota, and an unresolved daily lane is
+  // still an availability error, not exhausted or a false successful page.
+  await signed([],[imported],503);
+  await signed([imported],[],503);
+  await signed([daily,imported],[],200);
   assert.equal(await open(daily),503);
   assert.equal(await open(imported),200);
   f.directory.is_withdrawn=true;
-  await display([imported]);
+  await signed([],[imported],409);
   assert.equal(await open(daily),404);
   f.directory.is_withdrawn=false;
   f.verifyDown=true;
-  await display(null);
+  await signed([],[],503);
   f.snapshot.daily_run_date=previousDay;
   await f.save();
-  await display([daily],null);
-  await signed([daily],null);
+  await signed([],[daily],503);
+  await signed([daily],[],503);
   assert.equal(await open(imported),503);
   assert.equal(await open(daily),200);
   f.directory.is_withdrawn=true;
-  await display(null);
+  await signed([],[],503);
   f.verifyDown=false;
-  await display([imported]);
-  await signed([imported],[]);
+  await signed([],[imported],409);
+  await signed([imported],[],200);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
 });
 
 for (const scope of ["guest Edge","signed Edge","signed PG"])
-test("Section continuation honors the examined page's authority: " + scope, async t=>{
+test("retired Section cannot read authority or reintroduce a second paginator: " + scope, async t=>{
   const f=await setup(t,["first-one","first-two","old-daily"]);
   f.items[2].published_at="2021-03-04T00:00:00Z";
   await f.save();
@@ -2854,58 +2851,19 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
   }).map(row=>row.item);
   assert.deepEqual(new Set(ordered.slice(2).map(i=>i.canonical_url)),
     new Set([f.items[2].canonical_url,pg.canonical_url]),"last page contains both authorities");
-  const policy={"X-ReaderPod-Discover-Policy":"completed-v3"};
-  const pgCursor="pg.1.0123456789abcdef01234567.2";
   const slug=scope==="signed PG"?"for_you":"top_picks";
   const auth=scope==="guest Edge"?{}:{Authorization:"Bearer fixture-read"};
-  try {
-    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
-    setContainerFetchForTests(async req=>{
-      const endpoint=new URL(req.url);
-      if(scope==="signed Edge"){
-        assert.equal(endpoint.pathname,"/v1/discover/sections/top_picks");
-        assert.equal(req.headers.get("X-ReaderPod-Discover-Projection"),"completed");
-        return new Response(null,{status:204,headers:{...policy,"X-ReaderPod-Discover-Completed-V3":"-"}});
-      }
-      assert.equal(scope,"signed PG");
-      assert.equal(endpoint.pathname,"/v1/discover/sections/for_you");
-      const continuing=endpoint.searchParams.get("cursor");
-      assert.ok(!continuing||continuing===pgCursor);
-      return Response.json({cards:continuing?ordered.slice(2):ordered.slice(0,2),
-        next_cursor:continuing?null:pgCursor},{headers:policy});
-    });
-    const visit=cursor=>worker.fetch(new Request("https://api.example/v1/discover/sections/"+slug+"?limit=2"+
+  setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
+  setContainerFetchForTests(async()=>assert.fail("retired Section must not query Django"));
+  t.after(()=>{setClerkJwtVerifierForTests(null);setContainerFetchForTests(null);});
+  const before=[f.calls.length,f.posts.length,f.assessments.length];
+  for(const cursor of ["","pg.1.0123456789abcdef01234567.2","edge.1.retired"]){
+    const response=await worker.fetch(new Request("https://api.example/v1/discover/sections/"+slug+"?limit=2"+
       (cursor?"&cursor="+encodeURIComponent(cursor):""),{headers:auth}),f.env,context);
-    const first=await visit();
-    assert.equal(first.status,200);
-    const prefix=await first.json();
-    assert.equal(prefix.cards.length,2);
-    const cursor=prefix.next_cursor;
-    assert.ok(cursor);
-    const complete=async expected=>{
-      const response=await visit(cursor);
-      assert.equal(response.status,200);
-      const body=await response.json();
-      assert.equal(body.next_cursor,null);
-      if(scope!=="guest Edge")assert.equal(body.continuation_state,"end");
-      const current=body.cards.map(c=>c.canonical_url);
-      assert.deepEqual(new Set(current),new Set(expected));
-      assert.equal(new Set([...prefix.cards.map(c=>c.canonical_url),...current]).size,2+expected.length);
-    };
-    f.verifyTimeout=true;
-    const interrupted=await visit(cursor);
-    assert.equal(interrupted.status,503);
-    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
-    assert.equal(interrupted.headers.get("Vary"),"Authorization");
-    assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
-    f.verifyTimeout=false;
-    await complete([f.items[2].canonical_url,pg.canonical_url]);
-    f.history.archive.length=0; // authoritative absence, not a transport error
-    await complete([f.items[2].canonical_url]);
-  } finally {
-    setClerkJwtVerifierForTests(null);
-    setContainerFetchForTests(null);
+    assert.equal(response.status,scope==="guest Edge"?401:410);
+    assert.equal((await response.json()).code,scope==="guest Edge"?"sign_in_required":"discover_section_retired");
   }
+  assert.deepEqual([f.calls.length,f.posts.length,f.assessments.length],before);
 });
 
 for (const signed of [false,true])
@@ -2932,6 +2890,12 @@ test("Related never reports a partial authority check as complete: signed=" + si
       assert.equal(new URL(req.url).pathname,"/v1/discover/related");
       return Response.json({cards:release.items},{headers:{"X-ReaderPod-Discover-Policy":"completed-v3"}});
     });
+    if (!signed) {
+      const denied=await visit();
+      assert.equal(denied.status,401);
+      assert.deepEqual(await denied.json(),{code:"sign_in_required"});
+      return;
+    }
     await choose([f.items[0].canonical_url,pg.canonical_url]);
     f.verifyTimeout=true;
     const interrupted=await visit();

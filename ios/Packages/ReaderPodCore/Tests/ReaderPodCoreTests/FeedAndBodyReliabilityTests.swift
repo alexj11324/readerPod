@@ -229,6 +229,35 @@ struct FeedAndBodyReliabilityTests {
         #expect(FeedRefreshErrorCategory.cancelled.feedUserFacingMessage == nil)
     }
 
+    @Test
+    func imageNetworkReasonAndRetryStayIndependentOfArticleNavigation() throws {
+        let reasons: [(URLError.Code, FeedRefreshErrorCategory)] = [
+            (.notConnectedToInternet, .offline), (.networkConnectionLost, .connectionInterrupted),
+            (.dataNotAllowed, .dataRestricted), (.internationalRoamingOff, .dataRestricted),
+            (.timedOut, .timeout)
+        ]
+        for (code, expected) in reasons {
+            let error = URLError(code)
+            let category = FeedRefreshErrorCategory.classify(error)
+            #expect(category == expected)
+            #expect(ReliabilityErrorCategory.fromFeedCategory(category) == ReliabilityErrorCategory.classify(error))
+            #expect(ReliabilityErrorCategory.classify(NSError(domain: NSURLErrorDomain, code: code.rawValue)) == ReliabilityErrorCategory.classify(error))
+            #expect(category.canRetryImage)
+            #expect(category.imageUserFacingMessage.contains("offline") == (code == .notConnectedToInternet))
+            #expect((ReliabilityErrorCategory.classify(error) == .offline) == (code == .notConnectedToInternet))
+        }
+        for status in [401, 403, 404, 410] {
+            #expect(!FeedRefreshErrorCategory.fromHTTPStatus(status).canRetryImage)
+        }
+        let article = try #require(URL(string: "https://publisher.example/posts/123"))
+        let image = try #require(URL(string: "https://assets.example/photos/9"))
+        #expect(FeedRefreshErrorCategory.originalForImageFailure(article: article, image: image) == article)
+        for url in [nil, image, URL(string: "readerpod://ignored"), URL(string: "http://publisher.example/a"),
+                    URL(string: "https://name@publisher.example/a"), URL(string: "/relative")] {
+            #expect(FeedRefreshErrorCategory.originalForImageFailure(article: url, image: image) == nil)
+        }
+    }
+
     @Test("Signal-driven ImageRefererPolicy derives origin referer and rejects HTML MIME error pages")
     func signalDrivenImageRefererAndMimeValidation() throws {
         let articleURL = try #require(URL(string: "https://sspai.com/post/120244"))

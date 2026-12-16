@@ -1,7 +1,7 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Matter-style Search Home (Figma 05 · `28:308`):
+/// Saved collections are available before entering a search query.
 /// 2x2 shortcut cards with counts, Formats & Tags with counts/chevrons,
 /// `Queue | All Saved` scoped Search Results, and collection drill-down.
 public struct LibrarySearchView: View {
@@ -12,6 +12,9 @@ public struct LibrarySearchView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
+    @State private var window: SearchWindow?
+    @State private var pendingSearch: SearchRequest?
+    @State private var searchID = UUID()
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
@@ -21,7 +24,7 @@ public struct LibrarySearchView: View {
 
     private enum SearchScope: String, CaseIterable, Identifiable {
         case queueOnly = "Queue"
-        case fullLibrary = "All Library"
+        case fullLibrary = "All Saved"
 
         var id: String { rawValue }
     }
@@ -42,46 +45,7 @@ public struct LibrarySearchView: View {
         }
     }
 
-    fileprivate enum ContentTypeBucket: String, CaseIterable, Identifiable, Hashable {
-        case articles
-        case pdfs
-        case newsletters
-        case youtube
-        case podcasts
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .articles: return "Articles"
-            case .pdfs: return "PDFs"
-            case .newsletters: return "Newsletters"
-            case .youtube: return "YouTube"
-            case .podcasts: return "Podcasts"
-            }
-        }
-
-        /// Monochrome outline SF symbols matching Figma 33:2854
-        var systemImage: String {
-            switch self {
-            case .articles: return "doc.plaintext"
-            case .pdfs: return "doc.text"
-            case .newsletters: return "envelope"
-            case .youtube: return "play.rectangle"
-            case .podcasts: return "antenna.radiowaves.left.and.right"
-            }
-        }
-
-        func matches(_ item: LibraryItemViewModel) -> Bool {
-            switch self {
-            case .articles: return ContentCategoryFilter.articles.matches(item)
-            case .pdfs: return ContentCategoryFilter.pdfs.matches(item)
-            case .newsletters: return ContentCategoryFilter.newsletters.matches(item)
-            case .youtube: return ContentCategoryFilter.youtube.matches(item)
-            case .podcasts: return ContentCategoryFilter.podcasts.matches(item)
-            }
-        }
-    }
+    fileprivate typealias ContentTypeBucket = ContentCategoryFilter
 
     private struct TagEntry: Identifiable {
         let tag: String
@@ -94,16 +58,122 @@ public struct LibrarySearchView: View {
         store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var scopedResults: [LibraryItemViewModel] {
-        let base = store.searchResults(for: store.searchQuery)
-        switch searchScope {
-        case .queueOnly:
-            return base.filter { $0.state == .queue }
-        case .fullLibrary:
-            return base
-        }
+    private struct SearchRequest: Hashable {
+        let query: String
+        let queue: Bool
+        let owner: String?
+        let epoch: UUID?
+        let offline: Bool
     }
 
+    private struct SearchWindow {
+        let request: SearchRequest
+        let presentationID = UUID()
+        var hits = [LibrarySearchHit]()
+        var next: LibrarySearchContinuation?
+        var restarted = false
+        var incomplete = false
+    }
+
+    private var request: SearchRequest {
+        SearchRequest(query: trimmedQuery.precomposedStringWithCanonicalMapping, queue: searchScope == .queueOnly,
+                      owner: store.signedReadingOwner, epoch: store.readingEpoch,
+                      offline: store.isOfflineMode || store.apiClient == nil)
+    }
+
+    private var activeWindow: SearchWindow? { window?.request == request ? window : nil }
+
+    private func matchingHit(_ item: LibraryItemViewModel) -> LibrarySearchHit? {
+        guard let activeWindow, let owner = activeWindow.request.owner, item.readOwnerKey == owner,
+              item.accessState == .publicFull || item.accessState == .authorizedFull else { return nil }
+        return activeWindow.hits.first { $0.library_item_id == item.id && $0.article_id == item.articleID }
+    }
+
+    private var scopedResults: [LibraryItemViewModel] {
+        let search = request
+        let base = store.searchResults(for: search.query)
+        let local = search.queue ? base.filter { $0.state == .queue } : base
+        guard let activeWindow, let owner = search.owner else { return local }
+        let membership = Dictionary(store.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var ordered: [LibraryItemViewModel] = []
+        for hit in activeWindow.hits {
+            guard let item = membership[hit.library_item_id], item.readOwnerKey == owner,
+                  item.articleID == hit.article_id, !search.queue || item.state == .queue,
+                  seen.insert(item.id).inserted else { continue }
+            ordered.append(item)
+        }
+        return ordered + local.filter { seen.insert($0.id).inserted }
+    }
+
+    @MainActor
+    private func performSearch(_ query: SearchRequest, continuePage: Bool = false) async {
+        guard query == request else { return }
+        if !continuePage { window = nil }
+        guard !query.query.isEmpty, let owner = query.owner, let epoch = query.epoch,
+              !query.offline, let api = store.apiClient else { return }
+        var output = SearchWindow(request: query)
+        if continuePage {
+            guard pendingSearch != query, let activeWindow, activeWindow.next != nil else { return }
+            output = activeWindow
+            output.restarted = false
+        }
+        let id = UUID()
+        searchID = id
+        pendingSearch = query
+        defer { if searchID == id { pendingSearch = nil } }
+        func current() -> Bool { !Task.isCancelled && request == query && searchID == id }
+        do {
+            if !continuePage { try await Task.sleep(for: .milliseconds(260)) }
+            guard current() else { return }
+            let client = try await api.authorizedSnapshot()
+            guard current() else { return }
+            let slice: LibrarySearchSlice
+            do {
+                slice = try await client.searchLibraryWindow(
+                    query: query.query, state: query.queue ? .queue : nil,
+                    owner: owner, epoch: epoch, after: output.next
+                )
+            } catch is LibrarySearchChanged {
+                // Only a proven stale cursor may restart, once, on this same
+                // session. A result that is no longer present cannot stay open.
+                guard current(), continuePage else { return }
+                window = nil
+                output = SearchWindow(request: query)
+                output.restarted = true
+                // A stale page may have contained an item moved or removed
+                // on a peer. Refresh membership before merging local results.
+                let updated = await store.refreshLibrary(forceInventory: true)
+                guard current() else { return }
+                guard updated else {
+                    window = SearchWindow(request: query, incomplete: true)
+                    return
+                }
+                slice = try await client.searchLibraryWindow(
+                    query: query.query, state: query.queue ? .queue : nil, owner: owner, epoch: epoch
+                )
+            }
+            guard current() else { return }
+            let page = slice.page
+            let local = Dictionary(store.items.filter { $0.readOwnerKey == owner }.map { ($0.id, $0.articleID) },
+                                   uniquingKeysWith: { first, _ in first })
+            if page.hits.contains(where: { local[$0.library_item_id] != $0.article_id }) {
+                // A peer may have saved an item after our last pull. A search
+                // hit alone is not authority to open a newly discovered body.
+                let refreshed = await store.refreshLibrary(forceInventory: true)
+                guard current() else { return }
+                if !refreshed { output.incomplete = true }
+            }
+            output.next = slice.next
+            output.hits.append(contentsOf: page.hits)
+            window = output
+        } catch {
+            guard current() else { return }
+            // No server snippets or locator jumps survive an unverified
+            // response. Current on-device matches remain independently usable.
+            window = SearchWindow(request: query, incomplete: true)
+        }
+    }
     private var sortedTags: [TagEntry] {
         var counts: [String: Int] = [:]
         var displayNames: [String: String] = [:]
@@ -170,15 +240,11 @@ public struct LibrarySearchView: View {
                 searchResultsContent
             }
         }
-        .searchable(text: $store.searchQuery, placement: .automatic, prompt: "Search")
+        .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search saved items")
+        .task(id: request) { await performSearch(request) }
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let undo = store.undoSnapshot {
@@ -192,7 +258,7 @@ public struct LibrarySearchView: View {
                 .padding(.bottom, 12)
             }
         }
-        .navigationTitle("Search")
+        .navigationTitle("Library")
         .toolbarTitleDisplayMode(usesSplitDetailSelection ? .inline : .inlineLarge)
         .toolbar {
             if !usesSplitDetailSelection {
@@ -230,9 +296,9 @@ public struct LibrarySearchView: View {
 
         return LazyVGrid(columns: columns, spacing: 12) {
             NavigationLink {
-                SearchCollectionListView(title: "All Library", kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+                SearchCollectionListView(title: "All Saved", kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(title: "All Library", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count)
+                quickCollectionCard(title: "All Saved", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count)
             }
             .buttonStyle(.plain)
 
@@ -309,7 +375,7 @@ public struct LibrarySearchView: View {
                 ForEach(Array(ContentTypeBucket.allCases.enumerated()), id: \.element.id) { index, bucket in
                     NavigationLink {
                         SearchCollectionListView(
-                            title: bucket.title,
+                            title: bucket.label,
                             kind: .contentType(bucket),
                             store: store,
                             usesSplitDetailSelection: usesSplitDetailSelection
@@ -322,7 +388,7 @@ public struct LibrarySearchView: View {
                                 .foregroundStyle(.primary)
                                 .frame(width: 22)
 
-                            Text(bucket.title)
+                            Text(bucket.label)
                                 .font(.body)
                                 .foregroundStyle(.primary)
 
@@ -443,14 +509,34 @@ public struct LibrarySearchView: View {
             .padding(.top, 8)
             .padding(.bottom, 12)
 
-            if scopedResults.isEmpty {
+            let results = scopedResults
+            if pendingSearch == request {
+                ProgressView("Searching your library").controlSize(.small).padding(.bottom, 8)
+            } else if activeWindow?.incomplete == true || request.offline {
+                Label("Showing available matches on this device", systemImage: "icloud.slash")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 8)
+                if !request.offline {
+                    Button("Retry Search") {
+                        let query = request
+                        Task { await performSearch(query) }
+                    }
+                }
+            } else if activeWindow?.restarted == true {
+                Text("Your library changed. Showing updated results from the beginning.")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 8)
+            }
+
+            if results.isEmpty && pendingSearch == request {
+                Spacer()
+            } else if results.isEmpty {
                 ContentUnavailableView {
-                    Label("No Results", systemImage: "magnifyingglass")
+                    Label(request.offline || activeWindow?.incomplete == true
+                          ? "No Results on This Device" : "No Results", systemImage: "magnifyingglass")
                 } description: {
                     Text(
                         searchScope == .queueOnly
-                            ? "No Queue articles matched \"\(trimmedQuery)\"."
-                            : "No articles matched \"\(trimmedQuery)\"."
+                            ? "No items in Queue matched \"\(trimmedQuery)\"."
+                            : "No saved items matched \"\(trimmedQuery)\"."
                     )
                 } actions: {
                     Button {
@@ -474,14 +560,22 @@ public struct LibrarySearchView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
-                    ForEach(scopedResults) { item in
+                    ForEach(results) { item in
                         searchResultRowContainer(for: item)
                             .listRowBackground(surfaceBackground)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
                             .modifier(LibraryItemActionsModifier(item: item, store: store))
                     }
+                    if activeWindow?.next != nil {
+                        Button("Load more matches") {
+                            let query = request
+                            Task { await performSearch(query, continuePage: true) }
+                        }
+                        .disabled(pendingSearch == request)
+                    }
                 }
+                .id(activeWindow?.presentationID)
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .scrollDismissesKeyboard(.interactively)
@@ -493,14 +587,26 @@ public struct LibrarySearchView: View {
 
     @ViewBuilder
     private func searchResultRowContainer(for item: LibraryItemViewModel) -> some View {
+        let hit = matchingHit(item)
+        let local = store.annotations(for: item.id).first {
+            $0.itemID == item.id && $0.articleID == item.articleID &&
+            ($0.quotedText.localizedCaseInsensitiveContains(trimmedQuery)
+                || $0.noteBody.localizedCaseInsensitiveContains(trimmedQuery))
+        }
+        let excerpt = local.map { $0.noteBody.localizedCaseInsensitiveContains(trimmedQuery) ? $0.noteBody : $0.quotedText }
         Button {
+            let target = hit?.locator_id ?? local?.locatorID
+            store.pendingJumpLocatorID = target?.isEmpty == false ? target : nil
             if usesSplitDetailSelection {
                 store.selectedArticleID = item.id
             } else {
                 activeReaderItem = item
             }
         } label: {
-            SearchResultRowView(item: item, query: trimmedQuery)
+            SearchResultRowView(
+                player: store.audioPlayer, item: item, query: trimmedQuery,
+                verifiedSnippet: hit?.snippet ?? excerpt, confirmedLink: store.isConfirmedLibraryLink(item)
+            )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -512,7 +618,7 @@ private struct LibraryItemActionsModifier: ViewModifier {
     let store: ReaderPodAppStore
 
     func body(content: Content) -> some View {
-        let isRead = item.progressRatio >= 0.95
+        let isRead = item.isCompleted
         content
             .contextMenu {
                 if item.state != .queue {
@@ -561,166 +667,6 @@ private struct LibraryItemActionsModifier: ViewModifier {
                 }
                 .tint(DesignTokens.Colors.destructive)
             }
-    }
-}
-
-// MARK: - Search Result Row with Yellow-Highlighted Serif Excerpt (Figma 33:2929)
-
-private struct SearchResultRowView: View {
-    let item: LibraryItemViewModel
-    let query: String
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var queryTokens: [String] {
-        query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
-    }
-
-    private var excerptSource: String {
-        let nonBoilerplateBlocks = item.blocks.filter {
-            !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-        }
-        if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
-            return snippetAroundMatch(in: block.plainText, query: query)
-        }
-        if let segment = item.transcriptSegments.first(where: { $0.text.range(of: query, options: .caseInsensitive) != nil }) {
-            return snippetAroundMatch(in: segment.text, query: query)
-        }
-        for token in queryTokens {
-            if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: token, options: .caseInsensitive) != nil }) {
-                return snippetAroundMatch(in: block.plainText, query: token)
-            }
-            if let segment = item.transcriptSegments.first(where: { $0.text.range(of: token, options: .caseInsensitive) != nil }) {
-                return snippetAroundMatch(in: segment.text, query: token)
-            }
-        }
-        return ArticleEditorialMetadata.displayExcerpt(for: item)
-    }
-
-    var body: some View {
-        let sourceLabel = item.effectiveBylineDisplay
-        let safeMinutes = max(1, item.estimatedMinutes)
-        let isCompleted = item.progressRatio >= 0.95
-        let isInProgress = item.progressRatio > 0.05 && item.progressRatio < 0.95
-        let readingTimeLabel = isInProgress
-            ? "\(max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))) min left"
-            : "\(safeMinutes) min"
-
-        HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(
-                descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
-                size: 40,
-                cornerRadius: 10
-            )
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(highlightedText(item.title, matching: query))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-
-                if !excerptSource.isEmpty {
-                    Text(highlightedText(excerptSource, matching: query))
-                        .font(.system(size: 14, design: .serif))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack(spacing: 5) {
-                    if isCompleted {
-                        Image(systemName: "checkmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.green)
-                            .accessibilityLabel("Read")
-                        Text("·").accessibilityHidden(true)
-                    } else if isInProgress {
-                        CompactReadingProgressRing(progress: item.progressRatio)
-                        Text("·").accessibilityHidden(true)
-                    }
-                    if !sourceLabel.isEmpty {
-                        Text(highlightedText(sourceLabel, matching: query))
-                            .lineLimit(1)
-                        Text("·").accessibilityHidden(true)
-                    }
-                    Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
-                        .fixedSize()
-                        .layoutPriority(1)
-                    if item.shouldDisplayReadingTime {
-                        Text("·").accessibilityHidden(true)
-                        Text(readingTimeLabel)
-                            .fixedSize()
-                            .layoutPriority(1)
-                    }
-                    Text("·").accessibilityHidden(true)
-                    Text(locationLabel(for: item.state))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                }
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-
-                if item.isFavorite || !item.tags.isEmpty {
-                    HStack(spacing: 6) {
-                        if item.isFavorite {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.78, green: 0.56, blue: 0.04))
-                                .accessibilityLabel("Favorited")
-                        }
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .contentShape(Rectangle())
-    }
-
-    private func snippetAroundMatch(in text: String, query: String) -> String {
-        guard let range = text.range(of: query, options: .caseInsensitive) else { return text }
-        let startIdx = text.index(range.lowerBound, offsetBy: -56, limitedBy: text.startIndex) ?? text.startIndex
-        let endIdx = text.index(range.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
-        let prefix = startIdx > text.startIndex ? "…" : ""
-        let suffix = endIdx < text.endIndex ? "…" : ""
-        return "\(prefix)\(text[startIdx..<endIdx])\(suffix)"
-    }
-
-    private func highlightedText(_ source: String, matching query: String) -> AttributedString {
-        var attributed = AttributedString(source)
-        let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return attributed }
-
-        let highlightBackground: Color = colorScheme == .dark
-            ? Color(red: 0.96, green: 0.82, blue: 0.30).opacity(0.32)
-            : Color(red: 242.0 / 255.0, green: 230.0 / 255.0, blue: 158.0 / 255.0)
-        let highlightForeground: Color = colorScheme == .dark ? .white : .black
-
-        for token in tokens {
-            var searchStart = attributed.startIndex
-            while searchStart < attributed.endIndex,
-                  let range = attributed[searchStart..<attributed.endIndex].range(of: token, options: .caseInsensitive) {
-                attributed[range].backgroundColor = highlightBackground
-                attributed[range].foregroundColor = highlightForeground
-                searchStart = range.upperBound
-            }
-        }
-        return attributed
-    }
-
-    private func locationLabel(for state: LibraryState) -> String {
-        switch state {
-        case .queue: return "Queue"
-        case .inbox: return "Inbox"
-        case .archive: return "Archive"
-        }
     }
 }
 
@@ -842,7 +788,7 @@ private struct SearchCollectionListView: View {
 
     private var emptyStateDescription: String {
         switch kind {
-        case .favorites: return "Star articles while reading to find them here."
+        case .favorites: return "Star a saved item to find it here."
         case .recents: return "Articles you save will appear here."
         case .contentType: return "Saved items in \(title) will appear here."
         case .tag(let tag): return "Articles tagged \(tag) will appear here."
@@ -858,7 +804,7 @@ private struct SearchCollectionListView: View {
                     ContentUnavailableView {
                         Label("No Favorites in \(title)", systemImage: "star")
                     } description: {
-                        Text("Star articles in \(title) to see them here.")
+                        Text("Star items in \(title) to see them here.")
                     } actions: {
                         Button {
                             favoritesOnly = false
@@ -919,9 +865,11 @@ private struct SearchCollectionListView: View {
                             }
                         } label: {
                             CollectionArticleRowView(
+                                player: store.audioPlayer,
                                 item: item,
                                 highlightCount: highlightCount,
-                                previewStyle: store.previewStyle
+                                previewStyle: store.previewStyle,
+                                confirmedLink: store.isConfirmedLibraryLink(item)
                             )
                             .contentShape(Rectangle())
                         }
@@ -954,13 +902,8 @@ private struct SearchCollectionListView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .toolbar {
             if !displayedItems.isEmpty || favoritesOnly {
@@ -988,7 +931,7 @@ private struct SearchCollectionListView: View {
     }
 }
 
-private struct CompactReadingProgressRing: View {
+struct CompactReadingProgressRing: View {
     let progress: Double
 
     var body: some View {
@@ -1005,19 +948,21 @@ private struct CompactReadingProgressRing: View {
 }
 
 private struct CollectionArticleRowView: View {
+    let player: AudioPlayerController
     let item: LibraryItemViewModel
     let highlightCount: Int
     let previewStyle: ListPreviewStyle
+    let confirmedLink: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private var isCompleted: Bool { item.progressRatio >= 0.95 }
-    private var isInProgress: Bool { item.progressRatio > 0.05 && item.progressRatio < 0.95 }
+    private var isCompleted: Bool { item.isCompleted }
+    private var isInProgress: Bool { item.readingStatus == .inProgress }
 
     private var formattedReadingTime: String {
         let safeMinutes = max(1, item.estimatedMinutes)
         if isInProgress {
-            let remaining = max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))
+            let remaining = max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.visibleReadingRatio))))
             return "\(remaining) min left"
         }
         if safeMinutes >= 60 {
@@ -1053,7 +998,7 @@ private struct CollectionArticleRowView: View {
                             .foregroundStyle(.green)
                         Text("·").accessibilityHidden(true)
                     } else if isInProgress {
-                        CompactReadingProgressRing(progress: item.progressRatio)
+                        CompactReadingProgressRing(progress: item.visibleReadingRatio)
                         Text("·").accessibilityHidden(true)
                     }
                     if !sourceLabel.isEmpty {
@@ -1063,6 +1008,9 @@ private struct CollectionArticleRowView: View {
                     Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
+                    if let media = item.mediaStateLabel(player, confirmedLink: confirmedLink) {
+                        Text(media).fixedSize(horizontal: false, vertical: true)
+                    }
                     if item.shouldDisplayReadingTime {
                         Text("·").accessibilityHidden(true)
                         Text(formattedReadingTime)

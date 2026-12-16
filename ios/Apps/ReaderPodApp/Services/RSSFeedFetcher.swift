@@ -9,17 +9,23 @@ public struct RSSFeedBlock: Sendable, Hashable {
     public let level: Int?
     public let plainText: String
     public let mediaRef: String?
+    public let richSpans: [RichSpan]?
+    public let tableData: MarkdownTableData?
 
     public init(
         blockType: String,
         level: Int? = nil,
         plainText: String,
-        mediaRef: String? = nil
+        mediaRef: String? = nil,
+        richSpans: [RichSpan]? = nil,
+        tableData: MarkdownTableData? = nil
     ) {
         self.blockType = blockType
         self.level = level
         self.plainText = plainText
         self.mediaRef = mediaRef
+        self.richSpans = richSpans
+        self.tableData = blockType == "table" ? tableData : nil
     }
 }
 
@@ -27,6 +33,7 @@ public struct RSSFeedEntry: Sendable, Hashable {
     public let title: String
     public let link: String
     public let summary: String
+    public let summaryRichSpans: [RichSpan]
     public let paragraphs: [String]
     public let blocks: [RSSFeedBlock]
     public let author: String?
@@ -39,6 +46,7 @@ public struct RSSFeedEntry: Sendable, Hashable {
         title: String,
         link: String,
         summary: String,
+        summaryRichSpans: [RichSpan]? = nil,
         paragraphs: [String],
         blocks: [RSSFeedBlock] = [],
         author: String?,
@@ -50,6 +58,8 @@ public struct RSSFeedEntry: Sendable, Hashable {
         self.title = title
         self.link = link
         self.summary = summary
+        self.summaryRichSpans = bodyCompleteness == .summaryOnly
+            ? ReaderInlineLinks.webLinks(in: summary, spans: summaryRichSpans) : []
         self.paragraphs = paragraphs
         self.blocks = blocks
         self.author = author
@@ -71,7 +81,9 @@ public struct RSSFeedEntry: Sendable, Hashable {
                     blockType: block.blockType,
                     level: block.level,
                     plainText: block.plainText,
-                    mediaRef: block.mediaRef
+                    mediaRef: block.mediaRef,
+                    richSpans: block.richSpans,
+                    tableData: block.tableData
                 )
             }
         }
@@ -263,7 +275,7 @@ public final class RSSFeedFetcher: Sendable {
             if Self.isOfflineOrTimeoutError(error) {
                 throw error
             }
-            Self.logger.debug("Direct feed fetch failed for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.logger.debug("Direct feed fetch failed for \(url.absoluteString, privacy: .private): \(error.localizedDescription, privacy: .private)")
         }
 
         if let discovered = try await discoverFeedURL(from: resolvedPageURL, prefetchedHTML: initialHTML, throwOnOffline: true) {
@@ -315,7 +327,7 @@ public final class RSSFeedFetcher: Sendable {
                     if throwOnOffline { throw error }
                     return nil
                 }
-                Self.logger.debug("HTML fetch failed during feed discovery for \(pageURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                Self.logger.debug("HTML fetch failed during feed discovery for \(pageURL.absoluteString, privacy: .private): \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -360,7 +372,7 @@ public final class RSSFeedFetcher: Sendable {
                 if throwOnOffline { throw error }
                 return nil
             }
-            Self.logger.debug("Feed candidate probe rejected \(candidate.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            Self.logger.debug("Feed candidate probe rejected \(candidate.absoluteString, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }
@@ -620,6 +632,7 @@ enum RSSHTMLContentParser {
 
     private enum StructuralKind {
         case code
+        case table
         case heading(Int)
         case blockquote
         case figure
@@ -679,6 +692,15 @@ enum RSSHTMLContentParser {
     private static func collectTopLevelStructuralMatches(in html: String) -> [StructuralMatch] {
         var candidates: [StructuralMatch] = []
 
+        // Use this same outer block scanner as for code/figures. Only the
+        // inert DOM -> Markdown -> GFM parser decides cell structure and links.
+        // Complex layouts, figures and embeds stay with the text/media fallback.
+        for m in html.matches(of: #/<table\b([^>]*)>(.*?)</table>/#.ignoresCase().dotMatchesNewlines()) {
+            let inside = m.output.2
+            guard inside.utf8.count <= 250_000,
+                  inside.firstMatch(of: #/<(?:img|picture|figure|table|caption|audio|video|object|embed)\b|\b(?:rowspan|colspan)\s*=/#.ignoresCase()) == nil else { continue }
+            candidates.append(StructuralMatch(range: m.range, kind: .table, innerHTML: String(inside), fullTag: String(m.output.0)))
+        }
         for m in html.matches(of: #/<pre\b[^>]*>(.*?)</pre>/#.ignoresCase().dotMatchesNewlines()) {
             candidates.append(StructuralMatch(range: m.range, kind: .code, innerHTML: String(m.output.1), fullTag: String(m.output.0)))
         }
@@ -731,7 +753,26 @@ enum RSSHTMLContentParser {
     ) {
         guard blocks.count < maxBlocks else { return }
 
+        func linked(_ type: String, _ text: String, in fragment: String, level: Int? = nil) -> RSSFeedBlock {
+            let links = ReaderInlineLinks.inHTML(
+                fragment, baseURL: baseURL, plainText: text, decode: decodeHTMLEntities, render: cleanInlineText
+            )
+            return RSSFeedBlock(blockType: type, level: level, plainText: text, richSpans: links)
+        }
+
         switch match.kind {
+        case .table:
+            if let conversion = try? LocalHTMLSwiftSoupAdapter.projectHTMLToMarkdown(match.fullTag),
+               let projected = MarkdownBlockProjector.project(markdown: conversion.markdown).blocks.first,
+               projected.blockType == "table", let table = projected.tableData {
+                blocks.append(RSSFeedBlock(
+                    blockType: "table", plainText: projected.plainText, tableData: table
+                ))
+            } else {
+                let text = cleanInlineText(match.innerHTML)
+                if !text.isEmpty { blocks.append(linked("paragraph", text, in: match.innerHTML)) }
+            }
+
         case .code:
             var raw = match.innerHTML
             raw = raw.replacing(#/<br\s*/?>/#.ignoresCase(), with: "\n")
@@ -745,7 +786,7 @@ enum RSSHTMLContentParser {
         case .heading(let level):
             let text = cleanInlineText(match.innerHTML)
             if !text.isEmpty {
-                blocks.append(RSSFeedBlock(blockType: "heading", level: level, plainText: text))
+                blocks.append(linked("heading", text, in: match.innerHTML, level: level))
             }
 
         case .blockquote:
@@ -755,7 +796,7 @@ enum RSSHTMLContentParser {
                 guard blocks.count < maxBlocks else { break }
                 let text = cleanInlineText(chunk)
                 if text.count >= 2 {
-                    blocks.append(RSSFeedBlock(blockType: "blockquote", plainText: text))
+                    blocks.append(linked("blockquote", text, in: chunk))
                 }
             }
 
@@ -803,8 +844,9 @@ enum RSSHTMLContentParser {
 
         case .listItem:
             let text = cleanInlineText(match.innerHTML)
-            if text.count >= 2 {
-                blocks.append(RSSFeedBlock(blockType: "list_item", plainText: text))
+            let candidate = linked("list_item", text, in: match.innerHTML)
+            if text.count >= 2 || candidate.richSpans != nil {
+                blocks.append(candidate)
             }
 
         case .paragraph:
@@ -822,8 +864,9 @@ enum RSSHTMLContentParser {
             guard blocks.count < maxBlocks else { return }
             let withoutImgs = match.innerHTML.replacing(/<img\b[^>]*>/.ignoresCase(), with: " ")
             let text = cleanInlineText(withoutImgs)
-            if text.count >= 2 {
-                blocks.append(RSSFeedBlock(blockType: "paragraph", plainText: text))
+            let candidate = linked("paragraph", text, in: withoutImgs)
+            if text.count >= 2 || candidate.richSpans != nil {
+                blocks.append(candidate)
             }
 
         case .image:
@@ -862,14 +905,18 @@ enum RSSHTMLContentParser {
                 blocks.append(imgBlock)
             }
         }
-        var working = rawFragment.replacing(#/</?(div|br|tr|section|article)[^>]*>/#.ignoresCase(), with: "\n\n")
-        working = stripAllTags(working)
-        working = decodeHTMLEntities(working)
+        let working = rawFragment.replacing(#/</?(div|br|tr|section|article)[^>]*>/#.ignoresCase(), with: "\n\n")
         for chunk in working.components(separatedBy: "\n\n") {
             guard blocks.count < maxBlocks else { break }
-            let collapsed = collapseWhitespace(chunk)
-            if collapsed.count >= 15 {
-                blocks.append(RSSFeedBlock(blockType: "paragraph", plainText: collapsed))
+            let collapsed = cleanInlineText(chunk)
+            guard !collapsed.isEmpty else { continue }
+            let links = ReaderInlineLinks.inHTML(
+                chunk, baseURL: baseURL, plainText: collapsed, decode: decodeHTMLEntities, render: cleanInlineText
+            )
+            // A short inline link is still content. The old text-only fallback
+            // discarded the target when Atom omitted a wrapping paragraph.
+            if collapsed.count >= 15 || links != nil {
+                blocks.append(RSSFeedBlock(blockType: "paragraph", plainText: collapsed, richSpans: links))
             }
         }
     }
@@ -880,9 +927,12 @@ enum RSSHTMLContentParser {
         baseURL: URL?,
         seenImages: inout Set<String>
     ) -> RSSFeedBlock? {
-        let rawSrc = RSSFeedFetcher.extractHTMLAttribute("src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-original", from: imgTag)
+        let responsive = RSSFeedFetcher.extractHTMLAttribute("srcset", from: imgTag)
+            ?? RSSFeedFetcher.extractHTMLAttribute("data-srcset", from: imgTag)
+        let rawSrc = responsive.flatMap { ReaderImageSourceSet.preferred(in: $0) }
+            ?? ["data-src", "data-original", "src"].compactMap {
+                RSSFeedFetcher.extractHTMLAttribute($0, from: imgTag)
+            }.first(where: { !$0.isEmpty && !$0.lowercased().hasPrefix("data:") })
         guard let rawSrc,
               let resolved = RSSFeedFetcher.resolveHTTPURL(rawSrc, relativeTo: baseURL) else {
             return nil
@@ -929,7 +979,13 @@ enum RSSHTMLContentParser {
     }
 
     private static func stripAllTags(_ html: String) -> String {
-        html.replacing(/<[^>]+>/, with: " ")
+        // Phrasing tags do not insert spaces in HTML. Preserve the exact
+        // adjoining publisher text and its UTF-16 anchor positions (e.g. CJK).
+        // Keep structural boundaries separate rather than joining paragraphs.
+        html.replacing(
+            #/</?(a|abbr|b|bdi|bdo|cite|code|del|em|i|ins|kbd|label|mark|q|s|samp|small|span|strong|sub|sup|time|u|var|wbr)\b(?:[^<>"']|"[^"]*"|'[^']*')*>/#.ignoresCase(),
+            with: ""
+        ).replacing(/<[^>]+>/, with: " ")
     }
 
     private static func collapseWhitespace(_ input: String) -> String {
@@ -1004,6 +1060,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     private var entryTitle: String = ""
     private var entryLink: String = ""
     private var entrySummary: String = ""
+    private var entrySummaryIsHTML = false
     private var entryContent: String = ""
     private var entryAuthor: String = ""
     private var entryPublishedString: String = ""
@@ -1027,6 +1084,9 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         elementStack.append(name)
         currentText = ""
 
+        if inEntry && name == "summary" && entrySummary.isEmpty && format == .atom {
+            entrySummaryIsHTML = attributeDict["type"]?.lowercased() == "html"
+        }
         if format == .unknown {
             if name == "rss" || name == "rdf" || name == "channel" {
                 format = .rss
@@ -1041,6 +1101,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             entryTitle = ""
             entryLink = ""
             entrySummary = ""
+            entrySummaryIsHTML = false
             entryContent = ""
             entryAuthor = ""
             entryPublishedString = ""
@@ -1189,13 +1250,11 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
 
-        let summaryText: String = {
-            let summaryBlocks = RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
-            if let firstSummary = summaryBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText {
-                return firstSummary
-            }
-            return contentBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText ?? cleanTitle
-        }()
+        let preview = RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
+            .first { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty }
+        let summaryText = preview?.plainText ?? contentBlocks.first(where: {
+            $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty
+        })?.plainText ?? cleanTitle
 
         let completeness = BodyCompletenessPolicy.classifyFeedEntry(
             contentHTML: entryContent.isEmpty ? nil : entryContent,
@@ -1220,7 +1279,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         let entry = RSSFeedEntry(
             title: cleanTitle,
             link: cleanLink,
-            summary: summaryText,
+            summary: summaryText, summaryRichSpans: entrySummaryIsHTML ? preview?.richSpans : nil,
             paragraphs: paragraphs,
             blocks: resolvedBlocks,
             author: entryAuthor.isEmpty ? nil : entryAuthor,

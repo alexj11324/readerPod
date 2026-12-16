@@ -92,19 +92,20 @@ struct ImportLibrarySheet: View {
     @State private var importAlertMessage: String = ""
     @State private var canChooseAnotherFileInAlert: Bool = false
     @State private var isPresentingImportAlert: Bool = false
+    @State private var importScope: LocalImportScope?
     @State private var activeImportTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("Import from Pocket, Instapaper, Readwise, Omnivore, Kindle Clippings, or browser bookmarks. Supports CSV, HTML, OPML, JSON, PDF, EPUB, TXT, and Markdown files.")
+                    Text("Import from Pocket, Instapaper, Readwise, Omnivore, or browser bookmarks. Supports CSV, HTML, OPML, JSON, PDF, EPUB, TXT, and Markdown files.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     VStack(alignment: .leading, spacing: 12) {
-                        stepRow(1, "Export your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or Kindle Clippings")
+                        stepRow(1, "Export your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or TXT")
                         stepRow(2, "Choose the exported file—or a local PDF, EPUB, TXT, or Markdown file—from your device")
                         stepRow(3, "Articles, highlights, and OPML feeds are added directly to your library")
                     }
@@ -134,7 +135,7 @@ struct ImportLibrarySheet: View {
         ) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                guard let url = urls.first, let selection = importScope, selection.current(store) else { return }
                 activeImportTask?.cancel()
                 activeImportTask = Task {
                     defer {
@@ -144,22 +145,16 @@ struct ImportLibrarySheet: View {
                     }
                     do {
                         let entries = try await FileImportService.importFileAsync(at: url)
-                        guard !Task.isCancelled else { return }
+                        guard selection.current(store) else { return }
                         let summary = store.importParsedEntries(entries)
-                        if summary.totalAdded == 0 {
-                            importAlertTitle = "Nothing Imported"
-                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
-                            canChooseAnotherFileInAlert = true
-                        } else {
-                            importAlertTitle = "Import Complete"
-                            importAlertMessage = Self.formattedImportSummary(summary)
-                            canChooseAnotherFileInAlert = false
-                        }
+                        importAlertTitle = summary.importHeading
+                        importAlertMessage = summary.importReport
+                        canChooseAnotherFileInAlert = false
                         isPresentingImportAlert = true
                     } catch is CancellationError {
                         return
                     } catch {
-                        guard !Task.isCancelled else { return }
+                        guard selection.current(store) else { return }
                         importAlertTitle = "Couldn't Import File"
                         importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         canChooseAnotherFileInAlert = true
@@ -180,7 +175,7 @@ struct ImportLibrarySheet: View {
         .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
             if canChooseAnotherFileInAlert {
                 Button("Choose Another File") {
-                    isPresentingFileImporter = true
+                    beginFileSelection()
                 }
                 Button("Cancel", role: .cancel) {}
             } else {
@@ -191,24 +186,15 @@ struct ImportLibrarySheet: View {
         }
     }
 
-    private static func formattedImportSummary(_ summary: FileImportSummary) -> String {
-        if summary.feedsAdded > 0 && summary.itemsAdded == 0 && summary.highlightsAdded == 0 {
-            return "Subscribed to \(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")."
+    private func beginFileSelection() {
+        guard let scope = LocalImportScope(store) else {
+            importAlertTitle = "Library Unavailable"
+            importAlertMessage = "Finish signing in or unlock your library before importing."
+            isPresentingImportAlert = true
+            return
         }
-        var parts: [String] = []
-        if summary.itemsAdded > 0 {
-            parts.append("\(summary.itemsAdded) \(summary.itemsAdded == 1 ? "item" : "items")")
-        }
-        if summary.highlightsAdded > 0 {
-            parts.append("\(summary.highlightsAdded) \(summary.highlightsAdded == 1 ? "highlight" : "highlights")")
-        }
-        if summary.feedsAdded > 0 {
-            parts.append("\(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")")
-        }
-        guard !parts.isEmpty else {
-            return "No new articles, highlights, or feeds were found in this file."
-        }
-        return "Imported \(parts.joined(separator: ", ")) into your library."
+        importScope = scope
+        isPresentingFileImporter = true
     }
 
     private static func friendlyImportErrorMessage(for error: Error) -> String {
@@ -230,7 +216,7 @@ struct ImportLibrarySheet: View {
 
     private var importButtonsRow: some View {
         Button {
-            isPresentingFileImporter = true
+            beginFileSelection()
         } label: {
             Text("Choose File")
                 .font(.headline)
@@ -491,338 +477,6 @@ struct SaveFromDesktopSheet: View {
         }
     }
 }
-
-// MARK: - Send to Kindle Setup Sheet (Figma 29:1422–29:1581)
-
-struct KindleSetupSheet: View {
-    let approvedSender: String
-    @Binding var kindleEmail: String
-    let articleToSend: LibraryItemViewModel?
-    let onSaved: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var draftEmail: String = ""
-    @State private var showCopiedToast: Bool = false
-    @State private var statusToastMessage: String?
-    @State private var alertTitle: String = ""
-    @State private var alertMessage: String?
-    @State private var isRelayFailureAlert: Bool = false
-    @State private var isSending: Bool = false
-    @State private var fallbackHTMLURL: URL?
-    @State private var isPresentingShareHTMLSheet: Bool = false
-
-    init(
-        approvedSender: String,
-        kindleEmail: Binding<String>,
-        articleToSend: LibraryItemViewModel? = nil,
-        onSaved: @escaping () -> Void
-    ) {
-        self.approvedSender = approvedSender
-        self._kindleEmail = kindleEmail
-        self.articleToSend = articleToSend
-        self.onSaved = onSaved
-    }
-
-    private var trimmedDraftEmail: String {
-        draftEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var displayApprovedSender: String {
-        let configured = approvedSender.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configured.isEmpty || configured.lowercased().hasPrefix("kindle_delivery_") {
-            return "kindle@getreaderpod.app"
-        }
-        return configured
-    }
-
-    private var isShowingAlert: Binding<Bool> {
-        Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )
-    }
-
-    var body: some View {
-        NavigationStack {
-            ZStack(alignment: .bottom) {
-                ScrollView {
-                    VStack(spacing: 24) {
-                        // Honest delivery overview
-                        VStack(spacing: 6) {
-                            Text("Deliver articles directly to your Kindle via Amazon's Send-to-Kindle email service. Save your @kindle.com address below to send right away.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-
-                        // Step 1
-                        VStack(spacing: 10) {
-                            Text("1. Open Amazon settings")
-                                .font(.headline.weight(.bold))
-                            Text("Open \"Manage Your Content and Devices\" on Amazon and expand \"Personal Document Settings\".")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-
-                            Button {
-                                if let url = URL(string: "https://www.amazon.com/hz/mycd/myx#/home/settings/pdoc") {
-                                    openURL(url)
-                                }
-                            } label: {
-                                Text("Open Amazon Settings")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBackground))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(minHeight: 46)
-                                    .background(Color.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 4)
-                        }
-
-                        // Step 2
-                        VStack(spacing: 10) {
-                            Text("2. Add approved email sender")
-                                .font(.headline.weight(.bold))
-                            Text("Add this sender to your Amazon Approved Personal Document E-mail List so Kindle accepts deliveries from ReaderPod.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-
-                            Button {
-                                #if canImport(UIKit)
-                                UIPasteboard.general.string = displayApprovedSender
-                                ClipboardLinkPromptModifier.markInternalCopyHandled()
-                                #endif
-                                showCopiedToast = true
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .seconds(2))
-                                    showCopiedToast = false
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(displayApprovedSender)
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.blue)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "doc.on.doc")
-                                            .font(.caption.weight(.semibold))
-                                        Text("Tap to copy")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .foregroundStyle(.blue)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 12)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(
-                                    Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.10),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Copy approved sender email \(displayApprovedSender)")
-                        }
-
-                        // Step 3
-                        VStack(spacing: 10) {
-                            Text("3. Enter your Kindle email")
-                                .font(.headline.weight(.bold))
-                            Text("Must end in @kindle.com or @free.kindle.com.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-
-                            TextField("yourname@kindle.com", text: $draftEmail)
-                                .keyboardType(.emailAddress)
-                                .textContentType(.emailAddress)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .submitLabel(.done)
-                                .onSubmit {
-                                    attemptSaveAndSend()
-                                }
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 46)
-                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                                )
-
-                            Button {
-                                attemptSaveAndSend()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if isSending {
-                                        ProgressView()
-                                            .tint(Color(uiColor: .systemBackground))
-                                    }
-                                    Text(primaryButtonTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: 46)
-                                .background(
-                                    (trimmedDraftEmail.isEmpty || isSending) ? Color.primary.opacity(0.35) : Color.primary,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(trimmedDraftEmail.isEmpty || isSending)
-
-                            if let fallbackHTMLURL {
-                                ShareLink(item: fallbackHTMLURL) {
-                                    Label("Share HTML to Kindle App or Mail", systemImage: "square.and.arrow.up")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: 46)
-                                        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(24)
-                }
-                .scrollDismissesKeyboard(.interactively)
-
-                if let toast = statusToastMessage ?? (showCopiedToast ? "Email address copied!" : nil) {
-                    DarkStatusToast(message: toast)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 16)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .navigationTitle("Send to Kindle")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                }
-            }
-        }
-        .alert(alertTitle, isPresented: isShowingAlert) {
-            if isRelayFailureAlert {
-                Button("Retry") {
-                    attemptSaveAndSend()
-                }
-                if fallbackHTMLURL != nil {
-                    Button("Share HTML") {
-                        isPresentingShareHTMLSheet = true
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } else {
-                Button("OK", role: .cancel) {}
-            }
-        } message: {
-            Text(alertMessage ?? "Please enter a valid @kindle.com email address.")
-        }
-        .sheet(isPresented: $isPresentingShareHTMLSheet) {
-            if let fallbackHTMLURL {
-                #if canImport(UIKit)
-                KindleHTMLActivitySheet(items: [fallbackHTMLURL])
-                    .presentationDetents([.medium, .large])
-                #endif
-            }
-        }
-        .onAppear {
-            draftEmail = kindleEmail
-        }
-    }
-
-    private var primaryButtonTitle: String {
-        if isSending {
-            return "Sending to Kindle..."
-        }
-        return articleToSend != nil ? "Save & Send to Kindle" : "Save Kindle Email"
-    }
-
-    private func attemptSaveAndSend() {
-        let clean = trimmedDraftEmail
-        guard KindleEmailValidator.isValidKindleEmail(clean) else {
-            isRelayFailureAlert = false
-            alertTitle = "Invalid Kindle Email"
-            alertMessage = "Please enter a valid @kindle.com or @free.kindle.com address (for example, name@kindle.com)."
-            return
-        }
-        kindleEmail = clean
-
-        guard let article = articleToSend else {
-            onSaved()
-            return
-        }
-
-        isSending = true
-        fallbackHTMLURL = nil
-        let paragraphs = article.blocks.map(\.plainText).filter { !$0.isEmpty }
-        let effectiveParagraphs = paragraphs.isEmpty ? [article.summary].filter { !$0.isEmpty } : paragraphs
-        let html = KindleHTMLFormatter.buildHTML(
-            title: article.title,
-            author: article.authors.joined(separator: ", "),
-            url: article.canonicalURL,
-            paragraphs: effectiveParagraphs
-        )
-
-        Task { @MainActor in
-            defer { isSending = false }
-            do {
-                let result = try await IntegrationsService.shared.sendToKindle(
-                    email: clean,
-                    title: article.title,
-                    author: article.authors.joined(separator: ", "),
-                    url: article.canonicalURL,
-                    htmlContent: html
-                )
-                statusToastMessage = result.message ?? "Sent to \(clean)"
-                try? await Task.sleep(for: .milliseconds(900))
-                onSaved()
-            } catch {
-                // Offline or relay unconfigured: fall back cleanly to native Share HTML export.
-                if let fileURL = try? KindleHTMLFormatter.writeTemporaryHTMLFile(title: article.title, htmlContent: html) {
-                    fallbackHTMLURL = fileURL
-                }
-                isRelayFailureAlert = true
-                alertTitle = "Couldn't Deliver Directly"
-                alertMessage = Self.friendlyKindleRelayErrorMessage(for: error)
-            }
-        }
-    }
-
-    private static func friendlyKindleRelayErrorMessage(for error: Error) -> String {
-        if let urlError = error as? URLError,
-           urlError.code == .notConnectedToInternet || urlError.code == .networkConnectionLost {
-            return "You're offline right now. Your Kindle email was saved — retry when back online, or share the HTML file directly to the Kindle app."
-        }
-        if case IntegrationsError.relayUnconfigured = error {
-            return "Direct cloud delivery to Kindle isn't enabled on this server yet. Your Kindle email was saved — share the HTML file directly to the Kindle app or Mail."
-        }
-        return "We couldn't reach the Kindle delivery service right now. Your Kindle email was saved — try again or share the HTML file directly to the Kindle app."
-    }
-}
-
-#if canImport(UIKit)
-private struct KindleHTMLActivitySheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-#endif
 
 struct DarkStatusToast: View {
     let message: String

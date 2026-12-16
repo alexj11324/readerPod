@@ -50,19 +50,20 @@ for(const path of ["kindle/send","sync/notion","sync/notion/import","sync/%6Eoti
   });
 }
 
-test("retired mail setup never substitutes welcome or sends, unrelated digest still works",async ()=>{
+test("retired mail setup never substitutes welcome or sends, unrelated digest still works",async t=>{
+  syntheticClerk(t);
   const sent=[];
   const env={INTERNAL_WORKER_SECRET:secret,EMAIL:{send:async msg=>sent.push(msg)}};
   const body={to:"test@example.invalid",template:"kindle_setup",data:{kindleEmail:"fixture@kindle.com"}};
   assert.equal((await worker.fetch(request("email/send-template",body,{}),env,{})).status,401);
   await rejected(await worker.fetch(request("email/send-template",body,workerAuth),env,{}));
-  await rejected(await worker.fetch(new Request(api+"email/preview?template=kindle_setup"),env,{}));
+  await rejected(await worker.fetch(new Request(api+"email/preview?template=kindle_setup",{headers:auth}),env,{}));
   await rejected(await worker.fetch(request("email/send-template",body,workerAuth),{...env,EMAIL:undefined},{}));
   assert.equal(sent.length,0);
   const welcome=await worker.fetch(request("email/send-template",{to:body.to,template:"welcome",data:{userName:"QA",appUrl:"https://example.invalid"}},workerAuth),env,{});
   assert.equal(welcome.status,200);
   assert.equal(sent.length,1);
-  const preview=await worker.fetch(new Request(api+"email/preview?template=reading_digest"),env,{});
+  const preview=await worker.fetch(new Request(api+"email/preview?template=reading_digest",{headers:auth}),env,{});
   assert.equal(preview.status,200);
   assert.doesNotMatch(await preview.text(),/kindle|notion/i);
 });
@@ -169,6 +170,7 @@ test("mixed Django discovery reveals only active export providers; no old valida
 });
 
 test("retiring integrations does not suppress active targets or generic exports",async t=>{
+  syntheticClerk(t);
   let count=0;
   setContainerFetchForTests(async req=>{count++;return Response.json({path:new URL(req.url).pathname})});
   t.after(()=>setContainerFetchForTests(null));

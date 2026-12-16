@@ -6,6 +6,10 @@ from django.db.models.functions import Now
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.discovery.preference_command_models import (  # noqa: F401
+    DiscoverPreferenceCommand,
+    DiscoverPreferenceEpoch,
+)
 from apps.discovery.viewport_history_models import (  # noqa: F401
     DiscoverViewportFact,
     DiscoverViewportScope,
@@ -391,6 +395,7 @@ class UserDiscoveryFeedback(models.Model):
     target_value = models.CharField(max_length=255)
     feedback_kind = models.CharField(max_length=24, default="not_interested")
     event_at = models.DateTimeField(null=True, blank=True)
+    command_id = models.UUIDField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True, db_default=Now())
 

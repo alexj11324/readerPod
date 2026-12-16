@@ -17,6 +17,8 @@ from apps.discovery.models import (
 )
 from apps.discovery.service import (
     BOT_BURST_MAX_EVENTS,
+    build_discover_feed,
+    get_discover_section_page,
     ingest_editorial_seed,
     ingest_hn_stories,
     ingest_rss_source,
@@ -159,7 +161,7 @@ def anon_discover_client():
 
 
 @pytest.mark.django_db
-def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client):
+def test_zero_user_cold_start_ingestion_and_no_anonymous_product_feed(anon_discover_client):
     assert UserProfile.objects.count() == 0
 
     rss_source = DiscoverySource.objects.create(
@@ -176,10 +178,11 @@ def test_zero_user_cold_start_ingestion_and_anonymous_feed(anon_discover_client)
 
     _seed_cold_start_catalog()
 
-    # Anonymous cold-start feed works with 0 users and NO Authorization header
+    # Supply and ranking still work independently of user count, but cannot
+    # create an unsigned product response or user.
     resp = anon_discover_client.get("/discover/feed")
-    assert resp.status_code == 200
-    body = resp.json()
+    assert resp.status_code == 401
+    body = build_discover_feed(user=None)
     assert body["personalization_state"] == "cold_start_anonymous"
 
     section_keys = [s["section_key"] for s in body["sections"]]
@@ -256,11 +259,7 @@ def test_personalization_because_you_read_and_favorite_authors(discover_client, 
     )
 
     # New user starts in cold_start_new_user
-    resp_new = discover_client.get(
-        "/discover/feed", headers={"Authorization": "Bearer tok-alice"}
-    )
-    assert resp_new.status_code == 200
-    assert resp_new.json()["personalization_state"] == "cold_start_new_user"
+    assert build_discover_feed(user=users["alice"])["personalization_state"] == "cold_start_new_user"
 
     # Alice records a valid_read engagement event on anchor_item
     ev = discover_client.post(
@@ -276,11 +275,7 @@ def test_personalization_because_you_read_and_favorite_authors(discover_client, 
     assert ev.json()["accepted"] is True
 
     # Feed is now personalized with for_you, because_you_read, and favorite_authors
-    resp_pers = discover_client.get(
-        "/discover/feed", headers={"Authorization": "Bearer tok-alice"}
-    )
-    assert resp_pers.status_code == 200
-    body = resp_pers.json()
+    body = build_discover_feed(user=users["alice"])
     assert body["personalization_state"] == "personalized"
     sections = {s["section_key"]: s for s in body["sections"]}
     assert "for_you" in sections
@@ -290,7 +285,7 @@ def test_personalization_because_you_read_and_favorite_authors(discover_client, 
     byr_card = sections["because_you_read"]["cards"][0]
     assert byr_card["reason"]["reason_type"] == "because_you_read"
     assert byr_card["reason"]["label"] == f"Because you read {anchor_item.title}"
-    assert byr_card["reason"]["anchor_article_id"] == str(anchor_item.article_id)
+    assert byr_card["reason"]["anchor_article_id"] == anchor_item.article_id
 
     fav_card = sections["favorite_authors"]["cards"][0]
     assert fav_card["reason"]["reason_type"] == "favorite_author"
@@ -344,9 +339,7 @@ def test_not_interested_feedback_and_personalization_reset(discover_client, user
     assert fb.json()["applied"] is True
 
     # Dismissed item must not appear in any section
-    feed = discover_client.get(
-        "/discover/feed", headers={"Authorization": "Bearer tok-alice"}
-    ).json()
+    feed = build_discover_feed(user=alice)
     all_ids = [
         card["catalog_item_id"]
         for section in feed["sections"]
@@ -410,9 +403,7 @@ def test_not_interested_feedback_and_personalization_reset(discover_client, user
     assert r_body["last_reset_at"] is not None
 
     # After reset, Alice returns to cold_start_new_user and her LibraryItem is untouched
-    after_reset = discover_client.get(
-        "/discover/feed", headers={"Authorization": "Bearer tok-alice"}
-    ).json()
+    after_reset = build_discover_feed(user=alice)
     assert after_reset["personalization_state"] == "cold_start_new_user"
     assert LibraryItem.objects.filter(user=alice, article=first_item.article).exists()
 
@@ -425,12 +416,7 @@ def test_not_interested_feedback_and_personalization_reset(discover_client, user
     assert patch_resp.status_code == 200
     assert patch_resp.json()["personalization_enabled"] is False
     assert patch_resp.json()["preferred_topics"] == ["ai", "rust"]
-    assert (
-        discover_client.get(
-            "/discover/feed", headers={"Authorization": "Bearer tok-alice"}
-        ).json()["personalization_state"]
-        == "personalization_disabled"
-    )
+    assert build_discover_feed(user=alice)["personalization_state"] == "personalization_disabled"
     assert not hasattr(UserPreference.objects.get(user=alice), "interest_embedding")
 
 
@@ -500,9 +486,9 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
     assert sig_24h.meets_min_threshold is True
     assert sig_24h.decayed_score > 0.0
 
-    feed = discover_client.get("/discover/feed").json()
+    feed = build_discover_feed(user=None)
     trending_cards = {s["section_key"]: s for s in feed["sections"]}["trending"]["cards"]
-    assert trending_cards[0]["catalog_item_id"] == str(target_item.id)
+    assert trending_cards[0]["catalog_item_id"] == target_item.id
     assert trending_cards[0]["reason"]["reason_type"] == "platform_trending"
     assert trending_cards[0]["reason"]["label"] == "Trending on ReaderPod"
 
@@ -544,30 +530,21 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
 
 
 @pytest.mark.django_db
-def test_section_detail_pagination_and_404(discover_client):
+def test_retired_section_access_has_no_cards_legacy_cursor_or_private_projection(discover_client):
     _seed_cold_start_catalog()
-
-    page1 = discover_client.get("/discover/sections/top_picks?limit=1")
-    assert page1.status_code == 200
-    p1 = page1.json()
-    assert p1["section_key"] == "top_picks"
-    assert len(p1["cards"]) == 1
-    assert p1["next_cursor"] is not None
-
-    page2 = discover_client.get(
-        f"/discover/sections/top_picks?limit=1&cursor={p1['next_cursor']}"
-    )
-    assert page2.status_code == 200
-    assert len(page2.json()["cards"]) == 1
-    assert page2.json()["next_cursor"] is None
-
-    # Unknown section key -> 404
-    missing = discover_client.get("/discover/sections/does_not_exist")
-    assert missing.status_code == 404
-
-    # Invalid cursor -> 400
-    bad_cursor = discover_client.get("/discover/sections/top_picks?cursor=!!!bad!!!")
-    assert bad_cursor.status_code == 400
+    for path in (
+        "/discover/sections/top_picks",
+        "/discover/sections/for_you?cursor=pg.1.0123456789abcdef01234567.2",
+        "/discover/sections/deep_reads?cursor=edge.1.0123456789abcdef01234567.2",
+        "/discover/sections/nonexistent?cursor=!!!bad!!!",
+    ):
+        protected = {"X-ReaderPod-Discover-Projection": "completed", "X-ReaderPod-Discover-Projection-Version": "3"}
+        assert discover_client.get(path, headers=protected).status_code == 401
+        signed = discover_client.get(path, headers=protected | {"Authorization": "Bearer tok-alice"})
+        assert signed.status_code == 410
+        assert signed.json() == {"code": "discover_section_retired", "replacement": "/v1/discover/feed"}
+        assert signed["Cache-Control"] == "private, no-store" and "Authorization" in signed["Vary"]
+        assert "X-ReaderPod-Discover-Completed-V3" not in signed.headers
 
 
 @pytest.mark.django_db
@@ -582,15 +559,18 @@ def test_continuation_requires_unchanged_shelf_after_update(discover_client, use
     headers = {"Authorization": "Bearer tok-alice"}
 
     def request(cursor=""):
-        return discover_client.get(f"/discover/sections/top_picks?limit=1&cursor={cursor}", headers=headers)
+        # Keep mutation coverage for the retained selection rules. The public
+        # Section HTTP route is covered separately as retired.
+        return get_discover_section_page(section_key="top_picks", user=alice, cursor=cursor, limit=1)
 
-    page = request().json()
+    page = request()
     token = page["next_cursor"]
     assert token.startswith("pg.1.")
-    assert request(token).json()["cards"][0]["canonical_url"] == b.canonical_url
+    assert request(token)["cards"][0]["canonical_url"] == b.canonical_url
     old = base64.urlsafe_b64encode(json.dumps({"offset": 1}).encode()).decode()
     for stale in (old, "1", "edge.1.0123456789abcdef01234567.1"):
-        assert request(stale).status_code == 400
+        with pytest.raises(ValueError):
+            request(stale)
     if change == "complete":
         LibraryItem.objects.create(user=alice, article=a.article, progress_ratio=1.0)
     elif change == "hide":
@@ -605,10 +585,9 @@ def test_continuation_requires_unchanged_shelf_after_update(discover_client, use
     else:
         EditorialPick.objects.filter(id=picks[1].id).update(priority=0)
     for stale in (old, token):
-        denied = request(stale)
-        assert denied.status_code == 400 and denied.json()["code"] == "invalid_cursor"
-        assert "cards" not in denied.json()
-    fresh = request().json()["cards"]
+        with pytest.raises(ValueError):
+            request(stale)
+    fresh = request()["cards"]
     if change == "withdraw":
         assert not fresh
     else:
@@ -641,7 +620,7 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     auth = {"Authorization": "Bearer tok-alice"}
     hint = {"X-ReaderPod-Discover-Projection-Version": "3", "X-ReaderPod-Discover-Projection": "personalized"}
     path = "/discover/feed?refresh=1"
-    full = discover_client.get(path, headers=auth).json()
+    full = service.build_discover_feed(user=alice)
     rails = [s for s in full["sections"] if s["section_key"] in ("for_you", "because_you_read")]
     assert len(rails) == 2 and len(full["sections"]) > 2
     assert any(c["is_saved"] for s in rails for c in s["cards"])
@@ -655,7 +634,7 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
 
     monkeypatch.setattr(service, "_sql_bounded_candidate_recall", counted)
     with CaptureQueriesContext(connection) as queries:
-        projected = discover_client.get(path, headers=auth | hint).json()
+        projected = service.build_discover_feed(user=alice, personalized_only=True)
     assert projected["personalization_state"] == full["personalization_state"] == "personalized"
     assert projected["dismissed_article_urls"] == [dismissed.canonical_url]
     assert projected["sections"] == rails
@@ -673,7 +652,7 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
 
     service.update_preferences(alice, personalization_enabled=False)
     assert not scopes.filter(is_invalidated=False).exists()
-    disabled = discover_client.get(path, headers=auth | hint).json()
+    disabled = service.build_discover_feed(user=alice, personalized_only=True)
     assert disabled["sections"] == []
     assert disabled["personalization_state"] == "personalization_disabled"
     assert disabled["dismissed_article_urls"] == [dismissed.canonical_url]
@@ -681,16 +660,16 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     assert scopes.get(is_invalidated=False).snapshot_scope_key.endswith(":personalized")
     assert calls == [{anchor.id}]
 
-    bob = discover_client.get(path, headers={"Authorization": "Bearer tok-bob"} | hint).json()
+    bob = service.build_discover_feed(user=users["bob"], personalized_only=True)
     assert bob["sections"] == [] and bob["dismissed_article_urls"] == []
-    anonymous = discover_client.get(path, headers=hint).json()
-    assert "top_picks" in [s["section_key"] for s in anonymous["sections"]]
+    assert discover_client.get(path, headers=hint).status_code == 401
+    assert discover_client.get(path, headers=auth | hint).status_code == 403
     invalid = discover_client.get(path, headers={"Authorization": "Bearer bad-token"} | hint)
     assert invalid.status_code == 401
 
 
 @pytest.mark.django_db
-def test_checked_top_window_has_only_scoped_ordinals_and_no_other_work(discover_client, users):
+def test_checked_home_window_has_only_scoped_ordinals_and_no_other_work(discover_client, users, monkeypatch):
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
@@ -700,14 +679,22 @@ def test_checked_top_window_has_only_scoped_ordinals_and_no_other_work(discover_
     LibraryItem.objects.create(user=alice, article=marked.article, progress_ratio=1.0)
     LibraryItem.objects.create(user=alice, article=partial.article, progress_ratio=0.97, state="archive")
     LibraryItem.objects.create(user=alice, article=outside.article, progress_ratio=1.0)
-    path = "/discover/sections/top_picks"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "scoped-ordinals-only")
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: None)
+    path = "/discover/feed"
     receipt = "X-ReaderPod-Discover-Completed-V3"
     field = "X-ReaderPod-Discover-Window"
-    headers = {"X-ReaderPod-Discover-Projection-Version": "3", "X-ReaderPod-Discover-Projection": "completed", field: f"{partial.url_hash},{marked.url_hash}"}
+    headers = {
+        "X-Worker-Secret": "scoped-ordinals-only",
+        "X-ReaderPod-Api-User-Id": alice.clerk_user_id,
+        "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Projection": "owner-window",
+        field: f"{partial.url_hash},{marked.url_hash}",
+    }
     auth = {"Authorization": "Bearer tok-alice"}
     with CaptureQueriesContext(connection) as captured:
         result = discover_client.get(path, headers=auth | headers)
-    assert result.status_code == 204 and not result.content
+    assert result.status_code == 200 and result.json()["sections"] == []
     assert result[receipt] == "1"
     assert result["X-ReaderPod-Discover-Policy"] == "completed-v3"
     assert "X-ReaderPod-Discover-Completed" not in result.headers
@@ -719,10 +706,12 @@ def test_checked_top_window_has_only_scoped_ordinals_and_no_other_work(discover_
         assert denied.status_code == 503 and not denied.content
         assert receipt not in denied.headers and "X-ReaderPod-Discover-Policy" not in denied.headers
     assert result["Cache-Control"] == "private, no-store" and "Authorization" in result["Vary"]
-    assert len(captured.captured_queries) == 1
-    assert "library_item" in captured.captured_queries[0]["sql"].lower()
+    sql = [row["sql"].lower() for row in captured.captured_queries]
+    assert any("library_item" in sql_statement for sql_statement in sql)
+    assert not any("discovery_recommendation_snapshot" in sql_statement for sql_statement in sql)
+    assert outside.url_hash not in "".join(sql)
     empty = discover_client.get(path, headers=auth | headers | {field: partial.url_hash})
-    assert empty.status_code == 204 and empty[receipt] == "-"
+    assert empty.status_code == 200 and empty[receipt] == "-"
     for candidate in ("", "bad", f"{partial.url_hash},{partial.url_hash}", ",".join(f"{i:064x}" for i in range(97))):
         denied = discover_client.get(path, headers=auth | headers | {field: candidate})
         assert denied.status_code == 400 and receipt not in denied.headers
@@ -730,47 +719,40 @@ def test_checked_top_window_has_only_scoped_ordinals_and_no_other_work(discover_
         denied = discover_client.get(path, headers=candidate)
         assert denied.status_code == 401 and receipt not in denied.headers
     ordinary = discover_client.get(path, headers=auth)
-    assert ordinary.status_code == 200 and receipt not in ordinary.headers
+    assert ordinary.status_code == 403 and receipt not in ordinary.headers
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("key", ["top_picks", "for_you"])
-def test_cursor_scope_survives_identical_order_without_crossing_user_or_filter(discover_client, users, key):
+def test_internal_selection_cursor_does_not_cross_user_or_filter(users, key):
     _seed_cold_start_catalog()
 
     def request(scope="alice", topics="ai", lang="en", cursor="0"):
-        headers = {"Authorization": f"Bearer tok-{scope}"} if scope else {}
-        return discover_client.get(
-            f"/discover/sections/{key}?limit=1&topics={topics}&preferred_lang={lang}&cursor={cursor}", headers=headers
+        return get_discover_section_page(
+            section_key=key, user=users.get(scope), query_topics=topics.split(","),
+            preferred_lang=lang, limit=1, cursor=cursor,
         )
 
     first = request()
-    assert first.status_code == 200 and first.json()["cards"]
-    cursor = first.json()["next_cursor"]
+    assert first["cards"]
+    cursor = first["next_cursor"]
     assert cursor and str(users["alice"].pk) not in cursor
     same = request(cursor=cursor)
-    assert same.status_code == 200
-    assert same.json()["cards"][0]["canonical_url"] != first.json()["cards"][0]["canonical_url"]
-    assert request(topics="ai,ai", cursor=cursor).status_code == 200
-    assert request("bob").json()["cards"] == first.json()["cards"]
-    changed = [
-        request("bob", cursor=cursor),
-        request("", cursor=cursor),
-        request(topics="ai,fiction", cursor=cursor),
-        request(lang="zh-Hans", cursor=cursor),
-        request(cursor=cursor.rsplit(".", 1)[0] + ".2"),
-    ]
-    statuses = [item.status_code for item in changed]
-    assert statuses == [400] * len(changed), statuses
-    for stale in changed:
-        assert stale.json()["code"] == "invalid_cursor"
-        assert "X-ReaderPod-Discover-Policy" not in stale.headers
+    assert same["cards"][0]["canonical_url"] != first["cards"][0]["canonical_url"]
+    assert request(topics="ai,ai", cursor=cursor)["cards"] == same["cards"]
+    assert request("bob")["cards"] == first["cards"]
+    for variant in (
+        {"scope": "bob"}, {"scope": ""}, {"topics": "ai,fiction"},
+        {"lang": "zh-Hans"}, {"cursor": cursor.rsplit(".", 1)[0] + ".2"},
+    ):
+        with pytest.raises(ValueError):
+            request(**({"cursor": cursor} | variant))
 
 
 @pytest.mark.django_db
 def test_authoritative_personal_response_carries_no_identity_or_read_receipt(discover_client, users):
     header = "X-ReaderPod-Discover-Policy"
-    for path in ("/discover/sections/for_you", "/discover/sections/because_you_read", "/discover/related"):
+    for path in ("/discover/related",):
         signed = discover_client.get(path, headers={"Authorization": "Bearer tok-alice"})
         assert signed.status_code == 200, (path, signed.status_code)
         assert signed[header] == "completed-v3"
@@ -779,7 +761,7 @@ def test_authoritative_personal_response_carries_no_identity_or_read_receipt(dis
         assert "completed-v3" not in str(signed.json())
         assert "X-ReaderPod-Discover-Completed-V3" not in signed.headers
         guest = discover_client.get(path, headers={header: "completed-v3"})
-        assert guest.status_code == 200 and header not in guest.headers
+        assert guest.status_code == 401 and header not in guest.headers
         rejected = discover_client.get(path, headers={"Authorization": "Bearer invalid-token"})
         assert rejected.status_code == 401 and header not in rejected.headers
 
@@ -791,27 +773,23 @@ def test_confirmed_read_before_preview_and_shelf_limits_only(discover_client, us
     first, second = [p.catalog_item for p in picks[:2]]
     completed = LibraryItem.objects.create(user=alice, article=first.article, progress_ratio=1.0)
     LibraryItem.objects.create(user=alice, article=second.article, progress_ratio=0.97, state="archive")
-    path = "/discover/feed?topics=ai"
-    auth = {"Authorization": "Bearer tok-alice"}
 
-    def urls(response):
-        assert response.status_code == 200
-        return {c["canonical_url"] for s in response.json()["sections"] for c in s["cards"]}
+    def urls(payload):
+        return {c["canonical_url"] for s in payload["sections"] for c in s["cards"]}
 
-    feed = discover_client.get(path, headers=auth)
+    feed = build_discover_feed(user=alice, query_topics=["ai"])
     assert first.canonical_url not in urls(feed)
     assert second.canonical_url in urls(feed)
-    detail = discover_client.get("/discover/sections/top_picks?limit=1", headers=auth)
-    assert detail.status_code == 200
-    assert [c["canonical_url"] for c in detail.json()["cards"]] == [second.canonical_url]
-    assert detail.json()["next_cursor"] is None
+    detail = get_discover_section_page(section_key="top_picks", user=alice, limit=1)
+    assert [c["canonical_url"] for c in detail["cards"]] == [second.canonical_url]
+    assert detail["next_cursor"] is None
     completed.progress_ratio = 0
     completed.save(update_fields=["progress_ratio"])
-    assert first.canonical_url in urls(discover_client.get(path, headers=auth))
+    assert first.canonical_url in urls(build_discover_feed(user=alice,query_topics=["ai"]))
 
 
 @pytest.mark.django_db
-def test_private_refresh_returns_only_the_confirmed_intersection_to_its_projection(discover_client, users):
+def test_private_refresh_returns_only_the_confirmed_intersection_to_its_projection(discover_client, users, monkeypatch):
     from apps.discovery.models import DiscoverRecommendationSnapshot
 
     picks, _ = _seed_cold_start_catalog()
@@ -822,47 +800,29 @@ def test_private_refresh_returns_only_the_confirmed_intersection_to_its_projecti
     LibraryItem.objects.create(user=alice, article=unrequested.article, progress_ratio=1.0)
     UserPreference.objects.create(user=alice, personalization_enabled=False)
     path = "/discover/feed"
-    auth = {"Authorization": "Bearer tok-alice"}
-    hint = {"X-ReaderPod-Discover-Projection-Version": "3", "X-ReaderPod-Discover-Projection": "personalized"}
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-only")
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: None)
+    auth = {"Authorization": "Bearer tok-alice", "X-Worker-Secret":"fixture-only",
+            "X-ReaderPod-Api-User-Id":alice.clerk_user_id}
+    hint = {"X-ReaderPod-Discover-Projection-Version": "3", "X-ReaderPod-Discover-Projection": "owner-window"}
     window = "X-ReaderPod-Discover-Window"
     receipt = "X-ReaderPod-Discover-Completed-V3"
     candidates = {window: f"{unfinished.url_hash},{marked.url_hash}"}
-    internal = discover_client.get(path, headers=auth | hint | candidates)
-    assert internal.status_code == 200
-    assert internal[receipt] == "1"
-    assert internal["X-ReaderPod-Discover-Policy"] == "completed-v3"
-    assert "X-ReaderPod-Discover-Completed" not in internal.headers
-    projection = {"X-ReaderPod-Discover-Projection": "personalized"}
-    # During the additive Django-first phase, the predecessor Worker has no version or
-    # window. Its stock response must never be mistaken for a completed-v3 receipt.
-    predecessor = discover_client.get(path, headers=auth | projection)
-    assert predecessor.status_code == 200
-    assert receipt not in predecessor.headers and "X-ReaderPod-Discover-Policy" not in predecessor.headers
-    assert predecessor["Cache-Control"] == "private, no-store"
-    for old in (projection | candidates, projection | {"X-ReaderPod-Discover-Projection-Version": "2"}):
-        denied = discover_client.get(path, headers=auth | old)
-        assert denied.status_code == 503 and not denied.content
-        assert receipt not in denied.headers and "X-ReaderPod-Discover-Policy" not in denied.headers
-    nowindow = discover_client.get(path, headers=auth | hint)
-    assert nowindow.status_code == 200 and nowindow["X-ReaderPod-Discover-Policy"] == "completed-v3"
-    assert receipt not in nowindow.headers
-    empty = discover_client.get(path, headers=auth | hint | {window: unfinished.url_hash})
-    assert empty.status_code == 200 and empty[receipt] == "-"
-    assert empty["Cache-Control"] == "private, no-store"
-    assert "Authorization" in empty["Vary"]
-    assert "completed" not in str(empty.json()).lower()
-    assert internal["Cache-Control"] == "private, no-store"
-    assert "Authorization" in internal["Vary"]
-    assert internal.json()["personalization_state"] == "personalization_disabled"
-    assert internal.json()["sections"] == []
-    assert "completed" not in str(internal.json()).lower()
-    assert all(marked.url_hash not in str(s.payload_json) for s in DiscoverRecommendationSnapshot.objects.all())
-    for other in (auth, auth | hint, hint | candidates, auth | candidates,
-                  auth | hint | {window: "bad"},
-                  auth | hint | {window: ",".join(f"{i:064x}" for i in range(97))}):
-        response = discover_client.get(path, headers=other)
-        assert response.status_code == 200
-        assert receipt not in response.headers
+    result = discover_client.get(path, headers=auth | hint | candidates)
+    assert result.status_code == 200 and result[receipt] == "1"
+    assert result["X-ReaderPod-Discover-Read-History-Policy"] == "meaningful-v1"
+    assert result.json()["sections"] == []
+    assert result.json()["personalization_state"] == "personalization_disabled"
+    assert result["Cache-Control"] == "private, no-store"
+    assert "Authorization" in result["Vary"]
+    assert not DiscoverRecommendationSnapshot.objects.exists()
+    assert discover_client.get(path, headers=auth).status_code == 403
+    assert discover_client.get(path, headers=auth | {"X-ReaderPod-Discover-Projection":"personalized"}).status_code == 403
+    assert discover_client.get(path, headers=auth | hint | {window:"bad"}).status_code == 400
+    assert discover_client.get(path, headers=auth | hint | {window:",".join(f"{i:064x}" for i in range(97))}).status_code == 400
+    assert discover_client.get(path, headers=hint | candidates).status_code == 401
+    none = discover_client.get(path, headers=auth | hint | {window:unfinished.url_hash})
+    assert none.status_code == 200 and none[receipt] == "-"
 
 
 @pytest.mark.django_db
@@ -923,16 +883,16 @@ def test_discover_unresolved_review_never_fills_fresh_or_archive_cards(discover_
     headers = {"Authorization": "Bearer tok-alice"}
 
     def results():
-        home = discover_client.get("/discover/feed?topics=ai", headers=headers)
-        detail = discover_client.get("/discover/sections/top_picks", headers=headers)
+        home = build_discover_feed(user=users["alice"],query_topics=["ai"])
+        detail = get_discover_section_page(section_key="top_picks", user=users["alice"])
         related = discover_client.get("/discover/related?article_id=" + str(anchor.article_id), headers=headers)
-        assert home.status_code == detail.status_code == related.status_code == 200
+        assert related.status_code == 200
 
         def shown(cards):
             return target.canonical_url in {row["canonical_url"] for row in cards}
         return [
-            shown([c for section in home.json()["sections"] for c in section["cards"]]),
-            shown(detail.json()["cards"]),
+            shown([c for section in home["sections"] for c in section["cards"]]),
+            shown(detail["cards"]),
             shown(related.json()["cards"]),
         ]
 
@@ -1029,9 +989,7 @@ def test_d_r01_actions_do_not_claim_reading_and_reset_suppresses_old_anchors(dis
     headers = {"Authorization": "Bearer tok-alice"}
 
     def home():
-        response = discover_client.get("/discover/feed", headers=headers)
-        assert response.status_code == 200
-        body = response.json()
+        body = build_discover_feed(user=user)
         return body["personalization_state"], {s["section_key"]: s for s in body["sections"]}
 
     def related():
@@ -1052,8 +1010,8 @@ def test_d_r01_actions_do_not_claim_reading_and_reset_suppresses_old_anchors(dis
     assert record_engagement_event(user=user, catalog_item_id=anchor.pk, event_type="valid_read", dwell_seconds=30)
     assert record_engagement_event(user=user, catalog_item_id=saved.pk, event_type="favorite")
     cards = home()[1]["because_you_read"]["cards"]
-    assert cards and all(c["reason"]["anchor_article_id"] == str(anchor.article_id) for c in cards)
-    assert any(c["article_id"] == str(target.article_id) for c in cards)
+    assert cards and all(c["reason"]["anchor_article_id"] == anchor.article_id for c in cards)
+    assert any(c["article_id"] == target.article_id for c in cards)
     reset = discover_client.post(
         "/discover/preferences/reset", json={"scope": "history"},
         headers={**headers, "Idempotency-Key": "r01-reset-history"},
@@ -1063,29 +1021,28 @@ def test_d_r01_actions_do_not_claim_reading_and_reset_suppresses_old_anchors(dis
 
 
 @pytest.mark.django_db
-def test_d_r01_only_written_completions_are_read_anchors(discover_client, users):
+def test_d_r01_only_written_completions_are_read_anchors(users):
     picks, _ = _seed_cold_start_catalog()
     anchor, audio = [p.catalog_item for p in picks[:2]]
     audio.content_kind = CatalogItem.ContentKind.PODCAST_EPISODE
     audio.save(update_fields=["content_kind"])
-    headers = {"Authorization": "Bearer tok-alice"}
+    def related_to_reading():
+        return get_discover_section_page(section_key="because_you_read", user=users["alice"])["cards"]
 
     def completion(item):
         assert record_engagement_event(user=users["alice"], catalog_item_id=item.pk, event_type="completion")
-        res = discover_client.get("/discover/sections/because_you_read", headers=headers)
-        assert res.status_code == 200
-        return res.json()["cards"]
+        return related_to_reading()
 
     assert completion(audio) == []
     cards = completion(anchor)
-    assert cards and all(c["reason"]["anchor_article_id"] == str(anchor.article_id) for c in cards)
+    assert cards and all(str(c["reason"]["anchor_article_id"]) == str(anchor.article_id) for c in cards)
     anchor.source.is_withdrawn = True
     anchor.source.save(update_fields=["is_withdrawn"])
-    assert not discover_client.get("/discover/sections/because_you_read", headers=headers).json()["cards"]
+    assert not related_to_reading()
 
 
 @pytest.mark.django_db
-def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_client):
+def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(users):
     from django.utils import timezone
 
     picks, hn = _seed_cold_start_catalog()
@@ -1104,9 +1061,8 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
     )
 
     def listed():
-        res = discover_client.get("/discover/sections/trending")
-        assert res.status_code == 200
-        return {c["catalog_item_id"] for c in res.json()["cards"]}
+        res = get_discover_section_page(section_key="trending", user=users["alice"])
+        return {str(c["catalog_item_id"]) for c in res["cards"]}
 
     key = str(item.pk)
     states = [key in listed()]
@@ -1128,7 +1084,7 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
 
 
 @pytest.mark.django_db
-def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_save(discover_client, users):
+def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_save(discover_client, users, monkeypatch):
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
@@ -1136,21 +1092,23 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
     target, other = [p.catalog_item for p in picks[:2]]
     alice = {"Authorization": "Bearer tok-alice"}
     bob = {"Authorization": "Bearer tok-bob"}
-    first = "/discover/sections/top_picks?limit=1"
+    first = "/discover/feed"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-read-completion")
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: None)
     card_window = {
+        "X-Worker-Secret": "fixture-read-completion",
         "X-ReaderPod-Discover-Projection-Version": "3",
-        "X-ReaderPod-Discover-Projection": "completed",
+        "X-ReaderPod-Discover-Projection": "owner-window",
         "X-ReaderPod-Discover-Window": other.url_hash + "," + target.url_hash,
     }
     receipt = "X-ReaderPod-Discover-Completed-V3"
 
     def visible(headers):
-        response = discover_client.get("/discover/feed?topics=ai", headers=headers)
-        assert response.status_code == 200
-        feed = {card["canonical_url"] for shelf in response.json()["sections"] for card in shelf["cards"]}
-        response = discover_client.get(first, headers=headers)
-        assert response.status_code == 200
-        top = response.json()["cards"][0]["canonical_url"]
+        actor = users["alice"] if headers == alice else users["bob"]
+        payload = build_discover_feed(user=actor,query_topics=["ai"])
+        feed = {card["canonical_url"] for shelf in payload["sections"] for card in shelf["cards"]}
+        section = get_discover_section_page(section_key="top_picks", user=actor, limit=1)
+        top = section["cards"][0]["canonical_url"]
         return target.canonical_url in feed, target.canonical_url == top
 
     def signal(kind, seconds):
@@ -1162,30 +1120,37 @@ def test_unsaved_completion_is_shared_private_evidence_not_a_bare_open_or_queue_
         return response.json()["accepted"]
 
     def proof(headers):
+        actor = users["alice"] if headers == alice else users["bob"]
         with CaptureQueriesContext(connection) as queries:
-            res = discover_client.get(first, headers=headers | card_window)
-        assert res.status_code == 204 and not res.content
-        assert len(queries.captured_queries) == 1
+            res = discover_client.get(first, headers=headers | card_window | {
+                "X-ReaderPod-Api-User-Id": actor.clerk_user_id,
+            })
+        assert res.status_code == 200 and res.json()["sections"] == []
+        assert not any("discovery_recommendation_snapshot" in q["sql"].lower() for q in queries.captured_queries)
         return res[receipt]
 
     assert not signal("valid_read", None)
     assert not signal("valid_read", 14)
     assert signal("valid_read", 15)
     assert visible(alice) == (True, True) and proof(alice) == "-"
-    old_next = discover_client.get(first, headers=alice).json()["next_cursor"]
+    old_next = get_discover_section_page(section_key="top_picks", user=users["alice"], limit=1)["next_cursor"]
     assert old_next
     assert signal("completion", 120) and signal("completion", 120)
     assert not LibraryItem.objects.filter(user=users["alice"]).exists()
     assert proof(alice) == "1" and proof(bob) == "-"
     assert visible(alice) == (False, False)
-    assert visible(bob) == (True, True) and visible({}) == (True, True)
-    assert discover_client.get(first + "&cursor=" + old_next, headers=alice).status_code == 400
+    assert visible(bob) == (True, True)
+    assert discover_client.get(first).status_code == 401
+    with pytest.raises(ValueError):
+        get_discover_section_page(section_key="top_picks", user=users["alice"], cursor=old_next, limit=1)
+    retired = discover_client.get("/discover/sections/top_picks?cursor=" + old_next, headers=alice)
+    assert retired.status_code == 410 and receipt not in retired.headers
     personal = discover_client.get(
         "/discover/feed?topics=ai",
         headers=alice | card_window | {"X-ReaderPod-Discover-Projection": "personalized"},
     )
-    assert personal.status_code == 200 and personal[receipt] == "1"
-    assert receipt not in str(personal.json()) and target.url_hash not in str(personal.json())
+    assert personal.status_code == 403 and receipt not in personal.headers
+    assert target.url_hash.encode() not in personal.content
     UserPreference.objects.filter(user=users["alice"]).update(personalization_enabled=False)
     assert visible(alice) == (False, False) and proof(alice) == "1"
     assert visible(bob) == (True, True)
@@ -1341,3 +1306,200 @@ def test_viewport_history_is_bound_to_the_mounted_release_before_any_write(users
     assert accepted.status_code == 200 and accepted["X-ReaderPod-Django-Artifact"] == artifact
     assert accepted.json()["seen"] == [work]
     assert DiscoverViewportFact.objects.filter(work_key=work).count() == 1
+
+
+@pytest.mark.django_db
+def test_home_owner_window_reuses_existing_account_state_without_another_pager(discover_client, users, monkeypatch):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.discovery import service
+    from apps.discovery.models import DiscoverRecommendationSnapshot
+
+    picks, _ = _seed_cold_start_catalog()
+    finished, muted, unread = (pick.catalog_item for pick in picks)
+    alice, bob = users["alice"], users["bob"]
+    LibraryItem.objects.create(user=alice, article=finished.article, progress_ratio=1.0)
+    service.update_preferences(alice, preferred_topics=["AI", "astronomy"])
+    service.update_preferences(bob, preferred_topics=["physics"])
+    assert service.submit_feedback(
+        user=alice, action="not_interested", target_type="article", target_value=str(muted.article_id)
+    )
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "private-window-test-only")
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: "c" * 64)
+
+    def no_second_pager(**_kwargs):
+        pytest.fail("Home window receipt must not invoke backend candidate paging")
+
+    monkeypatch.setattr("apps.discovery.service.build_discover_feed", no_second_pager)
+    projection = {
+        "X-Worker-Secret": "private-window-test-only",
+        "X-ReaderPod-Discover-Projection": "owner-window",
+        "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": f"{muted.url_hash},{unread.url_hash},{finished.url_hash}",
+        "X-ReaderPod-Expected-Django-Artifact": "c" * 64,
+    }
+
+    def call(actor, **headers):
+        auth = {
+            "Authorization": f"Bearer tok-{actor}",
+            "X-ReaderPod-Api-User-Id": users[actor].clerk_user_id,
+        }
+        return discover_client.get("/discover/feed", headers=projection | auth | headers)
+
+    with CaptureQueriesContext(connection) as queries:
+        first = call("alice")
+    assert first.status_code == 200
+    assert first["X-ReaderPod-Discover-Owner-Window"] == "owner-window-v1"
+    assert first["X-ReaderPod-Discover-Completed-V3"] == "2"
+    assert first["X-ReaderPod-Discover-Excluded"] == "0"
+    assert first["X-ReaderPod-Django-Artifact"] == "c" * 64
+    assert first["Cache-Control"] == "private, no-store" and "Authorization" in first["Vary"]
+    assert first.json() == {"sections": [], "personalization_state": "personalized", "preferred_topics": ["ai", "astronomy"]}
+    assert not any(q["sql"].split(maxsplit=1)[0].lower() in {"insert", "update", "delete"} for q in queries.captured_queries)
+    assert not DiscoverRecommendationSnapshot.objects.exists()
+
+    second = call("bob")
+    assert second.status_code == 200
+    assert second["X-ReaderPod-Discover-Completed-V3"] == second["X-ReaderPod-Discover-Excluded"] == "-"
+    assert second.json()["preferred_topics"] == ["physics"]
+    assert call("bob", **{"X-ReaderPod-Api-User-Id": alice.clerk_user_id}).status_code == 403
+    assert call("alice", **{"X-Worker-Secret": ""}).status_code == 403
+    assert call("alice", **{"X-ReaderPod-Expected-Django-Artifact": "d" * 64}).status_code == 503
+    assert call("alice", **{"X-ReaderPod-Discover-Window": f"{unread.url_hash},{unread.url_hash}"}).status_code == 400
+    assert call("alice", **{"X-ReaderPod-Discover-Window": ""}).status_code == 400
+    podcast_only_headers = {key: value for key, value in projection.items() if key != "X-ReaderPod-Discover-Window"}
+    podcast_only = discover_client.get("/discover/feed", headers=podcast_only_headers | {
+        "Authorization": "Bearer tok-alice", "X-ReaderPod-Api-User-Id": alice.clerk_user_id,
+    })
+    assert podcast_only.status_code == 200
+    assert podcast_only["X-ReaderPod-Discover-Completed-V3"] == podcast_only["X-ReaderPod-Discover-Excluded"] == "-"
+
+    service.update_preferences(alice, personalization_enabled=False)
+    disabled = call("alice")
+    assert disabled["X-ReaderPod-Discover-Completed-V3"] == "2"
+    assert disabled["X-ReaderPod-Discover-Excluded"] == "0"
+    assert disabled.json()["preferred_topics"] == []
+
+
+@pytest.mark.django_db
+def test_home_owner_window_meaningful_history_and_explicit_unread_are_owner_scoped(discover_client, users, monkeypatch):
+    from django.utils import timezone
+
+    from apps.library.reading import apply_reading_change
+    from apps.sync.models import ReadingHistoryEvent
+
+    picks, _ = _seed_cold_start_catalog()
+    rows = [pick.catalog_item for pick in picks]
+    alice, bob = users["alice"], users["bob"]
+    lib = LibraryItem.objects.create(user=alice, article=rows[0].article)
+    clock = timezone.now() - timedelta(minutes=10)
+    issues = {
+        "X-Worker-Secret": "fixture-history-only",
+        "X-ReaderPod-Discover-Projection": "owner-window",
+        "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": ",".join(row.article.url_hash for row in rows),
+    }
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-history-only")
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: None)
+    policy = "X-ReaderPod-Discover-Read-History-Policy"
+    history = "X-ReaderPod-Discover-Read-History-V1"
+
+    def visit(actor, index, event_type, offset, duration=24, verified=True):
+        ReadingHistoryEvent.objects.create(
+            user=actor, verified_article=rows[index].article if verified else None,
+            event_type=event_type, occurred_at=clock + timedelta(seconds=offset), duration_seconds=duration,
+        )
+
+    def home(actor):
+        res = discover_client.get("/discover/feed", headers=issues | {
+            "Authorization": f"Bearer tok-{actor}",
+            "X-ReaderPod-Api-User-Id": users[actor].clerk_user_id,
+        })
+        assert res.status_code == 200
+        assert res[policy] == "meaningful-v1" and res["X-ReaderPod-Discover-Completed-V3"] == "-"
+        return res[history]
+
+    visit(alice, 0, "read_session", 1)
+    visit(alice, 1, "opened", 1)
+    visit(alice, 2, "listened_session", 1)
+    visit(alice, 2, "read_session", 1, duration=14)
+    visit(alice, 2, "read_session", 1, verified=False)
+    visit(bob, 2, "read_session", 1)
+    assert home("alice") == "0"
+    assert home("bob") == "2"
+
+    at = clock + timedelta(seconds=40)
+    fields = apply_reading_change(lib, {"read_action": "mark_unread", "read_revision": 0}, client_ts=at, sync=True)
+    lib.save(update_fields=fields)
+    assert lib.marked_unread_at == at and lib.marked_unread_revision == 1
+    visit(alice, 0, "read_session", 39)
+    visit(alice, 0, "read_session", 40)
+    assert home("alice") == "-"
+    fields = apply_reading_change(lib, {"progress_ratio": 0.7, "read_revision": 1},
+                                  client_ts=clock + timedelta(seconds=70), sync=True)
+    lib.save(update_fields=fields)
+    assert home("alice") == "-"
+    visit(alice, 0, "read_session", 41)
+    assert home("alice") == "0"
+    LibraryItem.objects.filter(pk=lib.pk).update(read_revision=2)  # legacy rollback writer: fence did not advance
+    assert home("alice") == "-"
+    assert home("bob") == "2"
+
+@pytest.mark.django_db
+def test_existing_public_read_receipt_replay_is_owner_only_and_does_not_requery_rights(
+    discover_client, users, settings, monkeypatch,
+):
+    from uuid import uuid4
+
+    from django.utils import timezone
+
+    from apps.sync.models import ReadingHistoryEvent, SyncChangeLog
+
+    picks, _ = _seed_cold_start_catalog()
+    target = picks[0].catalog_item
+    alice, bob = users["alice"], users["bob"]
+    settings.WORKER_SHARED_SECRET = "synthetic-reading-receipt"
+    artifact = "a" * 64
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: artifact)
+    proof = {
+        "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+        "X-ReaderPod-Api-User-Id": alice.clerk_user_id,
+        "X-ReaderPod-Discover-Projection": "completed",
+        "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": target.url_hash,
+        "X-ReaderPod-Expected-Django-Artifact": artifact,
+    }
+    session = uuid4()
+    payload = {
+        "event_type": "valid_read", "dwell_seconds": 31,
+        "session_id": str(session),
+        "occurred_at": (timezone.now()-timedelta(seconds=31)).isoformat(),
+        "publication_version": "b" * 64,
+    }
+    route = "/discover/reading-receipts-v1"
+
+    def post(suffix="", data=payload, headers=proof):
+        return discover_client.post(route+suffix, headers=headers, json=data)
+
+    assert post(headers=proof | {"X-ReaderPod-Expected-Django-Artifact": "f" * 64}).status_code == 503
+    assert post("/lookup").json()["status"] == "missing"
+    assert not ReadingHistoryEvent.objects.exists()
+    assert post().json() == {
+        "accepted": True, "event_type": "valid_read", "content_source": "published_public_prose_v1",
+        "session_id": str(session), "publication_version": payload["publication_version"],
+    }
+    assert ReadingHistoryEvent.objects.get(pk=session).user == alice
+    assert SyncChangeLog.objects.filter(user=alice, entity_id=session).count() == 1
+    assert not LibraryItem.objects.exists()
+    DiscoverySource.objects.filter(pk=target.source_id).update(is_withdrawn=True)
+    # Old success remains a private fact after withdrawal; cannot authorize new work.
+    assert post("/lookup").json()["status"] == "matched"
+    assert post("/lookup", data=payload | {"publication_version": "c" * 64}).json()["status"] == "conflict"
+    assert post("/lookup", headers=proof | {"X-ReaderPod-Discover-Window": "d" * 64}).json()["status"] == "conflict"
+    bob_headers = proof | {"X-ReaderPod-Api-User-Id": bob.clerk_user_id}
+    assert post("/lookup", headers=bob_headers).json()["status"] == "missing"
+    assert post(headers=bob_headers).json()["accepted"] is False
+    assert post(data=payload | {"session_id": str(uuid4())}).json()["accepted"] is False
+    assert post().json()["accepted"] is True
+    assert ReadingHistoryEvent.objects.count() == SyncChangeLog.objects.filter(entity_id=session).count() == 1

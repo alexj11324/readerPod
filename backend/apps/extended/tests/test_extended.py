@@ -6,6 +6,7 @@ import pytest
 
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
+    BrowserExtensionToken,
     ExportDeliveryLog,
     ExportIntegration,
     ExtendedDocument,
@@ -184,6 +185,14 @@ def test_newsletter_alias_rotation_blocked_senders_and_inbound_webhook(ext_clien
     assert item.state == LibraryItem.State.INBOX
     assert item.saved_via == "newsletter_forwarding"
 
+    bob = ext_users["bob"]
+    bob_alias = ext_client.get("/newsletters/alias", headers=_auth("tok-bob"))
+    assert bob_alias.status_code == 200
+    assert bob_alias.json()["address"] not in {addr1, addr2}
+    assert NewsletterAlias.objects.get(local_part=local2).user_id == alice.id
+    assert not LibraryItem.objects.filter(user=bob, article=article).exists()
+
+
     # Duplicate message_id -> ignored_duplicate
     dup = ext_client.post(
         "/internal/newsletters/inbound",
@@ -203,10 +212,11 @@ def test_newsletter_alias_rotation_blocked_senders_and_inbound_webhook(ext_clien
 
 
 @pytest.mark.django_db
-def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users):
+def test_gmail_blocks_unsafe_oauth_but_existing_disconnect_and_extension_work(ext_client, ext_users, settings):
+    settings.WORKER_SHARED_SECRET = "synthetic-extension-service"
     alice = ext_users["alice"]
 
-    # Gmail connect & disconnect purges refresh token
+    # Without a verified continuation, connect must write nothing.
     conn = ext_client.post(
         "/newsletters/gmail",
         json={
@@ -217,8 +227,12 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
         },
         headers=_auth("tok-alice"),
     )
-    assert conn.status_code == 200
-    assert conn.json()["status"] == "active"
+    assert conn.status_code == 503
+    assert not GmailConnection.objects.filter(user=alice).exists()
+
+    GmailConnection.objects.create(
+        user=alice, status=GmailConnection.Status.ACTIVE, encrypted_refresh_token=b"synthetic-existing"
+    )
 
     disc = ext_client.delete("/newsletters/gmail", headers=_auth("tok-alice"))
     assert disc.status_code == 204
@@ -238,7 +252,7 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
     assert issued.json()["token_info"]["scopes"] == ["import:write"]
 
     imp = ext_client.post(
-        "/extensions/imports",
+        "/internal/extensions/imports-v1",
         json={
             "url": "https://members.example.com/essay-1",
             "capture_mode": "authorized_dom",
@@ -248,6 +262,7 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
         },
         headers={
             "Authorization": f"Bearer {ext_token}",
+            "X-Worker-Secret": "synthetic-extension-service",
             "Idempotency-Key": "ext-idem-0001",
         },
     )
@@ -259,10 +274,11 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
     rev = ext_client.delete(f"/extensions/tokens/{token_id}", headers=_auth("tok-alice"))
     assert rev.status_code == 204
     imp_after = ext_client.post(
-        "/extensions/imports",
+        "/internal/extensions/imports-v1",
         json={"url": "https://example.com/2", "capture_mode": "url_only"},
         headers={
             "Authorization": f"Bearer {ext_token}",
+            "X-Worker-Secret": "synthetic-extension-service",
             "Idempotency-Key": "ext-idem-0002",
         },
     )
@@ -560,3 +576,63 @@ def test_retired_export_not_discoverable_or_callable_even_with_active_row(
         format_export_payload(retired, {})
     assert list(ExportIntegration.objects.order_by("pk").values()) == before
     assert list(ExportDeliveryLog.objects.order_by("pk").values()) == logs
+
+@pytest.mark.django_db
+def test_private_extension_import_checks_pair_exact_scope_owner_and_revocation(
+    ext_client, ext_users, settings, monkeypatch
+):
+    settings.WORKER_SHARED_SECRET = "synthetic-extension-service"
+    artifact = "a" * 64
+    monkeypatch.setattr("apps.extended.api.mounted_artifact_id", lambda: artifact)
+    tokens = {}
+    for owner in ("alice", "bob"):
+        issued = ext_client.post(
+            "/extensions/tokens", json={"browser": "safari", "label": owner},
+            headers=_auth(f"tok-{owner}"),
+        )
+        assert issued.status_code == 201
+        tokens[owner] = issued.json()["access_token"]
+    tok = BrowserExtensionToken.objects.get(user=ext_users["alice"])
+
+    def submit(token, service=settings.WORKER_SHARED_SECRET, pin=artifact):
+        return ext_client.post(
+            "/internal/extensions/imports-v1",
+            json={
+                "url": "https://members.example.com/exact-extension-fixture",
+                "capture_mode": "authorized_dom",
+                "page_title": "Synthetic",
+                "dom_html": "<article><p>Independent synthetic content.</p></article>",
+            },
+            headers=_auth(token, **{
+                "X-Worker-Secret": service,
+                "X-ReaderPod-Expected-Django-Artifact": pin,
+                "X-ReaderPod-Api-User-Id": str(ext_users["bob"].id),
+                "Idempotency-Key": "same-fixture-idem-key",
+            }),
+        )
+
+    assert submit(tokens["alice"], service="untrusted").status_code == 401
+    assert submit(tokens["alice"], pin="b" * 64).status_code == 401
+    assert submit("rp_ext_" + "Z" * 43).status_code == 401
+    tok.scopes = ["read"]
+    tok.save(update_fields=["scopes"])
+    assert submit(tokens["alice"]).status_code == 401
+    tok.refresh_from_db()
+    assert tok.last_used_at is None
+    assert not LibraryItem.objects.exists()
+    tok.scopes = ["import:write"]
+    tok.save(update_fields=["scopes"])
+    first = submit(tokens["alice"])
+    assert first.status_code == 201
+    assert first.headers["X-ReaderPod-Django-Artifact"] == artifact
+    assert LibraryItem.objects.get(pk=first.json()["library_item_id"]).user == ext_users["alice"]
+    replay = submit(tokens["alice"])
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    second = submit(tokens["bob"])
+    assert second.status_code == 201
+    assert LibraryItem.objects.get(pk=second.json()["library_item_id"]).user == ext_users["bob"]
+    assert second.json()["article_id"] != first.json()["article_id"]
+    ext_client.delete(f"/extensions/tokens/{tok.pk}", headers=_auth("tok-alice"))
+    assert submit(tokens["alice"]).status_code == 401
+    assert LibraryItem.objects.count() == 2

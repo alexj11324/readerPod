@@ -4,7 +4,7 @@
 // check; no reader, history, origin fetch or classifier enters this path.
 import type { DiscoverEnv, DiscoverCatalogSnapshot as Snapshot, DiscoverCatalogArticle as Item } from "./discover";
 import { matchesCatalogJevEvidence } from "./jev";
-import { activeReadingSources, canReadLink, revalidateArticles } from "./reading-catalog";
+import { activeReadingSources, canReadLink, revalidateArticles, type CurrentCatalogBinding } from "./reading-catalog";
 import { chartEpisode, isAcceptedReading, type ReadingFilter } from "./public-reading";
 
 type Card = Parameters<ReadingFilter>[0];
@@ -25,15 +25,20 @@ export async function servingAuthority(
   // Home must combine unknown public results with independent reader
   // exclusions before it can say a sparse recommendation set is exhausted.
   unresolved?: Set<string>,
+  view?: { publishedIndex?: ReadonlyMap<string,Item|null>; signal?:AbortSignal; saveBindings?: Map<string,CurrentCatalogBinding> },
 ): Promise<ReadingFilter | null> {
   if (env.DISCOVER_AUTOMATIC_READING !== "true") return () => true;
   try {
     const wanted = new Set(candidates.map(exactUrl).filter(Boolean));
     if (wanted.size > maximum) return null;
     const selected = new Map<string, Item | null>();
-    for (const row of snapshot.items) {
-      const url = row.canonical_url;
-      if (wanted.has(url)) selected.set(url, selected.has(url) ? null : row);
+    if (view?.publishedIndex) {
+      for (const url of wanted) selected.set(url,view.publishedIndex.get(url) ?? null);
+    } else {
+      for (const row of snapshot.items) {
+        const url = row.canonical_url;
+        if (wanted.has(url)) selected.set(url, selected.has(url) ? null : row);
+      }
     }
     const daily: Item[] = [], imported: Item[] = [], episodes: Item[] = [];
     for (const row of selected.values()) {
@@ -55,7 +60,7 @@ export async function servingAuthority(
     const day = snapshot.daily_run_date || "";
     type Lane = { items: Item[]; response: Promise<Set<string>> };
     const lanes: Lane[] = [];
-    if (imported.length) lanes.push({ items: imported, response: revalidateArticles(env, day, imported, undefined, true) });
+    if (imported.length) lanes.push({ items: imported, response: revalidateArticles(env, day, imported, undefined, true, view?.signal, view?.saveBindings) });
     if (daily.length || episodes.length) {
       const directory = activeReadingSources(env).then(check => {
         if (!check) throw new Error("reading_sources_unavailable");
@@ -101,9 +106,11 @@ export async function wholeWindowAuthority(env: DiscoverEnv, snapshot: Snapshot,
   return unresolved.size ? null : check;
 }
 
-export async function bodyAuthority(env: DiscoverEnv, snapshot: Snapshot | null, url: string) {
+export async function bodyAuthority(
+  env: DiscoverEnv, snapshot: Snapshot | null, url: string, saveBindings?: Map<string,CurrentCatalogBinding>,
+) {
   if (!snapshot?.items.some(row => row.canonical_url === url && isAcceptedReading(row))) return false;
   const candidate = { canonical_url: url };
-  const check = await servingAuthority(env, snapshot, [candidate]);
+  const check = await servingAuthority(env, snapshot, [candidate], undefined, saveBindings ? {saveBindings} : undefined);
   return check ? check(candidate) : null;
 }

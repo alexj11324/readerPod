@@ -634,6 +634,24 @@ interface ParsedIntermediateBlock {
   md_fragment?: string;
 }
 
+interface CanonicalTableLinkCell {
+  row: number;
+  column: number;
+  links: Array<{ id: string; start: number; end: number; href: string }>;
+}
+
+function sourceTableCellHref(href: string | null): string | null {
+  if (!href || href.length > 2_048) return null;
+  try {
+    const url = new URL(href);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname ||
+        url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 function parseTableTokens(
   tokens: Token[],
   startIndex: number,
@@ -645,6 +663,8 @@ function parseTableTokens(
   const headers: string[] = [];
   const rows: string[][] = [];
   const alignments: Array<"left" | "center" | "right" | null> = [];
+  const linkCells: CanonicalTableLinkCell[] = [];
+  let anchors = 0;
 
   let inHead = false;
   let currentRow: string[] = [];
@@ -679,8 +699,26 @@ function parseTableTokens(
       }
       const next = tokens[idx + 1];
       if (next && next.type === "inline") {
-        const cellText = renderInlineChildren(next.children, baseUrl, false).plainText.trim();
-        currentRow.push(cellText);
+        const cell = renderInlineChildren(next.children, baseUrl, false);
+        const text = cell.plainText.trim();
+        // These coordinates are UTF-16 within a cell, never flattened text.
+        const startTrim = cell.plainText.length - cell.plainText.trimStart().length;
+        const row = inHead && headers.length === 0 ? 0 : rows.length + (headers.length === 0 ? 0 : 1);
+        const column = currentRow.length;
+        const links: CanonicalTableLinkCell["links"] = [];
+        for (const span of cell.richSpans) {
+          if (anchors >= 128) break;
+          if (span.kind !== "link") continue;
+          const href = sourceTableCellHref(span.href);
+          const start = Math.max(0, span.start - startTrim);
+          const end = Math.min(text.length, span.end - startTrim);
+          if (!href || end <= start || !text.slice(start, end).trim() ||
+              start < (links.at(-1)?.end ?? 0)) continue;
+          links.push({ id: `r${row}c${column}a${links.length}`, start, end, href });
+          anchors += 1;
+        }
+        if (links.length > 0) linkCells.push({ row, column, links });
+        currentRow.push(text);
         idx += 1;
       } else {
         currentRow.push("");
@@ -704,6 +742,7 @@ function parseTableTokens(
         headers,
         rows,
         alignments,
+        ...(linkCells.length > 0 ? { cell_links_v1: linkCells } : {}),
       },
       ...range,
     },
@@ -1259,13 +1298,14 @@ export function parseMarkdownToCanonicalDocument(
 
     if (overlay) {
       const overlayType = normalizeBlockType(overlay.block_type);
-      if (overlayType === "cover" || overlayType === "video" || overlayType === "tweet") {
+      if (raw.block_type !== "table" &&
+          (overlayType === "cover" || overlayType === "video" || overlayType === "tweet")) {
         blockType = overlayType;
       }
-      if (overlay.level !== undefined && overlay.level !== null) {
+      if (raw.block_type !== "table" && overlay.level !== undefined && overlay.level !== null) {
         level = overlay.level;
       }
-      if (typeof overlay.media_ref === "string" && overlay.media_ref.length > 0) {
+      if (raw.block_type !== "table" && typeof overlay.media_ref === "string" && overlay.media_ref.length > 0) {
         mediaRef = overlay.media_ref;
       }
       if (
@@ -1279,13 +1319,16 @@ export function parseMarkdownToCanonicalDocument(
       if (typeof overlay.alt === "string") {
         altFromSidecar = overlay.alt;
       }
-      if (overlay.media_meta && typeof overlay.media_meta === "object") {
+      // Table geometry and links must come from the same publisher Markdown,
+      // not a stale or unrelated sidecar; legacy clients still see plain cells.
+      if (blockType !== "table" && overlay.media_meta && typeof overlay.media_meta === "object") {
         mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
       }
       if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
         plainText = "";
         richSpans = [];
-      } else if (richSpans.length === 0 && Array.isArray(overlay.rich_spans) && overlay.rich_spans.length > 0) {
+      } else if (blockType !== "table" && richSpans.length === 0 &&
+                 Array.isArray(overlay.rich_spans) && overlay.rich_spans.length > 0) {
         richSpans = overlay.rich_spans;
       }
       if (typeof overlay.legacy_v1_locator_id === "string" && overlay.legacy_v1_locator_id.trim()) {
@@ -1757,17 +1800,26 @@ function serializeLegacyTableMarkdown(
   const padRow = (cells: string[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < colCount; i += 1) {
-      const val = (cells[i] ?? "")
-        .replace(/\\/g, "\\\\")
-        .replace(/\|/g, "\\|")
-        .replace(/\r?\n/g, " ");
+      // Legacy cells are plain strings, not publisher Markdown. Escaping all
+      // inline syntax prevents converting a visible [label](url) into a link.
+      const val = escapeLegacyInlineMarkdown((cells[i] ?? "").replace(/\r?\n/g, " "))
+        .replace(/&/g, "\\&");
       out.push(val);
     }
     return out;
   };
 
   const headerLine = `| ${padRow(headers).join(" | ")} |`;
-  const sepLine = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const rawAlignments = Array.isArray(mediaMeta?.alignments) ? mediaMeta.alignments : [];
+  const alignments = Array.from({ length: colCount }, (_, i) => {
+    switch (rawAlignments[i]) {
+      case "left": return ":---";
+      case "center": return ":---:";
+      case "right": return "---:";
+      default: return "---";
+    }
+  });
+  const sepLine = `| ${alignments.join(" | ")} |`;
   const bodyLines = rows.map((r) => `| ${padRow(r).join(" | ")} |`);
   return [headerLine, sepLine, ...bodyLines].join("\n");
 }

@@ -180,6 +180,8 @@ class ReadingHistoryEvent(models.Model):
     )
     event_type = models.CharField(max_length=24, choices=EventType.choices)
     locator_id = models.CharField(max_length=48, null=True, blank=True)
+    published_read_proof_sha256 = models.CharField(editable=False, max_length=64, null=True)
+    published_content_version = models.PositiveIntegerField(editable=False, null=True)
     duration_seconds = models.PositiveIntegerField(default=0)
     occurred_at = models.DateTimeField(db_index=True)
 

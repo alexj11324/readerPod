@@ -5,7 +5,7 @@ import UIKit
 
 /// Encodes ADR-0047's native-first TextKit 2 highlight presentation rules:
 /// 1. Uses Apple iOS 18+ `NSAttributedString.Key.textHighlightStyle` + `.textHighlightColorScheme`
-///    for `.blue` (`.blue`), `.green` (`.mint`), and `.pink` (`.pink`).
+///    for `.blue` (`.blue`), `.green` (`.mint`), `.pink`, and `.purple`.
 /// 2. Uses a single minimal tight glyph-metric backdrop (`verticalPad = 1.0pt` fixed — NEVER
 ///    scaled by `lineSpacing`) ONLY for `.yellow` because Apple's `TextHighlightColorScheme`
 ///    omits yellow.
@@ -42,6 +42,8 @@ public enum TextKit2HighlightPresentation {
             return .nativeTextKit2(.mint)
         case .pink:
             return .nativeTextKit2(.pink)
+        case .purple:
+            return .nativeTextKit2(.purple)
         case .yellow:
             return .minimalTightBackdrop
         }

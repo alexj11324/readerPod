@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import worker from "../index.ts";
+import worker, {setClerkJwtVerifierForTests} from "../index.ts";
 import test from "node:test";
 import { handleDiscoverCatalogPgSyncQueue } from "../discover-catalog-sync.ts";
 import { resumeManualDiscoverCollection, runManualDiscoverCollection } from "../manual-discover-collection.ts";
@@ -368,7 +368,13 @@ for (const crossing of [false,true]) test(
   const refresh=await worker.fetch(new Request("https://api.example/v1/discover/feed?refresh=1"),{
     ...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",
   }, {waitUntil(){}});
-  assert.ok([200,503].includes(refresh.status));
+  assert.equal(refresh.status,401);
+  setClerkJwtVerifierForTests(async()=>({ok:true,sub:"manual-owner-fixture"}));
+  t.after(()=>setClerkJwtVerifierForTests(null));
+  const signedRefresh=await worker.fetch(new Request("https://api.example/v1/discover/feed?refresh=1",{
+    headers:{Authorization:"Bearer clerk-fixture-manual-owner"},
+  }),{...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
+  assert.equal(signedRefresh.status,503,"unavailable owner history must not trigger collection");
   assert.equal(bucket.records.size,beforeRefresh);
   assert.equal(origins,0);
   assert.deepEqual(queued,[]);

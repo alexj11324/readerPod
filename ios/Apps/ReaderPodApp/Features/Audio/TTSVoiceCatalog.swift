@@ -719,8 +719,8 @@ public enum TTSVoiceCatalog {
 }
 
 /// Live cloud-served TTS voice catalog (`GET /v1/reader-audio/audio/voices?lang=<bcp47>`).
-/// Fetches official voices for ANY language (75+ languages across Edge Neural, Fish Audio, Xiaomi MiMo)
-/// and falls back to `TTSVoiceCatalog.allVoices` only while offline.
+/// The bundled catalog describes saved preferences, not provider readiness.
+/// Only current, explicitly configured remote voices are actionable.
 @MainActor
 @Observable
 public final class RemoteVoiceCatalog {
@@ -729,21 +729,33 @@ public final class RemoteVoiceCatalog {
     public private(set) var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
     public private(set) var loadingLanguages: Set<String> = []
     public private(set) var failedLanguages: Set<String> = []
+    public private(set) var disabledLanguages: Set<String> = []
     private var allFetchedByID: [String: TTSVoiceOption] = [:]
     private var allFetchedByName: [String: TTSVoiceOption] = [:]
+    private var voiceAccount: LiveServicesManager.ProductAccount?
 
     private init() {}
 
+    func resetAccountCatalog() {
+        voiceAccount = nil
+        voicesByLanguage.removeAll()
+        loadingLanguages.removeAll()
+        disabledLanguages.removeAll()
+        failedLanguages.removeAll()
+        allFetchedByID.removeAll()
+        allFetchedByName.removeAll()
+    }
+
     public func voices(forLanguageCode langCode: String, provider: TTSProviderKind? = nil) -> [TTSVoiceOption] {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let pool = voicesByLanguage[normalized] ?? []
         guard let provider else { return pool }
         return pool.filter { $0.provider == provider }
     }
 
     public func availableProviders(forLanguageCode langCode: String) -> [TTSProviderKind] {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let pool = voicesByLanguage[normalized] ?? []
         return TTSProviderKind.allCases.filter { provider in
             pool.contains { $0.provider == provider }
         }
@@ -756,18 +768,24 @@ public final class RemoteVoiceCatalog {
     public func reload(forLanguageCode langCode: String) async {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
         voicesByLanguage.removeValue(forKey: normalized)
+        disabledLanguages.remove(normalized)
         failedLanguages.remove(normalized)
         await loadIfNeeded(forLanguageCode: normalized)
     }
 
     public func loadIfNeeded(forLanguageCode langCode: String) async {
+        guard let account = LiveServicesManager.productAccount else { return }
+        if voiceAccount != account {
+            resetAccountCatalog()
+            voiceAccount = account
+        }
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
         if voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
             return
         }
         failedLanguages.remove(normalized)
         loadingLanguages.insert(normalized)
-        defer { loadingLanguages.remove(normalized) }
+        defer { if voiceAccount == account { loadingLanguages.remove(normalized) } }
 
         var components = URLComponents(
             url: LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/voices"),
@@ -781,37 +799,63 @@ public final class RemoteVoiceCatalog {
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .voices)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 failedLanguages.insert(normalized)
                 return
             }
-            let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
-            let mapped = decoded.voices.compactMap { $0.toOption() }
-            if !mapped.isEmpty {
-                voicesByLanguage[normalized] = mapped
-                failedLanguages.remove(normalized)
-                for v in mapped {
-                    allFetchedByID[v.id] = v
-                    if allFetchedByName[v.displayName] == nil {
-                        allFetchedByName[v.displayName] = v
-                    }
-                }
-            } else {
-                failedLanguages.insert(normalized)
+            let catalog = try Self.decodeAvailability(data, language: normalized)
+            guard !Task.isCancelled, voiceAccount == account, LiveServicesManager.productAccount == account else { return }
+            if catalog.disabled { disabledLanguages.insert(normalized) }
+            voicesByLanguage[normalized] = catalog.voices
+            failedLanguages.remove(normalized)
+            for voice in catalog.voices {
+                allFetchedByID[voice.id] = voice
+                allFetchedByName[voice.displayName] = voice
             }
         } catch {
-            // Gracefully stay on local offline catalog and record failure for Retry UI
-            failedLanguages.insert(normalized)
+            if !Task.isCancelled && voiceAccount == account && LiveServicesManager.productAccount == account {
+                failedLanguages.insert(normalized)
+            }
         }
     }
 
-    private struct CloudVoicesEnvelope: Decodable {
-        let voices: [CloudVoiceDTO]
+    static func decodeAvailability(
+        _ data: Data, language: String
+    ) throws -> (disabled: Bool, voices: [TTSVoiceOption]) {
+        let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
+        guard decoded.direct_synthesis_available == true else { return (true, []) }
+        let voices = decoded.voices.filter { $0.configured == true }
+            .compactMap { $0.toOption() }.filter { $0.supports(languageCode: language) }
+        return (false, voices)
     }
 
+    func permits(_ voice: TTSVoiceOption, language: String) -> Bool {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(language)
+        return !disabledLanguages.contains(normalized) && voicesByLanguage[normalized]?.contains(where: {
+            $0.provider == voice.provider && $0.providerVoiceID == voice.providerVoiceID
+        }) == true
+    }
+
+    func unavailableMessage(for language: String) -> String {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(language)
+        if failedLanguages.contains(normalized) {
+            return "Couldn’t check cloud voices. Check your connection and try again."
+        }
+        if disabledLanguages.contains(normalized) {
+            return "Cloud narration isn’t available right now. Original recordings can still play."
+        }
+        return "This voice isn’t available for the selected language."
+    }
+
+    private struct CloudVoicesEnvelope: Decodable {
+        let direct_synthesis_available: Bool?
+        let voices: [CloudVoiceDTO]
+    }
     private struct CloudVoiceDTO: Decodable {
+        let configured: Bool?
         let id: String
         let display_name: String
         let provider: String
@@ -929,11 +973,7 @@ public struct VoicePickerSheet: View {
                                 systemImage: didFailLoadingVoices ? "wifi.exclamationmark" : "waveform.slash"
                             )
                         } description: {
-                            Text(
-                                didFailLoadingVoices
-                                    ? "Check your internet connection and try loading voices again."
-                                    : "No voices are available for this language right now."
-                            )
+                            Text(remoteCatalog.unavailableMessage(for: activeLanguageCode))
                         } actions: {
                             Button {
                                 selectedTierFilter = nil
@@ -1120,6 +1160,7 @@ public struct VoicePickerSheet: View {
 /// Playback error banner displayed inside `FullAudioPlayerSheet`.
 struct AudioPlayerErrorBannerView: View {
     let message: String
+    var chooseVoice = false
     let onRetry: () -> Void
 
     var body: some View {
@@ -1132,13 +1173,13 @@ struct AudioPlayerErrorBannerView: View {
             Text(message)
                 .font(DesignTokens.Typography.caption.weight(.medium))
                 .foregroundStyle(Color.white)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
 
             Spacer(minLength: DesignTokens.Spacing.xs)
 
             Button(action: onRetry) {
-                Text("Retry")
+                Text(chooseVoice ? "Voices" : "Retry")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
                     .padding(.horizontal, DesignTokens.Spacing.md)
@@ -1148,7 +1189,7 @@ struct AudioPlayerErrorBannerView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Retry playback")
+            .accessibilityLabel(chooseVoice ? "Choose another voice" : "Retry playback")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.xs)
@@ -1160,69 +1201,5 @@ struct AudioPlayerErrorBannerView: View {
             RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                 .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
         )
-    }
-}
-
-/// Empty transcript state inside `FullAudioPlayerSheet` with a direct `"Generate Transcript"` CTA.
-struct AudioPlayerEmptyTranscriptView: View {
-    @Bindable var controller: AudioPlayerController
-
-    var body: some View {
-        ContentUnavailableView {
-            Label(
-                controller.isActiveItemUntranscribable ? "Transcript Unavailable" : "No Transcript Yet",
-                systemImage: "text.quote"
-            )
-        } description: {
-            Text(
-                controller.isActiveItemUntranscribable
-                    ? "Transcript unavailable for this source."
-                    : "Generate a synced transcript to read along or jump to any moment."
-            )
-        } actions: {
-            if !controller.isActiveItemUntranscribable {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    Button {
-                        controller.generateTranscriptForActiveItem()
-                    } label: {
-                        HStack(spacing: DesignTokens.Spacing.sm) {
-                            if controller.isGeneratingTranscript {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(DesignTokens.Colors.obsidianCanvas)
-                            } else {
-                                Image(systemName: "waveform.and.magnifyingglass")
-                            }
-                            Text(controller.isGeneratingTranscript ? "Transcribing..." : "Generate Transcript")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                        }
-                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
-                        .padding(.horizontal, DesignTokens.Spacing.lg)
-                        .frame(minHeight: 44)
-                        .background(Color.white.opacity(0.94), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.isGeneratingTranscript)
-                    .accessibilityIdentifier("audioPlayer.generateTranscript")
-
-                    if controller.isGeneratingTranscript {
-                        Button {
-                            controller.cancelTranscriptGeneration()
-                        } label: {
-                            Text("Cancel")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, DesignTokens.Spacing.md)
-                                .frame(minHeight: 44)
-                                .background(Color.white.opacity(0.16), in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .foregroundStyle(Color.white)
     }
 }

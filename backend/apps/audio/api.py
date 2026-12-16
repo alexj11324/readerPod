@@ -4,11 +4,14 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from django.db import transaction
+from django.http import HttpResponse
+
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.accounts.models import UserProfile
+from apps.audio.episode_transcript import transcript_presence
 from apps.audio.models import AudioPlaybackQueueItem, AudioSegment, AudioTrack, Highlight
 from apps.audio.service import (
     AudioNotFoundError,
@@ -29,6 +32,7 @@ from apps.audio.service import (
     update_reading_progress,
 )
 from apps.library.models import LibraryItem
+from apps.sync.api import paired_sync_owner
 from apps.library.reading import ProgressConflict, completion_fields
 
 logger = logging.getLogger(__name__)
@@ -762,145 +766,39 @@ def get_audio_quota(request: Any):
 
 
 class TranscribeRequestSchema(Schema):
-    audio_url: str
-    language: str | None = None
-    verbatim: bool = False
-    keyterms: list[str] | None = None
+    model_config = {"extra": "forbid"}
+    library_item_id: UUID
+    article_id: UUID
+    content_version: int = Field(ge=1, strict=True)
 
 
-@router.post("/audio/transcribe")
-def transcribe_missing_transcript(
-    request: Any,
-    payload: TranscribeRequestSchema,
-) -> Any:
-    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway.
+@router.post(
+    "/audio/transcribe",
+    auth=paired_sync_owner,
+    response={409: ErrorResponseSchema, 503: ErrorResponseSchema},
+    operation_id="transcribeMissingTranscript",
+)
+def transcribe_missing_transcript(request: Any, payload: TranscribeRequestSchema, response: HttpResponse):
+    """Recheck the exact signed-in episode without a second inference or raw URL.
 
-    Supports both synchronous JSON responses and Server-Sent Events (`Accept: text/event-stream`)
-    with live stage status, 5-second keepalive heartbeats, progressive segment emission, and
-    structured `FishSTTError` reporting.
+    No reviewed first-use consent issuer is deployed for this route. A service
+    credential, caller declaration or missing publisher transcript cannot
+    substitute for that approval. Existing authorized transcripts stay readable.
     """
-    import concurrent.futures
-    import json
-    import time
+    from apps.discovery.paired_rpc import confirmed, verified_mount
 
-    from django.http import StreamingHttpResponse
-
-    from apps.audio.tts_providers import FishAudioSTTService, FishSTTError
-
-    stt = FishAudioSTTService()
-    if not stt.is_configured:
-        return 503, {
-            "code": "STT_GATEWAY_NOT_CONFIGURED",
-            "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
-        }
-
-    accept_header = str(request.headers.get("Accept", "") or "").lower()
-    wants_sse = "text/event-stream" in accept_header
-
-    if not wants_sse:
-        try:
-            result = stt.transcribe_audio_url(
-                payload.audio_url,
-                language=payload.language,
-                verbatim=payload.verbatim,
-                keyterms=payload.keyterms,
-            )
-            return 200, result
-        except FishSTTError as exc:
-            http_status = (
-                exc.status_code
-                if exc.status_code in {400, 413, 415, 429, 502, 503, 504}
-                else 502
-            )
-            return http_status, {
-                "code": exc.error_code,
-                "message": exc.message,
-            }
-        except Exception as exc:
-            return 502, {
-                "code": "STT_UPSTREAM_ERROR",
-                "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
-            }
-
-    def _sse_frame(event_payload: dict[str, Any]) -> str:
-        return f"data: {json.dumps(event_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-
-    def _stream_events():
-        yield _sse_frame(
-            {
-                "type": "status",
-                "stage": "downloading",
-                "message": "Fetching episode audio…",
-            }
-        )
-        try:
-            audio_bytes, content_type, filename = stt.download_audio_url(payload.audio_url)
-            yield _sse_frame(
-                {
-                    "type": "status",
-                    "stage": "transcribing",
-                    "message": "Transcribing with Fish Audio…",
-                    "audio_bytes": len(audio_bytes),
-                }
-            )
-
-            started_at = time.monotonic()
-            heartbeat_interval = max(0.01, float(getattr(stt, "HEARTBEAT_INTERVAL_SECONDS", 5.0)))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(
-                    stt.transcribe_bytes,
-                    audio_bytes,
-                    filename=filename,
-                    content_type=content_type,
-                    language=payload.language,
-                    verbatim=payload.verbatim,
-                    keyterms=payload.keyterms,
-                )
-                while True:
-                    try:
-                        result = future.result(timeout=heartbeat_interval)
-                        break
-                    except concurrent.futures.TimeoutError:
-                        elapsed = round(time.monotonic() - started_at, 1)
-                        yield _sse_frame(
-                            {
-                                "type": "heartbeat",
-                                "stage": "transcribing",
-                                "elapsed_seconds": elapsed,
-                            }
-                        )
-
-            segments = result.get("segments") or []
-            total = len(segments)
-            for idx, seg in enumerate(segments):
-                yield _sse_frame(
-                    {
-                        "type": "segment",
-                        "index": idx,
-                        "total": total,
-                        "segment": seg,
-                    }
-                )
-            yield _sse_frame({"type": "done", **result})
-        except FishSTTError as exc:
-            yield _sse_frame(
-                {
-                    "type": "error",
-                    "code": exc.error_code,
-                    "message": exc.message,
-                }
-            )
-        except Exception:
-            logger.exception("Fish Audio transcribe-2-pro request failed")
-            yield _sse_frame(
-                {
-                    "type": "error",
-                    "code": "STT_UPSTREAM_ERROR",
-                    "message": "Fish Audio transcribe-2-pro request failed.",
-                }
-            )
-
-    response = StreamingHttpResponse(_stream_events(), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    confirmed(response, verified_mount(request))
+    response["Vary"] = "Authorization"
+    user = _get_current_user(request)
+    item = LibraryItem.readable_by(user).filter(
+        id=payload.library_item_id, article_id=payload.article_id,
+        article__content_version=payload.content_version,
+    ).first()
+    if item is None or not item.permits_full_content:
+        return Status(409, ErrorResponseSchema(code="transcript_changed", message="Refresh this episode."))
+    observed = transcript_presence(user, item)
+    if observed.transcript:
+        return Status(409, ErrorResponseSchema(code="transcript_exists", message="Read the existing transcript."))
+    if observed.status == "processing":
+        return Status(409, ErrorResponseSchema(code="transcript_processing", message="Transcription is already in progress."))
+    return Status(503, ErrorResponseSchema(code="transcript_unavailable", message="Transcription is unavailable."))

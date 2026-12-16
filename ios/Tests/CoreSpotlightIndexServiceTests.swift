@@ -580,10 +580,23 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             importStatus: "ready"
         )
 
-        try db.upsert(publicRecord)
-        try db.upsert(privateNewsletterRecord)
-        try db.upsert(localP1EPUBRecord)
-        try db.upsert(secondPublicRecord)
+        let owner = try XCTUnwrap(ReadingProjection.ownerKey("acct-alpha"))
+        for var row in [publicRecord, privateNewsletterRecord, localP1EPUBRecord, secondPublicRecord] {
+            row.readOwnerKey = owner
+            try db.upsert(row)
+        }
+        var guest = publicRecord
+        guest.id = "guest-item"
+        guest.articleID = "guest-article"
+        guest.title = "Guest-exclusive embargo"
+        var beta = publicRecord
+        beta.id = "beta-item"
+        beta.articleID = "beta-article"
+        beta.title = "Beta-exclusive embargo"
+        beta.readOwnerKey = ReadingProjection.ownerKey("acct-beta")
+        try db.upsert(guest)
+        try db.upsert(beta)
+        try db.setShareRecipient(owner)
 
         let store = ReaderPodAppStore(
             database: db,
@@ -594,6 +607,16 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
         )
         store.isAuthenticated = true
+        store.reloadFromDatabase()
+        XCTAssertEqual(store.items.count, 4)
+        XCTAssertTrue(store.searchResults(for: "embargo").isEmpty)
+        // Defense in depth: a stale mixed presentation must not be indexed
+        // or resolve a deep link, even if an old callback injects rows.
+        let unrelated = [guest, beta].map {
+            LibraryItemViewModel(from: $0, blocks: [], transcriptSegments: [])
+        }
+        store.items.append(contentsOf: unrelated)
+        XCTAssertTrue(store.searchResults(for: "embargo").isEmpty)
 
         // 1. Default state: Spotlight OFF (0 indexed), GRDB FTS5 search works immediately.
         XCTAssertFalse(store.isSpotlightIndexingEnabled)
@@ -607,6 +630,16 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:gmail-sec-1"])
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:p1-epub-1"])
+        for item in unrelated {
+            store.scheduleSpotlightUpsert(for: item)
+            let outcome = await store.handleSpotlightIdentifier("article:" + item.articleID)
+            guard case .denied = outcome else { return XCTFail("Other owner opened from Spotlight") }
+        }
+        await Task.yield()
+        _ = await store.flushSpotlightIndexing()
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:guest-article"])
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:beta-article"])
+        store.items.removeAll { row in unrelated.contains(where: { $0.id == row.id }) }
 
         // 3. Metadata update (setTags) updates Spotlight asynchronously off MainActor.
         store.setTags(["swift6", "spotlight"], for: "lib-fts-1")
@@ -670,7 +703,12 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertEqual(store.searchResults(for: "FTS5").map(\.id), ["lib-fts-1"])
 
         // 8. Sign-out wipes Spotlight AND resets opt-in flags to fail-closed false so next account never inherits opt-in.
+        activeAccount.withLock { $0 = nil }
         await store.signOut()
+        XCTAssertEqual(store.items.map(\.id), [guest.id])
+        XCTAssertEqual(store.searchResults(for: "embargo").map(\.id), [guest.id])
+        XCTAssertNotNil(try db.fetchItem(id: publicRecord.id))
+        XCTAssertNotNil(try db.fetchItem(id: beta.id))
         XCTAssertFalse(store.isSpotlightIndexingEnabled)
         XCTAssertFalse(store.includePrivateSpotlightContent)
         XCTAssertFalse(settingsStore.loadSettings().isSpotlightIndexingEnabled)

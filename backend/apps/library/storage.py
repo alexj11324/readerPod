@@ -361,6 +361,26 @@ class ArticleContentRepository:
     def _write_markdown_enabled() -> bool:
         return bool(getattr(settings, "CONTENT_WRITE_MARKDOWN", True))
 
+    def read_library_content(
+        self, item: Any, *, requesting_user_id: UUID | str, allow_preview: bool = False,
+    ) -> dict[str, Any] | None:
+        """Resolve a saved item against the current article before any R2 access."""
+        article = item.article
+        if str(item.user_id) != str(requesting_user_id):
+            raise TenantIsolationError("Library item not accessible")
+        if item.permits_full_content:
+            return self.read_article_content(article, requesting_user_id=requesting_user_id)
+        if not allow_preview or not item.permits_preview:
+            return None
+        assert_can_read_article(
+            visibility_zone=article.visibility_zone,
+            owner_user_id=article.owner_user_id,
+            requesting_user_id=requesting_user_id,
+        )
+        # Only use the exact preview atomically stored with the classification.
+        # Never follow a retained R2 locator from an earlier full extraction.
+        return self._v1_article(article, article.content_json, "pg_preview")
+
     def read_article_content(
         self,
         article: Any,
@@ -411,6 +431,24 @@ class ArticleContentRepository:
         if raw_payload is None:
             return None
 
+        return {
+            "schema_version": 1,
+            "article_id": str(article.id),
+            "content_version": int(raw_payload.get("content_version", article.content_version)),
+            "detected_language": str(
+                raw_payload.get("detected_language", article.detected_language or "en")
+            ),
+            "content_format": CONTENT_FORMAT_JSON_V1,
+            "markdown_body": None,
+            "content_sha256": getattr(article, "content_sha256", "") or None,
+            "sidecar": None,
+            "blocks": _normalize_v1_blocks(list(raw_payload.get("blocks") or [])),
+            "locator_aliases": {},
+            "source": source,
+        }
+
+    @staticmethod
+    def _v1_article(article: Any, raw_payload: dict[str, Any], source: str) -> dict[str, Any]:
         return {
             "schema_version": 1,
             "article_id": str(article.id),

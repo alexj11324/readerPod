@@ -1,3 +1,5 @@
+import { linkedReceiptForSyntheticActor, verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
@@ -46,6 +48,8 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      const setup = await linkedReceiptForSyntheticActor(req,{secret:"real-edge-secret-999"});
+      if (setup) return setup;
       const bodyText = await req.text();
       capturedContainerCalls.push({
         url: req.url,
@@ -78,7 +82,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
         }),
       });
 
-      const resp = await worker.fetch(
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{token:"clerk-user-jwt"})(
         req,
         { WORKER_SHARED_SECRET: "real-edge-secret-999" },
         { waitUntil() {} }
@@ -116,6 +120,8 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      const setup = await linkedReceiptForSyntheticActor(req,{secret:"real-edge-secret-999"});
+      if (setup) return setup;
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -137,7 +143,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
         }),
       });
 
-      const resp = await worker.fetch(
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{token:"clerk-user-jwt"})(
         req,
         { WORKER_SHARED_SECRET: "real-edge-secret-999" },
         { waitUntil() {} }
@@ -159,6 +165,8 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      const setup = await linkedReceiptForSyntheticActor(req,{secret:"real-edge-secret-999"});
+      if (setup) return setup;
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -180,7 +188,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
         }),
       });
 
-      const resp = await worker.fetch(
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{token:"clerk-user-jwt"})(
         req,
         { WORKER_SHARED_SECRET: "real-edge-secret-999" },
         { waitUntil() {} }

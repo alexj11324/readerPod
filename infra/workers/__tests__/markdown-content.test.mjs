@@ -1,3 +1,5 @@
+import { linkedReceiptForSyntheticActor, verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -396,6 +398,8 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
 
     const capturedImports = [];
     setContainerFetchForTests(async (req) => {
+      const setup = await linkedReceiptForSyntheticActor(req,{secret:"edge-sec"});
+      if (setup) return setup;
       capturedImports.push(JSON.parse(await req.text()));
       return Response.json({ deduplicated: false, import_job_id: "job-video" }, { status: 201 });
     });
@@ -424,7 +428,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
         },
         body: JSON.stringify({ url: "https://aeon.co/videos/roots-weaver", saved_via: "manual" }),
       });
-      const importResp = await worker.fetch(
+      const importResp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{token:"clerk-jwt"})(
         importReq,
         { WORKER_SHARED_SECRET: "edge-sec" },
         { waitUntil() {} }

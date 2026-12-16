@@ -5,7 +5,9 @@ import SwiftUI
 import UIKit
 #endif
 
+#if !DEBUG
 @main
+#endif
 struct ReaderPodApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store: ReaderPodAppStore
@@ -20,23 +22,13 @@ struct ReaderPodApp: App {
     @State private var pendingCoverAfterDismiss: RootFullScreenCover? = nil
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
-    @State private var saveLinkInput: String = ""
-    @State private var invalidLinkErrorMessage: String?
-    @State private var isPendingInvalidLinkAlert: Bool = false
-    @State private var invalidLinkAlertTask: Task<Void, Never>?
     @State private var isSheetContentMounted: Bool = false
     @State private var sheetWatchdogTask: Task<Void, Never>?
     @State private var signInPresentationTask: Task<Void, Never>?
     @State private var isSceneActive: Bool = true
 
-    private var isShowingInvalidLinkAlert: Binding<Bool> {
-        Binding(
-            get: { invalidLinkErrorMessage != nil },
-            set: { if !$0 { invalidLinkErrorMessage = nil } }
-        )
-    }
-
     private enum RootSheet: Identifiable, Equatable {
+        case saveLink
         case paywallNotice(LibraryItemViewModel)
         case paywallSafari(URL)
         case proPaywall
@@ -46,6 +38,7 @@ struct ReaderPodApp: App {
 
         var id: String {
             switch self {
+            case .saveLink: return "save-link"
             case .paywallNotice(let item):
                 return "paywallNotice-\(item.id)"
             case .paywallSafari(let url):
@@ -70,9 +63,13 @@ struct ReaderPodApp: App {
     }
 
     init() {
+        #if DEBUG
+        if let isolatedStore = ReaderPodIsolatedAcceptance.store {
+            _store = State(initialValue: isolatedStore)
+            return
+        }
+        #endif
         LiveServicesManager.configureIfNeeded()
-        MetricKitDiagnosticsMonitor.shared.start()
-        EditorialBrandMetadataCache.preloadFromDiskAsync()
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
@@ -101,14 +98,71 @@ struct ReaderPodApp: App {
         }
     }
 
+    private var canUseProduct: Bool {
+        if store.hasCurrentProductAccount {
+            return store.canUseCurrentProductAccount
+        }
+        #if DEBUG
+        // Only the existing unconfigured, in-memory component harness can
+        // render test routes without an account. Never a production mode.
+        return ReaderPodIsolatedAcceptance.store === store && store.apiClient == nil
+        #else
+        return false
+        #endif
+    }
+
+    @ViewBuilder
+    private var rootContent: some View {
+        if canUseProduct {
+            AdaptiveRootView(store: store)
+                .id(store.productAccount)
+        } else if store.hasCurrentProductAccount {
+            VStack(alignment: .leading, spacing: 14) {
+                if store.isOfflineMode {
+                    Text("Connect to the internet to finish account setup.")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityIdentifier("account.setup.offline")
+                } else if store.accountSetupState == .needsRetry {
+                    Text("Couldn’t finish account setup.").font(.title2.weight(.semibold))
+                    Button("Try Again") {
+                        Task {
+                            _ = await store.startProductAccount(retrying: true)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("account.setup.retry")
+                } else {
+                    ProgressView("Finishing account setup")
+                        .accessibilityIdentifier("account.setup.inProgress")
+                }
+                Button("Sign Out") { Task { await store.signOut() } }
+                Link("Support", destination: URL(string: "https://getreaderpod.app/support")!)
+                Link("Privacy Policy", destination: URL(string: "https://getreaderpod.app/privacy")!)
+            }
+            .frame(maxWidth: 500, alignment: .leading)
+            .padding(24)
+        } else {
+            ReaderPodAccountGate(reauthenticate: LiveServicesManager.needsProductReauthentication) {
+                scheduleSignInPresentation(reauthenticate: LiveServicesManager.needsProductReauthentication)
+            }
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
-            AdaptiveRootView(store: store)
+            rootContent
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
+                    #if DEBUG
+                    if ReaderPodIsolatedAcceptance.requested {
+                        syncModalsFromStore()
+                        return
+                    }
+                    #endif
                     store.reconcileAuthenticationState()
+                    guard canUseProduct else { return }
                     store.ingestSharedPendingImports()
                     syncModalsFromStore()
                 }
@@ -120,45 +174,83 @@ struct ReaderPodApp: App {
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     isSceneActive = (newPhase == .active)
+                    #if DEBUG
+                    if ReaderPodIsolatedAcceptance.requested { return }
+                    #endif
                     if newPhase == .active {
                         updateIdleTimer()
                         store.reconcileAuthenticationState()
+                        guard canUseProduct else { return }
                         store.ingestSharedPendingImports()
                         Task {
                             _ = await store.flushPendingImports()
                             await store.healIncompleteQueueItems()
                         }
-                    } else if newPhase == .background {
+                    } else if newPhase == .background && canUseProduct {
                         Task { @MainActor in
                             await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
                             _ = await store.flushSpotlightIndexing()
                         }
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: LiveServicesManager.productAuthorizationRejected)) { _ in
+                    store.reconcileAuthenticationState()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
                     guard activeFullScreenCover != .profile else { return }
                     let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
                     scheduleSignInPresentation(reauthenticate: reauth)
                 }
+                .onChange(of: store.productAccount) { old, new in
+                    if old != nil && old != new { dismissTransientOverlaysForNavigation() }
+                }
                 .task {
-                    await LiveServicesManager.syncAuthenticatedIdentity()
-                    store.reconcileAuthenticationState()
+                    #if DEBUG
+                    if ReaderPodIsolatedAcceptance.requested { return }
+                    #endif
+                    await LiveServicesManager.observeProductAccountChanges {
+                        store.reconcileAuthenticationState()
+                    }
+                }
+                .task(id: store.productAccount) {
+                    guard let observed = store.productAccount else { return }
+                    while !Task.isCancelled, observed == store.productAccount,
+                          let expiry = LiveServicesManager.accountSessionExpires, expiry != .distantFuture {
+                        let delay = expiry.timeIntervalSinceNow
+                        if delay <= 0 { store.reconcileAuthenticationState(); return }
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                        if LiveServicesManager.productAccount != observed {
+                            store.reconcileAuthenticationState()
+                            return
+                        }
+                    }
+                }
+                .task(id: store.isOfflineMode ? nil : store.productAccount) {
+                    #if DEBUG
+                    if ReaderPodIsolatedAcceptance.requested { return }
+                    #endif
+                    guard store.hasCurrentProductAccount, !store.isOfflineMode,
+                          await store.startProductAccount(), !Task.isCancelled else { return }
+                    MetricKitDiagnosticsMonitor.shared.start()
+                    EditorialBrandMetadataCache.preloadFromDiskAsync()
+                    guard !Task.isCancelled, store.hasCurrentProductAccount else { return }
                     // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
                     await store.healIncompleteQueueItems()
-                    Task {
-                        await store.backfillMissingAutoTagsIfNeeded()
-                    }
                     // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
                     // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
                     let activePro = await LiveServicesManager.refreshProEntitlementWithReinstallRepair()
-                    if activePro {
+                    if activePro, !Task.isCancelled, store.hasCurrentProductAccount {
                         store.isProEntitled = true
                     }
                     await LiveServicesManager.observeProEntitlementUpdates { isPro in
+                        guard !Task.isCancelled, store.hasCurrentProductAccount else { return }
                         store.isProEntitled = isPro
                     }
                 }
                 .task {
+                    #if DEBUG
+                    if ReaderPodIsolatedAcceptance.requested { return }
+                    #endif
                     var wasOffline: Bool?
                     var reconnectFlushTask: Task<Void, Never>?
                     defer { reconnectFlushTask?.cancel() }
@@ -166,7 +258,7 @@ struct ReaderPodApp: App {
                         let transitionedToOnline = (wasOffline == true && !isOffline)
                         wasOffline = isOffline
                         store.isOfflineMode = isOffline
-                        if transitionedToOnline && isSceneActive {
+                        if transitionedToOnline && isSceneActive && store.hasCurrentProductAccount {
                             reconnectFlushTask?.cancel()
                             reconnectFlushTask = Task { @MainActor in
                                 _ = await store.flushPendingImports()
@@ -180,101 +272,44 @@ struct ReaderPodApp: App {
                     if host == "debug" || host == "screen" {
                         return
                     }
+                    // This app-defined OAuth route is a signed Gmail
+                    // integration callback, not the Clerk sign-in callback.
+                    // A signed-out share/deep link is not queued or replayed.
+                    guard canUseProduct else { return }
                     if host == "oauth" {
-                        handleOAuthCallbackURL(url)
+                        if IntegrationsService.gmailProductAvailable { handleOAuthCallbackURL(url) }
                         return
                     }
                     if host == "article" {
                         handleSpotlightDeepLinkURL(url)
                         return
                     }
-                    guard host == "save",
-                          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                          let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                          !targetURL.isEmpty else {
+                    guard host == "save", let action = ShareHandoff(url: url) else {
                         store.bannerMessage = "Unsupported ReaderPod link."
                         return
                     }
-                    let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
-                    let tags = tagsRaw
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value ?? ""
-                    let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
-                    let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
-                    let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
-
-                    dismissTransientOverlaysForNavigation()
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    if let (saved, _) = store.saveURL(
-                        targetURL,
-                        tags: tags,
-                        note: note,
-                        savedVia: .shareExtension,
-                        silentDuplicateBanner: true
-                    ) {
-                        if let idempotencyKey,
-                           !idempotencyKey.isEmpty,
-                           let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
-                            try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
-                        }
-                        if isFavorite && !saved.isFavorite {
-                            store.toggleFavorite(saved.id)
-                        }
-                        if isArchived {
-                            store.bulkArchive([saved.id])
-                        }
-                        if store.hasCompletedOnboarding {
-                            store.selectedArticleID = saved.id
-                        } else {
-                            store.bannerMessage = "Saved to your Queue — finish signing in to read."
-                        }
+                    switch action {
+                    case .addLink:
+                        dismissTransientOverlaysForNavigation()
+                        store.isPresentingSaveLinkSheet = true
+                    case .read(let key):
+                        dismissTransientOverlaysForNavigation()
+                        store.selectedPrimaryTab = .queue
+                        store.selectedSidebarDestination = .primary(.queue)
+                        store.ingestSharedPendingImports(read: key)
                     }
                 }
                 .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
+                    guard canUseProduct else { return }
                     handleSpotlightUserActivity(userActivity)
                 }
-                .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
-                    TextField("Enter or paste a URL", text: $saveLinkInput)
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Cancel", role: .cancel) {
-                        invalidLinkAlertTask?.cancel()
-                        isPendingInvalidLinkAlert = false
-                        saveLinkInput = ""
-                    }
-                    Button("Save Link") {
-                        attemptSaveLink(saveLinkInput)
-                    }
-                }
-                .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
-                    Button("Edit Link") {
-                        isPendingInvalidLinkAlert = true
-                        invalidLinkErrorMessage = nil
-                        invalidLinkAlertTask?.cancel()
-                        invalidLinkAlertTask = Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(500))
-                            guard !Task.isCancelled else { return }
-                            isPendingInvalidLinkAlert = false
-                            store.isPresentingSaveLinkSheet = true
-                        }
-                    }
-                    Button("Cancel", role: .cancel) {
-                        invalidLinkAlertTask?.cancel()
-                        isPendingInvalidLinkAlert = false
-                        invalidLinkErrorMessage = nil
-                        saveLinkInput = ""
-                    }
-                } message: {
-                    Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
-                }
                 .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
-                    if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
-                        saveLinkInput = ""
+                    if isPresented {
+                        presentSheet(.saveLink)
+                    } else {
+                        if pendingSheetAfterDismiss == .saveLink { pendingSheetAfterDismiss = nil }
+                        if pendingSheetAfterCoverDismiss == .saveLink { pendingSheetAfterCoverDismiss = nil }
+                        if activeSheet == .saveLink { activeSheet = nil }
                     }
                 }
                 .onChange(of: store.pendingPaywallNoticeItem) { _, newItem in
@@ -370,6 +405,8 @@ struct ReaderPodApp: App {
                 .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
                     Group {
                         switch sheet {
+                        case .saveLink:
+                            QueueLinkEditor(store: store)
                         case .paywallNotice(let paywallItem):
                             PaywallSavedNoticeSheet(
                                 item: paywallItem,
@@ -452,9 +489,7 @@ struct ReaderPodApp: App {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
                             },
-                            onImportEntries: { entries in
-                                _ = store.importParsedEntries(entries)
-                            },
+                            onImportEntries: store.onboardingImporter,
                             onDismiss: {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
@@ -462,6 +497,7 @@ struct ReaderPodApp: App {
                         )
                     }
                 }
+                .modifier(AppleSessionGate(store: store))
         }
         .commands {
             ReaderPodCommands(store: store)
@@ -473,6 +509,8 @@ struct ReaderPodApp: App {
             presentCover(.onboardingReplay)
         } else if store.isPresentingProfileSheet {
             presentCover(.profile)
+        } else if store.isPresentingSaveLinkSheet {
+            presentSheet(.saveLink)
         } else if let paywallItem = store.pendingPaywallNoticeItem {
             presentSheet(.paywallNotice(paywallItem))
         } else if store.isPresentingProPaywall {
@@ -520,6 +558,7 @@ struct ReaderPodApp: App {
     #endif
 
     private func presentSheet(_ sheet: RootSheet, allowRetryOnDrop: Bool = true) {
+        if case .signIn = sheet {} else if !canUseProduct { return }
         if activeFullScreenCover != nil || lastPresentedCover != nil {
             pendingSheetAfterCoverDismiss = sheet
             activeFullScreenCover = nil
@@ -573,6 +612,7 @@ struct ReaderPodApp: App {
     }
 
     private func presentCover(_ cover: RootFullScreenCover) {
+        guard canUseProduct else { return }
         if activeFullScreenCover == cover {
             return
         }
@@ -598,6 +638,8 @@ struct ReaderPodApp: App {
         lastPresentedSheet = nil
 
         switch dismissedSheet {
+        case .saveLink:
+            if pendingSheetAfterDismiss != .saveLink { store.isPresentingSaveLinkSheet = false }
         case .paywallNotice(let item):
             if store.pendingPaywallNoticeItem?.id == item.id {
                 store.pendingPaywallNoticeItem = nil
@@ -676,57 +718,38 @@ struct ReaderPodApp: App {
     }
 
     private func handleOAuthCallbackURL(_ url: URL) {
-        let pathComponents = url.pathComponents
-            .filter { $0 != "/" }
-            .map { $0.lowercased() }
-        guard pathComponents.isEmpty || pathComponents.first == "gmail" else {
-            store.bannerMessage = "Unsupported ReaderPod link."
-            return
-        }
-
-        switch GmailOAuthCallbackParser.parse(url) {
-        case .token(let token):
-            let payload = GmailOAuthCallbackParser.parseTokenPayload(url)
-            if let payload {
-                IntegrationsService.storeGmailTokens(payload)
-            } else {
-                IntegrationCredentialStore.save(token, for: .gmailAccessToken)
-            }
+        guard let (attempt, receipt) = GmailSignInAttempt.receiveBrowser(url, store: store) else { return }
+        switch receipt {
+        case .connected(let payload):
+            IntegrationsService.storeGmailTokens(payload)
             NotificationCenter.default.post(
                 name: Notification.Name("app.readerpod.gmailAuthDidChange"),
                 object: nil
             )
-            if let email = payload?.accountEmail, !email.isEmpty {
+            if let email = payload.accountEmail, !email.isEmpty {
                 store.bannerMessage = "Connected Gmail (\(email))."
             } else {
                 store.bannerMessage = "Gmail connected."
-                let accessToken = payload?.accessToken ?? token
                 Task { @MainActor in
-                    if let fetchedEmail = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: accessToken) {
-                        IntegrationCredentialStore.save(fetchedEmail, for: .gmailAccountEmail)
-                        NotificationCenter.default.post(
-                            name: Notification.Name("app.readerpod.gmailAuthDidChange"),
-                            object: nil
-                        )
-                    }
+                    guard attempt.current(store),
+                          let email = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: payload.accessToken),
+                          attempt.current(store),
+                          IntegrationCredentialStore.load(.gmailAccessToken) == payload.accessToken else { return }
+                    IntegrationCredentialStore.save(email, for: .gmailAccountEmail)
+                    NotificationCenter.default.post(
+                        name: Notification.Name("app.readerpod.gmailAuthDidChange"),
+                        object: nil
+                    )
                 }
             }
-        case .error(let message):
-            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-            store.bannerMessage = trimmed.isEmpty
-                ? "Gmail sign-in didn’t complete. Please try again."
-                : "Gmail sign-in failed: \(trimmed)"
-        case .missingToken:
+        case .denied:
             store.bannerMessage = "Gmail sign-in didn’t complete. Please try again."
         }
     }
 
     private func dismissTransientOverlaysForNavigation() {
-        invalidLinkAlertTask?.cancel()
         signInPresentationTask?.cancel()
         sheetWatchdogTask?.cancel()
-        invalidLinkErrorMessage = nil
-        isPendingInvalidLinkAlert = false
         pendingSheetAfterDismiss = nil
         pendingCoverAfterDismiss = nil
         pendingSheetAfterCoverDismiss = nil
@@ -777,32 +800,6 @@ struct ReaderPodApp: App {
         #endif
     }
 
-    private func attemptSaveLink(_ raw: String) {
-        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else {
-            saveLinkInput = ""
-            return
-        }
-        if !candidate.contains("://") {
-            candidate = "https://\(candidate)"
-        }
-        if store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil {
-            invalidLinkAlertTask?.cancel()
-            isPendingInvalidLinkAlert = false
-            saveLinkInput = ""
-        } else {
-            store.bannerMessage = nil
-            isPendingInvalidLinkAlert = true
-            invalidLinkAlertTask?.cancel()
-            invalidLinkAlertTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(550))
-                guard !Task.isCancelled else { return }
-                invalidLinkErrorMessage = "Please enter a valid web address."
-                isPendingInvalidLinkAlert = false
-            }
-        }
-    }
-
     private static func networkOfflineStream() -> AsyncStream<Bool> {
         AsyncStream { continuation in
             let monitor = NWPathMonitor()
@@ -815,6 +812,43 @@ struct ReaderPodApp: App {
             }
             monitor.start(queue: queue)
         }
+    }
+}
+
+private struct ReaderPodAccountGate: View {
+    var reauthenticate: Bool
+    var onSignIn: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                Image("BrandAppIcon")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 60, height: 60)
+                    .clipShape(.rect(cornerRadius: 14))
+                    .accessibilityHidden(true)
+                Text("Sign in to ReaderPod")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("Sign in to discover, save, read, and listen in ReaderPod.")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                Button(reauthenticate ? "Sign In Again" : "Sign In", action: onSignIn)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("account.gate.signIn")
+                if let url = URL(string: "https://getreaderpod.app/support") {
+                    Link("Help & Support", destination: url)
+                }
+                if let url = URL(string: "https://getreaderpod.app/privacy") {
+                    Link("Privacy Policy", destination: url)
+                }
+            }
+            .frame(maxWidth: 500, alignment: .leading)
+            .padding(DesignTokens.Spacing.xl)
+            .frame(maxWidth: .infinity)
+        }
+        .accessibilityIdentifier("account.gate")
     }
 }
 
@@ -925,9 +959,8 @@ private struct AdaptiveRootView: View {
                 onExplorePro: {
                     store.isPresentingProPaywall = true
                 },
-                onImportEntries: { entries in
-                    _ = store.importParsedEntries(entries)
-                }
+                onImportEntries: store.onboardingImporter,
+                onContinueLocally: nil
             )
         } else {
             Group {
@@ -975,7 +1008,7 @@ private struct AdaptiveRootView: View {
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
-            if screen == "queue" {
+            if screen == "queue", !ReaderPodIsolatedAcceptance.requested {
                 store.ensureDeterministicAcceptanceQueueItemIfNeeded()
             }
         }
@@ -985,11 +1018,13 @@ private struct AdaptiveRootView: View {
     private func debugAcceptanceView(for screen: String) -> some View {
         let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first ?? ReaderPodAppStore.sampleItems.first
         switch screen {
+        case "privacy_prompt" where ReaderPodIsolatedAcceptance.requested:
+            ReaderPodPromptAcceptance()
         case "onboarding":
             OnboardingView(
                 onContinue: { store.completeOnboarding() },
                 onExplorePro: { store.isPresentingProPaywall = true },
-                onImportEntries: { entries in _ = store.importParsedEntries(entries) }
+                onImportEntries: store.onboardingImporter
             )
         case "queue", "discover", "inbox", "search", "profile":
             Group {
@@ -1097,19 +1132,6 @@ private struct AdaptiveRootView: View {
                     store: store,
                     forwardingAddress: store.newsletterForwardingAddress,
                     previewConnectedOverride: true
-                )
-            }
-        case "kindle_sync":
-            NavigationStack {
-                SendToKindleDetailView(store: store)
-            }
-        case "notion_sync":
-            NavigationStack {
-                HighlightSyncProviderView(
-                    store: store,
-                    providerName: "Notion",
-                    brandAsset: "BrandNotion",
-                    kind: .notion
                 )
             }
         case "api_cli":
@@ -1441,7 +1463,7 @@ private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore
 
     private var commandsDisabled: Bool {
-        !store.hasCompletedOnboarding
+        !store.hasCompletedOnboarding || !store.hasCurrentProductAccount
     }
 
     private func dismissModals() {

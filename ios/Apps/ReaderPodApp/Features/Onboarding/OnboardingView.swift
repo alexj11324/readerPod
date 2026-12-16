@@ -1,17 +1,19 @@
+import AuthenticationServices
 import ReaderPodShaders
 import SwiftUI
 
 /// Single-screen dark editorial onboarding with native `NavigationStack` transitions:
 /// - Full-screen native Metal Paper Shaders Dithering (`simplex`, exact Default `#000000` + `#00b2ff`, 4x4 Bayer)
-/// - Enrichment Orbit hero (circular ReaderPod App Icon + 8 upright orbiting real brand icons)
+/// - Enrichment Orbit hero (circular ReaderPod App Icon + eight neutral reading and listening symbols)
 /// - Direct 3 iOS 26+ Liquid Glass sign-in buttons (Apple, Google, Email) with native HIG `.alert` error handling
 public struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let onContinue: () -> Void
     public let onExplorePro: () -> Void
-    public let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
+    public let onImportEntries: (@MainActor ([ImportedLibraryEntry]) -> FileImportSummary?)?
     public let onDismiss: (() -> Void)?
+    public let onContinueLocally: (() -> Void)?
 
     @State private var authMode: OnboardingAuthMode = .getStarted
     @State private var navPath: [OnboardingFlowStep] = []
@@ -19,13 +21,15 @@ public struct OnboardingView: View {
     public init(
         onContinue: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
-        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onImportEntries: (@MainActor ([ImportedLibraryEntry]) -> FileImportSummary?)? = nil,
+        onDismiss: (() -> Void)? = nil,
+        onContinueLocally: (() -> Void)? = nil
     ) {
         self.onContinue = onContinue
         self.onExplorePro = onExplorePro
         self.onImportEntries = onImportEntries
         self.onDismiss = onDismiss
+        self.onContinueLocally = onContinueLocally
     }
 
     public var body: some View {
@@ -94,19 +98,23 @@ public struct OnboardingView: View {
             GeometryReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
-                        queueAnyFormatHero
-                            .frame(minHeight: 280)
+                        readingHero
+                            .frame(width: 340, height: 340)
+                            .scaleEffect(min(1, max(0.45, proxy.size.height / 1_040)))
+                            .frame(height: min(340, max(154, proxy.size.height * 0.33)))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                         VStack(spacing: 0) {
-                            Text("Queue any format")
-                                .font(.system(size: 28, weight: .bold))
+                            Text("Read on your own time")
+                                .font(.title.bold())
+                                .accessibilityAddTraits(.isHeader)
+                                .padding(.horizontal, 20)
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
-                                .padding(.top, 28)
+                                .padding(.top, 10)
 
-                            Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
-                                .font(.system(size: 15, weight: .regular))
+                            Text("Save links for later. Articles saved in full are available offline. Sign in to sync new saves.")
+                                .font(.subheadline)
                                 .foregroundStyle(Color.white.opacity(0.82))
                                 .multilineTextAlignment(.center)
                                 .lineSpacing(3)
@@ -121,12 +129,15 @@ public struct OnboardingView: View {
                                 onSelectEmail: {
                                     authMode = .getStarted
                                     navPath = [.email]
-                                }
+                                },
+                                onContinueLocally: onContinueLocally
                             )
                             .padding(.horizontal, 20)
-                            .padding(.top, 26)
-                            .padding(.bottom, 22)
+                            .padding(.top, 20)
                             .frame(maxWidth: 460)
+                            WelcomeResources()
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 12)
                         }
                         .frame(maxWidth: .infinity)
                         .background(
@@ -152,20 +163,14 @@ public struct OnboardingView: View {
         }
     }
 
-    // MARK: - Queue Any Format Enrichment Orbit (Native SwiftUI Port of affectUI EnrichmentOrbit)
+    // MARK: - ReaderPod Enrichment Orbit (Native SwiftUI Port of affectUI EnrichmentOrbit)
 
-    private var queueAnyFormatHero: some View {
+    private var readingHero: some View {
         EnrichmentOrbitHeroView(
             centerAsset: "BrandAppIcon",
             orbitAssets: [
-                "BrandAtlantic",
-                "BrandSubstack",
-                "BrandX",
-                "BrandPDF",
-                "BrandYouTube",
-                "BrandNYT",
-                "BrandPodcasts",
-                "BrandWordPress"
+                "book.closed", "doc.text", "headphones", "bookmark",
+                "highlighter", "text.quote", "waveform", "newspaper"
             ],
             reduceMotion: reduceMotion
         )
@@ -175,6 +180,74 @@ public struct OnboardingView: View {
 }
 
 // MARK: - Native SwiftUI Port of affectUI Enrichment Orbit
+
+private struct WelcomeResources: View {
+    @ViewBuilder private func resource(
+        _ title: LocalizedStringKey, path: String, label: LocalizedStringKey
+    ) -> some View {
+        if let destination = URL(string: "https://getreaderpod.app/" + path) {
+            Link(destination: destination) {
+                Text(title)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(Text(label))
+            .accessibilityIdentifier("welcome." + path)
+        }
+    }
+
+    @ViewBuilder private var links: some View {
+        resource("Privacy", path: "privacy", label: "Privacy Policy")
+        resource("Terms", path: "terms", label: "Terms of Use")
+        resource("Help", path: "support", label: "Help and Support")
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 20) { links }
+            VStack(spacing: 8) { links }
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.white.opacity(0.9))
+        .tint(.white)
+    }
+}
+
+/// Keep the platform's label, artwork and contrast, while the existing Clerk
+/// session remains the sole authorization client. No second auth request.
+private struct WelcomeAppleButton: UIViewRepresentable {
+    var action: () -> Void
+
+    func makeUIView(context: Context) -> ASAuthorizationAppleIDButton {
+        let button = ASAuthorizationAppleIDButton(type: .continue, style: .white)
+        button.cornerRadius = 26
+        button.addTarget(context.coordinator, action: #selector(Coordinator.activate), for: .touchUpInside)
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return button
+    }
+
+    func updateUIView(_ button: ASAuthorizationAppleIDButton, context: Context) {
+        context.coordinator.action = action
+        button.isEnabled = context.environment.isEnabled
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize, uiView: ASAuthorizationAppleIDButton, context: Context
+    ) -> CGSize? {
+        let intrinsic = uiView.intrinsicContentSize
+        let proposed = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? intrinsic.width
+        return CGSize(width: max(140, proposed), height: max(52, intrinsic.height))
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
+
+    @MainActor final class Coordinator: NSObject {
+        var action: () -> Void
+        init(action: @escaping () -> Void) { self.action = action }
+        @objc func activate() { action() }
+    }
+}
 
 private struct EnrichmentOrbitHeroView: View {
     let centerAsset: String
@@ -252,11 +325,11 @@ private struct EnrichmentOrbitHeroView: View {
                     let x = cos(angle) * outerRadius
                     let y = sin(angle) * outerRadius
 
-                    Image(assetName)
-                        .resizable()
-                        .scaledToFill()
-                        .scaleEffect(1.08)
+                    Image(systemName: assetName)
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(Color(red: 0.09, green: 0.17, blue: 0.26))
                         .frame(width: 56, height: 56)
+                        .background(.white.opacity(0.95))
                         .clipShape(Circle())
                         .overlay(
                             Circle()
@@ -403,6 +476,7 @@ struct OnboardingDirectAuthButtons: View {
 
     let onSuccessOAuth: () -> Void
     let onSelectEmail: () -> Void
+    var onContinueLocally: (() -> Void)? = nil
 
     @State private var loadingProvider: OAuthProvider? = nil
     @State private var failedProvider: OAuthProvider? = nil
@@ -465,30 +539,15 @@ struct OnboardingDirectAuthButtons: View {
 
     private var buttonStack: some View {
         VStack(spacing: 12) {
-            // 1. Continue with Apple
-            Button {
-                startOAuth(.apple)
-            } label: {
-                HStack(spacing: 10) {
+            WelcomeAppleButton { startOAuth(.apple) }
+                .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52)
+                .disabled(isLoading)
+                .opacity(isLoading ? 0.5 : 1)
+                .overlay(alignment: .trailing) {
                     if loadingProvider == .apple {
-                        ProgressView()
-                            .tint(Color.black)
-                    } else {
-                        Image(systemName: "apple.logo")
-                            .font(.system(size: 17, weight: .semibold))
-                        Text("Continue with Apple")
-                            .font(.system(size: 16, weight: .semibold))
+                        ProgressView().tint(.black).padding(.trailing, 16).allowsHitTesting(false)
                     }
                 }
-                .foregroundStyle(Color.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(Color.white, in: Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            .opacity(isLoading && loadingProvider != .apple ? 0.5 : 1.0)
 
             // 2. Continue with Google (real 4-color Google G icon + Liquid Glass)
             Button {
@@ -504,12 +563,15 @@ struct OnboardingDirectAuthButtons: View {
                             .scaledToFit()
                             .frame(width: 20, height: 20)
                         Text("Continue with Google")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.body.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 52)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 52)
                 .readerPodGlassCapsule()
             }
             .buttonStyle(.plain)
@@ -524,16 +586,41 @@ struct OnboardingDirectAuthButtons: View {
                     Image(systemName: "envelope.fill")
                         .font(.system(size: 15, weight: .semibold))
                     Text("Continue with Email")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.body.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 52)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 52)
                 .readerPodGlassCapsule()
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
             .opacity(isLoading ? 0.5 : 1.0)
+
+            if let onContinueLocally {
+                Button("Continue without an account", action: onContinueLocally)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(minHeight: 44)
+                    .accessibilityHint("New saves stay only on this device.")
+                    .accessibilityIdentifier("welcome.local")
+                    .disabled(isLoading)
+            }
+        }
+    }
+}
+
+extension ReaderPodAppStore {
+    /// The optional result distinguishes an invalidated picker from a
+    /// successful no-op. The same store reports durable outcomes in Queue.
+    var onboardingImporter: @MainActor ([ImportedLibraryEntry]) -> FileImportSummary? {
+        let scope = LocalImportScope(self)
+        return { [weak self] entries in
+            guard let self, scope?.current(self) == true else { return nil }
+            return self.importParsedEntries(entries)
         }
     }
 }

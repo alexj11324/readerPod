@@ -17,6 +17,7 @@ from apps.ingestion.api import router as ingestion_router
 from apps.ingestion.internal_api import router as ingestion_internal_router
 from apps.library.api import router as library_router
 from apps.sync.api import router as sync_router
+from apps.sync.api import search_router
 from apps.translation.api import router as translation_router
 from apps.translation.api import user_preferences_router as translation_prefs_router
 
@@ -40,6 +41,40 @@ api.add_router("/users", translation_prefs_router, tags=["translation"])
 api.add_router("/reader-audio", audio_router, tags=["reader-audio"])
 api.add_router("/co-reader", ai_companion_router, tags=["co-reader"])
 api.add_router("/sync", sync_router, tags=["sync-portability"])
+api.add_router("", search_router, tags=["search"])
+
+
+@api.post("/internal/users/session/initialize-v1", auth=None, include_in_schema=False)
+def native_session_initialize(request):
+    from apps.accounts.native_initialize import initialize_existing_owner
+    from readerpod.release_readiness import mounted_artifact_id
+
+    status, body = initialize_existing_owner(request)
+    result = api.create_response(request, body, status=status)
+    result["Cache-Control"] = "private, no-store"
+    result["Vary"] = "Authorization"
+    result["Referrer-Policy"] = "no-referrer"
+    if status == 200 and (mounted := mounted_artifact_id()):
+        result["X-ReaderPod-Django-Artifact"] = mounted
+    return result
+
+
+@api.get("/users/session/owner", auth=None, include_in_schema=False)
+def native_session_owner(request):
+    # Proprietary billing identities are an existing account fact, never an
+    # alternate login, a registration or authority to purchase.
+    from apps.accounts.native_owner import lookup_current_owner
+    from readerpod.release_readiness import mounted_artifact_id
+
+    status, body = lookup_current_owner(request, clerk_auth)
+    result = api.create_response(request, body, status=status)
+    result["Cache-Control"] = "private, no-store"
+    result["Vary"] = "Authorization"
+    result["Referrer-Policy"] = "no-referrer"
+    if status == 200 and (mounted := mounted_artifact_id()):
+        result["X-ReaderPod-Django-Artifact"] = mounted
+    return result
+
 
 
 @api.get("/internal/release-ready", auth=worker_secret_auth, include_in_schema=False)
@@ -108,7 +143,7 @@ def deep_health(request):
     return api.create_response(request, payload, status=200 if ready else 503)
 
 
-@api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices", auth=clerk_auth, tags=["reader-audio"])
 def list_official_tts_voices(request):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""
     from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
@@ -133,7 +168,7 @@ class SynthesizeSpeechRequest(Schema):
     voice_id: str = "en-US-AriaNeural"
 
 
-@api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
+@api.post("/reader-audio/audio/synthesize", auth=clerk_auth, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     from apps.audio.tts_providers import UnifiedTTSService

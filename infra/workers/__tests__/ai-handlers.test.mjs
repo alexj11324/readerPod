@@ -1,3 +1,5 @@
+import { verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 
@@ -1457,7 +1459,7 @@ ${normalizeCacheText(sourceText)}`);
     ]);
   });
 
-  it("POST /v1/translations/blocks/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async () => {
+  it("POST /v1/translations/blocks/stable/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
@@ -1466,10 +1468,14 @@ ${normalizeCacheText(sourceText)}`);
     const b2Src = "Streaming translation cuts perceived latency dramatically for readers.";
     const b3Src = "Structured arrays preserve paragraph boundaries without separator markers.";
 
-    const b1Hash = await sha256Hex(`${targetLang}\n${normalizeCacheText(cachedSrc)}`);
+    const owner = "verified-fixture-owner";
+    const { v2Key, leafDigest } = await computeTranslationCacheKeys({
+      targetLang, text: cachedSrc, articleTitle: "Structured Streaming Translation", articleContext: cachedSrc,
+      stableLeaf: { revision: "sample-v2", locatorId: "b1", verifiedOwner: owner },
+    });
     await bucket.put(
-      `cache/translations/v1/${targetLang}/${b1Hash}.json`,
-      JSON.stringify({ translated_text: cachedTranslation, target_lang: targetLang })
+      v2Key,
+      JSON.stringify({ translated_text: cachedTranslation, target_lang: targetLang, leaf_digest: leafDigest })
     );
 
     let fetchCalls = 0;
@@ -1484,19 +1490,21 @@ ${normalizeCacheText(sourceText)}`);
       capturedBody = JSON.parse(String(init?.body ?? "{}"));
       const payload = JSON.stringify({
         elements: [
-          { locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。" },
           { locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。" },
+          { locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。" },
         ],
       });
       return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 7));
     };
 
     try {
-      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stable/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_lang: targetLang,
+          locator_contract: "stable_leaf_v1",
+          locator_revision: "sample-v2",
           article_title: "Structured Streaming Translation",
           article_context: cachedSrc,
           blocks: [
@@ -1507,7 +1515,7 @@ ${normalizeCacheText(sourceText)}`);
         }),
       });
 
-      const resp = await worker.fetch(
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier,{actor:owner})(
         req,
         { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
         {}
@@ -1515,7 +1523,7 @@ ${normalizeCacheText(sourceText)}`);
 
       assert.equal(resp.status, 200);
       assert.match(resp.headers.get("Content-Type") || "", /^text\/event-stream\b/);
-      assert.equal(resp.headers.get("Cache-Control"), "no-cache, no-transform");
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store, no-transform");
       assert.equal(resp.headers.get("X-Accel-Buffering"), "no");
 
       const events = await parseSseEvents(resp);
@@ -1526,7 +1534,9 @@ ${normalizeCacheText(sourceText)}`);
       assert.equal(capturedBody.response_format?.type, "json_schema");
       assert.equal(capturedBody.response_format?.json_schema?.name, "block_translations");
       assert.equal(capturedBody.response_format?.json_schema?.schema?.properties?.elements?.type, "array");
-      assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "3");
+      assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "1");
+      assert.equal(capturedHeaders.get("cf-aig-retry-delay"), null);
+      assert.equal(capturedHeaders.get("cf-aig-backoff"), null);
       assert.equal(capturedHeaders.get("cf-aig-skip-cache"), "true");
       const metadata = JSON.parse(capturedHeaders.get("cf-aig-metadata") || "{}");
       assert.equal(metadata.action, "translation:blocks_structured_stream");
@@ -1541,10 +1551,10 @@ ${normalizeCacheText(sourceText)}`);
       assert.equal(sentUserPrompt.includes("%%"), false);
 
       assert.deepEqual(events, [
-        { type: "block", locator_id: "b1", translated_text: cachedTranslation, cached: true },
-        { type: "block", locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。", cached: false },
-        { type: "block", locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。", cached: false },
-        { type: "done", validated_count: 3, cache_hits: 1, cache_misses: 2 },
+        { type: "block", locator_revision: "sample-v2", locator_id: "b1", translated_text: cachedTranslation, cached: true },
+        { type: "block", locator_revision: "sample-v2", locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。", cached: false },
+        { type: "block", locator_revision: "sample-v2", locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。", cached: false },
+        { type: "done", locator_revision: "sample-v2", unresolved_locator_ids: [], validated_count: 3, cache_hits: 1, cache_misses: 2 },
       ]);
 
       for (const [src, expectedText] of [
@@ -1556,6 +1566,7 @@ ${normalizeCacheText(sourceText)}`);
           text: src,
           articleTitle: "Structured Streaming Translation",
           articleContext: cachedSrc,
+          stableLeaf: { revision: "sample-v2", locatorId: src === b2Src ? "b2" : "b3", verifiedOwner: owner },
         });
         const obj = await bucket.get(v2Key);
         assert.ok(obj, `Expected R2 v2 cache entry (${v2Key}) for ${src}`);

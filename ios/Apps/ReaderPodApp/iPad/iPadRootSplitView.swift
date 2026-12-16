@@ -24,7 +24,7 @@ public struct iPadRootSplitView: View {
                     }
                 }
 
-                Section("Library") {
+                Section("Collections") {
                     NavigationLink(value: SidebarDestination.notebook) {
                         Label(SidebarDestination.notebook.title, systemImage: SidebarDestination.notebook.systemImage)
                     }
@@ -194,7 +194,10 @@ public struct iPadRootSplitView: View {
     private var contentColumn: some View {
         switch store.selectedSidebarDestination ?? .primary(.queue) {
         case .primary(.discover):
-            DiscoverView(store: store, usesSplitDetailSelection: true)
+            DiscoverView(
+                store: store, usesSplitDetailSelection: true,
+                isSelected: store.selectedSidebarDestination == .primary(.discover)
+            )
         case .primary(.inbox):
             InboxListView(store: store, usesSplitDetailSelection: true)
         case .primary(.queue):
@@ -213,13 +216,8 @@ public struct iPadRootSplitView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if let selectedItem = store.item(for: store.selectedArticleID) {
-            if selectedItem.isTranscriptItem {
-                TranscriptReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
-            } else {
-                ArticleReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
-            }
+            ReaderContentDestination(item: selectedItem, store: store)
+                .id(selectedItem.id)
         } else {
             ContentUnavailableView {
                 Label("Select an Item to Read", systemImage: "book.pages")

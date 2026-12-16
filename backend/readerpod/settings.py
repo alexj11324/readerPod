@@ -103,6 +103,12 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # Clerk Auth (ADR 0003)
 CLERK_JWKS_URL = os.environ.get("CLERK_JWKS_URL", "")
 CLERK_ISSUER = os.environ.get("CLERK_ISSUER", "")
+# Strict owner-sensitive admission needs the original reviewed identity
+# issuer in addition to ordinary service configuration. Empty is unavailable.
+READERPOD_CLERK_SOURCE_ISSUER = os.environ.get("READERPOD_CLERK_SOURCE_ISSUER", "")
+CLERK_AUTHORIZED_PARTIES = tuple(
+    party.strip() for party in os.environ.get("CLERK_AUTHORIZED_PARTIES", "").split(",") if party.strip()
+)
 CLERK_AUDIENCE = os.environ.get("CLERK_AUDIENCE", "")
 
 # Cloudflare R2 / AI Gateway / Email Sending (ADR 0002 & 0004)

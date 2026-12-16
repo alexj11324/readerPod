@@ -164,10 +164,8 @@ public struct AuthorDetailView: View {
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
-        AuthorDirectory.findExistingSubscription(
-            in: store.subscriptions, resolvedFeedURL: resolvedFeedURL, isMultiAuthorHost: cachedIsMultiAuthorHost,
-            normalizedDomain: cachedNormalizedDomain, displayAuthorName: displayAuthorName, authorName: authorName,
-            authorID: effectiveAuthorID
+        FollowActionIdentity.match(
+            store.subscriptions, urls: [resolvedFeedURL].compactMap { $0 }, author: effectiveAuthorID
         )
     }
 
@@ -277,7 +275,7 @@ public struct AuthorDetailView: View {
                 translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, item.estimatedMinutes),
                 coverImageURL: ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString,
                 editorialTone: .slate, topics: item.tags, reasonKind: .favoriteAuthor,
-                reasonLabel: "From \(displayName)", publishedAt: item.publishedAt ?? item.savedAt, blocks: item.blocks,
+                reasonLabel: "From \(displayName)", publishedAt: item.publishedAt ?? .distantPast, blocks: item.blocks,
                 contentKind: itemContentKind, audioURL: item.sourceType == .podcast ? item.canonicalURL : nil
             )
         }
@@ -483,7 +481,7 @@ public struct AuthorDetailView: View {
         .navigationTitle(displayAuthorName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
-        .navigationDestination(item: $pushedArticle) { ArticleReaderView(item: $0, store: store) }
+        .navigationDestination(item: $pushedArticle) { ReaderContentDestination(item: $0, store: store) }
         .onAppear {
             syncNotificationPreference()
             if hasPreparedInitialState { refreshSavedStates() }
@@ -1065,7 +1063,7 @@ public struct AuthorDetailView: View {
     private func toggleSaved(_ essay: DiscoverCardItem) {
         let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
         refreshSavedStates()
-        showToast(saved ? "Saved to your Queue" : "Removed from Queue")
+        showToast(saved ? "Saved to your Queue" : "Archived")
     }
 
     private func syncNotificationPreference() {
@@ -1078,12 +1076,25 @@ public struct AuthorDetailView: View {
     }
 
     private func toggleFollow() {
+        guard let lease = store.currentFeedLease else { return }
         if let existing = existingSubscription {
             let priorNotifications = notificationsEnabled
-            withAnimation(.snappy) { store.unsubscribeFeed(existing.id, clearUnreadInbox: false); setNotificationsEnabled(false) }
-            showToast("Unfollowed \(displayAuthorName)", undoAction: { store.restoreSubscription(existing); setNotificationsEnabled(priorNotifications) })
+            let removed = withAnimation(.snappy) {
+                store.removeFollow(existing.id, clearUnreadInbox: false)
+            }
+            guard removed else { return }
+            setNotificationsEnabled(false)
+            showToast("Unfollowed \(displayAuthorName)", undoAction: {
+                guard store.acceptsFeedResult(lease) else { return }
+                store.restoreSubscription(existing)
+                if store.subscriptions.contains(existing) { setNotificationsEnabled(priorNotifications) }
+            })
         } else {
-            Task { @MainActor in if await followAuthorWithDiscovery() { showToast("Following \(displayAuthorName)") } }
+            Task { @MainActor in
+                if await followAuthorWithDiscovery(lease), store.acceptsFeedResult(lease) {
+                    showToast("Following \(displayAuthorName)")
+                }
+            }
         }
     }
 
@@ -1092,13 +1103,14 @@ public struct AuthorDetailView: View {
     }
 
     @MainActor
-    private func followAuthorWithDiscovery() async -> Bool {
-        guard !isResolvingFollow else { return false }
+    private func followAuthorWithDiscovery(_ lease: FeedLease) async -> Bool {
+        guard store.acceptsFeedResult(lease), !isResolvingFollow else { return false }
         guard let candidateURL = resolvedFeedURL else { showNoFeedToast(); return false }
         isResolvingFollow = true
         defer { isResolvingFollow = false }
         do {
             let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: candidateURL, maxEntries: 12)
+            guard store.acceptsFeedResult(lease) else { return false }
             discoveredFeedURL = resolvedURL.absoluteString
             if store.subscribeFeed(
                 urlString: resolvedURL.absoluteString,
@@ -1110,23 +1122,29 @@ public struct AuthorDetailView: View {
             showNoFeedToast()
             return false
         } catch {
+            guard store.acceptsFeedResult(lease) else { return false }
             showToast(ReaderPodAppStore.friendlyFeedErrorMessage(for: error), systemImage: "exclamationmark.triangle.fill")
             return false
         }
     }
 
     private func toggleNotifications() {
+        guard let lease = store.currentFeedLease else { return }
         if notificationsEnabled { setNotificationsEnabled(false); showToast("Notifications turned off"); return }
         guard isFollowing || resolvedFeedURL != nil else { showNoFeedToast(); return }
         Task { @MainActor in
+            guard store.acceptsFeedResult(lease) else { return }
             do {
                 let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                guard store.acceptsFeedResult(lease) else { return }
                 guard granted else { setNotificationsEnabled(false); activeAlert = .notificationsDisabled; return }
-                let didAutoFollow = isFollowing ? false : await followAuthorWithDiscovery()
+                let didAutoFollow = isFollowing ? false : await followAuthorWithDiscovery(lease)
+                guard store.acceptsFeedResult(lease) else { return }
                 guard isFollowing || didAutoFollow else { setNotificationsEnabled(false); return }
                 setNotificationsEnabled(true)
                 showToast(didAutoFollow ? "Following & notifications turned on" : "Notifications turned on")
             } catch {
+                guard store.acceptsFeedResult(lease) else { return }
                 setNotificationsEnabled(false)
                 activeAlert = .notificationsDisabled
             }

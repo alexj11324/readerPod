@@ -10,22 +10,16 @@ import UIKit
 // MARK: - Integration DTOs & Errors
 
 public enum IntegrationsError: LocalizedError, Sendable {
-    case invalidKindleEmail
     case invalidEndpoint
     case missingCredentials(String)
-    case relayUnconfigured(String)
     case serverError(statusCode: Int, message: String)
     case invalidResponse
 
     public var errorDescription: String? {
         switch self {
-        case .invalidKindleEmail:
-            return "Please enter a valid @kindle.com or @free.kindle.com email address."
         case .invalidEndpoint:
             return "Integration endpoint URL could not be constructed."
         case .missingCredentials(let detail):
-            return detail
-        case .relayUnconfigured(let detail):
             return detail
         case .serverError(let statusCode, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,31 +30,6 @@ public enum IntegrationsError: LocalizedError, Sendable {
         case .invalidResponse:
             return "Received an unexpected response from the ReaderPod integrations server."
         }
-    }
-}
-
-public struct KindleSendResult: Decodable, Sendable, Equatable {
-    public let ok: Bool
-    public let deliveryID: String
-    public let to: String
-    public let mode: String
-    public let message: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case ok
-        case deliveryID = "delivery_id"
-        case to
-        case mode
-        case message
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.ok = (try? container.decode(Bool.self, forKey: .ok)) ?? true
-        self.deliveryID = (try? container.decode(String.self, forKey: .deliveryID)) ?? ""
-        self.to = (try? container.decode(String.self, forKey: .to)) ?? ""
-        self.mode = (try? container.decode(String.self, forKey: .mode)) ?? "email"
-        self.message = try? container.decode(String.self, forKey: .message)
     }
 }
 
@@ -325,137 +294,6 @@ public struct GmailNewsletterDTO: Decodable, Identifiable, Sendable, Equatable {
     }
 }
 
-public struct NotionArticleSyncPayload: Encodable, Sendable, Equatable {
-    public let title: String
-    public let url: String
-    public let author: String
-    public let highlights: [String]
-    public let notes: [String]
-
-    public init(
-        title: String,
-        url: String,
-        author: String,
-        highlights: [String],
-        notes: [String] = []
-    ) {
-        self.title = title
-        self.url = url
-        self.author = author
-        self.highlights = highlights
-        self.notes = notes
-    }
-}
-
-public struct NotionImportedPage: Codable, Identifiable, Equatable, Sendable {
-    public let id: String
-    public let title: String
-    public let url: String
-    public let sourceURL: String?
-    public let tags: [String]
-    public let summary: String
-    public let createdAt: String?
-    public let lastEditedAt: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case id
-        case title
-        case url
-        case sourceURL = "source_url"
-        case tags
-        case summary
-        case createdAt = "created_at"
-        case lastEditedAt = "last_edited_at"
-    }
-
-    public init(
-        id: String,
-        title: String,
-        url: String,
-        sourceURL: String? = nil,
-        tags: [String] = [],
-        summary: String = "",
-        createdAt: String? = nil,
-        lastEditedAt: String? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.url = url
-        self.sourceURL = sourceURL
-        self.tags = tags
-        self.summary = summary
-        self.createdAt = createdAt
-        self.lastEditedAt = lastEditedAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
-        self.title = (try? container.decode(String.self, forKey: .title)) ?? "Untitled Notion Page"
-        self.url = (try? container.decode(String.self, forKey: .url)) ?? ""
-        self.sourceURL = try? container.decodeIfPresent(String.self, forKey: .sourceURL)
-        self.tags = (try? container.decodeIfPresent([String].self, forKey: .tags)) ?? []
-        self.summary = (try? container.decodeIfPresent(String.self, forKey: .summary)) ?? ""
-        self.createdAt = try? container.decodeIfPresent(String.self, forKey: .createdAt)
-        self.lastEditedAt = try? container.decodeIfPresent(String.self, forKey: .lastEditedAt)
-    }
-}
-
-public struct NotionImportResponse: Codable, Equatable, Sendable {
-    public let ok: Bool
-    public let pages: [NotionImportedPage]
-    public let count: Int
-    public let hasMore: Bool
-    public let nextCursor: String?
-    public let message: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case ok
-        case pages
-        case count
-        case hasMore = "has_more"
-        case nextCursor = "next_cursor"
-        case message
-    }
-
-    private enum FallbackCodingKeys: String, CodingKey {
-        case importedCount = "imported_count"
-        case items
-    }
-
-    public init(
-        ok: Bool = true,
-        pages: [NotionImportedPage] = [],
-        count: Int? = nil,
-        hasMore: Bool = false,
-        nextCursor: String? = nil,
-        message: String? = nil
-    ) {
-        self.ok = ok
-        self.pages = pages
-        self.count = count ?? pages.count
-        self.hasMore = hasMore
-        self.nextCursor = nextCursor
-        self.message = message
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let fallback = try decoder.container(keyedBy: FallbackCodingKeys.self)
-        self.ok = (try? container.decode(Bool.self, forKey: .ok)) ?? true
-        let decodedPages = (try? container.decode([NotionImportedPage].self, forKey: .pages))
-            ?? (try? fallback.decode([NotionImportedPage].self, forKey: .items))
-            ?? []
-        self.pages = decodedPages
-        self.count = (try? container.decode(Int.self, forKey: .count))
-            ?? (try? fallback.decode(Int.self, forKey: .importedCount))
-            ?? decodedPages.count
-        self.hasMore = (try? container.decode(Bool.self, forKey: .hasMore)) ?? false
-        self.nextCursor = try? container.decodeIfPresent(String.self, forKey: .nextCursor)
-        self.message = try? container.decodeIfPresent(String.self, forKey: .message)
-    }
-}
-
 public struct ReadwiseHighlightPayload: Encodable, Sendable, Equatable {
     public let text: String
     public let title: String
@@ -543,47 +381,6 @@ public struct ReadwiseHighlightPayload: Encodable, Sendable, Equatable {
         if let numericLocation = Self.numericLocation(from: location) {
             try container.encode(numericLocation, forKey: .location)
         }
-    }
-}
-
-public struct IntegrationSyncResult: Decodable, Sendable, Equatable {
-    public let ok: Bool
-    public let syncedCount: Int
-    public let remoteID: String?
-    public let message: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case ok
-        case syncedCount = "synced_count"
-        case count
-        case pageID = "page_id"
-        case remoteID = "remote_id"
-        case id
-        case message
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.ok = (try? container.decode(Bool.self, forKey: .ok)) ?? true
-        self.syncedCount = (try? container.decode(Int.self, forKey: .syncedCount))
-            ?? (try? container.decode(Int.self, forKey: .count))
-            ?? 1
-        self.remoteID = (try? container.decode(String.self, forKey: .pageID))
-            ?? (try? container.decode(String.self, forKey: .remoteID))
-            ?? (try? container.decode(String.self, forKey: .id))
-        self.message = try? container.decode(String.self, forKey: .message)
-    }
-
-    public init(
-        ok: Bool = true,
-        syncedCount: Int = 1,
-        remoteID: String? = nil,
-        message: String? = nil
-    ) {
-        self.ok = ok
-        self.syncedCount = syncedCount
-        self.remoteID = remoteID
-        self.message = message
     }
 }
 
@@ -715,8 +512,6 @@ public struct CreatedAPITokenDTO: Decodable, Sendable, Equatable {
 // MARK: - Keychain Credential Store (Zero Secrets in UserDefaults)
 
 public enum IntegrationCredentialKey: String, Sendable {
-    case notionAPIKey = "readerpod.integration.notion.apiKey"
-    case notionDatabaseID = "readerpod.integration.notion.databaseID"
     case readwiseToken = "readerpod.integration.readwise.token"
     case gmailAccessToken = "readerpod.integration.gmail.accessToken"
     case gmailRefreshToken = "readerpod.integration.gmail.refreshToken"
@@ -779,84 +574,6 @@ public enum IntegrationCredentialStore {
     }
 }
 
-// MARK: - Kindle Validation & HTML Export Helpers
-
-public enum KindleEmailValidator {
-    public static func isValidKindleEmail(_ raw: String) -> Bool {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !clean.isEmpty, !clean.contains(" ") else { return false }
-        let parts = clean.split(separator: "@", omittingEmptySubsequences: false)
-        guard parts.count == 2, !parts[0].isEmpty else { return false }
-        let domain = String(parts[1])
-        return domain == "kindle.com" || domain == "free.kindle.com"
-    }
-}
-
-public enum KindleHTMLFormatter {
-    public static func escapeHTML(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-    }
-
-    public static func buildHTML(
-        title: String,
-        author: String?,
-        url: String,
-        paragraphs: [String]
-    ) -> String {
-        let authorMarkup: String
-        if let author, !author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            authorMarkup = "<p class=\"meta\">By \(escapeHTML(author))</p>"
-        } else {
-            authorMarkup = ""
-        }
-        let urlMarkup = url.isEmpty
-            ? ""
-            : "<p class=\"meta\"><a href=\"\(escapeHTML(url))\">\(escapeHTML(url))</a></p>"
-        let bodyMarkup = paragraphs
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .map { "<p>\(escapeHTML($0))</p>" }
-            .joined(separator: "\n")
-
-        return """
-        <!doctype html>
-        <html lang="en">
-        <head>
-        <meta charset="utf-8" />
-        <title>\(escapeHTML(title))</title>
-        <style>body{font-family:Georgia,serif;line-height:1.6;margin:1.5em;}h1{font-size:1.4em;}.meta{color:#555;font-size:0.9em;}</style>
-        </head>
-        <body>
-        <article>
-        <h1>\(escapeHTML(title))</h1>
-        \(authorMarkup)
-        \(urlMarkup)
-        \(bodyMarkup)
-        </article>
-        </body>
-        </html>
-        """
-    }
-
-    public static func writeTemporaryHTMLFile(
-        title: String,
-        htmlContent: String
-    ) throws -> URL {
-        let slug = title
-            .lowercased()
-            .replacing(/[^a-z0-9]+/, with: "-")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let filename = "\(slug.isEmpty ? "readerpod-article" : String(slug.prefix(48))).html"
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        try htmlContent.write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL
-    }
-}
-
 // MARK: - Structured Markdown Exporter (Obsidian / Roam / Logseq)
 
 public enum MarkdownExportDialect: String, CaseIterable, Identifiable, Sendable {
@@ -914,9 +631,9 @@ public enum IntegrationMarkdownExporter {
         dialect: MarkdownExportDialect,
         markdown: String
     ) throws -> URL {
-        let filename = "readerpod-highlights-\(dialect.fileSuffix).md"
+        let filename = "readerpod-highlights-\(dialect.fileSuffix)-\(UUID().uuidString).md"
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+        try Data(markdown.utf8).write(to: fileURL, options: [.atomic, .completeFileProtection])
         return fileURL
     }
 
@@ -1052,101 +769,48 @@ public enum IntegrationMarkdownExporter {
 
 // MARK: - Gmail OAuth Callback Parser & ASWebAuthenticationSession Coordinator
 
-public struct GmailOAuthTokenPayload: Equatable, Sendable {
-    public let accessToken: String
-    public let refreshToken: String?
-    public let expiresIn: TimeInterval?
-    public let accountEmail: String?
+/// One operation, including an explicit browser fallback, stays bound to
+/// the user who opened it. A different device library or session cannot resume it.
+@MainActor
+struct GmailSignInAttempt {
+    private static let gate = GmailAuthorizationGate()
+    private let scope: LocalImportScope
+    private let operation: UUID
 
-    public init(
-        accessToken: String,
-        refreshToken: String? = nil,
-        expiresIn: TimeInterval? = nil,
-        accountEmail: String? = nil
-    ) {
-        self.accessToken = accessToken
-        self.refreshToken = refreshToken
-        self.expiresIn = expiresIn
-        self.accountEmail = accountEmail
-    }
-}
-
-public enum GmailOAuthCallbackResult: Equatable, Sendable {
-    case token(String)
-    case error(String)
-    case missingToken
-}
-
-public enum GmailOAuthCallbackParser {
-    /// Parses `readerpod://oauth/gmail?access_token=...` (or `?error=...` / `#access_token=...`).
-    public static func parse(_ callbackURL: URL) -> GmailOAuthCallbackResult {
-        guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
-            return .missingToken
-        }
-        if let result = parseQueryItems(components.queryItems ?? []) {
-            return result
-        }
-        if let fragment = components.fragment, !fragment.isEmpty {
-            var fragmentComponents = URLComponents()
-            fragmentComponents.query = fragment
-            if let result = parseQueryItems(fragmentComponents.queryItems ?? []) {
-                return result
-            }
-        }
-        return .missingToken
+    init?(_ store: ReaderPodAppStore) {
+        guard IntegrationsService.gmailProductAvailable, let scope = LocalImportScope(store) else { return nil }
+        self.scope = scope
+        self.operation = Self.gate.begin(owner: scope.audience, epoch: scope.epoch)
     }
 
-    /// Extracts full OAuth token bundle (`access_token`, `refresh_token`, `expires_in`, `email`) from callback URL.
-    public static func parseTokenPayload(_ callbackURL: URL) -> GmailOAuthTokenPayload? {
-        guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
-            return nil
-        }
-        let allItems: [URLQueryItem] = {
-            var items = components.queryItems ?? []
-            if let fragment = components.fragment, !fragment.isEmpty {
-                var fragmentComponents = URLComponents()
-                fragmentComponents.query = fragment
-                items.append(contentsOf: fragmentComponents.queryItems ?? [])
-            }
-            return items
-        }()
-        guard let accessToken = allItems.first(where: { $0.name == "access_token" || $0.name == "code" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !accessToken.isEmpty
-        else {
-            return nil
-        }
-        let refreshToken = allItems.first(where: { $0.name == "refresh_token" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let expiresIn = allItems.first(where: { $0.name == "expires_in" })?.value
-            .flatMap { TimeInterval($0) }
-        let email = allItems.first(where: { $0.name == "email" || $0.name == "gmail_address" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return GmailOAuthTokenPayload(
-            accessToken: accessToken,
-            refreshToken: (refreshToken?.isEmpty == false) ? refreshToken : nil,
-            expiresIn: expiresIn,
-            accountEmail: (email?.isEmpty == false) ? email : nil
-        )
+    func current(_ store: ReaderPodAppStore) -> Bool {
+        scope.current(store) && Self.gate.isCurrent(operation, owner: scope.audience, epoch: scope.epoch)
     }
 
-    private static func parseQueryItems(_ items: [URLQueryItem]) -> GmailOAuthCallbackResult? {
-        if let errorParam = items.first(where: { $0.name == "error" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !errorParam.isEmpty {
-            let description = items.first(where: { $0.name == "error_description" })?.value?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if let description, !description.isEmpty {
-                return .error(description)
-            }
-            return .error(errorParam)
-        }
-        if let token = items.first(where: { $0.name == "access_token" || $0.name == "code" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            return .token(token)
-        }
-        return nil
+    func prepare(_ url: URL, store: ReaderPodAppStore) -> Bool {
+        current(store) && Self.gate.prepare(operation, authorizationURL: url, owner: scope.audience, epoch: scope.epoch)
+    }
+
+    func useBrowser(_ store: ReaderPodAppStore) -> Bool {
+        current(store) && Self.gate.useBrowser(operation, owner: scope.audience, epoch: scope.epoch)
+    }
+
+    func cancel() { Self.gate.cancel(operation) }
+
+    func receive(_ url: URL, store: ReaderPodAppStore) -> GmailAuthorizationGate.Receipt? {
+        guard current(store) else { return nil }
+        return Self.gate.receive(url, from: .system(operation), owner: scope.audience, epoch: scope.epoch)?.receipt
+    }
+
+    static func receiveBrowser(_ url: URL, store: ReaderPodAppStore) -> (Self, GmailAuthorizationGate.Receipt)? {
+        guard IntegrationsService.gmailProductAvailable, let scope = LocalImportScope(store), scope.current(store),
+              let result = gate.receive(url, from: .browser, owner: scope.audience, epoch: scope.epoch) else { return nil }
+        return (Self(scope: scope, operation: result.operation), result.receipt)
+    }
+
+    private init(scope: LocalImportScope, operation: UUID) {
+        self.scope = scope
+        self.operation = operation
     }
 }
 
@@ -1158,7 +822,7 @@ public final class GmailOAuthSessionCoordinator: NSObject, ASWebAuthenticationPr
         try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: url,
-                callbackURLScheme: callbackScheme
+                callback: .customScheme(callbackScheme)
             ) { [weak self] callbackURL, error in
                 Task { @MainActor in
                     self?.activeSession = nil
@@ -1198,6 +862,15 @@ public final class GmailOAuthSessionCoordinator: NSObject, ASWebAuthenticationPr
 // MARK: - IntegrationsService Actor (ResilientHTTPClient.shared)
 
 public actor IntegrationsService {
+    // This paired release does not have a first-party account-bound Gmail
+    // grant. Legacy device-global Google credentials must stay quiescent.
+    public static var gmailProductAvailable: Bool { false }
+    public static var forwardingProductAvailable: Bool { false }
+
+    private static var gmailUnavailable: IntegrationsError {
+        .serverError(statusCode: 503, message: "Gmail sync is unavailable.")
+    }
+
     public static let shared = IntegrationsService()
 
     private let httpClient: ResilientHTTPClient
@@ -1207,59 +880,14 @@ public actor IntegrationsService {
         self.httpClient = httpClient
     }
 
-    // MARK: - Kindle
+    #if DEBUG
+    private var syntheticReceiptOrigin = false
 
-    public func sendToKindle(
-        email: String,
-        title: String,
-        author: String?,
-        url: String,
-        htmlContent: String
-    ) async throws -> KindleSendResult {
-        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard KindleEmailValidator.isValidKindleEmail(cleanEmail) else {
-            throw IntegrationsError.invalidKindleEmail
-        }
-
-        struct RequestBody: Encodable {
-            let email: String
-            let title: String
-            let author: String
-            let url: String
-            let htmlContent: String
-
-            enum CodingKeys: String, CodingKey {
-                case email
-                case title
-                case author
-                case url
-                case htmlContent = "html_content"
-            }
-        }
-
-        let body = RequestBody(
-            email: cleanEmail,
-            title: title,
-            author: author ?? "",
-            url: url,
-            htmlContent: htmlContent
-        )
-        let request = try await makeJSONRequest(path: "integrations/kindle/send", method: "POST", body: body)
-        let (data, statusCode) = try await execute(request)
-
-        if statusCode == 501 || statusCode == 503 {
-            let msg = parseServerMessage(from: data) ?? "Cloud Kindle relay is not configured yet."
-            throw IntegrationsError.relayUnconfigured(msg)
-        }
-        guard (200...299).contains(statusCode) else {
-            throw IntegrationsError.serverError(
-                statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to deliver article to Kindle."
-            )
-        }
-        Self.setKindleVerified(true)
-        return try JSONDecoder().decode(KindleSendResult.self, from: data)
+    init(receiptTestClient: ResilientHTTPClient) {
+        self.httpClient = receiptTestClient
+        self.syntheticReceiptOrigin = true
     }
+    #endif
 
     // MARK: - Gmail
 
@@ -1280,6 +908,7 @@ public actor IntegrationsService {
     }
 
     public func fetchGmailConnectURL() async throws -> URL? {
+        guard Self.gmailProductAvailable else { throw Self.gmailUnavailable }
         let request = try await makeRequest(path: "integrations/gmail/connect", method: "GET")
         let (data, statusCode) = try await execute(request)
         guard (200...299).contains(statusCode) else {
@@ -1349,6 +978,7 @@ public actor IntegrationsService {
         accessToken: String,
         refreshToken: String? = nil
     ) async throws -> [GmailSenderDTO] {
+        guard Self.gmailProductAvailable else { throw Self.gmailUnavailable }
         let cleanToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateRefresh = (refreshToken ?? IntegrationCredentialStore.load(.gmailRefreshToken))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1404,6 +1034,7 @@ public actor IntegrationsService {
         followedSenders: [String]? = nil,
         maxResults: Int = 20
     ) async throws -> [GmailNewsletterDTO] {
+        guard Self.gmailProductAvailable else { throw Self.gmailUnavailable }
         let cleanToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateRefresh = (refreshToken ?? IntegrationCredentialStore.load(.gmailRefreshToken))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1481,6 +1112,9 @@ public actor IntegrationsService {
     /// Fetches forwarded newsletters received at the user's ReaderPod email address
     /// (`GET /v1/integrations/forwarding/inbox?token=<token>`).
     public func fetchForwardedNewsletters(forwardingAddress: String) async throws -> [GmailNewsletterDTO] {
+        guard Self.forwardingProductAvailable else {
+            throw IntegrationsError.serverError(statusCode: 503, message: "Email forwarding is unavailable.")
+        }
         let token = Self.extractForwardingToken(from: forwardingAddress)
         guard !token.isEmpty else {
             throw IntegrationsError.missingCredentials("Your ReaderPod forwarding address is unavailable.")
@@ -1518,13 +1152,10 @@ public actor IntegrationsService {
     }
 
     private static let gmailSessionExpiredKey = "readerpod.gmail.sessionExpired"
-    private static let notionAuthInvalidKey = "readerpod.notion.authInvalid"
-    private static let readwiseAuthInvalidKey = "readerpod.readwise.authInvalid"
-    private static let kindleVerifiedKey = "readerpod.kindle.deliveryVerified"
-
     /// Returns `true` when either a Gmail access token or refresh token is stored in Keychain.
     public static func hasGmailCredentials() -> Bool {
-        IntegrationCredentialStore.hasCredential(.gmailAccessToken)
+        guard gmailProductAvailable else { return false }
+        return IntegrationCredentialStore.hasCredential(.gmailAccessToken)
             || IntegrationCredentialStore.hasCredential(.gmailRefreshToken)
     }
 
@@ -1553,32 +1184,9 @@ public actor IntegrationsService {
         }
     }
 
-    public static var isNotionAuthInvalid: Bool {
-        UserDefaults.standard.bool(forKey: notionAuthInvalidKey)
-    }
-
-    public static func setNotionAuthInvalid(_ invalid: Bool) {
-        UserDefaults.standard.set(invalid, forKey: notionAuthInvalidKey)
-    }
-
-    public static var isReadwiseAuthInvalid: Bool {
-        UserDefaults.standard.bool(forKey: readwiseAuthInvalidKey)
-    }
-
-    public static func setReadwiseAuthInvalid(_ invalid: Bool) {
-        UserDefaults.standard.set(invalid, forKey: readwiseAuthInvalidKey)
-    }
-
-    public static var isKindleVerified: Bool {
-        UserDefaults.standard.bool(forKey: kindleVerifiedKey)
-    }
-
-    public static func setKindleVerified(_ verified: Bool) {
-        UserDefaults.standard.set(verified, forKey: kindleVerifiedKey)
-    }
-
     /// Fetches the connected Gmail email address via Google Gmail Profile API (`gmail.readonly` scope).
     public func fetchGmailAccountEmail(accessToken: String) async -> String? {
+        guard Self.gmailProductAvailable else { return nil }
         let cleanToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty,
               let url = URL(string: "https://gmail.googleapis.com/gmail/v1/users/me/profile")
@@ -1616,7 +1224,7 @@ public actor IntegrationsService {
     }
 
     /// Stores the complete Gmail OAuth token bundle securely in iOS Keychain, clearing prior account metadata first.
-    public static func storeGmailTokens(_ payload: GmailOAuthTokenPayload) {
+    static func storeGmailTokens(_ payload: GmailAuthorizationGate.Tokens) {
         IntegrationCredentialStore.delete(.gmailAccessToken)
         IntegrationCredentialStore.delete(.gmailRefreshToken)
         IntegrationCredentialStore.delete(.gmailAccountEmail)
@@ -1644,204 +1252,13 @@ public actor IntegrationsService {
         setGmailSessionExpired(false)
     }
 
-    // MARK: - Notion & Readwise
+    // MARK: - Readwise
 
-    /// Normalizes a raw Notion database ID or pasted `notion.so` / `notion.site` database URL
-    /// into a canonical hyphenated 36-character UUID, ignoring `?v=...` view query parameters.
-    public static func normalizeNotionDatabaseID(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-
-        // Strip query parameters (`?v=...`) and URL fragments (`#...`) so view IDs are never matched.
-        let withoutQuery = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first
-            .map(String.init) ?? trimmed
-        let pathOnly = withoutQuery.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
-            .map(String.init) ?? withoutQuery
-
-        let hyphenatedRegex = #/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/#
-        if let lastHyphenated = pathOnly.matches(of: hyphenatedRegex).last {
-            return String(lastHyphenated.output.1).lowercased()
-        }
-
-        let compactRegex = #/([0-9a-fA-F]{32})/#
-        if let lastCompact = pathOnly.matches(of: compactRegex).last {
-            let hex = String(lastCompact.output.1).lowercased()
-            let i8 = hex.index(hex.startIndex, offsetBy: 8)
-            let i12 = hex.index(i8, offsetBy: 4)
-            let i16 = hex.index(i12, offsetBy: 4)
-            let i20 = hex.index(i16, offsetBy: 4)
-            return "\(hex[..<i8])-\(hex[i8..<i12])-\(hex[i12..<i16])-\(hex[i16..<i20])-\(hex[i20...])"
-        }
-
-        return trimmed
-    }
-
-    @discardableResult
-    public func syncToNotion(
-        apiKey: String,
-        databaseID: String,
-        article: NotionArticleSyncPayload
-    ) async throws -> IntegrationSyncResult {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanDB = Self.normalizeNotionDatabaseID(databaseID)
-        guard !cleanKey.isEmpty, !cleanDB.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter both your Notion Integration Token and Database ID.")
-        }
-
-        struct RequestBody: Encodable {
-            let apiKey: String
-            let databaseID: String
-            let title: String
-            let url: String
-            let author: String
-            let highlights: [String]
-            let notes: [String]
-
-            enum CodingKeys: String, CodingKey {
-                case apiKey = "api_key"
-                case databaseID = "database_id"
-                case title
-                case url
-                case author
-                case highlights
-                case notes
-            }
-        }
-
-        let body = RequestBody(
-            apiKey: cleanKey,
-            databaseID: cleanDB,
-            title: article.title,
-            url: article.url,
-            author: article.author,
-            highlights: article.highlights,
-            notes: article.notes
-        )
-        let request = try await makeJSONRequest(path: "integrations/sync/notion", method: "POST", body: body)
-        let (data, statusCode) = try await execute(request)
-        guard (200...299).contains(statusCode) else {
-            if statusCode == 401 || statusCode == 403 || statusCode == 404 {
-                Self.setNotionAuthInvalid(true)
-            }
-            throw IntegrationsError.serverError(
-                statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Notion sync failed."
-            )
-        }
-        Self.setNotionAuthInvalid(false)
-        return (try? JSONDecoder().decode(IntegrationSyncResult.self, from: data))
-            ?? IntegrationSyncResult(ok: true, syncedCount: max(1, article.highlights.count))
-    }
-
-    public func importFromNotion(
-        apiKey: String,
-        databaseID: String,
-        pageSize: Int = 50,
-        maxPages: Int = 10,
-        maxItems: Int = 500,
-        updateAuthStatus: Bool = true
-    ) async throws -> NotionImportResponse {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanDB = Self.normalizeNotionDatabaseID(databaseID)
-        guard !cleanKey.isEmpty, !cleanDB.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter both your Notion Integration Token and Database ID.")
-        }
-
-        struct RequestBody: Encodable {
-            let apiKey: String
-            let databaseID: String
-            let pageSize: Int
-            let startCursor: String?
-
-            enum CodingKeys: String, CodingKey {
-                case apiKey = "api_key"
-                case databaseID = "database_id"
-                case pageSize = "page_size"
-                case startCursor = "start_cursor"
-            }
-        }
-
-        let clampedPageSize = max(1, min(pageSize, 100))
-        let pageLimit = max(1, min(maxPages, 25))
-        let itemLimit = max(1, min(maxItems, 1000))
-
-        var allPages: [NotionImportedPage] = []
-        var seenPageIDs = Set<String>()
-        var seenCursors = Set<String>()
-        var cursor: String?
-        var finalHasMore = false
-        var finalNextCursor: String?
-        var lastMessage: String?
-
-        for _ in 0..<pageLimit {
-            let body = RequestBody(
-                apiKey: cleanKey,
-                databaseID: cleanDB,
-                pageSize: clampedPageSize,
-                startCursor: cursor
-            )
-            let request = try await makeJSONRequest(
-                path: "integrations/sync/notion/import",
-                method: "POST",
-                body: body
-            )
-            let (data, statusCode) = try await execute(request)
-            guard (200...299).contains(statusCode) else {
-                if updateAuthStatus && (statusCode == 401 || statusCode == 403 || statusCode == 404) {
-                    Self.setNotionAuthInvalid(true)
-                }
-                throw IntegrationsError.serverError(
-                    statusCode: statusCode,
-                    message: parseServerMessage(from: data) ?? "Notion import failed."
-                )
-            }
-            if updateAuthStatus {
-                Self.setNotionAuthInvalid(false)
-            }
-            let pageResponse = try JSONDecoder().decode(NotionImportResponse.self, from: data)
-            lastMessage = pageResponse.message
-
-            var addedThisPage = 0
-            for page in pageResponse.pages {
-                guard allPages.count < itemLimit else { break }
-                let dedupKey = page.id.isEmpty ? "\(page.title)|\(page.url)" : page.id
-                if seenPageIDs.insert(dedupKey).inserted {
-                    allPages.append(page)
-                    addedThisPage += 1
-                }
-            }
-
-            let trimmedNext = pageResponse.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let validNext = (trimmedNext?.isEmpty == false) ? trimmedNext : nil
-            finalHasMore = pageResponse.hasMore && validNext != nil
-            finalNextCursor = validNext
-
-            guard pageResponse.hasMore,
-                  let nextCursor = validNext,
-                  allPages.count < itemLimit,
-                  addedThisPage > 0,
-                  seenCursors.insert(nextCursor).inserted
-            else {
-                break
-            }
-            cursor = nextCursor
-        }
-
-        return NotionImportResponse(
-            ok: true,
-            pages: allPages,
-            count: allPages.count,
-            hasMore: finalHasMore,
-            nextCursor: finalNextCursor,
-            message: lastMessage
-        )
-    }
-
-    @discardableResult
-    public func syncToReadwise(
+    func syncToReadwise(
+        action: IntegrationAction,
         token: String,
         highlights: [ReadwiseHighlightPayload]
-    ) async throws -> IntegrationSyncResult {
+    ) async throws -> ReadwiseReceipt {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
             throw IntegrationsError.missingCredentials("Enter your Readwise Access Token.")
@@ -1855,38 +1272,13 @@ public actor IntegrationsService {
             let highlights: [ReadwiseHighlightPayload]
         }
 
-        let request = try await makeJSONRequest(
-            path: "integrations/sync/readwise",
-            method: "POST",
-            body: RequestBody(token: cleanToken, highlights: highlights)
+        let data = try await submitReadwise(
+            RequestBody(token: cleanToken, highlights: highlights), action: action
         )
-        let (data, statusCode) = try await execute(request)
-        guard (200...299).contains(statusCode) else {
-            if statusCode == 401 || statusCode == 403 {
-                Self.setReadwiseAuthInvalid(true)
-            }
-            throw IntegrationsError.serverError(
-                statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Readwise sync failed."
-            )
-        }
-        Self.setReadwiseAuthInvalid(false)
-        return (try? JSONDecoder().decode(IntegrationSyncResult.self, from: data))
-            ?? IntegrationSyncResult(ok: true, syncedCount: highlights.count)
+        return try IntegrationReceipt.readwise(data, submitted: highlights.count)
     }
 
-    public func validateNotionCredentials(apiKey: String, databaseID: String) async throws {
-        _ = try await importFromNotion(
-            apiKey: apiKey,
-            databaseID: Self.normalizeNotionDatabaseID(databaseID),
-            pageSize: 1,
-            maxPages: 1,
-            maxItems: 1,
-            updateAuthStatus: false
-        )
-    }
-
-    public func validateReadwiseToken(_ token: String) async throws {
+    func validateReadwiseToken(_ token: String, action: IntegrationAction) async throws {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
             throw IntegrationsError.missingCredentials("Enter your Readwise Access Token.")
@@ -1899,14 +1291,78 @@ public actor IntegrationsService {
         request.timeoutInterval = 15
         request.setValue("Token \(cleanToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let (data, statusCode) = try await execute(request)
-        guard (200...299).contains(statusCode) else {
-            throw IntegrationsError.serverError(
-                statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Readwise rejected this access token."
-            )
+        guard action.target == .readwise, cleanToken.rangeOfCharacter(from: .controlCharacters) == nil,
+              await action.isCurrent() else { throw IntegrationActionError.changed }
+        // Readwise documents AUTH as HTTP 204. A login page or arbitrary
+        // successful JSON response isn't evidence for the submitted token.
+        let (_, http) = try await sendOnce(request, action: action)
+        guard http.statusCode == 204 else {
+            throw IntegrationsError.serverError(statusCode: http.statusCode, message: "Couldn’t verify this token.")
         }
+    }
+
+    private struct SubmissionFailure: Decodable {
+        let ok: Bool
+        let code: String
+    }
+
+    private func submitReadwise<Body: Encodable & Sendable>(
+        _ body: Body, action: IntegrationAction
+    ) async throws -> Data {
+        let path = "integrations/sync/readwise"
+        var url = try endpointURL(path: path)
+        #if DEBUG
+        if syntheticReceiptOrigin {
+            guard let origin = URL(string: "https://receipts.readerpod.invalid/v1") else {
+                throw IntegrationActionError.unavailable
+            }
+            url = origin.appendingPathComponent(path)
+        }
+        #endif
+        guard action.target == .readwise, await action.isCurrent(), url.scheme == "https",
+              url.host != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
+        else { throw IntegrationActionError.unavailable }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONEncoder().encode(body)
+        if action.scope.owner != nil {
+            guard let token = try await action.credential(url), !token.isEmpty else {
+                throw IntegrationActionError.changed
+            }
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, http) = try await sendOnce(request, action: action)
+        guard http.statusCode == 200 else {
+            guard http.mimeType?.lowercased() == "application/json" else { throw IntegrationActionError.unconfirmed }
+            let error = try? JSONDecoder().decode(SubmissionFailure.self, from: data)
+            if http.statusCode == 413, error?.ok == false,
+               error?.code == "READWISE_PAYLOAD_LIMIT" {
+                throw IntegrationsError.serverError(statusCode: 413, message: "Too large to send without truncation.")
+            }
+            if http.statusCode == 400, error?.ok == false,
+               error?.code == "READWISE_PAYLOAD_INVALID" {
+                throw IntegrationsError.serverError(statusCode: 400, message: "Invalid fields. Nothing was sent.")
+            }
+            throw IntegrationActionError.unconfirmed
+        }
+        guard http.mimeType?.lowercased() == "application/json" else { throw IntegrationsError.invalidResponse }
+        return data
+    }
+
+    /// Never replay a third-party POST when the outcome is unknown. The API
+    /// session refuses redirects for writes and authenticated reads.
+    private func sendOnce(
+        _ request: URLRequest, action: IntegrationAction
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard await action.isCurrent() else { throw IntegrationActionError.changed }
+        let (data, response) = try await httpClient.dataOnce(for: request)
+        guard await action.isCurrent() else { throw IntegrationActionError.changed }
+        guard let http = response as? HTTPURLResponse, http.url == request.url else {
+            throw IntegrationActionError.unconfirmed
+        }
+        return (data, http)
     }
 
     // MARK: - Personal API Tokens
@@ -2020,7 +1476,7 @@ public actor IntegrationsService {
             throw IntegrationsError.invalidResponse
         }
         if !(200...299).contains(http.statusCode) {
-            logger.debug("Integrations endpoint \(request.url?.path ?? "", privacy: .public) returned HTTP \(http.statusCode)")
+            logger.debug("Integrations endpoint \(request.url?.path ?? "", privacy: .private) returned HTTP \(http.statusCode)")
         }
         return (data, http.statusCode)
     }

@@ -674,7 +674,8 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
     }
 
     public static func isPrivateNewsletterCandidate(_ candidate: SpotlightArticleCandidate) -> Bool {
-        if candidate.isPrivateNewsletter {
+        if candidate.isPrivateNewsletter || candidate.sourceType == .newsletter
+            || candidate.savedVia == .gmailOAuth || candidate.savedVia == .newsletterForwarding {
             return true
         }
         let articleIDLower = candidate.articleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -699,7 +700,8 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
     }
 
     public static func isPrivateLocalDocumentCandidate(_ candidate: SpotlightArticleCandidate) -> Bool {
-        if candidate.isPrivateLocalDocument {
+        if candidate.isPrivateLocalDocument || candidate.sourceType == .pdf
+            || candidate.sourceType == .epub || candidate.savedVia == .fileImport {
             return true
         }
         let urlLower = candidate.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1054,6 +1056,10 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
                 return .podcast
             case .youtube:
                 return .video
+            case .newsletter:
+                return .newsletter
+            case .pdf, .epub:
+                return .document
             case .web, .xPost, .xArticle, .wechat:
                 return .article
             }

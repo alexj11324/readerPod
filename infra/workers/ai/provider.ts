@@ -24,6 +24,7 @@ export interface ReaderPodAIRequestOptions {
   model?: string;
   metadata?: Record<string, string>;
   preAdmission?: EdgeLiveAdmissionHandle;
+  gatewayHandling?: "single_static_attempt";
 }
 
 const DEFAULT_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -127,9 +128,11 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
       "cf-aig-authorization": `Bearer ${token}`,
       ...(env.CF_AIG_BYOK_ALIAS ? { "cf-aig-byok-alias": env.CF_AIG_BYOK_ALIAS } : {}),
       "cf-aig-skip-cache": "true",
-      "cf-aig-max-attempts": "3",
-      "cf-aig-retry-delay": "400",
-      "cf-aig-backoff": "exponential",
+      "cf-aig-max-attempts": opts.gatewayHandling === "single_static_attempt" ? "1" : "3",
+      ...(opts.gatewayHandling === "single_static_attempt" ? {} : {
+        "cf-aig-retry-delay": "400",
+        "cf-aig-backoff": "exponential",
+      }),
       "cf-aig-request-timeout": "20000",
       "cf-aig-metadata": edgeAIGatewayMetadata(opts.action, opts.trigger, metadata),
     },
@@ -138,6 +141,10 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
 }
 
 export function createReaderPodLanguageModel(env: ReaderPodAIEnv, opts: ReaderPodAIRequestOptions) {
-  const provider = createReaderPodAIProvider(env, opts);
-  return provider(normalizeAIGatewayModelId(opts.model ?? env.AI_GATEWAY_MODEL));
+  const model = normalizeAIGatewayModelId(opts.model ?? env.AI_GATEWAY_MODEL);
+  // Dynamic Gateway routes can independently retry or use fallback models.
+  if (opts.gatewayHandling === "single_static_attempt" && model.startsWith("dynamic/")) {
+    throw new Error("This translation requires a static AI Gateway route");
+  }
+  return createReaderPodAIProvider(env, opts)(model);
 }

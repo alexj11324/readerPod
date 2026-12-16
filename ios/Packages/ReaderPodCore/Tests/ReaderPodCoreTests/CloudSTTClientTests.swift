@@ -3,6 +3,8 @@ import os
 import Testing
 @testable import ReaderPodCore
 
+private let scopedSTTSubject = CloudSTTClient.Subject(itemID: UUID(), articleID: UUID(), version: 7)
+
 private final class CloudSTTStubURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, [Data])
 
@@ -75,6 +77,33 @@ private func makeSTTHTTPResponse(
 @Suite("CloudSTTClient Streaming & Error Tests")
 struct CloudSTTClientTests {
 
+    @Test("An interrupted transcript is a preview, never a completed recording")
+    func rejectsUnverifiedTranscript() async {
+        let host = "stt-interrupted.readerpod.test"
+        let endpoint = URL(string: "https://\(host)/v1/reader-audio/audio/transcribe")!
+        let source = URL(string: "https://cdn.example.com/episode.mp3")!
+        let preview = #"data: {"type":"segment","index":0,"total":2,"segment":{"start_ms":1,"end_ms":900,"text":"Draft"}}"# + "\n\n"
+        let done = #"data: {"type":"done","text":"Draft","provider":"stub","model":"fixture"}"# + "\n\n"
+        let interrupted = [
+            preview, preview + "data: [DONE]\n\n", preview + "data: {\"type\":\"done\"",
+            preview + done + done, preview + done + preview, "data: {\"type\":\"heartbeat\"}\n\n"
+        ]
+        defer { CloudSTTStubURLProtocol.unregister(host: host) }
+        for (i, frames) in interrupted.enumerated() {
+            let previews = OSAllocatedUnfairLock<[String]>(initialState: [])
+            CloudSTTStubURLProtocol.register(host: host) { _ in
+                let response = makeSTTHTTPResponse(url: endpoint, statusCode: 200, contentType: "text/event-stream")
+                return (response, [Data(frames.utf8)])
+            }
+            let result = await CloudSTTClient.transcribeStream(
+                endpointURL: endpoint, audioURL: source, subject: scopedSTTSubject, bearerToken: "synthetic", httpClient: makeCloudSTTStubClient(),
+                onSegment: { segment in previews.withLock { $0.append(segment.text) } }
+            )
+            #expect(result == .failure(.networkFailed), "Unexpected terminal outcome for interrupted frame \(i)")
+            #expect(previews.withLock { $0 } == (frames.hasPrefix(preview) ? ["Draft"] : []))
+        }
+    }
+
     @Test("Streams progressive status, heartbeat, segment, and done SSE frames")
     func streamsProgressiveSSEFrames() async {
         let host = "stt-sse.readerpod.test"
@@ -105,7 +134,7 @@ struct CloudSTTClientTests {
 
         let result = await CloudSTTClient.transcribeStream(
             endpointURL: endpoint,
-            audioURL: audioURL,
+            audioURL: audioURL, subject: scopedSTTSubject,
             language: "zh-Hans",
             verbatim: false,
             bearerToken: "tok_test_123",
@@ -174,7 +203,7 @@ struct CloudSTTClientTests {
 
         let result = await CloudSTTClient.transcribeStream(
             endpointURL: endpoint,
-            audioURL: audioURL,
+            audioURL: audioURL, subject: scopedSTTSubject, bearerToken: "synthetic",
             httpClient: makeCloudSTTStubClient(),
             onSegment: { seg in
                 receivedSegments.withLock { $0.append(seg) }
@@ -211,7 +240,7 @@ struct CloudSTTClientTests {
 
         let sseErr = await CloudSTTClient.transcribeStream(
             endpointURL: endpoint,
-            audioURL: audioURL,
+            audioURL: audioURL, subject: scopedSTTSubject, bearerToken: "synthetic",
             httpClient: makeCloudSTTStubClient()
         )
         #expect(sseErr == .failure(.audioTooLong))
@@ -225,7 +254,7 @@ struct CloudSTTClientTests {
 
         let largeErr = await CloudSTTClient.transcribeStream(
             endpointURL: endpoint,
-            audioURL: audioURL,
+            audioURL: audioURL, subject: scopedSTTSubject, bearerToken: "synthetic",
             httpClient: makeCloudSTTStubClient()
         )
         #expect(largeErr == .failure(.requestTooLarge))
@@ -245,9 +274,53 @@ struct CloudSTTClientTests {
 
         let result = await CloudSTTClient.transcribeStream(
             endpointURL: endpoint,
-            audioURL: audioURL,
+            audioURL: audioURL, subject: scopedSTTSubject, bearerToken: "synthetic",
             httpClient: makeCloudSTTStubClient()
         )
         #expect(result == .failure(.authRequired))
+    }
+
+    @Test("A stale subject never starts a second job, and the body names its exact edition")
+    func verifiesEpisodeAndCoalescedJobs() async throws {
+        let host = "stt-conflict.readerpod.test"
+        let endpoint = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/transcribe"))
+        let audio = try #require(URL(string: "https://readerpod.invalid/episode.mp3"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        defer { CloudSTTStubURLProtocol.unregister(host: host) }
+        for code in ["transcript_changed", "transcript_exists", "transcript_processing", "transcript_unverified"] {
+            CloudSTTStubURLProtocol.register(host: host) { request in
+                attempts.withLock { $0 += 1 }
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
+                var body = request.httpBody ?? Data()
+                if body.isEmpty, let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var bytes = [UInt8](repeating: 0, count: 1024)
+                    let count = stream.read(&bytes, maxLength: 1024)
+                    if count > 0 { body = Data(bytes.prefix(count)) }
+                }
+                let parsed = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                #expect(parsed["library_item_id"] as? String == scopedSTTSubject.itemID.uuidString.lowercased())
+                #expect(parsed["article_id"] as? String == scopedSTTSubject.articleID.uuidString.lowercased())
+                #expect(parsed["content_version"] as? Int == 7)
+                #expect(parsed["audio_url"] as? String == audio.absoluteString)
+                let resp = makeSTTHTTPResponse(url: endpoint, statusCode: 409, contentType: "application/json")
+                return (resp, [try JSONSerialization.data(withJSONObject: ["code": code])])
+            }
+            let result = await CloudSTTClient.transcribeStream(
+                endpointURL: endpoint, audioURL: audio, subject: scopedSTTSubject,
+                bearerToken: "synthetic", httpClient: makeCloudSTTStubClient()
+            )
+            #expect(result == .failure(code == "transcript_changed" ? .refreshInventory : .refreshTranscript))
+        }
+        for (subject, token) in [(scopedSTTSubject, " "),
+                                  (.init(itemID: UUID(), articleID: UUID(), version: 0), "synthetic")] {
+            let result = await CloudSTTClient.transcribeStream(
+                endpointURL: endpoint, audioURL: audio, subject: subject,
+                bearerToken: token, httpClient: makeCloudSTTStubClient()
+            )
+            #expect(result == .failure(.authRequired))
+        }
+        #expect(attempts.withLock { $0 } == 4)
     }
 }

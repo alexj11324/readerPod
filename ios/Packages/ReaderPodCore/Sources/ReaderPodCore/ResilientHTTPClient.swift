@@ -1,6 +1,19 @@
 import Foundation
 import os
 
+extension HTTPURLResponse {
+    /// A supported voice can expire without the network or other voices
+    /// failing. Respect only the endpoint-specific contract, never a generic
+    /// 503 or a remote audio publisher's response.
+    var readerPodVoiceUnavailable: Bool {
+        guard statusCode == 503, let path = url?.path,
+              path == "/v1/tts" || path == "/v1/reader-audio/audio/synthesize"
+        else { return false }
+        let reason = value(forHTTPHeaderField: "X-ReaderPod-TTS-Unavailable")
+        return reason == "promo_expired" || reason == "provider_unavailable"
+    }
+}
+
 public enum ResilientHTTPClientError: Error, Equatable, Sendable {
     case circuitBreakerOpen(host: String, retryAfter: TimeInterval)
     case invalidHTTPResponse
@@ -70,20 +83,18 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         if let injectedSession = streamingSession ?? (transport as? URLSession) {
             self.streamingSession = injectedSession
         } else {
-            let streamConfig = URLSessionConfiguration.default
+            let streamConfig = ReaderPodURLSessions.transientConfiguration()
             streamConfig.timeoutIntervalForRequest = max(configuration.defaultTimeout, 30)
             streamConfig.timeoutIntervalForResource = max(configuration.defaultTimeout * 3, 90)
-            streamConfig.urlCache = nil
-            streamConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.streamingSession = URLSession(configuration: streamConfig)
+            self.streamingSession = ReaderPodURLSessions.general(streamConfig)
         }
         if let transport {
             self.transport = transport
         } else {
-            let sessionConfig = URLSessionConfiguration.default
+            let sessionConfig = ReaderPodURLSessions.transientConfiguration()
             sessionConfig.timeoutIntervalForRequest = configuration.defaultTimeout
             sessionConfig.timeoutIntervalForResource = max(configuration.defaultTimeout * 2, 60)
-            self.transport = URLSession(configuration: sessionConfig)
+            self.transport = ReaderPodURLSessions.general(sessionConfig)
         }
         self.sleeper = sleeper ?? { seconds in
             guard seconds > 0 else { return }
@@ -95,6 +106,18 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        // A frozen bearer or mutation cannot be replayed safely by this generic
+        // transport: the account/lease can change while it waits for backoff.
+        let attempts = ReaderPodURLSessions.isPublicRead(request) ? configuration.maxRetries + 1 : 1
+        return try await performData(for: request, maxAttempts: attempts)
+    }
+
+    /// Interactive callers choose an explicit retry without bypassing the shared breaker.
+    public func dataOnce(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await performData(for: request, maxAttempts: 1)
+    }
+
+    private func performData(for request: URLRequest, maxAttempts: Int) async throws -> (Data, URLResponse) {
         let host = request.url?.host?.lowercased() ?? "unknown"
         let scope = Self.circuitBreakerScope(for: request.url)
         try checkCircuitBreaker(scope: scope, host: host)
@@ -104,7 +127,6 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
             effectiveRequest.timeoutInterval = configuration.defaultTimeout
         }
 
-        let maxAttempts = configuration.maxRetries + 1
         var attempt = 0
 
         while attempt < maxAttempts {
@@ -116,6 +138,9 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                     return (data, response)
                 }
 
+                if http.readerPodVoiceUnavailable {
+                    return (data, response)
+                }
                 if configuration.retryableStatusCodes.contains(http.statusCode) {
                     if http.statusCode >= 500 {
                         recordFailure(scope: scope)
@@ -166,6 +191,9 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         }
         do {
             let (asyncBytes, response) = try await streamingSession.bytes(for: effectiveRequest)
+            if let http = response as? HTTPURLResponse, http.readerPodVoiceUnavailable {
+                return (asyncBytes, response)
+            }
             if let http = response as? HTTPURLResponse, http.statusCode >= 500 {
                 recordFailure(scope: scope)
             } else {

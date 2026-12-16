@@ -19,10 +19,9 @@ struct AddSourcesWriterCategoryView: View {
         List {
             ForEach(categoryWriters) { writer in
                 let targetID = writer.canonicalAuthorID
-                let existing = store.subscriptions.first { sub in
-                    sub.authorID?.lowercased() == targetID.lowercased()
-                        || AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL) == AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL)
-                }
+                let existing = FollowActionIdentity.match(
+                    store.subscriptions, urls: [writer.feedURL], author: targetID
+                )
                 let isFollowed = existing != nil
                 let isResolving = resolvingIDs.contains(targetID)
 
@@ -114,7 +113,7 @@ struct AddSourcesWriterCategoryView: View {
             return
         }
         let targetID = writer.canonicalAuthorID
-        guard !resolvingIDs.contains(targetID) else { return }
+        guard let lease = store.currentFeedLease, !resolvingIDs.contains(targetID) else { return }
         resolvingIDs.insert(targetID)
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
@@ -125,11 +124,13 @@ struct AddSourcesWriterCategoryView: View {
         )
         Task { @MainActor in
             defer { resolvingIDs.remove(targetID) }
+            guard store.acceptsFeedResult(lease) else { return }
             do {
                 let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
                     from: writer.feedURL,
                     maxEntries: 12
                 )
+                guard store.acceptsFeedResult(lease) else { return }
                 let cachedAvatar = AuthorAvatarCache.url(
                     authorID: targetID,
                     authorName: writer.name,
@@ -144,6 +145,7 @@ struct AddSourcesWriterCategoryView: View {
                     telemetryTimer: timer
                 )
             } catch {
+                guard store.acceptsFeedResult(lease) else { return }
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
                     operationID: timer.operationID,
                     sourceType: .rss,

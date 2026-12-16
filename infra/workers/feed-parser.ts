@@ -34,13 +34,60 @@ export interface CanonicalFeedEnclosure {
   length: number | null;
 }
 
+export interface PodcastTranscriptReference {
+  url: string;
+  type: string | null;
+  language: string | null;
+  rel: string | null;
+}
+
 export interface CanonicalPodcastMeta {
+  /** Ordered fallbacks, never a certificate that a publisher transcript is absent. */
+  transcripts?: PodcastTranscriptReference[];
+  transcript_inventory?: "references" | "unverified";
+
   audio_url: string | null;
   duration: string | null;
   transcript_url: string | null;
   transcript_type: string | null;
   season: number | null;
   episode: number | null;
+}
+
+/** Podcasting 2.0 permits alternate formats and languages for the same episode.
+ * Keep every safe candidate: the preferred one can still fail when decoded.
+ * Do not fetch, infer rights or promote a missing/invalid declaration to absence here.
+ */
+function publisherTracks(
+  rows: Array<Partial<PodcastTranscriptReference>> | undefined,
+  baseUrl: string,
+  language: unknown,
+): PodcastTranscriptReference[] {
+  const attr = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : null;
+  const primary = (value: unknown) => attr(value)?.split(/[-_]/, 1)[0].toLowerCase();
+  const spoken = primary(language);
+  const score = (row: PodcastTranscriptReference) => {
+    const lang = primary(row.language);
+    const mismatch = !spoken || spoken === lang ? 0 : lang ? 2 : 1;
+    const type = row.type?.split(";", 1)[0].trim().toLowerCase();
+    return 4 * mismatch + (type === "text/vtt" ? 0 : type === "application/x-subrip" ? 1 : 2);
+  };
+  const references: PodcastTranscriptReference[] = [];
+  if (!Array.isArray(rows)) return references;
+  for (const entry of rows) {
+    const url = resolveFeedUrl(entry?.url, baseUrl);
+    if (!url || !url.startsWith("https://")) continue;
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password) continue;
+    references.push({
+      url,
+      type: attr(entry.type),
+      // Podcasting 2.0: an omitted language inherits the RSS channel language.
+      language: attr(entry.language) ?? attr(language),
+      rel: attr(entry.rel),
+    });
+  }
+  return references.sort((a, b) => score(a) - score(b));
 }
 
 export interface CanonicalFeedEntry {
@@ -885,7 +932,7 @@ function parseFeedDocument(
       summary?: string;
     } | undefined;
     const podcastNs = item.podcast as {
-      transcripts?: Array<{ url?: string; type?: string }>;
+      transcripts?: Array<Partial<PodcastTranscriptReference>>;
     } | undefined;
     const itemAuthorsRaw = Array.isArray(item.authors)
       ? item.authors
@@ -960,15 +1007,18 @@ function parseFeedDocument(
       extractFirstEditorialImageFromHtml(summaryHtml, entryUrl);
 
     const audioEnclosure = enclosures.find((e) => isAudioUrlOrMime(e.url, e.type));
-    const firstTranscript = podcastNs?.transcripts?.[0];
-    const transcriptUrl = resolveFeedUrl(firstTranscript?.url, baseUrl);
+    const transcripts = publisherTracks(podcastNs?.transcripts, baseUrl, feed.language);
+    const firstTranscript = transcripts[0];
+    const transcriptUrl = firstTranscript?.url ?? null;
     const podcast: CanonicalPodcastMeta | null =
       audioEnclosure || transcriptUrl || itunes?.duration !== undefined
         ? {
             audio_url: audioEnclosure?.url ?? null,
             duration: itunes?.duration !== undefined ? String(itunes.duration) : null,
+            transcripts,
+            transcript_inventory: transcripts.length ? "references" : "unverified",
             transcript_url: transcriptUrl,
-            transcript_type: typeof firstTranscript?.type === "string" ? firstTranscript.type : null,
+            transcript_type: firstTranscript?.type ?? null,
             season: typeof itunes?.season === "number" ? itunes.season : null,
             episode: typeof itunes?.episode === "number" ? itunes.episode : null,
           }

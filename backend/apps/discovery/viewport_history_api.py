@@ -9,6 +9,7 @@ from pydantic import ConfigDict, Field
 
 from apps.accounts.models import UserProfile
 from apps.discovery.author_api import worker_secret_auth
+from apps.discovery.exposure_contract import FinalExposureExchange, exchange_final_exposure
 from apps.discovery.viewport_history_models import DiscoverViewportFact, DiscoverViewportScope
 from readerpod.release_readiness import mounted_artifact_id
 
@@ -75,7 +76,9 @@ def acknowledge_and_intersect(reader_id, payload: ViewportExchange) -> list[str]
 
 
 @router.post("/catalog/viewport-history", auth=worker_secret_auth, operation_id="exchangeDiscoverViewportHistory")
-def exchange_discover_viewport_history(request: Any, payload: ViewportExchange) -> JsonResponse:
+def exchange_discover_viewport_history(request: Any, payload: ViewportExchange | FinalExposureExchange) -> JsonResponse:
+    if isinstance(payload, FinalExposureExchange):
+        return exchange_final_exposure(request, payload)
     mounted = mounted_artifact_id()
     expected = request.headers.get("X-ReaderPod-Expected-Django-Artifact")
     if (mounted is not None or expected is not None) and (not mounted or mounted != expected):

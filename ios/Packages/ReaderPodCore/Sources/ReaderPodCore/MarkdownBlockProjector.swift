@@ -143,7 +143,7 @@ public enum MarkdownBlockProjector {
         for block in payload.blocks {
             let meta = sidecarByLocator[block.locatorID]?.mediaMeta
             if block.blockType == "table" {
-                if let decoded = decodeTableData(from: meta) {
+                if let decoded = block.tableData ?? decodeTableData(from: meta)?.matching(block.plainText) {
                     tablesByLocator[block.locatorID] = decoded
                 } else if let parsed = parseTableData(from: block.plainText) {
                     tablesByLocator[block.locatorID] = parsed
@@ -205,6 +205,7 @@ public enum MarkdownBlockProjector {
             line.components(separatedBy: " | ")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         }
+        guard rows.allSatisfy({ $0.count == headers.count }) else { return nil }
         let alignments = Array(repeating: "none", count: headers.count)
         return MarkdownTableData(headers: headers, rows: rows, alignments: alignments)
     }
@@ -534,12 +535,23 @@ public enum MarkdownBlockProjector {
         stripSyntheticZWSP: Bool,
         into output: inout [RawProjectedBlock]
     ) {
-        let headers: [String] = table.head.cells.map { cell in
-            extractPlainText(from: cell.children, stripSyntheticZWSP: stripSyntheticZWSP)
+        var spans: [String: [RichSpan]] = [:]
+        func render(_ children: MarkupChildren, row: Int, column: Int) -> String {
+            var content = InlineBuffer(stripSyntheticZWSP: stripSyntheticZWSP)
+            for child in children { appendInline(child, into: &content) }
+            let (plain, ranges) = trimInlineResult(text: content.text, spans: content.spans)
+            let source = content.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ranges.isEmpty, plain.utf8.elementsEqual(source.utf8) {
+                spans[MarkdownTableData.key(row, column)] = ranges
+            }
+            return source
         }
-        let rows: [[String]] = table.body.rows.map { row in
-            row.cells.map { cell in
-                extractPlainText(from: cell.children, stripSyntheticZWSP: stripSyntheticZWSP)
+        let headers = table.head.cells.enumerated().map { column, cell in
+            render(cell.children, row: 0, column: column)
+        }
+        let rows = table.body.rows.enumerated().map { index, row in
+            row.cells.enumerated().map { column, cell in
+                render(cell.children, row: index + 1, column: column)
             }
         }
         let alignments: [String] = table.columnAlignments.map { alignment in
@@ -572,7 +584,7 @@ public enum MarkdownBlockProjector {
                 plainText: plainText,
                 mediaRef: nil,
                 richSpans: [],
-                tableData: MarkdownTableData(headers: headers, rows: rows, alignments: alignments),
+                tableData: MarkdownTableData(headers: headers, rows: rows, alignments: alignments, spans: spans),
                 codeLanguage: nil
             )
         )
@@ -628,6 +640,12 @@ public enum MarkdownBlockProjector {
     private static func appendInline(_ node: any Markup, into buffer: inout InlineBuffer) {
         switch node {
         case let textNode as Markdown.Text:
+            // CJK emphasis normalization can insert a marker *outside*
+            // the nested link node, leaving it as a separate sibling.
+            // Do not count that marker in a cell or paragraph's UTF-16
+            // offsets. A legacy standalone placeholder stays untouched.
+            if buffer.stripSyntheticZWSP, textNode.string == "\u{200B}",
+               textNode.parent is Markdown.Strong || textNode.parent is Markdown.Emphasis { return }
             buffer.append(textNode.string)
 
         case is Markdown.SoftBreak:
@@ -992,6 +1010,16 @@ public enum MarkdownBlockProjector {
                   isStructuredEmbedType(pendingEmbed.blockType),
                   !isCompatibleOverlay(rawType: raw.blockType, sidecarType: pendingEmbed.blockType),
                   !consumedPositions.contains(pendingEmbed.position) {
+                if raw.tableData != nil,
+                   !sidecarBlocksByPosition.values.contains(where: {
+                       $0.position > pendingEmbed.position && $0.blockType == "table" &&
+                           !consumedPositions.contains($0.position)
+                   }) {
+                    // A stale image placeholder at this table position isn't
+                    // a new cover that can shift every subsequent locator.
+                    consumedPositions.insert(pendingEmbed.position)
+                    break
+                }
                 consumedPositions.insert(pendingEmbed.position)
                 let embedPosition = finalBlocks.count
                 finalBlocks.append(makeEmbedBlock(from: pendingEmbed, position: embedPosition))
@@ -1024,7 +1052,14 @@ public enum MarkdownBlockProjector {
             var plainText: String
             var spans: [RichSpan]
 
-            if blockType == "video" {
+            if raw.tableData != nil {
+                // Source AST is authoritative for table structure and inline links.
+                // Sidecars only contribute locator continuity here.
+                level = raw.level
+                mediaRef = nil
+                plainText = raw.plainText
+                spans = raw.richSpans
+            } else if blockType == "video" {
                 let videoFields = resolveVideoFields(overlay: overlay, raw: raw)
                 level = videoFields.level
                 mediaRef = videoFields.mediaRef
@@ -1089,7 +1124,7 @@ public enum MarkdownBlockProjector {
                 aliases[explicit] = legacy
             }
 
-            if let tableData = raw.tableData ?? decodeTableData(from: overlay?.mediaMeta) {
+            if let tableData = raw.tableData, blockType == "table" {
                 tablesByLocator[finalLocatorID] = tableData
             }
             if let lang = raw.codeLanguage
@@ -1105,7 +1140,8 @@ public enum MarkdownBlockProjector {
                     level: level,
                     plainText: plainText,
                     mediaRef: mediaRef,
-                    richSpans: spans
+                    richSpans: spans,
+                    tableData: raw.tableData
                 )
             )
         }
@@ -1131,16 +1167,11 @@ public enum MarkdownBlockProjector {
     }
 
     private static func decodeTableData(from meta: [String: JSONValue]?) -> MarkdownTableData? {
+        // For old sidecars, accept only complete matching geometry. A sidecar
+        // without the original source is not independently a link author.
         guard let meta,
-              let headers = meta["headers"]?.arrayValue?.compactMap(\.stringValue),
-              !headers.isEmpty else {
-            return nil
-        }
-        let rows: [[String]] = (meta["rows"]?.arrayValue ?? []).compactMap { rowVal in
-            rowVal.arrayValue?.compactMap(\.stringValue)
-        }
-        let alignments: [String] = meta["alignments"]?.arrayValue?.map { $0.stringValue ?? "none" }
-            ?? Array(repeating: "none", count: headers.count)
-        return MarkdownTableData(headers: headers, rows: rows, alignments: alignments)
+              let data = try? JSONEncoder().encode(meta),
+              let shape = try? JSONDecoder().decode(MarkdownTableData.self, from: data) else { return nil }
+        return MarkdownTableData(headers: shape.headers, rows: shape.rows, alignments: shape.alignments)
     }
 }

@@ -1,3 +1,5 @@
+import { verifiedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 
@@ -226,7 +228,7 @@ describe("Gemini Decisions API (gemini-decision-1) Auto-Tagging Pipeline", () =>
         const req = new Request("https://api.readerpod.app/v1/articles/classify", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: raw,
         });
-        const response = await worker.fetch(req, {
+        const response = await verifiedProductFixture(worker, installProductTestVerifier)(req, {
           CF_AIG_TOKEN: "offline-fixture",
           CONTENT_BUCKET: { get: rejectExternal, put: rejectExternal },
         }, { waitUntil: rejectExternal });

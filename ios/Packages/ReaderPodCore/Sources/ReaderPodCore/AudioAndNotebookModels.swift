@@ -13,7 +13,9 @@ public enum AudioLanguageMode: String, Codable, CaseIterable, Equatable, Hashabl
     case translated
 }
 
-public enum HighlightColor: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum HighlightColor: String, Codable, CaseIterable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String { rawValue }
+
     case yellow
     case blue
     case green
@@ -237,6 +239,34 @@ public struct AudioTrackMetadata: Codable, Equatable, Sendable, Identifiable {
     public let language: String
     public let voiceID: String
     public let providerName: String?
+    /// Provenance for an existing private recording, never an authorization to synthesize.
+    public let provider: String?
+    public let operation: String?
+    public let model: String?
+    public let modelKey: String?
+    public let modelRevision: String?
+    public let routedVia: String?
+    public let visibilityZone: String?
+    private let segments: [Segment]?
+
+    // Signed download URLs are transient. Do not retain them in Codable metadata.
+    private struct Segment: Codable, Equatable, Sendable {
+        let index: Int
+        let status: AudioSegmentStatus
+        let audioFormat: String
+        let durationMS: Int
+        let locatorIDs: [String]
+        let timestamps: [AudioSegmentTimestamp]
+
+        enum CodingKeys: String, CodingKey {
+            case index = "segment_index"
+            case status
+            case audioFormat = "audio_format"
+            case durationMS = "duration_ms"
+            case locatorIDs = "locator_ids"
+            case timestamps = "timestamp_cues"
+        }
+    }
     public let status: AudioTrackStatus
     public let totalSegments: Int
     public let readySegments: Int
@@ -253,6 +283,11 @@ public struct AudioTrackMetadata: Codable, Equatable, Sendable, Identifiable {
         case language
         case voiceID = "voice_id"
         case providerName = "provider_name"
+        case provider, operation, model, segments
+        case modelKey = "model_key"
+        case modelRevision = "model_revision"
+        case routedVia = "routed_via"
+        case visibilityZone = "visibility_zone"
         case status
         case totalSegments = "total_segments"
         case readySegments = "ready_segments"
@@ -285,6 +320,14 @@ public struct AudioTrackMetadata: Codable, Equatable, Sendable, Identifiable {
         self.language = language
         self.voiceID = voiceID
         self.providerName = providerName
+        self.provider = nil
+        self.operation = nil
+        self.model = nil
+        self.modelKey = nil
+        self.modelRevision = nil
+        self.routedVia = nil
+        self.visibilityZone = nil
+        self.segments = nil
         self.status = status
         self.totalSegments = totalSegments
         self.readySegments = readySegments
@@ -308,7 +351,71 @@ public struct AudioTrackMetadata: Codable, Equatable, Sendable, Identifiable {
         self.readySegments = try container.decode(Int.self, forKey: .readySegments)
         self.totalDurationMS = try container.decode(Int.self, forKey: .totalDurationMS)
         self.cacheHit = try container.decode(Bool.self, forKey: .cacheHit)
-        self.timestamps = try container.decodeIfPresent([AudioSegmentTimestamp].self, forKey: .timestamps) ?? []
+        self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        self.operation = try container.decodeIfPresent(String.self, forKey: .operation)
+        self.model = try container.decodeIfPresent(String.self, forKey: .model)
+        self.modelKey = try container.decodeIfPresent(String.self, forKey: .modelKey)
+        self.modelRevision = try container.decodeIfPresent(String.self, forKey: .modelRevision)
+        self.routedVia = try container.decodeIfPresent(String.self, forKey: .routedVia)
+        self.visibilityZone = try container.decodeIfPresent(String.self, forKey: .visibilityZone)
+        let top = try container.decodeIfPresent([AudioSegmentTimestamp].self, forKey: .timestamps)
+        let named = providerName?.hasPrefix("runpod") == true || provider == "runpod"
+            || modelKey != nil || modelRevision != nil || routedVia == "runpod_serverless"
+        let segments = try container.decodeIfPresent([Segment].self, forKey: .segments)
+        self.segments = segments
+        let cues = Self.timeline(segments ?? [])
+        self.timestamps = top ?? cues ?? []
+        if named {
+            guard let pin = SpeechModelRegistry.fallback.models.first(where: { $0.key == modelKey }),
+                  pin.operation == .tts, operation == "tts",
+                  pin.provider == provider, routedVia == "runpod_serverless",
+                  pin.modelID == model, pin.revision == modelRevision,
+                  providerName == Self.accountingHandle(for: pin.key),
+                  pin.voices.contains(where: { $0.id == voiceID && $0.language == language }),
+                  visibilityZone == "private", contentVersion > 0,
+                  let segments, !segments.isEmpty, segments.count == totalSegments,
+                  segments.enumerated().allSatisfy({ $0.offset == $0.element.index && $0.element.audioFormat == "mp3" }),
+                  segments.filter({ $0.status == .ready }).count == readySegments,
+                  let cues, timestamps == cues,
+                  status != .ready || (readySegments == totalSegments && !cues.isEmpty
+                    && cues.last?.endMS == totalDurationMS)
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .modelKey, in: container, debugDescription: "Unverified private voice recording."
+                )
+            }
+        }
+    }
+
+    private static func accountingHandle(for key: String) -> String? {
+        switch key {
+        case "runpod.tts.ming-3.0-tts-0.5b": "runpod_ming3_05_named"
+        case "runpod.tts.qwen3-tts-12hz-1.7b-customvoice": "runpod_qwen3_17_customvoice"
+        default: nil
+        }
+    }
+
+    private static func timeline(_ segments: [Segment]) -> [AudioSegmentTimestamp]? {
+        var offset = 0
+        var combined: [AudioSegmentTimestamp] = []
+        for (index, segment) in segments.enumerated() {
+            guard segment.index == index else { return nil }
+            guard segment.status == .ready else { break }
+            guard segment.durationMS > 0, offset <= Int.max - segment.durationMS,
+                  !segment.timestamps.isEmpty,
+                  segment.timestamps.map({ $0.locatorID }) == segment.locatorIDs else { return nil }
+            var previous = 0
+            for cue in segment.timestamps {
+                guard !cue.locatorID.isEmpty, previous <= cue.startMS, cue.startMS < cue.endMS,
+                      cue.endMS <= segment.durationMS else { return nil }
+                combined.append(.init(
+                    locatorID: cue.locatorID, startMS: offset + cue.startMS, endMS: offset + cue.endMS
+                ))
+                previous = cue.endMS
+            }
+            offset += segment.durationMS
+        }
+        return combined
     }
 
     /// Resolves the canonical `locatorID` active at the given audio playback offset in milliseconds.

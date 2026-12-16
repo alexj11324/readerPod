@@ -91,7 +91,10 @@ def apply_reading_change(
             # zero on its own is never an instruction to undo a completion.
             item.progress_ratio = 0.0
             item.progress_locator_id = None
-            fields.extend(["progress_ratio", "progress_locator_id"])
+            # Ordinary position writes must never move this explicit command fence.
+            item.marked_unread_at = when
+            item.marked_unread_revision = item.read_revision
+            fields.extend(["progress_ratio", "progress_locator_id", "marked_unread_at", "marked_unread_revision"])
     elif positional or seek or ratio is None or ratio >= item.progress_ratio:
         if ratio is not None:
             item.progress_ratio = float(ratio)

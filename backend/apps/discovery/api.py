@@ -1,25 +1,22 @@
 import hmac
+import re
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from django.http import HttpResponse
-from django.utils.cache import patch_vary_headers
+from django.http import HttpResponse, JsonResponse
 from ninja import Header, Query, Router, Schema, Status
-from ninja.security.base import AuthBase
 from pydantic import Field
 
 from apps.accounts.auth import ClerkBearerAuth, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
+from apps.discovery.preference_command_api import router as preference_command_router
 from apps.discovery.service import (
     MIN_VALID_DWELL_SECONDS,
-    VALID_SECTION_KEYS,
-    build_discover_feed,
-    completed_window_positions,
-    get_discover_section_page,
     get_dismissed_counts,
     get_or_create_preferences,
     get_related_catalog_items,
+    home_owner_window,
     record_discover_url_signal,
     record_engagement_event,
     record_published_reading_event,
@@ -30,6 +27,7 @@ from apps.discovery.service import (
 from apps.library.api import ErrorResponseSchema
 
 router = Router(tags=["discovery"])
+router.add_router("", preference_command_router)
 
 DiscoverSectionKeyLiteral = Literal[
     "top_picks",
@@ -69,33 +67,17 @@ EngagementEventTypeLiteral = Literal[
 ]
 
 
-class _AnonymousSentinel:
-    """Marker returned by OptionalClerkBearerAuth when no Authorization header is sent."""
+discovery_user_auth = ClerkBearerAuth()
 
 
-ANONYMOUS = _AnonymousSentinel()
+class HomeClerkAuth(ClerkBearerAuth):
+    # The internal actor header is a binding to the same independently
+    # verified Clerk session, not an alternate credential for Home.
+    def _authenticate_worker_api_user(self, request: Any) -> None:
+        return None
 
 
-class OptionalClerkBearerAuth(AuthBase):
-    """Allows unauthenticated Zone A cold-start requests while still validating Bearer tokens if sent."""
-
-    openapi_type = "http"
-    openapi_scheme = "bearer"
-
-    def __init__(self) -> None:
-        self._bearer = ClerkBearerAuth()
-
-    def __call__(self, request: Any) -> UserProfile | _AnonymousSentinel | None:
-        auth_header = request.headers.get("Authorization") or request.META.get("HTTP_AUTHORIZATION")
-        if not auth_header:
-            return ANONYMOUS
-        parts = auth_header.split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return None
-        return self._bearer.authenticate(request, parts[1].strip())
-
-
-optional_clerk_auth = OptionalClerkBearerAuth()
+home_clerk_auth = HomeClerkAuth()
 
 
 class AuthorSchema(Schema):
@@ -218,6 +200,21 @@ class PublishedReadSchema(Schema):
     dwell_seconds: int = Field(strict=True, ge=MIN_VALID_DWELL_SECONDS, le=86400)
     session_id: UUID | None = None
     occurred_at: datetime | None = None
+    publication_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class PublishedReadLookupSchema(Schema):
+    event_type: Literal["valid_read", "completion"]
+    dwell_seconds: int = Field(strict=True, ge=MIN_VALID_DWELL_SECONDS, le=86400)
+    session_id: UUID
+    occurred_at: str = Field(max_length=40)
+    publication_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PublishedReadLookupReceiptSchema(Schema):
+    status: Literal["matched", "missing", "conflict"]
+    session_id: UUID
+    publication_version: str
 
 
 class PublishedReadReceiptSchema(Schema):
@@ -225,6 +222,7 @@ class PublishedReadReceiptSchema(Schema):
     event_type: Literal["valid_read", "completion"]
     content_source: Literal["published_public_prose_v1"] = "published_public_prose_v1"
     session_id: UUID | None = None
+    publication_version: str | None = None
 
 
 class EngagementEventRequestSchema(Schema):
@@ -279,102 +277,64 @@ def _validate_idempotency_key(key: str | None) -> str | None:
 
 @router.get(
     "/feed",
-    auth=optional_clerk_auth,
-    response={200: DiscoverFeedResponseSchema},
-    operation_id="getDiscoverFeed",
+    auth=home_clerk_auth,
+    include_in_schema=False,
 )
-def get_discover_feed(
-    request: Any,
-    response: HttpResponse,
-    preferred_lang: str | None = Query(default=None),
-    limit_per_section: int = Query(default=10, ge=4, le=20),
-    topics: str | None = Query(default=None),
-):
+def get_discover_feed(request: Any):
+    # Only the exact mounted Worker's bounded actor window is accepted.
+    # Django cannot independently serve, select or restart public Home.
+    private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
     user = _get_optional_user(request)
-    projected = user is not None and request.headers.get("X-ReaderPod-Discover-Projection") == "personalized"
-    if user is not None:
-        response["Cache-Control"] = "private, no-store"
-        patch_vary_headers(response, ("Authorization",))
-        if projected:
-            version = request.headers.get("X-ReaderPod-Discover-Projection-Version")
-            window = request.headers.get("X-ReaderPod-Discover-Window")
-            if version == "3":
-                _confirm_private_discovery_policy(response)
-                positions = completed_window_positions(user, window or "")
-                if positions is not None:
-                    response["X-ReaderPod-Discover-Completed-V3"] = positions or "-"
-            elif version is not None or window is not None:
-                return HttpResponse(status=503, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
-            # Stock predecessor Worker: authenticated as before, no version or window.
-            # Send its existing personalized sections only. Do not emit any v3
-            # capability or ordinal receipt: its Edge rails have no per-window proof.
+    secret = _get_worker_shared_secret()
+    if (
+        request.headers.get("X-ReaderPod-Discover-Projection") != "owner-window"
+        or user is None
+        or not secret
+        or not hmac.compare_digest(request.headers.get("X-Worker-Secret", "").encode(), secret.encode())
+        or request.headers.get("X-ReaderPod-Api-User-Id") != user.clerk_user_id
+    ):
+        return HttpResponse(status=403, headers=private)
+    if request.headers.get("X-ReaderPod-Discover-Projection-Version") != "3":
+        return HttpResponse(status=503, headers=private)
+    from readerpod.release_readiness import mounted_artifact_id
 
-    payload = build_discover_feed(
-        user=user,
-        preferred_lang=preferred_lang,
-        limit_per_section=limit_per_section,
-        query_topics=[part for part in (topics or "").split(",") if part.strip()],
-        # A projection can omit rails, never bypass auth or select another reader.
-        personalized_only=projected,
-    )
-    return Status(200, DiscoverFeedResponseSchema(**payload))
+    mounted = mounted_artifact_id()
+    expected = request.headers.get("X-ReaderPod-Expected-Django-Artifact")
+    if (mounted is not None or expected is not None) and (not mounted or mounted != expected):
+        return HttpResponse(status=503, headers=private)
+    facts = home_owner_window(user, request.headers.get("X-ReaderPod-Discover-Window"))
+    if facts is None:
+        return HttpResponse(status=400, headers=private)
+    reply = JsonResponse({
+        "sections": [],
+        "personalization_state": facts["personalization_state"],
+        "preferred_topics": facts["preferred_topics"],
+    }, headers=private)
+    reply["X-ReaderPod-Discover-Owner-Window"] = "owner-window-v1"
+    reply["X-ReaderPod-Discover-Completed-V3"] = facts["completed"]
+    reply["X-ReaderPod-Discover-Excluded"] = facts["excluded"]
+    reply["X-ReaderPod-Discover-Read-History-Policy"] = "meaningful-v1"
+    reply["X-ReaderPod-Discover-Read-History-V1"] = facts["history"]
+    _confirm_private_discovery_policy(reply)
+    return reply
 
 
 @router.get(
     "/sections/{section_key}",
-    auth=optional_clerk_auth,
-    response={
-        200: DiscoverSectionPageResponseSchema,
-        400: ErrorResponseSchema,
-        404: ErrorResponseSchema,
-    },
+    auth=discovery_user_auth,
     operation_id="getDiscoverSectionDetail",
 )
-def get_discover_section_detail(
-    request: Any,
-    response: HttpResponse,
-    section_key: str,
-    preferred_lang: str | None = Query(default=None),
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=20, ge=1, le=50),
-    topics: str | None = Query(default=None),
-):
-    if section_key not in VALID_SECTION_KEYS:
-        return Status(
-            404,
-            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
-        )
-    user = _get_optional_user(request)
-    if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
-        # Internal projection only. The public Worker replaces all caller-supplied
-        # projection headers and the same optional Clerk verifier runs first.
-        private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
-        if user is None:
-            return HttpResponse(status=401, headers=private)
-        if request.headers.get("X-ReaderPod-Discover-Projection-Version") != "3":
-            return HttpResponse(status=503, headers=private)
-        positions = completed_window_positions(user, request.headers.get("X-ReaderPod-Discover-Window", ""))
-        if positions is None:
-            return HttpResponse(status=400, headers=private)
-        # Never interpret a missing receipt on a mixed-version request as zero.
-        private["X-ReaderPod-Discover-Completed-V3"] = positions or "-"
-        receipt = HttpResponse(status=204, headers=private)
-        _confirm_private_discovery_policy(receipt)
-        return receipt
-    try:
-        payload = get_discover_section_page(
-            section_key=section_key,
-            user=user,
-            preferred_lang=preferred_lang,
-            cursor=cursor,
-            limit=limit,
-            query_topics=[part for part in (topics or "").split(",") if part.strip()],
-        )
-    except ValueError as exc:
-        return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
-    if user is not None:
-        _confirm_private_discovery_policy(response)
-    return Status(200, DiscoverSectionPageResponseSchema(**payload))
+def get_discover_section_detail(request: Any, section_key: str):
+    # Ordinary rail cards and continuation are owned by the sole signed
+    # Discover Home planner at the Worker. No ungoverned direct-Django page.
+    private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
+    if _get_optional_user(request) is None:
+        return HttpResponse(status=401, headers=private)
+    return JsonResponse(
+        {"code": "discover_section_retired", "replacement": "/v1/discover/feed"},
+        status=410,
+        headers=private,
+    )
 
 
 @router.post(
@@ -456,7 +416,9 @@ def reset_discover_personalization(
             ),
         )
     user = _get_required_user(request)
-    reset_personalization(user, payload.scope)
+    if reset_personalization(user, payload.scope) is None:
+        return JsonResponse({"code": "preference_commands_required"}, status=409,
+                            headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
     return Status(200, _serialize_preferences(user))
 
 
@@ -469,7 +431,7 @@ class DiscoverRelatedResponseSchema(Schema):
 
 @router.get(
     "/related",
-    auth=optional_clerk_auth,
+    auth=discovery_user_auth,
     response={200: DiscoverRelatedResponseSchema},
     operation_id="getDiscoverRelated",
 )
@@ -516,14 +478,7 @@ def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignal
     return Status(202, DiscoverUrlSignalResponseSchema(accepted=accepted))
 
 
-@router.post(
-    "/reading-receipts-v1",
-    response={202: PublishedReadReceiptSchema},
-    exclude_none=True,
-    operation_id="confirmPublishedReadingReceiptV1",
-)
-def record_published_reading_event_endpoint(request: Any, payload: PublishedReadSchema, response: HttpResponse):
-    user = _get_required_user(request)
+def _published_read_worker_error(request: Any, user: UserProfile, *, pinned: bool = False) -> HttpResponse | None:
     secret = _get_worker_shared_secret()
     # Require the established user-forwarding form AND the private versioned
     # check. A bearer alone or an unversioned old proxy cannot bind a proof.
@@ -538,18 +493,62 @@ def record_published_reading_event_endpoint(request: Any, payload: PublishedRead
     from readerpod.release_readiness import mounted_artifact_id
     mounted = mounted_artifact_id()
     expected = request.headers.get("X-ReaderPod-Expected-Django-Artifact")
-    if (mounted is not None or expected is not None) and (not mounted or mounted != expected):
+    if (pinned or mounted is not None or expected is not None) and (not mounted or mounted != expected):
         return HttpResponse(status=503, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
+    return None
+
+
+@router.post(
+    "/reading-receipts-v1/lookup",
+    response={200: PublishedReadLookupReceiptSchema},
+    operation_id="lookupPublishedReadingReceiptV1",
+)
+def lookup_published_reading_event_endpoint(
+    request: Any, payload: PublishedReadLookupSchema, response: HttpResponse,
+):
+    from apps.sync.service import _saved_observation_time, lookup_published_read_session
+
+    user = _get_required_user(request)
+    error = _published_read_worker_error(request, user, pinned=True)
+    if error is not None:
+        return error
+    digest = request.headers.get("X-ReaderPod-Discover-Window", "")
+    occurred_at = _saved_observation_time(payload.occurred_at)
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or occurred_at is None or payload.session_id.version != 4:
+        return HttpResponse(status=400, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
+    outcome = lookup_published_read_session(
+        user=user, digest=digest, edition=payload.publication_version, session_id=payload.session_id,
+        occurred_at=occurred_at, duration=payload.dwell_seconds, completed=payload.event_type == "completion",
+    )
+    _confirm_private_discovery_policy(response)
+    return Status(200, PublishedReadLookupReceiptSchema(
+        status=outcome, session_id=payload.session_id, publication_version=payload.publication_version,
+    ))
+
+
+@router.post(
+    "/reading-receipts-v1",
+    response={202: PublishedReadReceiptSchema},
+    exclude_none=True,
+    operation_id="confirmPublishedReadingReceiptV1",
+)
+def record_published_reading_event_endpoint(request: Any, payload: PublishedReadSchema, response: HttpResponse):
+    user = _get_required_user(request)
+    error = _published_read_worker_error(request, user, pinned=payload.publication_version is not None)
+    if error is not None:
+        return error
     accepted = record_published_reading_event(
         user=user,
         digest=request.headers.get("X-ReaderPod-Discover-Window", ""),
         event_type=payload.event_type,
         dwell_seconds=payload.dwell_seconds,
         session_id=payload.session_id, occurred_at=payload.occurred_at,
+        publication_version=payload.publication_version,
     )
     _confirm_private_discovery_policy(response)
     return Status(202, PublishedReadReceiptSchema(
         accepted=accepted, event_type=payload.event_type, session_id=payload.session_id if accepted else None,
+        publication_version=payload.publication_version if accepted else None,
     ))
 
 

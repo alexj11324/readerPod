@@ -1265,7 +1265,7 @@ public final class AuthorRegistryCacheStore: Sendable {
                 let needsSave = envelope.schemaVersion < Self.currentSchemaVersion || sanitized.count != envelope.entries.count
                 return (sanitized, needsSave)
             } catch {
-                Self.logger.error("Failed to decode AuthorDirectory v3 cache: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to decode AuthorDirectory v3 cache: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -1278,7 +1278,7 @@ public final class AuthorRegistryCacheStore: Sendable {
                 state = migrated
                 return (migrated, true)
             } catch {
-                Self.logger.error("Failed to migrate AuthorDirectory v2 disk cache: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to migrate AuthorDirectory v2 disk cache: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -1297,7 +1297,7 @@ public final class AuthorRegistryCacheStore: Sendable {
                 state = migrated
                 return (migrated, true)
             } catch {
-                Self.logger.error("Failed to migrate legacy UserDefaults AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to migrate legacy UserDefaults AuthorDirectory cache: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -1395,7 +1395,7 @@ public final class AuthorRegistryCacheStore: Sendable {
             let data = try JSONEncoder().encode(envelope)
             try data.write(to: v3FileURL, options: .atomic)
         } catch {
-            Self.logger.error("Failed to save AuthorDirectory v3 cache: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed to save AuthorDirectory v3 cache: \(error.localizedDescription, privacy: .private)")
         }
     }
 

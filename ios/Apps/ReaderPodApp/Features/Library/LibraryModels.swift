@@ -19,7 +19,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
         case .discover: return "Discover"
         case .inbox: return "Inbox"
         case .queue: return "Queue"
-        case .search: return "Search"
+        case .search: return "Library"
         }
     }
 
@@ -28,7 +28,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
         case .discover: return "safari"
         case .inbox: return "tray"
         case .queue: return "list.bullet"
-        case .search: return "magnifyingglass"
+        case .search: return "books.vertical"
         }
     }
 }
@@ -143,13 +143,9 @@ public enum XSaveMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum TranscriptSourceKind: String, Codable, Sendable {
-    case manualCaption = "manual_caption"
-    case autoCaption = "auto_caption"
-    case rssTranscript = "rss_transcript"
-    case authorizedProvider = "authorized_provider"
-    case stt
+public typealias TranscriptSourceKind = ReaderPodCore.TranscriptSourceKind
 
+extension ReaderPodCore.TranscriptSourceKind {
     public var badgeLabel: String {
         switch self {
         case .manualCaption: return "Manual Captions"
@@ -157,6 +153,7 @@ public enum TranscriptSourceKind: String, Codable, Sendable {
         case .rssTranscript: return "Creator Transcript"
         case .authorizedProvider: return "Authorized Transcript"
         case .stt: return "AI Transcript"
+        case .unknown: return "Transcript"
         }
     }
 }
@@ -205,6 +202,63 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var savedAt: Date
     public var progressLocatorID: String?
     public var progressRatio: Double
+    public var readCompleted: Bool? = nil
+    public var readRevision: Int? = nil
+    public var readOwnerKey: String? = nil
+    public var noteLineage: NoteLineage = NoteLineage()
+    public var readingStatus: ReadStatus {
+        ReadingProjection.status(completed: readCompleted, ratio: progressRatio, sourceType: sourceType)
+    }
+    public var isCompleted: Bool { readingStatus == .read }
+
+    /// Visual progress and the accessibility value use the same clamped
+    /// reading state. A seek is never displayed as "100% read".
+    var visibleReadingRatio: Double {
+        switch readingStatus {
+        case .read: return 1
+        case .unread: return 0
+        case .inProgress: return min(0.99, max(0, progressRatio))
+        }
+    }
+
+    var readingProgressLabel: String {
+        switch readingStatus {
+        case .read: return "Read"
+        case .unread: return "Unread"
+        case .inProgress: return "\(max(1, Int(visibleReadingRatio * 100)))% read"
+        }
+    }
+
+    @MainActor func mediaStateLabel(_ player: AudioPlayerController?, confirmedLink: Bool = false) -> String? {
+        if confirmedLink { return "Link only · " + readingProgressLabel }
+        guard sourceType == .podcast || sourceType == .youtube else { return nil }
+        let playback = player?.recordingPhase(for: self)?.label
+        return [playback, readingProgressLabel].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// A newer explicit command, including a reset, always wins. Pulling in
+    /// an older generation must not undo a confirmed command. No identity
+    /// or completion is ever transferred between accounts or saved records.
+    mutating func preserveReadingState(from local: Self) {
+        guard id == local.id, articleID == local.articleID, readOwnerKey == local.readOwnerKey else { return }
+        let localGeneration = local.readRevision ?? -1
+        let incomingGeneration = readRevision ?? -1
+        guard incomingGeneration <= localGeneration else { return }
+        if incomingGeneration < localGeneration {
+            readCompleted = local.readCompleted
+            readRevision = local.readRevision
+            progressRatio = local.progressRatio
+            progressLocatorID = local.progressLocatorID
+            return
+        }
+        if local.isCompleted { readCompleted = true }
+        // For an unversioned legacy pair retain the previous position rule.
+        // A same-generation explicit seek from an authoritative peer may move back.
+        if readRevision == nil && local.progressRatio > progressRatio {
+            progressRatio = local.progressRatio
+            progressLocatorID = local.progressLocatorID
+        }
+    }
     public var blocks: [ContentBlock]
     public var transcriptMetadata: TranscriptMetadata?
     public var transcriptSegments: [TranscriptSegment]
@@ -213,7 +267,93 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
+    public var feedPreview: FeedLinkPreview? = nil
     public var contentVersion: Int = 1
+    /// Ephemeral only: never reconstruct public publication evidence
+    /// from a saved article's URL, note, import, clipboard, or feed.
+    var discoverPreviewURL: String? = nil
+    var requestedPublicationVersion: String? = nil
+
+    /// Only an acknowledged binding can replace this local operation ID.
+    var isPendingDiscoverSave: Bool {
+        readOwnerKey != nil && readRevision == nil && id.hasPrefix("discover-pending-")
+    }
+    /// Protected Discover saves are not device downloads. Keep the item shell,
+    /// owned notes and reading status, but do not materialize body from a
+    /// previous response, even if its article/version looks unchanged.
+    func withoutPublishedBody() -> Self {
+        var shell = self
+        shell.accessState = .metadataOnly
+        shell.bodyCompleteness = .empty
+        shell.blocks = []
+        shell.summary = ""
+        shell.transcriptSegments = []
+        shell.transcriptMetadata = nil
+        shell.audioEnclosureURL = nil
+        shell.dropPublishedBodyAuthority()
+        return shell
+    }
+
+    var queueCaptureMessage: String {
+        isPendingDiscoverSave ? "In Queue on this device. Sync pending." : "Saved to Queue"
+    }
+
+    /// A published article and a pending manual import both use the existing
+    /// manual saved-via value. Only the transient card has a publication path.
+    /// This is a request candidate, not evidence that its text was granted.
+    var publicationRequestURL: URL? {
+        guard let source = discoverPreviewURL, source == canonicalURL,
+              id.hasPrefix("preview-"), savedVia == .manual, readRevision == nil,
+              !articleID.hasPrefix("saved.v1:"), !isTranscriptItem,
+              let url = URL(string: source), url.absoluteString == source,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    struct PublishedReadingProof: Sendable, Hashable {
+        let selection: String
+        let article: String
+        let canonicalURL: String
+        let owner: String?
+        let generation: UUID
+        let version: Int
+        let edition: PublishedReadingEdition?
+    }
+    // Never persisted, adopted by a new save or inferred from a local title.
+    private(set) var publishedReadingProof: PublishedReadingProof? = nil
+
+    mutating func confirmPublishedBody(source: URL, generation: UUID, edition: PublishedReadingEdition? = nil) {
+        publishedReadingProof = nil
+        guard edition?.matches(source.absoluteString) != false,
+              requestedPublicationVersion == nil || requestedPublicationVersion == edition?.digest,
+              source == publicationRequestURL, accessState == .publicFull, bodyCompleteness == .full,
+              !blocks.isEmpty, contentVersion > 0 else { return }
+        publishedReadingProof = PublishedReadingProof(
+            selection: id, article: articleID, canonicalURL: source.absoluteString,
+            owner: readOwnerKey, generation: generation, version: contentVersion, edition: edition
+        )
+    }
+
+    func confirmsPublishedBody(in generation: UUID) -> Bool {
+        guard let source = publicationRequestURL, accessState == .publicFull,
+              requestedPublicationVersion == nil || requestedPublicationVersion == publishedReadingProof?.edition?.digest,
+              bodyCompleteness == .full, !blocks.isEmpty else { return false }
+        return publishedReadingProof == PublishedReadingProof(
+            selection: id, article: articleID, canonicalURL: source.absoluteString,
+            owner: readOwnerKey, generation: generation, version: contentVersion, edition: publishedReadingProof?.edition
+        )
+    }
+
+    mutating func dropPublishedBodyAuthority() { publishedReadingProof = nil }
+    /// Public episode identity is the publisher link. A separately supplied,
+    /// revocable media enclosure is never a save, history or sharing identity.
+    public var audioEnclosureURL: String? = nil
+
+    var permitsOriginalAudio: Bool {
+        accessState == .publicFull || accessState == .authorizedFull ||
+            (accessState == .partialExtraction && readRevision == nil)
+    }
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -290,7 +430,19 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     /// Hidden on paywalled handoff items holding fewer than 3 authentic prose blocks so `"1 min"`
     /// never misrepresents a full magazine or newspaper piece.
     public var shouldDisplayReadingTime: Bool {
-        guard accessState == .paywallPreview else { return true }
+        // An estimated prose reading time is not an episode duration.
+        guard sourceType != .podcast && sourceType != .youtube else { return false }
+        switch accessState {
+        case .metadataOnly, .fetchFailed, .unsupportedFormat:
+            return false
+        case .publicFull, .authorizedFull, .partialExtraction:
+            // Article rows may have a confirmed word count before a local copy.
+            // Never present a placeholder's synthetic one-minute default.
+            return estimatedMinutes > 0 && importStatus == ImportStatus.ready.rawValue &&
+                (bodyCompleteness.isVerifiedFull || (bodyCompleteness == .unknown && !blocks.isEmpty))
+        case .paywallPreview:
+            break
+        }
         let proseBlocks = blocks.filter {
             $0.blockType != "image"
                 && $0.blockType != "video"
@@ -306,6 +458,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             articleID: articleID,
             sourceType: sourceType.rawValue,
             canonicalURL: canonicalURL,
+            audioEnclosureURL: sourceType == .podcast && permitsOriginalAudio ? audioEnclosureURL : nil,
+            transcriptSource: transcriptSegments.isEmpty ? nil : transcriptMetadata?.sourceKind.rawValue,
             sourceDomain: sourceDomain,
             title: title,
             authorsText: authors.joined(separator: ", "),
@@ -320,6 +474,10 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             fallbackReason: fallbackReason,
             progressLocatorID: progressLocatorID,
             progressRatio: progressRatio,
+            readCompleted: readCompleted,
+            readRevision: readRevision,
+            readOwnerKey: readOwnerKey,
+            noteLineage: noteLineage,
             savedVia: savedVia.rawValue,
             importStatus: importStatus,
             wordCount: max(1, estimatedMinutes * 220),
@@ -334,6 +492,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         lhs.id == rhs.id &&
             lhs.title == rhs.title &&
             lhs.summary == rhs.summary &&
+            lhs.feedPreview == rhs.feedPreview &&
             lhs.authors == rhs.authors &&
             lhs.state == rhs.state &&
             lhs.queueOrder == rhs.queueOrder &&
@@ -341,18 +500,25 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.isFavorite == rhs.isFavorite &&
             lhs.tags == rhs.tags &&
             lhs.note == rhs.note &&
+            lhs.noteLineage == rhs.noteLineage &&
             lhs.accessState == rhs.accessState &&
             lhs.importStatus == rhs.importStatus &&
             lhs.estimatedMinutes == rhs.estimatedMinutes &&
             lhs.progressLocatorID == rhs.progressLocatorID &&
             lhs.progressRatio == rhs.progressRatio &&
+            lhs.readCompleted == rhs.readCompleted &&
+            lhs.readRevision == rhs.readRevision &&
+            lhs.readOwnerKey == rhs.readOwnerKey &&
             lhs.blocks.count == rhs.blocks.count &&
             lhs.transcriptSegments.count == rhs.transcriptSegments.count &&
             lhs.authorID == rhs.authorID &&
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
             lhs.savedVia == rhs.savedVia &&
             lhs.bodyCompleteness == rhs.bodyCompleteness &&
-            lhs.contentVersion == rhs.contentVersion
+            lhs.contentVersion == rhs.contentVersion &&
+            lhs.discoverPreviewURL == rhs.discoverPreviewURL &&
+            lhs.requestedPublicationVersion == rhs.requestedPublicationVersion &&
+            lhs.publishedReadingProof == rhs.publishedReadingProof
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -361,11 +527,28 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
 }
 
 public extension LibraryItemViewModel {
+    internal var publisherDateText: String? {
+        guard let publishedAt, publishedAt != .distantPast else { return nil }
+        return publishedAt.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    internal static func publicationComesFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        let left = lhs.publishedAt ?? .distantPast
+        let right = rhs.publishedAt ?? .distantPast
+        if left != right { return left > right }
+        if lhs.savedAt != rhs.savedAt { return lhs.savedAt > rhs.savedAt }
+        return lhs.id < rhs.id
+    }
+
     init(
         from record: LocalLibraryRecord,
         blocks: [ContentBlock],
         transcriptSegments: [TranscriptSegment]
     ) {
+        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .unsupportedFormat
+        let stripUnverifiedBody = !record.acceptsLibraryBody
+        let blocks = stripUnverifiedBody ? [] : blocks
+        let transcriptSegments = stripUnverifiedBody ? [] : transcriptSegments
         let resolvedSourceType = SourceType(rawValue: record.sourceType) ?? .web
         let resolvedDomain: String = {
             if !record.sourceDomain.isEmpty { return record.sourceDomain }
@@ -388,19 +571,19 @@ public extension LibraryItemViewModel {
             return record.note
         }()
         let resolvedTranscriptMetadata: TranscriptMetadata? = {
-            if resolvedSourceType == .youtube || resolvedSourceType == .podcast || !transcriptSegments.isEmpty {
+            if !transcriptSegments.isEmpty, let source = record.transcriptSource.flatMap(TranscriptSourceKind.init(rawValue:)) {
                 return TranscriptMetadata(
                     audioLanguage: record.detectedLanguage,
                     transcriptLanguage: record.detectedLanguage,
-                    sourceKind: resolvedSourceType == .youtube ? .manualCaption : .rssTranscript,
+                    sourceKind: source,
                     isTranslatedTrack: false
                 )
             }
             return nil
         }()
-        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
         let persistedCompleteness = BodyCompleteness(rawValue: record.bodyCompleteness)
         let resolvedCompleteness: BodyCompleteness = {
+            if stripUnverifiedBody { return .empty }
             if let persistedCompleteness, persistedCompleteness != .unknown {
                 return persistedCompleteness
             }
@@ -435,12 +618,19 @@ public extension LibraryItemViewModel {
             savedAt: record.savedAt,
             progressLocatorID: record.progressLocatorID,
             progressRatio: record.progressRatio,
+            readCompleted: record.readCompleted,
+            readRevision: record.readRevision,
+            readOwnerKey: record.readOwnerKey,
+            noteLineage: record.noteLineage,
             blocks: blocks,
             transcriptMetadata: resolvedTranscriptMetadata,
             transcriptSegments: transcriptSegments,
             savedVia: SavedVia(rawValue: record.savedVia) ?? .manual,
             bodyCompleteness: resolvedCompleteness,
-            contentVersion: max(1, record.contentVersion)
+            contentVersion: max(1, record.contentVersion),
+            audioEnclosureURL: resolvedSourceType == .podcast && (resolvedAccessState == .publicFull ||
+                resolvedAccessState == .authorizedFull || (resolvedAccessState == .partialExtraction && record.readRevision == nil))
+                ? record.audioEnclosureURL : nil
         )
     }
 }
@@ -507,50 +697,67 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
 
 // MARK: - Filter State & Undo Snapshot
 
-public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Sendable {
-    case articles
-    case pdfs
-    case newsletters
-    case podcasts
-    case youtube
+/// Shared classification for rows, accessibility, Queue filters and Library
+/// collections. A podcast never becomes an article when its audio is missing.
+public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case articles, podcasts, newsletters, pdfs, epub, youtube
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
-        case .articles: return "Articles"
-        case .pdfs: return "PDFs"
-        case .newsletters: return "Newsletters"
-        case .podcasts: return "Podcasts"
-        case .youtube: return "YouTube"
+        case .articles: "Articles"
+        case .pdfs: "PDFs"
+        case .epub: "EPUB Books"
+        case .newsletters: "Newsletters"
+        case .podcasts: "Podcasts"
+        case .youtube: "YouTube"
         }
     }
 
-    public func matches(_ item: LibraryItemViewModel) -> Bool {
-        let lowerURL = item.canonicalURL.lowercased()
-        let lowerDomain = item.sourceDomain.lowercased()
-        let pathOnly = URL(string: lowerURL)?.path ?? lowerURL
-        let isPDF = pathOnly.hasSuffix(".pdf")
-        let isNewsletter = lowerURL.hasPrefix("gmail://")
-            || lowerURL.hasPrefix("mailto:")
-            || lowerDomain.contains("substack.com")
-            || lowerDomain.contains("beehiiv.com")
-            || lowerDomain.contains("buttondown.")
-            || lowerDomain.contains("ghost.io")
-            || item.tags.contains(where: { $0.localizedCaseInsensitiveContains("newsletter") })
+    public var itemLabel: String {
         switch self {
-        case .pdfs:
-            return isPDF
-        case .newsletters:
-            return isNewsletter && item.sourceType != .podcast && item.sourceType != .youtube
-        case .podcasts:
-            return item.sourceType == .podcast
-        case .youtube:
-            return item.sourceType == .youtube
-        case .articles:
-            return !isPDF && !isNewsletter && item.sourceType != .podcast && item.sourceType != .youtube
+        case .articles: "Article"
+        case .pdfs: "PDF"
+        case .epub: "EPUB"
+        case .newsletters: "Newsletter"
+        case .podcasts: "Podcast"
+        case .youtube: "YouTube"
         }
     }
+
+    public var systemImage: String {
+        switch self {
+        case .articles: "doc.plaintext"
+        case .pdfs: "doc.text"
+        case .epub: "book.closed"
+        case .newsletters: "envelope"
+        case .youtube: "play.rectangle"
+        case .podcasts: "headphones"
+        }
+    }
+
+    public static func category(for item: LibraryItemViewModel) -> Self {
+        switch item.sourceType {
+        case .podcast: return .podcasts
+        case .youtube: return .youtube
+        case .newsletter: return .newsletters
+        case .pdf: return .pdfs
+        case .epub: return .epub
+        case .web:
+            // Older rows predate the dedicated PDF, book and mail types.
+            // Tags and publisher domains alone cannot establish a format.
+            if ReaderPodAppStore.isEmailNewsletterItem(item) { return .newsletters }
+            switch URL(string: item.canonicalURL)?.pathExtension.lowercased() {
+            case "pdf": return .pdfs
+            case "epub": return .epub
+            default: return .articles
+            }
+        case .wechat, .xArticle, .xPost: return .articles
+        }
+    }
+
+    public func matches(_ item: LibraryItemViewModel) -> Bool { self == Self.category(for: item) }
 }
 
 public struct LibraryFilterCriteria: Equatable, Sendable {

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from django.core.exceptions import RequestDataTooBig
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -13,6 +15,7 @@ from ninja import Router, Schema, Status
 from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
+from apps.discovery.paired_rpc import confirmed, verified_mount
 from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url
 from apps.ingestion.models import FeedSource, FeedSubscription
@@ -234,3 +237,54 @@ def process_internal_import_job(request: Any, payload: InternalImportProcessRequ
             error_category=processed.error_category or None,
         ),
     )
+
+
+# Queue service only. Capture is never triggered by a reader GET, a public URL,
+# or by a guessed grant in a user request. No caption body enters API errors.
+def _caption_action(request, action):
+    from django.http import JsonResponse
+
+    from apps.extraction import publisher_intake
+
+    mounted = verified_mount(request)
+
+    def reply(status, *, code=200):
+        return confirmed(JsonResponse(status, status=code), mounted)
+
+    if (
+        request.GET
+        or request.headers.get("Cookie")
+        or any(k in request.headers for k in ("Authorization", "X-ReaderPod-Api-User-Id"))
+    ):
+        return reply({"status": "denied"}, code=403)
+    try:
+        if request.content_type != "application/json" or len(request.body) > 2 * 1024 * 1024:
+            return reply({"status": "invalid"}, code=400)
+        values = json.loads(request.body)
+        fields = {"article_id"}
+        if action == "commit":
+            fields.update({"edition", "media_sha256", "url", "mime", "language", "caption"})
+        if (
+            not isinstance(values, dict)
+            or values.keys() != fields
+            or not all(isinstance(v, str) and v for v in values.values())
+            or str(UUID(values["article_id"])) != values["article_id"]
+        ):
+            return reply({"status": "invalid"}, code=400)
+    except (ValueError, TypeError, RecursionError, RequestDataTooBig):
+        return reply({"status": "invalid"}, code=400)
+    try:
+        handler = publisher_intake.plan if action == "plan" else publisher_intake.commit
+        return reply(handler(**values))
+    except Exception:
+        return reply({"status": "unavailable"}, code=503)
+
+
+@router.post("/publisher-captions/plan", auth=worker_secret_auth, include_in_schema=False)
+def publisher_caption_plan(request):
+    return _caption_action(request, "plan")
+
+
+@router.post("/publisher-captions/commit", auth=worker_secret_auth, include_in_schema=False)
+def publisher_caption_commit(request):
+    return _caption_action(request, "commit")

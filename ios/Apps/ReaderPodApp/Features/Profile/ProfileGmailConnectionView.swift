@@ -296,13 +296,13 @@ struct GmailConnectionDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var oauthCoordinator = GmailOAuthSessionCoordinator()
     @State private var isConnected: Bool = IntegrationsService.gmailConnectionHealth != .disconnected
-    @State private var accountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
+    @State private var accountEmail: String? = IntegrationsService.gmailProductAvailable ? IntegrationCredentialStore.load(.gmailAccountEmail) : nil
     private enum GmailScanState: Equatable {
         case idle, scanning, loaded, sessionExpired, failed(String)
     }
 
     private enum GmailAlertRecoveryAction {
-        case none, reconnectGmail, retryScan, retrySyncAll, retrySyncSender(GmailSenderDTO), copyForwarding, openSafari(URL)
+        case none, reconnectGmail, retryScan, retrySyncAll, retrySyncSender(GmailSenderDTO), copyForwarding, openSafari(URL, GmailSignInAttempt)
     }
 
     @State private var isConnecting: Bool = false
@@ -323,7 +323,7 @@ struct GmailConnectionDetailView: View {
     @AppStorage(GmailFollowedSendersStore.storageKey) private var followedSendersJSON: String = "[]"
 
     private var effectiveConnected: Bool {
-        previewConnectedOverride ?? isConnected
+        IntegrationsService.gmailProductAvailable && (previewConnectedOverride ?? isConnected)
     }
 
     private var isBusySyncing: Bool {
@@ -396,7 +396,11 @@ struct GmailConnectionDetailView: View {
 
     var body: some View {
         Group {
-            if effectiveConnected {
+            if !IntegrationsService.gmailProductAvailable {
+                ScrollView {
+                    GmailUnavailableNotice().padding(DesignTokens.Spacing.lg)
+                }
+            } else if effectiveConnected {
                 connectedManageSyncView
             } else {
                 disconnectedConnectView
@@ -559,9 +563,12 @@ struct GmailConnectionDetailView: View {
                     alertRecoveryAction = .none
                 }
                 Button("OK", role: .cancel) { alertRecoveryAction = .none }
-            case .openSafari(let fallbackURL):
-                Button("Open in Safari") { alertRecoveryAction = .none; openURL(fallbackURL) }
-                Button("Cancel", role: .cancel) { alertRecoveryAction = .none }
+            case .openSafari(let fallbackURL, let attempt):
+                Button("Open in Safari") {
+                    alertRecoveryAction = .none
+                    if attempt.useBrowser(store) { openURL(fallbackURL) }
+                }
+                Button("Cancel", role: .cancel) { attempt.cancel(); alertRecoveryAction = .none }
             case .none:
                 Button("OK", role: .cancel) {}
             }
@@ -904,7 +911,7 @@ struct GmailConnectionDetailView: View {
     private func refreshConnectionState() {
         let health = IntegrationsService.gmailConnectionHealth
         isConnected = health != .disconnected
-        accountEmail = IntegrationCredentialStore.load(.gmailAccountEmail)
+        accountEmail = IntegrationsService.gmailProductAvailable ? IntegrationCredentialStore.load(.gmailAccountEmail) : nil
         if health == .sessionExpired {
             scanState = .sessionExpired
         } else if health == .disconnected {
@@ -1123,41 +1130,40 @@ struct GmailConnectionDetailView: View {
         Task { @MainActor in
             defer { isConnecting = false }
             do {
+                guard let attempt = GmailSignInAttempt(store) else {
+                    throw IntegrationsError.invalidResponse
+                }
                 guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
                     alertRecoveryAction = .copyForwarding
                     alertTitle = "Gmail Sign-In Unavailable"
                     alertMessage = "Gmail sign-in isn’t available right now. In the meantime, you can forward newsletters to your ReaderPod email (\(forwardingAddress))."
                     return
                 }
+                guard attempt.current(store) else { return }
+                guard attempt.prepare(connectURL, store: store) else { throw IntegrationsError.invalidResponse }
                 do {
                     let callbackURL = try await oauthCoordinator.startOAuth(url: connectURL)
-                    switch GmailOAuthCallbackParser.parse(callbackURL) {
-                    case .token(let token):
+                    guard attempt.current(store) else { return }
+                    switch attempt.receive(callbackURL, store: store) {
+                    case .connected(let payload):
                         suppressNextAuthChangeScan = true
-                        if let payload = GmailOAuthCallbackParser.parseTokenPayload(callbackURL) {
-                            IntegrationsService.storeGmailTokens(payload)
-                            accountEmail = payload.accountEmail
-                        } else {
-                            IntegrationCredentialStore.save(token, for: .gmailAccessToken)
-                            IntegrationsService.setGmailSessionExpired(false)
-                        }
+                        IntegrationsService.storeGmailTokens(payload)
+                        accountEmail = payload.accountEmail
                         suppressNextAuthChangeScan = false
                         isConnected = true
                         scanState = .idle
                         await scanSenders(forceRefresh: true)
-                    case .error:
+                    case .denied, nil:
                         alertRecoveryAction = .reconnectGmail
                         alertTitle = "Couldn’t Connect Gmail"
                         alertMessage = "Google sign-in didn’t complete. Please try again."
-                    case .missingToken:
-                        alertRecoveryAction = .reconnectGmail
-                        alertTitle = "Couldn’t Finish Sign-In"
-                        alertMessage = "Google sign-in didn’t finish connecting your account. Please try again."
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+                    attempt.cancel()
                     return
                 } catch {
-                    alertRecoveryAction = .openSafari(connectURL)
+                    guard attempt.current(store) else { return }
+                    alertRecoveryAction = .openSafari(connectURL, attempt)
                     alertTitle = "Unable to Open Google Sign-In"
                     alertMessage = "In-app sign-in couldn't start. You can continue in Safari instead."
                 }

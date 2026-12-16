@@ -1,17 +1,32 @@
+import hmac
 import os
 import secrets
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+import jwt
 from django.conf import settings
+from django.core.exceptions import RequestDataTooBig
 from django.http import HttpResponse
+from django.utils.cache import patch_vary_headers
 from ninja import Header, Query, Router, Schema, Status
-from pydantic import Field
+from ninja.errors import HttpError
+from ninja.security import HttpBearer
+from pydantic import ConfigDict, Field, StrictInt, ValidationError
 
+from apps.accounts.auth import (
+    ClerkBearerAuth,
+    _get_worker_shared_secret,
+    _source_pinned,
+    _valid_clerk_session,
+    existing_product_owner,
+)
 from apps.accounts.models import UserProfile
 from apps.sync.models import ExportJob
 from apps.sync.service import (
+    ErasureOperationallyUnavailable,
+    LibrarySearchChanged,
     RecentHistoryChanged,
     create_and_build_export,
     get_erasure_status_by_token,
@@ -27,6 +42,7 @@ from apps.sync.service import (
 )
 
 router = Router(tags=["sync-portability"])
+search_router = Router(tags=["search"])
 
 EntityTypeLiteral = Literal[
     "library_item",
@@ -110,6 +126,10 @@ class RecentHistoryChangedSchema(Schema):
 
 
 class SyncSnapshotResponseSchema(Schema):
+    capabilities: list[str] = Field(default_factory=lambda: [
+        "library_read_edition_v1", "library_read_action_edition_v1",
+        "library_note_cas_v1", "reader_anchors_v2",
+    ])
     snapshot_cursor: int
     entity_type: SnapshotEntityTypeLiteral
     next_page_token: str | None = None
@@ -132,6 +152,30 @@ class SearchResponseSchema(Schema):
     query: str
     total: int
     hits: list[SearchHitSchema]
+
+
+class SearchContinuationResponseSchema(SearchResponseSchema):
+    search_continuity: Literal["v1"]
+    next_page_token: str | None
+
+
+class SearchChangedSchema(Schema):
+    detail: Literal["refresh_library_search"]
+
+
+class SearchBodySchema(Schema):
+    model_config = ConfigDict(extra="forbid")
+
+    q: str = Field(strict=True, min_length=1, max_length=256)
+    scope: Literal["all", "articles", "highlights", "notes"] = "all"
+    state: Literal["inbox", "queue", "archive"] | None = None
+    limit: StrictInt = Field(default=20, ge=1, le=50)
+    continuity: Literal["v1"] = "v1"
+    page_token: str | None = Field(default=None, strict=True, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_:\-]+$")
+
+
+class InvalidSearchBodySchema(Schema):
+    detail: Literal["invalid_search_request"]
 
 
 class UserEntitlementSchema(Schema):
@@ -184,34 +228,30 @@ class ExportJobSchema(Schema):
 
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
-    recent_auth_token: str
+    policy: Literal["readerpod-erasure-v1"] | None = None
+    # A negative-only route holds both clients without asking for an extra
+    # bearer-like field. This is never step-up evidence or admission.
+    recent_auth_token: str = ""
 
 
-class ErasureAuditReceiptSchema(Schema):
+class ErasureRecoveryReceiptSchema(Schema):
     receipt_id: UUID
-    user_id_sha256: str
-    pg_rows_deleted: dict[str, int]
-    deleted_r2_prefixes: list[str]
-    r2_objects_deleted: int
-    r2_verified_empty: bool
-    clerk_deleted: bool
     completed_at: datetime
 
 
-class ErasureRequestStatusSchema(Schema):
+class ErasureRecoveryStatusSchema(Schema):
     job_id: UUID
     status: Literal[
-        "pending",
-        "purging_pg",
-        "purging_r2",
-        "verifying_r2",
-        "deleting_clerk",
-        "completed",
-        "failed",
+        "pending", "purging_pg", "purging_r2", "verifying_r2",
+        "deleting_clerk", "completed", "failed",
     ]
-    receipt_token: str | None = None
     requested_at: datetime
-    receipt: ErasureAuditReceiptSchema | None = None
+    receipt: ErasureRecoveryReceiptSchema | None = None
+
+
+def _private(response: HttpResponse) -> None:
+    response["Cache-Control"] = "private, no-store"
+    response["Referrer-Policy"] = "no-referrer"
 
 
 def _get_current_user(request: Any) -> UserProfile:
@@ -234,20 +274,64 @@ def _verify_revenuecat_webhook_auth(request: Any) -> bool:
     return bool(expected) and secrets.compare_digest(provided, expected)
 
 
-# The parent router already mounts /sync. Keep the old, double-prefixed paths
-# callable for existing clients without advertising them to new SDKs.
+class PairedSyncOwnerAuth(HttpBearer):
+    """Exactly the existing Clerk owner, paired through this authenticated Worker."""
+
+    def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        from readerpod.release_readiness import mounted_artifact_id
+
+        secret = _get_worker_shared_secret()
+        declared_owner = request.headers.get("X-ReaderPod-Api-User-Id", "")
+        if (
+            not secret or not declared_owner
+            or not hmac.compare_digest(request.headers.get("X-Worker-Secret", "").encode(), secret.encode())
+        ):
+            return None
+        mounted = mounted_artifact_id()
+        if (not mounted or mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact")
+                or not _source_pinned()):
+            raise HttpError(503, "sync_pair_unavailable")
+        try:
+            payload = ClerkBearerAuth.verified_clerk_payload(token)
+        except (jwt.exceptions.PyJWKClientConnectionError, jwt.exceptions.PyJWKSetError, OSError) as exc:
+            raise HttpError(503, "sync_pair_unavailable") from exc
+        except (jwt.PyJWTError, TypeError, ValueError, OverflowError):
+            return None
+        if (
+            not isinstance(payload, dict)
+            or not _valid_clerk_session(payload, from_browser="Origin" in request.headers)
+            or payload["sub"] != declared_owner
+        ):
+            return None
+        # An unverified or missing owner is never provisioned by the private
+        # command boundary. Both mounted identity and Clerk actor are known first.
+        request.readerpod_verified_session = {
+            key: payload[key] for key in ("iss","sub","sid","iat","nbf","exp","fva","act","sts","aud","azp")
+            if key in payload
+        }
+        return existing_product_owner(declared_owner)
+
+
+paired_sync_owner = PairedSyncOwnerAuth()
+
+
+def _confirm_sync_peer(response: HttpResponse) -> None:
+    from readerpod.release_readiness import mounted_artifact_id
+
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    if mounted := mounted_artifact_id():
+        response["X-ReaderPod-Django-Artifact"] = mounted
+
+
 @router.post(
-    "/push",
+    "/internal/push-v1",
+    auth=paired_sync_owner,
     response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
+    include_in_schema=False,
     operation_id="pushSyncMutations",
 )
-@router.post(
-    "/sync/push",
-    response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
-    url_name="legacy_sync_push",
-    include_in_schema=False,
-)
-def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
+def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema, response: HttpResponse):
     user = _get_current_user(request)
     res = push_sync_mutations(
         user=user,
@@ -257,6 +341,7 @@ def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
         app_version=payload.app_version,
         mutations=[m.model_dump() for m in payload.mutations],
     )
+    _confirm_sync_peer(response)
     return Status(200, SyncPushResponseSchema(**res))
 
 
@@ -283,15 +368,11 @@ def pull_sync_deltas_endpoint(
 
 
 @router.get(
-    "/snapshot",
+    "/internal/snapshot-v1",
+    auth=paired_sync_owner,
+    include_in_schema=False,
     response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
     operation_id="getSyncSnapshot",
-)
-@router.get(
-    "/sync/snapshot",
-    response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
-    url_name="legacy_sync_snapshot",
-    include_in_schema=False,
 )
 def get_sync_snapshot_endpoint(
     request: Any,
@@ -300,8 +381,7 @@ def get_sync_snapshot_endpoint(
     page_token: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ):
-    response["Cache-Control"] = "private, no-store"
-    response["Vary"] = "Authorization"
+    _confirm_sync_peer(response)
     user = _get_current_user(request)
     try:
         res = get_sync_snapshot(
@@ -312,7 +392,10 @@ def get_sync_snapshot_endpoint(
         )
     except RecentHistoryChanged:
         return Status(409, RecentHistoryChangedSchema(detail="refresh_recent_history"))
-    return Status(200, SyncSnapshotResponseSchema(**res))
+    page = SyncSnapshotResponseSchema(**res)
+    if _valid_clerk_session(request.readerpod_verified_session):
+        page.capabilities.append("discover_save_v1")
+    return Status(200, page)
 
 
 @router.get(
@@ -338,6 +421,42 @@ def search_user_library_endpoint(
         offset=offset,
     )
     return Status(200, SearchResponseSchema(**res))
+
+
+_SEARCH_POST_RESPONSE = {
+    200: SearchContinuationResponseSchema, 400: InvalidSearchBodySchema, 409: SearchChangedSchema,
+}
+_SEARCH_POST_BODY = {"requestBody": {
+    "required": True, "content": {"application/json": {"schema": SearchBodySchema.model_json_schema()}},
+}}
+
+
+@search_router.post(
+    "/search", response=_SEARCH_POST_RESPONSE, operation_id="searchUserLibraryJSON", openapi_extra=_SEARCH_POST_BODY,
+)
+def search_user_library_json(request: Any, response: HttpResponse):
+    _private(response)
+    patch_vary_headers(response, ["Authorization"])
+    user = _get_current_user(request)
+    if request.GET or request.content_type != "application/json":
+        return Status(400, InvalidSearchBodySchema(detail="invalid_search_request"))
+    try:
+        # Validate with a route-local fixed error, including malformed JSON.
+        # Neither a rejected field value nor the search itself belongs in the response.
+        raw = request.body
+        if len(raw) > 8192:
+            return Status(400, InvalidSearchBodySchema(detail="invalid_search_request"))
+        payload = SearchBodySchema.model_validate_json(raw)
+    except (RequestDataTooBig, ValidationError):
+        return Status(400, InvalidSearchBodySchema(detail="invalid_search_request"))
+    try:
+        res = search_user_library(
+            user=user, q=payload.q, scope=payload.scope, state=payload.state, limit=payload.limit,
+            continuity=True, page_token=payload.page_token,
+        )
+    except LibrarySearchChanged:
+        return Status(409, SearchChangedSchema(detail="refresh_library_search"))
+    return Status(200, SearchContinuationResponseSchema(**res))
 
 
 @router.get(
@@ -427,16 +546,28 @@ def get_personal_data_export(request: Any, job_id: UUID):
 
 @router.post(
     "/account/erasure-requests",
-    response={202: ErasureRequestStatusSchema, 400: ErrorResponseSchema},
+    response={400: ErrorResponseSchema, 503: ErrorResponseSchema},
     operation_id="requestPermanentAccountErasure",
 )
-def request_permanent_account_erasure(request: Any, payload: CreateErasureRequestSchema):
+def request_permanent_account_erasure(
+    request: Any, payload: CreateErasureRequestSchema, response: HttpResponse,
+):
     user = _get_current_user(request)
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
     try:
-        erasure_req, receipt, receipt_token = initiate_and_execute_erasure(
+        initiate_and_execute_erasure(
             user=user,
             confirmation_phrase=payload.confirmation_phrase,
             recent_auth_token=payload.recent_auth_token,
+        )
+    except ErasureOperationallyUnavailable:
+        return Status(
+            503,
+            ErrorResponseSchema(
+                error_code="account_erasure_unavailable",
+                message="Account deletion is currently unavailable. Your request did not start.",
+            ),
         )
     except ValueError as exc:
         return Status(
@@ -444,38 +575,20 @@ def request_permanent_account_erasure(request: Any, payload: CreateErasureReques
             ErrorResponseSchema(error_code="invalid_erasure_request", message=str(exc)),
         )
 
-    return Status(
-        202,
-        ErasureRequestStatusSchema(
-            job_id=erasure_req.id,
-            status=erasure_req.status,  # type: ignore[arg-type]
-            receipt_token=receipt_token,
-            requested_at=erasure_req.requested_at,
-            receipt=ErasureAuditReceiptSchema(
-                receipt_id=receipt.receipt_id,
-                user_id_sha256=receipt.user_id_sha256,
-                pg_rows_deleted=dict(receipt.pg_rows_deleted_json),
-                deleted_r2_prefixes=list(receipt.r2_deleted_prefixes_json),
-                r2_objects_deleted=receipt.r2_objects_deleted,
-                r2_verified_empty=receipt.r2_verified_empty,
-                clerk_deleted=receipt.clerk_deleted,
-                completed_at=receipt.completed_at,
-            ),
-        ),
-    )
-
 
 @router.get(
     "/account/erasure-requests/{job_id}",
     auth=None,
-    response={200: ErasureRequestStatusSchema, 404: ErrorResponseSchema},
+    response={200: ErasureRecoveryStatusSchema, 404: ErrorResponseSchema},
     operation_id="getAccountErasureStatus",
 )
 def get_account_erasure_status(
     request: Any,
+    response: HttpResponse,
     job_id: UUID,
-    receipt_token: str = Query(...),
+    receipt_token: str | None = Query(default=None),
 ):
+    response["Cache-Control"] = "private, no-store"
     found = get_erasure_status_by_token(job_id=job_id, receipt_token=receipt_token)
     if found is None:
         return Status(
@@ -486,24 +599,16 @@ def get_account_erasure_status(
             ),
         )
     erasure_req, receipt = found
-    receipt_schema = None
-    if receipt is not None:
-        receipt_schema = ErasureAuditReceiptSchema(
-            receipt_id=receipt.receipt_id,
-            user_id_sha256=receipt.user_id_sha256,
-            pg_rows_deleted=dict(receipt.pg_rows_deleted_json),
-            deleted_r2_prefixes=list(receipt.r2_deleted_prefixes_json),
-            r2_objects_deleted=receipt.r2_objects_deleted,
-            r2_verified_empty=receipt.r2_verified_empty,
-            clerk_deleted=receipt.clerk_deleted,
-            completed_at=receipt.completed_at,
-        )
+    receipt_schema = (
+        ErasureRecoveryReceiptSchema(receipt_id=receipt.receipt_id, completed_at=receipt.completed_at)
+        if receipt is not None
+        else None
+    )
     return Status(
         200,
-        ErasureRequestStatusSchema(
+        ErasureRecoveryStatusSchema(
             job_id=erasure_req.id,
             status=erasure_req.status,  # type: ignore[arg-type]
-            receipt_token=None,
             requested_at=erasure_req.requested_at,
             receipt=receipt_schema,
         ),

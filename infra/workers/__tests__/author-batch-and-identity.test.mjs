@@ -1,3 +1,5 @@
+import { verifiedLinkedProductFixture } from "./fixtures/verified-product.mjs";
+import { setClerkJwtVerifierForTests as installProductTestVerifier } from "../index.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -248,7 +250,7 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
         }),
       });
 
-      const resp = await worker.fetch(req, env, {});
+      const resp = await verifiedLinkedProductFixture(worker, installProductTestVerifier)(req, env, {});
       assert.equal(resp.status, 200);
       assert.equal(resp.headers.get("X-ReaderPod-Author-Batch"), "READ_ONLY_R2");
 

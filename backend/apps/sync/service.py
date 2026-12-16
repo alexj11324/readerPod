@@ -5,7 +5,8 @@ import re
 import secrets
 import zipfile
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from itertools import chain
+from typing import Any, Literal, NoReturn
 from urllib.parse import quote
 from uuid import UUID, uuid4
 from xml.sax.saxutils import escape as xml_escape
@@ -13,21 +14,28 @@ from xml.sax.saxutils import escape as xml_escape
 import boto3
 from botocore.exceptions import ClientError
 from django.conf import settings
-from django.db import IntegrityError, connection, transaction
-from django.db.models import Max
+from django.core import signing
+from django.core.exceptions import ValidationError
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import DataError, IntegrityError, transaction
+from django.db.models import F, Max, Q
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.audio.models import Highlight as ReaderAnchor
+from apps.extraction.reader_transcripts import TranscriptIndex
 from apps.ingestion.models import FeedSubscription
-from apps.library.models import CanonicalArticle, ContentMigrationLedger, LibraryItem
+from apps.library.discover_binding import may_try_saved_body
+from apps.library.discover_bookmark import episodes_for
+from apps.library.metadata import normalize_authors, serialize_saved_article
+from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import ProgressConflict, apply_reading_change, completion_fields
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
-    assert_can_read_article,
-    content_store,
 )
+from apps.library.text_matching import matching_snippet, search_key
+from apps.sync.anchors import anchor_fields, anchor_metadata, reader_anchor, reader_note
 from apps.sync.models import (
     EntitlementEvent,
     ErasureAuditReceipt,
@@ -40,6 +48,12 @@ from apps.sync.models import (
     SyncChangeLog,
     SyncCursor,
     UserEntitlement,
+)
+from apps.sync.native_anchors import (
+    AnchorConflict,
+    changed_selection_replay,
+    check_native_note,
+    prepare_native_highlight,
 )
 
 TOMBSTONE_RETENTION_DAYS = 30
@@ -150,8 +164,10 @@ def _parse_dt(value: Any) -> datetime:
     return timezone.now()
 
 
-def _serialize_highlight(h: Highlight) -> dict[str, Any]:
+def _serialize_highlight(h: Highlight, anchor: ReaderAnchor | None = None) -> dict[str, Any]:
     return {
+        **anchor_fields(anchor),
+        **(anchor.selection or {} if anchor else {}),
         "id": str(h.id),
         "library_item_id": str(h.library_item_id),
         "article_id": str(h.article_id),
@@ -167,8 +183,13 @@ def _serialize_highlight(h: Highlight) -> dict[str, Any]:
     }
 
 
-def _serialize_note(n: Note) -> dict[str, Any]:
+def _serialize_note(n: Note, anchor: ReaderAnchor | None = None) -> dict[str, Any]:
+    extra = {}
+    if anchor and anchor.selection:
+        extra = {"anchor_version": 2, "content_version": anchor.content_version,
+                 "article_id": str(anchor.article_id)}
     return {
+        **extra,
         "id": str(n.id),
         "library_item_id": str(n.library_item_id),
         "highlight_id": str(n.highlight_id) if n.highlight_id else None,
@@ -196,8 +217,11 @@ def _serialize_library_item_sync(item: LibraryItem) -> dict[str, Any]:
         "progress_locator_id": item.progress_locator_id,
         "progress_ratio": item.progress_ratio,
         **completion_fields(item),
+        "read_content_version": item.article.content_version,
         "saved_via": item.saved_via,
         "import_status": item.import_status,
+        **({"save_mode": "link_only"} if item.is_discover_link else {}),
+        **({"guarded_published_body": True} if may_try_saved_body(item) else {}),
         "saved_at": item.saved_at.isoformat() if item.saved_at else None,
         "archived_at": item.archived_at.isoformat() if item.archived_at else None,
     }
@@ -246,93 +270,88 @@ def compute_min_valid_cursor(user: UserProfile) -> int:
 
 
 def _apply_highlight_mutation(
-    *,
-    user: UserProfile,
-    entity_id: UUID,
-    operation: str,
-    base_version: int | None,
-    payload: dict[str, Any],
+    *, user: UserProfile, entity_id: UUID, operation: str,
+    base_version: int | None, payload: dict[str, Any],
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    existing = Highlight.objects.filter(id=entity_id, user=user).first()
-    if operation == SyncChangeLog.Operation.DELETE:
-        if existing is None:
+    h = Highlight.objects.filter(
+        pk=entity_id, user=user, library_item__in=LibraryItem.readable_by(user),
+        article_id=F("library_item__article_id"),
+    ).select_related("library_item__article").first()
+    deleting = operation == SyncChangeLog.Operation.DELETE
+    if h is None:
+        if deleting:
             return "rejected", 0, {}, "highlight_not_found"
-        if base_version is not None and base_version < existing.version:
-            # Never discard a newer highlight edit on stale delete.
-            existing.deleted_at = None
-            existing.version += 1
-            existing.save(update_fields=["deleted_at", "version", "updated_at"])
-            return "conflict_merged", existing.version, _serialize_highlight(existing), None
-        existing.deleted_at = timezone.now()
-        existing.version += 1
-        existing.save(update_fields=["deleted_at", "version", "updated_at"])
-        return "applied", existing.version, _serialize_highlight(existing), None
+        if not payload.get("library_item_id"):
+            return "rejected", 0, {}, "missing_library_item_id"
+        item = LibraryItem.readable_by(user).filter(pk=payload["library_item_id"]).first()
+        if item is None:
+            return "rejected", 0, {}, "library_item_not_found"
+        h = Highlight(id=entity_id, user=user, library_item=item, article=item.article, version=0)
+    elif payload.get("library_item_id", str(h.library_item_id)) != str(h.library_item_id):
+        return "rejected", 0, {}, "library_item_mismatch"
 
-    # Upsert: additive by client UUID; overlapping ranges coexist.
-    if existing is not None:
-        status = "applied"
-        if base_version is not None and base_version < existing.version:
-            # Concurrent edit on the same highlight: preserve quoted_text & offsets,
-            # apply non-destructive metadata update (color), and clear any tombstone.
-            if payload.get("color"):
-                existing.color = str(payload["color"])
-            existing.deleted_at = None
-            existing.version += 1
-            existing.save(update_fields=["color", "deleted_at", "version", "updated_at"])
-            status = "conflict_merged"
-        else:
-            if payload.get("color"):
-                existing.color = str(payload["color"])
-            if payload.get("quoted_text"):
-                existing.quoted_text = str(payload["quoted_text"])
-            if "start_offset" in payload and "end_offset" in payload:
-                start = int(payload["start_offset"])
-                end = int(payload["end_offset"])
-                if end > start >= 0:
-                    existing.start_offset = start
-                    existing.end_offset = end
-            existing.deleted_at = None
-            existing.version += 1
-            existing.save(
-                update_fields=[
-                    "color",
-                    "quoted_text",
-                    "start_offset",
-                    "end_offset",
-                    "deleted_at",
-                    "version",
-                    "updated_at",
-                ]
-            )
-        return status, existing.version, _serialize_highlight(existing), None
-
-    library_item_id = payload.get("library_item_id")
-    if not library_item_id:
-        return "rejected", 0, {}, "missing_library_item_id"
-    item = LibraryItem.objects.select_related("article").filter(
-        id=library_item_id, user=user
+    if payload.get("article_id", str(h.article_id)) != str(h.article_id):
+        return "rejected", 0, {}, "article_mismatch"
+    existing = ReaderAnchor.objects.filter(
+        pk=h.pk, user=user, library_item_id=h.library_item_id, article_id=h.article_id,
     ).first()
-    if item is None:
-        return "rejected", 0, {}, "library_item_not_found"
+    if not h.version and existing is not None:
+        return "rejected", 0, {}, "anchor_conflict"
+    selection = prepare_native_highlight(h, existing, payload, base_version, deleting)
+    if h.deleted_at:
+        # A retried delete or a late edit must never resurrect a tombstone.
+        if not deleting:
+            return "rejected", 0, {}, "highlight_deleted"
+        return "applied", h.version, _serialize_highlight(h, existing), None
+    if existing:
+        metadata = anchor_fields(existing)
+        if any(payload.get(k, v) != v for k, v in metadata.items()) or payload.get("locator_id", h.locator_id) != h.locator_id:
+            return "rejected", 0, {}, "anchor_conflict"
+    else:
+        source = {**payload, "locator_id": h.locator_id} if h.version else payload
+        metadata = anchor_metadata(h.library_item, source)
 
-    start_offset = int(payload.get("start_offset", 0))
-    end_offset = int(payload.get("end_offset", 0))
-    if start_offset < 0 or end_offset <= start_offset:
-        return "rejected", 0, {}, "invalid_highlight_offsets"
+    if selection is not None:
+        metadata["selection"] = selection
+    stale = base_version is not None and base_version < h.version
+    if deleting:
+        if not stale:
+            h.deleted_at = timezone.now()
+    else:
+        if not stale:
+            start = payload.get("start_offset", h.start_offset)
+            end = payload.get("end_offset", h.end_offset)
+            if (type(start) is not int or type(end) is not int
+                or min(start, end) < 0 or max(start, end) > 2147483647
+                or (metadata["start_locator_id"] == metadata["end_locator_id"]
+                    and (end < start or (end == start and metadata["kind"] == "highlight" and selection is None)))):
+                return "rejected", 0, {}, "invalid_highlight_offsets"
+            h.locator_id = metadata["start_locator_id"]
+            h.start_offset, h.end_offset = start, end
+            h.quoted_text = payload.get("quoted_text", h.quoted_text)
+        h.color = payload.get("color", h.color)
+        if h.color not in Highlight.Color.values or not isinstance(h.quoted_text, str) or len(h.quoted_text) > 8000:
+            return "rejected", 0, {}, "invalid_highlight"
 
-    highlight = Highlight.objects.create(
-        id=entity_id,
-        user=user,
-        library_item=item,
-        article=item.article,
-        locator_id=str(payload.get("locator_id", "")),
-        start_offset=start_offset,
-        end_offset=end_offset,
-        quoted_text=str(payload.get("quoted_text", "")),
-        color=str(payload.get("color", Highlight.Color.YELLOW)),
-        version=1,
-    )
-    return "applied", highlight.version, _serialize_highlight(highlight), None
+    h.version += 1
+    h.save(force_insert=h._state.adding)
+    anchor = reader_anchor(h, metadata)
+    if h.deleted_at:
+        # The reader endpoint and offline mutation must produce the same child tombstones.
+        for note in h.notes.filter(user=user, library_item_id=h.library_item_id, deleted_at__isnull=True):
+            note.deleted_at = h.deleted_at
+            note.version += 1
+            note.save(update_fields=["deleted_at", "version", "updated_at"])
+            reader_note(note)
+            append_server_change(
+                user_id=user.pk, entity_id=note.pk, entity_type=SyncChangeLog.EntityType.NOTE,
+                snapshot=_serialize_note(note, anchor), version=note.version, deleted=True,
+            )
+    return ("conflict_merged" if stale else "applied"), h.version, _serialize_highlight(h, anchor), None
+
+
+def _project_note(n: Note) -> dict[str, Any]:
+    return _serialize_note(n, reader_note(n))
 
 
 def _apply_note_mutation(
@@ -344,7 +363,21 @@ def _apply_note_mutation(
     payload: dict[str, Any],
     device_label: str,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    existing = Note.objects.filter(id=entity_id, user=user).first()
+    existing = Note.objects.filter(id=entity_id, user=user, library_item__in=LibraryItem.readable_by(user)).first()
+    check_native_note(user, existing, payload, base_version, operation == SyncChangeLog.Operation.DELETE)
+    if existing is not None:
+        if (payload.get("library_item_id", str(existing.library_item_id)) != str(existing.library_item_id)
+            or ("highlight_id" in payload and payload["highlight_id"] != (str(existing.highlight_id) if existing.highlight_id else None))):
+            return "rejected", 0, {}, "note_anchor_mismatch"
+        if existing.deleted_at:
+            if operation == SyncChangeLog.Operation.DELETE:
+                return "applied", existing.version, _project_note(existing), None
+            return "rejected", 0, {}, "note_deleted"
+    if operation != SyncChangeLog.Operation.DELETE and (
+        not isinstance(payload.get("body"), str) or len(payload["body"]) > 16000
+    ):
+        return "rejected", 0, {}, "invalid_note"
+
     if operation == SyncChangeLog.Operation.DELETE:
         if existing is None:
             return "rejected", 0, {}, "note_not_found"
@@ -363,11 +396,11 @@ def _apply_note_mutation(
                     "updated_at",
                 ]
             )
-            return "conflict_merged", existing.version, _serialize_note(existing), None
+            return "conflict_merged", existing.version, _project_note(existing), None
         existing.deleted_at = timezone.now()
         existing.version += 1
         existing.save(update_fields=["deleted_at", "version", "updated_at"])
-        return "applied", existing.version, _serialize_note(existing), None
+        return "applied", existing.version, _project_note(existing), None
 
     incoming_body = str(payload.get("body", ""))
     if existing is not None:
@@ -393,7 +426,7 @@ def _apply_note_mutation(
                     "updated_at",
                 ]
             )
-            return "conflict_merged", existing.version, _serialize_note(existing), None
+            return "conflict_merged", existing.version, _project_note(existing), None
 
         existing.body = incoming_body
         existing.deleted_at = None
@@ -401,19 +434,23 @@ def _apply_note_mutation(
             existing.locator_id = payload.get("locator_id")
         existing.version += 1
         existing.save(update_fields=["body", "deleted_at", "locator_id", "version", "updated_at"])
-        return "applied", existing.version, _serialize_note(existing), None
+        return "applied", existing.version, _project_note(existing), None
 
     library_item_id = payload.get("library_item_id")
     if not library_item_id:
         return "rejected", 0, {}, "missing_library_item_id"
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    item = LibraryItem.readable_by(user).filter(id=library_item_id).first()
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
     highlight_obj: Highlight | None = None
     highlight_id = payload.get("highlight_id")
     if highlight_id:
-        highlight_obj = Highlight.objects.filter(id=highlight_id, user=user).first()
+        highlight_obj = Highlight.objects.filter(
+            id=highlight_id, user=user, library_item=item, article_id=item.article_id, deleted_at__isnull=True,
+        ).first()
+        if highlight_obj is None or payload.get("locator_id", highlight_obj.locator_id) != highlight_obj.locator_id:
+            return "rejected", 0, {}, "note_anchor_mismatch"
 
     note = Note.objects.create(
         id=entity_id,
@@ -425,7 +462,135 @@ def _apply_note_mutation(
         body=incoming_body,
         version=1,
     )
-    return "applied", note.version, _serialize_note(note), None
+    return "applied", note.version, _project_note(note), None
+
+
+_READ_STATUS_ACTIONS = {
+    "mark_read_edition_v1": "mark_read",
+    "mark_unread_edition_v1": "mark_unread",
+}
+_UNBOUND_READ_STATUS_ACTIONS = {"mark_read", "mark_unread"}
+_READ_INTENT_KEY = "_read_intent_sha256"
+
+
+def _verified_saved_items(user: UserProfile):
+    # Scope both the Library row and the linked work. A malformed/foreign
+    # Library association is not authorization to lock or read its article.
+    return LibraryItem.objects.filter(
+        Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC, article__owner_user__isnull=True)
+        | Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE, article__owner_user_id=user.pk),
+        user=user,
+    )
+
+
+def _typed_read_intent_mode(kind: str, payload: dict[str, Any]) -> str | None:
+    action = payload.get("read_action")
+    if isinstance(action, str) and action in _READ_STATUS_ACTIONS:
+        return "status"
+    if (
+        kind in {"library_item", "reading_progress"}
+        and isinstance(action, str)
+        and action in _UNBOUND_READ_STATUS_ACTIONS
+    ):
+        return "unbound"
+    if kind == "history_event" and payload.get("reading_evidence") == "foreground-v1":
+        return "history"
+    return None
+
+
+def _typed_read_intent(user: UserProfile, mut: dict[str, Any], payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Digest only the closed, supported command, without request-attempt or device state."""
+    kind = mut["entity_type"]
+    mode = _typed_read_intent_mode(kind, payload)
+    if mode is None:
+        return None, None
+    if mode == "unbound":
+        # These bytes cannot assert a current-edition intent, even if the
+        # owner still has an old queued operation or matching receipt.
+        raise ProgressConflict("read_edition_binding_required")
+    explicit = mode == "status"
+    action = payload.get("read_action")
+    if mut["operation"] != "upsert" or mut.get("base_version") is not None:
+        raise ProgressConflict("invalid_read_edition" if explicit else "invalid_read_session")
+    normalized = dict(payload)
+    observed = mut.get("client_ts")
+    if explicit:
+        allowed = {"read_action", "read_revision", "read_content_version"}
+        if kind == "library_item" and action == "mark_read_edition_v1" and payload.get("state") == "archive":
+            allowed.add("state")
+        if (
+            kind not in ("library_item", "reading_progress") or set(payload) != allowed
+            or type(payload.get("read_revision")) is not int or payload["read_revision"] < 0
+            or type(payload.get("read_content_version")) is not int or payload["read_content_version"] < 1
+        ):
+            raise ProgressConflict("invalid_read_edition")
+        if not isinstance(observed, datetime) or timezone.is_naive(observed):
+            raise ProgressConflict("invalid_progress_time")
+    else:
+        if set(payload) != {"library_item_id", "article_id", "content_version", "reading_evidence",
+                            "event_type", "duration_seconds", "occurred_at"}:
+            raise ProgressConflict("invalid_read_session")
+        observed = _saved_observation_time(payload.get("occurred_at"))
+        if observed is None or type(payload.get("content_version")) is not int or payload["content_version"] < 1:
+            raise ProgressConflict("invalid_read_session")
+        normalized["occurred_at"] = observed.isoformat(timespec="microseconds")
+    immutable = [
+        str(user.pk), str(UUID(str(mut["mutation_id"]))), kind, str(UUID(str(mut["entity_id"]))),
+        mut["operation"], observed.astimezone(UTC).isoformat(timespec="microseconds"), normalized,
+    ]
+    digest = hashlib.sha256(json.dumps(immutable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return mode, digest
+
+
+def _lock_typed_read_articles(user: UserProfile, mutations: list[dict[str, Any]]) -> None:
+    if len(mutations) < 2:
+        return
+    item_ids = set()
+    for mut in mutations:
+        payload = mut.get("payload") or {}
+        action = payload.get("read_action")
+        if isinstance(action, str) and action in _READ_STATUS_ACTIONS:
+            candidate = mut["entity_id"]
+        elif mut["entity_type"] == "history_event" and payload.get("reading_evidence") == "foreground-v1":
+            candidate = payload.get("library_item_id")
+        else:
+            continue
+        try:
+            item_ids.add(UUID(str(candidate)))
+        except (TypeError, ValueError):
+            continue
+    if len(item_ids) > 1:
+        scope = _verified_saved_items(user).filter(pk__in=item_ids).values("article_id")
+        list(CanonicalArticle.objects.filter(pk__in=scope).order_by("pk").select_for_update(
+            no_key=True,
+        ).values_list("pk", flat=True))
+
+
+def _public_sync_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key != _READ_INTENT_KEY}
+
+
+def _apply_versioned_read_status(
+    *, user: UserProfile, entity_id: UUID, payload: dict[str, Any], client_ts: datetime,
+) -> tuple[str, int, dict[str, Any], str | None]:
+    item = _verified_saved_items(user).select_related("article").select_for_update(
+        of=("self", "article"), no_key=True,
+    ).filter(pk=entity_id).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+    if item.article.content_version != payload["read_content_version"]:
+        return "rejected", 0, {}, "stale_edition"
+    try:
+        attrs = {**payload, "read_action": _READ_STATUS_ACTIONS[payload["read_action"]]}
+        changed = apply_reading_change(item, attrs, client_ts=client_ts, sync=True)
+    except ProgressConflict as exc:
+        return "rejected", 0, {}, str(exc)
+    if payload.get("state") == "archive":
+        item.state = LibraryItem.State.ARCHIVE
+        item.archived_at = timezone.now()
+        changed.extend(["state", "archived_at"])
+    item.save(update_fields=changed)
+    return "applied", item.read_revision, _serialize_library_item_sync(item), None
 
 
 def _apply_library_item_mutation(
@@ -488,8 +653,17 @@ def _apply_library_item_mutation(
         update_fields.append("tags")
 
     if "note" in payload and payload["note"] is not None:
-        incoming_note = str(payload["note"])
-        if (
+        incoming_note = payload["note"]
+        if not isinstance(incoming_note, str) or len(incoming_note) > 4000:
+            return "rejected", 0, {}, "invalid_note"
+        if "base_note" in payload:
+            # Exact comparison under the owner and row lock, independent of unrelated progress writes.
+            if not isinstance(payload["base_note"], str) or (item.note not in (payload["base_note"], incoming_note)):
+                return "rejected", 0, {}, "note_conflict"
+            item.note = incoming_note
+        elif base_version is not None and item.note and not incoming_note.strip():
+            return "rejected", 0, {}, "note_conflict"
+        elif (
             base_version is not None
             and item.note
             and incoming_note
@@ -598,6 +772,7 @@ def _insert_verified_history(
     *, user: UserProfile, article: CanonicalArticle, item: LibraryItem | None,
     session_id: UUID, occurred_at: datetime, duration: int,
     completed: bool = False,
+    proof: tuple[str, str] | None = None,
 ) -> tuple[ReadingHistoryEvent, bool] | None:
     """Only called after the owner and concrete work were established by this request."""
     if not transaction.get_connection().in_atomic_block:
@@ -613,6 +788,8 @@ def _insert_verified_history(
         "event_type": (ReadingHistoryEvent.EventType.COMPLETED if completed
                        else ReadingHistoryEvent.EventType.READ_SESSION),
         "duration_seconds": duration, "occurred_at": occurred_at,
+        "published_read_proof_sha256": _published_read_proof(*proof) if proof else None,
+        "published_content_version": article.content_version if proof else None,
     }
     try:
         # Scope the lookup. Never serialize a different owner's colliding UUID.
@@ -627,14 +804,64 @@ def _insert_verified_history(
     return event, created
 
 
+def _published_read_proof(digest: str, edition: str) -> str:
+    return hashlib.sha256(f"discover-reading-v1:{digest}:{edition}".encode()).hexdigest()
+
+
+def lookup_published_read_session(
+    *, user: UserProfile, digest: str, edition: str, session_id: UUID, occurred_at: datetime,
+    duration: int, completed: bool,
+) -> Literal["matched", "missing", "conflict"]:
+    """Observe exact committed owner receipt only; never read mutable publication/rights."""
+    event = ReadingHistoryEvent.objects.filter(pk=session_id, user=user).first()
+    if event is None:
+        return "missing"
+    expected = ReadingHistoryEvent.EventType.COMPLETED if completed else ReadingHistoryEvent.EventType.READ_SESSION
+    if (
+        session_id.version != 4 or timezone.is_naive(occurred_at) or event.library_item_id is not None
+        or event.verified_article_id is None or event.event_type != expected
+        or event.duration_seconds != duration or event.occurred_at != occurred_at
+    ):
+        return "conflict"
+    if not event.published_content_version or event.published_read_proof_sha256 != _published_read_proof(digest, edition):
+        return "conflict"
+    return "matched"
+
+
+def captured_completion(user, item, proof):
+    """Only a completed, accepted unsaved session for this exact rendering.
+
+    Existing explicit read state, including mark-unread, always wins. The
+    private receipt is observed, never moved, synthesized or replayed.
+    """
+    if (
+        item.read_revision or item.read_completed is not None or item.progress_ratio
+        or item.progress_locator_id or item.progress_observed_at or proof is None
+    ):
+        return None
+    event = ReadingHistoryEvent.objects.filter(
+        user=user, verified_article_id=item.article_id, library_item__isnull=True,
+        published_read_proof_sha256=_published_read_proof(proof.url_hash, proof.publication_version),
+        published_content_version=proof.content_version,
+        event_type=ReadingHistoryEvent.EventType.COMPLETED, duration_seconds__range=(15, 86400),
+        occurred_at__lte=timezone.now(),
+    ).order_by("-occurred_at", "-id").first()
+    if not event:
+        return None
+    item.read_completed = True
+    item.read_revision = 1
+    item.progress_observed_at = event.occurred_at
+    return event.pk
+
+
 def append_published_session(
     *, user: UserProfile, article: CanonicalArticle, session_id: UUID, occurred_at: datetime, duration: int,
-    completed: bool,
+    completed: bool, proof: tuple[str, str] | None = None,
 ) -> bool:
     """Private receipt for an unsaved, currently proven public article, never a Queue write."""
     result = _insert_verified_history(
         user=user, article=article, item=None, session_id=session_id, occurred_at=occurred_at, duration=duration,
-        completed=completed,
+        completed=completed, proof=proof,
     )
     if result is None:
         return False
@@ -730,9 +957,10 @@ def _apply_history_event_mutation(
         library_item_id = UUID(str(library_item_id))
     except ValueError:
         return "rejected", 0, {}, "library_item_not_found"
-    item = LibraryItem.objects.select_for_update().select_related("article").filter(
-        id=library_item_id, user=user,
-    ).first()
+    facts = ("self", "article") if payload.get("reading_evidence") == "foreground-v1" else ("self",)
+    item = _verified_saved_items(user).select_related("article").select_for_update(
+        of=facts, no_key=True,
+    ).filter(pk=library_item_id).first()
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
     if "reading_evidence" in payload:
@@ -772,6 +1000,41 @@ def reading_projection(item: LibraryItem) -> dict[str, Any]:
     }
 
 
+def append_server_change(
+    *, user_id: UUID, entity_type: str, entity_id: UUID, snapshot: dict[str, Any],
+    deleted: bool = False, version: int = 1,
+) -> None:
+    """The caller must hold the owner lock from before the write, through this projection."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Direct write and delta require the same atomic transaction")
+    SyncChangeLog.objects.create(
+        user_id=user_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        entity_version=version,
+        operation=SyncChangeLog.Operation.DELETE if deleted else SyncChangeLog.Operation.UPSERT,
+        payload_json=snapshot,
+        origin_device_id="server:library",
+        mutation_id=uuid4(),
+    )
+
+
+def append_direct_library_change(item: LibraryItem) -> None:
+    """Same already-locked owner transaction; the private grant is never serialized."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Direct library write and delta require the same transaction")
+    SyncChangeLog.objects.create(
+        user_id=item.user_id,
+        entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+        entity_id=item.pk,
+        operation=SyncChangeLog.Operation.UPSERT,
+        payload_json=_serialize_library_item_sync(item),
+        origin_device_id="server:library",
+        mutation_id=uuid4(),
+    )
+
+
+
 def append_direct_progress(item: LibraryItem, before: dict[str, Any]) -> None:
     """Within the caller's owner lock + item write, never on_commit or best effort."""
     if not transaction.get_connection().in_atomic_block:
@@ -804,16 +1067,7 @@ def push_sync_mutations(
 
     with transaction.atomic():
         lock_change_stream(user)
-        cursor_obj, _ = SyncCursor.objects.update_or_create(
-            user=user,
-            device_id=device_id,
-            defaults={
-                "platform": platform,
-                "device_name": device_name,
-                "app_version": app_version,
-            },
-        )
-
+        _lock_typed_read_articles(user, mutations)
         for mut in mutations:
             mutation_id = UUID(str(mut["mutation_id"]))
             entity_type = str(mut["entity_type"])
@@ -825,7 +1079,47 @@ def push_sync_mutations(
             existing_log = SyncChangeLog.objects.filter(
                 user=user, mutation_id=mutation_id
             ).first()
+            replay_conflict = (
+                "read_session_intent_conflict"
+                if existing_log and existing_log.payload_json.get("reading_evidence") == "foreground-v1"
+                else "mutation_identity_conflict"
+            )
+            try:
+                read_mode, intent_digest = _typed_read_intent(user, mut, payload)
+            except ProgressConflict as error:
+                code = str(error)
+                results.append({
+                    "mutation_id": mutation_id, "status": "rejected", "server_seq": None,
+                    "entity_version": None, "merged_payload": None,
+                    "error_code": replay_conflict if existing_log and code != "read_edition_binding_required" else code,
+                })
+                continue
             if existing_log is not None:
+                stored_intent = existing_log.payload_json.get(_READ_INTENT_KEY)
+                if (intent_digest is not None or stored_intent is not None) and stored_intent != intent_digest:
+                    results.append({
+                        "mutation_id": mutation_id, "status": "rejected", "server_seq": None,
+                        "entity_version": None, "merged_payload": None,
+                        "error_code": replay_conflict,
+                    })
+                    continue
+                annotation = entity_type in (SyncChangeLog.EntityType.HIGHLIGHT, SyncChangeLog.EntityType.NOTE)
+                typed_annotation = annotation and (
+                    "anchor_version" in payload or existing_log.payload_json.get("anchor_version") == 2
+                )
+                explicit_note = entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and "base_note" in payload
+                if (typed_annotation or explicit_note) and (
+                    existing_log.entity_type != entity_type
+                    or existing_log.entity_id != entity_id
+                    or existing_log.operation != operation
+                    or (typed_annotation and changed_selection_replay(existing_log, payload, base_version))
+                    or (explicit_note and payload.get("note") != existing_log.payload_json.get("note"))
+                ):
+                    results.append({
+                        "mutation_id": mutation_id, "status": "rejected", "error_code": "mutation_identity_conflict",
+                        "merged_payload": None, "server_seq": None, "entity_version": None,
+                    })
+                    continue
                 if _saved_observation_conflict(existing_log, entity_type, entity_id, operation, payload):
                     results.append({
                         "mutation_id": mutation_id, "status": "rejected",
@@ -839,29 +1133,38 @@ def push_sync_mutations(
                         "status": "duplicate_ignored",
                         "server_seq": existing_log.seq,
                         "entity_version": existing_log.entity_version,
-                        "merged_payload": existing_log.payload_json,
+                        "merged_payload": _public_sync_payload(existing_log.payload_json),
                         "error_code": None,
                     }
                 )
                 continue
 
-            if entity_type == SyncChangeLog.EntityType.HIGHLIGHT:
-                status, ver, snap, err = _apply_highlight_mutation(
-                    user=user,
-                    entity_id=entity_id,
-                    operation=operation,
-                    base_version=base_version,
-                    payload=payload,
+            if read_mode == "status":
+                status, ver, snap, err = _apply_versioned_read_status(
+                    user=user, entity_id=entity_id, payload=payload, client_ts=mut["client_ts"],
                 )
-            elif entity_type == SyncChangeLog.EntityType.NOTE:
-                status, ver, snap, err = _apply_note_mutation(
-                    user=user,
-                    entity_id=entity_id,
-                    operation=operation,
-                    base_version=base_version,
-                    payload=payload,
-                    device_label=device_label,
-                )
+            elif entity_type in (SyncChangeLog.EntityType.HIGHLIGHT, SyncChangeLog.EntityType.NOTE):
+                try:
+                    # Annotation projection and any child tombstones share this savepoint.
+                    with transaction.atomic():
+                        if entity_type == SyncChangeLog.EntityType.HIGHLIGHT:
+                            status, ver, snap, err = _apply_highlight_mutation(
+                                user=user, entity_id=entity_id, operation=operation,
+                                base_version=base_version, payload=payload,
+                            )
+                        else:
+                            status, ver, snap, err = _apply_note_mutation(
+                                user=user, entity_id=entity_id, operation=operation,
+                                base_version=base_version, payload=payload, device_label=device_label,
+                            )
+                        if status == "rejected":
+                            transaction.set_rollback(True)
+                except AnchorConflict as exc:
+                    status, ver, snap, err = "rejected", 0, {}, str(exc)
+                except IntegrityError:
+                    status, ver, snap, err = "rejected", 0, {}, "entity_identity_conflict"
+                except (TypeError, ValueError, OverflowError, ValidationError, DataError):
+                    status, ver, snap, err = "rejected", 0, {}, "invalid_mutation"
             elif entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM:
                 status, ver, snap, err = _apply_library_item_mutation(
                     client_ts=mut.get("client_ts"),
@@ -911,9 +1214,9 @@ def push_sync_mutations(
                 user=user,
                 entity_type=entity_type,
                 entity_id=entity_id,
-                operation=operation,
+                operation="upsert" if status == "conflict_merged" else operation,
                 entity_version=ver,
-                payload_json=snap,
+                payload_json={**snap, _READ_INTENT_KEY: intent_digest} if intent_digest else snap,
                 origin_device_id=device_id,
                 mutation_id=mutation_id,
             )
@@ -924,7 +1227,7 @@ def push_sync_mutations(
                     "server_seq": log_entry.seq,
                     "entity_version": ver,
                     "merged_payload": snap if (
-                        status == "conflict_merged"
+                        status == "conflict_merged" or snap.get("anchor_version") == 2
                         or (entity_type == SyncChangeLog.EntityType.READING_PROGRESS)
                         or (entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and payload.get("read_action"))
                         or (entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and snap.get("reading_evidence"))
@@ -934,9 +1237,25 @@ def push_sync_mutations(
             )
 
         server_cursor = get_current_server_cursor(user)
-        if server_cursor > cursor_obj.last_synced_cursor:
-            cursor_obj.last_synced_cursor = server_cursor
-            cursor_obj.save(update_fields=["last_synced_cursor", "last_seen_at"])
+        # A rejected-only batch of typed Saved reads is a receipt-free
+        # refusal. Keep generic sync device/cursor bookkeeping unchanged.
+        read_only_batch = bool(mutations) and all(
+            _typed_read_intent_mode(mut["entity_type"], mut.get("payload") or {})
+            for mut in mutations
+        )
+        if not read_only_batch or any(result["status"] != "rejected" for result in results):
+            cursor_obj, _ = SyncCursor.objects.update_or_create(
+                user=user,
+                device_id=device_id,
+                defaults={
+                    "platform": platform,
+                    "device_name": device_name,
+                    "app_version": app_version,
+                },
+            )
+            if server_cursor > cursor_obj.last_synced_cursor:
+                cursor_obj.last_synced_cursor = server_cursor
+                cursor_obj.save(update_fields=["last_synced_cursor", "last_seen_at"])
 
     return {"server_cursor": server_cursor, "results": results}
 
@@ -979,7 +1298,7 @@ def pull_sync_deltas(
             "entity_id": row.entity_id,
             "operation": row.operation,
             "entity_version": row.entity_version,
-            "payload": row.payload_json,
+            "payload": _public_sync_payload(row.payload_json),
             "origin_device_id": row.origin_device_id,
             "created_at": row.created_at,
         }
@@ -1092,21 +1411,37 @@ def get_sync_snapshot(
             user=user, snapshot_cursor=snapshot_cursor, page_token=page_token, limit=limit,
         )
     if entity_type == "library_item":
-        qs = LibraryItem.objects.filter(user=user).order_by("saved_at", "id")
+        qs = _verified_saved_items(user).select_related("article").order_by("saved_at", "id")
         rows = list(qs[offset : offset + limit + 1])
-        items = [_serialize_library_item_sync(r) for r in rows[:limit]]
+        episodes = episodes_for(row.article for row in rows[:limit] if not row.is_discover_link)
+        items = []
+        for row in rows[:limit]:
+            article = serialize_saved_article(row, episodes=episodes)
+            if may_try_saved_body(row):
+                article = article.model_copy(update={"access_state":"metadata_only","word_count":0})
+            items.append({**_serialize_library_item_sync(row), "article":article.model_dump()})
     elif entity_type == "highlight":
-        qs = Highlight.objects.filter(user=user, deleted_at__isnull=True).order_by(
-            "created_at", "id"
-        )
+        qs = Highlight.objects.filter(
+            user=user, deleted_at__isnull=True, library_item__in=LibraryItem.readable_by(user),
+            article_id=F("library_item__article_id"),
+        ).order_by("created_at", "id")
         rows = list(qs[offset : offset + limit + 1])
-        items = [_serialize_highlight(r) for r in rows[:limit]]
+        anchors = {(a.pk, a.library_item_id, a.article_id): a for a in ReaderAnchor.objects.filter(
+            user=user, pk__in=[r.pk for r in rows[:limit]], deleted_at__isnull=True
+        )}
+        items = [_serialize_highlight(r, anchors.get((r.pk, r.library_item_id, r.article_id))) for r in rows[:limit]]
     elif entity_type == "note":
-        qs = Note.objects.filter(user=user, deleted_at__isnull=True).order_by("created_at", "id")
+        qs = Note.objects.filter(
+            valid_note_links(user), user=user, deleted_at__isnull=True, library_item__in=LibraryItem.readable_by(user)
+        ).order_by("created_at", "id")
         rows = list(qs[offset : offset + limit + 1])
-        items = [_serialize_note(r) for r in rows[:limit]]
+        anchors = {(a.pk, a.library_item_id): a for a in ReaderAnchor.objects.filter(
+            user=user, pk__in=[r.highlight_id for r in rows[:limit] if r.highlight_id],
+            article_id=F("library_item__article_id"), deleted_at__isnull=True
+        )}
+        items = [_serialize_note(r, anchors.get((r.highlight_id, r.library_item_id))) for r in rows[:limit]]
     elif entity_type == "listening_progress":
-        qs = ListeningProgress.objects.filter(user=user).order_by("updated_at", "id")
+        qs = ListeningProgress.objects.filter(user=user, library_item__in=LibraryItem.readable_by(user)).order_by("updated_at", "id")
         rows = list(qs[offset : offset + limit + 1])
         items = [_serialize_listening_progress(r) for r in rows[:limit]]
     elif entity_type == "history_event":
@@ -1126,15 +1461,50 @@ def get_sync_snapshot(
     }
 
 
-def _make_snippet(text: str, query_lower: str, radius: int = 60) -> str:
-    idx = text.lower().find(query_lower)
-    if idx < 0:
-        return text[: radius * 2]
-    start = max(0, idx - radius)
-    end = min(len(text), idx + len(query_lower) + radius)
-    prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(text) else ""
-    return f"{prefix}{text[start:end]}{suffix}"
+def valid_note_links(user: UserProfile) -> Q:
+    return Q(highlight__isnull=True) | Q(
+        highlight__user=user, highlight__deleted_at__isnull=True, highlight__library_item_id=F("library_item_id"),
+        highlight__article_id=F("library_item__article_id"),
+    )
+
+
+class LibrarySearchChanged(Exception):
+    """A negotiated continuation must restart instead of skipping changed hits."""
+
+
+def _search_page(
+    user: UserProfile, q: str, scope: str, state: str | None, limit: int,
+    offset: int, hits: list[dict[str, Any]], continuity: bool, page_token: str | None,
+) -> dict[str, Any]:
+    result = {"query": q, "total": len(hits), "hits": hits[offset : offset + limit]}
+    if not continuity and page_token is None:
+        return result
+    if not continuity or offset != 0:
+        raise LibrarySearchChanged
+    signer = signing.TimestampSigner(salt=f"readerpod.library-search.v1:{user.pk}")
+    # The observed projection, not the sync stream alone, determines whether
+    # text refreshes, archives or removals affected this ordered result window.
+    digest = hashlib.sha256()
+    encoder = DjangoJSONEncoder(ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    for value in chain(([q, scope, state, limit],), hits):
+        digest.update(encoder.encode(value).encode("ascii"))
+        digest.update(b"\n")
+    stamp = digest.hexdigest()
+    if page_token is not None:
+        try:
+            offset, earlier = signer.unsign_object(page_token, max_age=600)
+            if type(offset) is not int or not (0 < offset < len(hits)) or earlier != stamp:
+                raise ValueError
+        except (signing.BadSignature, TypeError, ValueError):
+            raise LibrarySearchChanged from None
+    end = offset + limit
+    return {
+        "query": q,
+        "total": len(hits),
+        "hits": hits[offset:end],
+        "search_continuity": "v1",
+        "next_page_token": signer.sign_object([end, stamp]) if end < len(hits) else None,
+    }
 
 
 def search_user_library(
@@ -1145,114 +1515,77 @@ def search_user_library(
     state: str | None = None,
     limit: int = 20,
     offset: int = 0,
+    continuity: bool = False,
+    page_token: str | None = None,
 ) -> dict[str, Any]:
     """Strict tenant-scoped full-text search across user's Zone B + authorized Zone C content."""
-    query_lower = q.strip().lower()
-    hits: list[dict[str, Any]] = []
+    needle = search_key(q.strip())
+    if not needle:
+        return _search_page(user, q, scope, state, limit, offset, [], continuity, page_token)
 
-    item_qs = LibraryItem.objects.select_related("article").filter(user=user)
+    hits: list[dict[str, Any]] = []
+    item_qs = LibraryItem.readable_by(user)
     if state:
         item_qs = item_qs.filter(state=state)
-    items = list(item_qs)
-    item_by_id = {item.id: item for item in items}
+    item_by_id = {item.id: item for item in item_qs.order_by("id")}
+
+    def match(
+        item: LibraryItem, kind: str, text: str, score: float, locator_id: str | None = None
+    ) -> bool:
+        snippet = matching_snippet(text, needle)
+        if snippet is None:
+            return False
+        hits.append({
+            "hit_type": kind, "library_item_id": item.id, "article_id": item.article_id,
+            "locator_id": locator_id, "title": item.article.title,
+            "authors": normalize_authors(item.article.authors), "state": item.state,
+            "snippet": snippet, "score": score,
+        })
+        return True
 
     if scope in {"all", "articles"}:
-        for item in items:
+        # Use the same readable transcript as the reader without a query for every item.
+        transcripts = TranscriptIndex(
+            (item.article for item in item_by_id.values() if item.permits_full_content), user.pk,
+        )
+        for item in item_by_id.values():
             article = item.article
-            try:
-                assert_can_read_article(
-                    visibility_zone=article.visibility_zone,
-                    owner_user_id=article.owner_user_id,
-                    requesting_user_id=user.id,
-                )
-            except TenantIsolationError:
+            metadata = [*normalize_authors(article.authors), *(item.tags or [])]
+            if match(item, "article", article.title, 10.0) or any(
+                match(item, "article", value, 9.0) for value in metadata if isinstance(value, str)
+            ):
                 continue
-
-            authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (article.authors or [])]
-            if query_lower in (article.title or "").lower():
-                hits.append(
-                    {
-                        "hit_type": "article",
-                        "library_item_id": item.id,
-                        "article_id": article.id,
-                        "locator_id": None,
-                        "title": article.title,
-                        "authors": authors,
-                        "state": item.state,
-                        "snippet": _make_snippet(article.title, query_lower),
-                        "score": 10.0,
-                    }
-                )
-            else:
-                raw = article_content_repo.read_article_content(
-                    article, requesting_user_id=user.id
-                )
-                if raw:
-                    for blk in raw.get("blocks", []):
-                        text = str(blk.get("plain_text", ""))
-                        if query_lower in text.lower():
-                            hits.append(
-                                {
-                                    "hit_type": "article",
-                                    "library_item_id": item.id,
-                                    "article_id": article.id,
-                                    "locator_id": blk.get("locator_id"),
-                                    "title": article.title,
-                                    "authors": authors,
-                                    "state": item.state,
-                                    "snippet": _make_snippet(text, query_lower),
-                                    "score": 6.0,
-                                }
-                            )
-                            break
+            raw = article_content_repo.read_library_content(
+                item, requesting_user_id=user.id, allow_preview=True,
+            )
+            if any(
+                match(item, "article", blk.get("plain_text"), 6.0, blk.get("locator_id"))
+                for blk in (raw or {}).get("blocks", [])
+            ):
+                continue
+            if item.permits_full_content:
+                for seg in transcripts.segments(article):
+                    if match(item, "transcript", seg.get("text"), 6.0, seg.get("locator_id")):
+                        break
 
     if scope in {"all", "highlights"}:
-        hl_qs = Highlight.objects.select_related("library_item__article").filter(
-            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
-        )
-        for hl in hl_qs:
-            if query_lower in (hl.quoted_text or "").lower():
-                art = hl.library_item.article
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
-                hits.append(
-                    {
-                        "hit_type": "highlight",
-                        "library_item_id": hl.library_item_id,
-                        "article_id": hl.article_id,
-                        "locator_id": hl.locator_id,
-                        "title": art.title,
-                        "authors": authors,
-                        "state": hl.library_item.state,
-                        "snippet": _make_snippet(hl.quoted_text, query_lower),
-                        "score": 8.0,
-                    }
-                )
+        for hl in Highlight.objects.filter(
+            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id
+        ).order_by("id"):
+            item = item_by_id[hl.library_item_id]
+            if hl.article_id == item.article_id:
+                match(item, "highlight", hl.quoted_text, 8.0, hl.locator_id)
 
     if scope in {"all", "notes"}:
-        note_qs = Note.objects.select_related("library_item__article").filter(
-            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
-        )
-        for note in note_qs:
-            if query_lower in (note.body or "").lower():
-                art = note.library_item.article
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
-                hits.append(
-                    {
-                        "hit_type": "note",
-                        "library_item_id": note.library_item_id,
-                        "article_id": art.id,
-                        "locator_id": note.locator_id,
-                        "title": art.title,
-                        "authors": authors,
-                        "state": note.library_item.state,
-                        "snippet": _make_snippet(note.body, query_lower),
-                        "score": 7.5,
-                    }
-                )
+        for item in item_by_id.values():
+            match(item, "note", item.note, 7.5)
+        for note in Note.objects.filter(
+            valid_note_links(user), user=user, deleted_at__isnull=True, library_item_id__in=item_by_id
+        ).order_by("id"):
+            match(item_by_id[note.library_item_id], "note", note.body, 7.5, note.locator_id)
 
-    hits.sort(key=lambda h: (-h["score"], h["title"].lower()))
-    total = len(hits)
-    return {"query": q, "total": total, "hits": hits[offset : offset + limit]}
+    hits.sort(key=lambda h: (-h["score"], search_key(h["title"]), str(h["library_item_id"])))
+    return _search_page(user, q, scope, state, limit, offset, hits, continuity, page_token)
 
 
 def get_or_create_entitlement(user: UserProfile) -> UserEntitlement:
@@ -1640,60 +1973,8 @@ def serialize_export_job(job: ExportJob) -> dict[str, Any]:
     }
 
 
-def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
-    prefixes = [f"private/{user_id}/", f"exports/{user_id}/"]
-    total_deleted = 0
-
-    for prefix in prefixes:
-        # Purge all content_store objects (.json, .md, .sidecar.json, transcripts, translations)
-        # across live R2, LOCAL_R2_DIR, and in-memory fallback.
-        total_deleted += content_store.delete_prefix(prefix)
-
-        # Purge binary export_archive_store.
-        total_deleted += export_archive_store.delete_prefix(prefix)
-
-    # Verify 0 objects remain under user's Zone C / export prefixes.
-    verified_empty = True
-    for prefix in prefixes:
-        if export_archive_store.list_prefix(prefix):
-            verified_empty = False
-        if content_store.list_prefix(prefix):
-            verified_empty = False
-
-    return prefixes, total_deleted, verified_empty
-
-
-def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
-    """Purge 007 extended-sources Zone B/C tables if installed in the DB."""
-    deleted: dict[str, int] = {}
-    existing_tables = set(connection.introspection.table_names())
-    try:
-        from apps.extended.models import (
-            AiPodcastEpisode,
-            BrowserExtensionToken,
-            ExportDeliveryLog,
-            ExportIntegration,
-            ExtendedDocument,
-            GmailConnection,
-            NewsletterAlias,
-        )
-    except ImportError:
-        return deleted
-
-    for label, model, field in (
-        ("extended_delivery_log", ExportDeliveryLog, "integration__user_id"),
-        ("extended_export_integration", ExportIntegration, "user_id"),
-        ("extended_ai_podcast", AiPodcastEpisode, "user_id"),
-        ("extended_document", ExtendedDocument, "user_id"),
-        ("extended_browser_token", BrowserExtensionToken, "user_id"),
-        ("extended_gmail_connection", GmailConnection, "user_id"),
-        ("extended_newsletter_alias", NewsletterAlias, "user_id"),
-    ):
-        if model._meta.db_table in existing_tables:
-            count, _ = model.objects.filter(**{field: user_id}).delete()
-            if count:
-                deleted[label] = count
-    return deleted
+class ErasureOperationallyUnavailable(RuntimeError):
+    """No genuine issuer-backed erasure workflow is commissioned in this source pair."""
 
 
 def initiate_and_execute_erasure(
@@ -1701,99 +1982,23 @@ def initiate_and_execute_erasure(
     user: UserProfile,
     confirmation_phrase: str,
     recent_auth_token: str,
-) -> tuple[ErasureRequest, ErasureAuditReceipt, str]:
-    """Execute verifiable permanent erasure of Zone B rows, Zone C private assets, and R2 prefixes."""
+) -> NoReturn:
+    """Keep the user entry point, without ever claiming an unverifiable erasure."""
     if confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
         raise ValueError("Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.")
-    if not recent_auth_token or len(recent_auth_token.strip()) < 8 or "expired" in recent_auth_token.lower():
-        raise ValueError("Recent step-up authentication token is missing or stale.")
-
-    user_id = user.id
-    clerk_user_id = user.clerk_user_id
-    receipt_token = secrets.token_urlsafe(32)
-    receipt_token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
-    user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
-
-    with transaction.atomic():
-        erasure_req = ErasureRequest.objects.create(
-            user_id=user_id,
-            clerk_user_id=clerk_user_id,
-            status=ErasureRequest.Status.PURGING_PG,
-            receipt_token_hash=receipt_token_hash,
-            workflow_instance_id=f"wf-erasure-{uuid4().hex[:12]}",
-        )
-
-        pg_deleted: dict[str, int] = {}
-        for label, qs in (
-            ("notes", Note.objects.filter(user_id=user_id)),
-            ("highlights", Highlight.objects.filter(user_id=user_id)),
-            ("listening_progress", ListeningProgress.objects.filter(user_id=user_id)),
-            ("reading_history", ReadingHistoryEvent.objects.filter(user_id=user_id)),
-            ("sync_change_log", SyncChangeLog.objects.filter(user_id=user_id)),
-            ("sync_cursor", SyncCursor.objects.filter(user_id=user_id)),
-            ("export_jobs", ExportJob.objects.filter(user_id=user_id)),
-            ("entitlement_events", EntitlementEvent.objects.filter(user_id=user_id)),
-            ("user_entitlement", UserEntitlement.objects.filter(user_id=user_id)),
-            ("feed_subscriptions", FeedSubscription.objects.filter(user_id=user_id)),
-            ("import_jobs", ImportJob.objects.filter(user_id=user_id)),
-            ("library_items", LibraryItem.objects.filter(user_id=user_id)),
-            (
-                "private_transcripts",
-                TranscriptDocument.objects.filter(
-                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    owner_user_id=user_id,
-                ),
-            ),
-            (
-                "private_articles",
-                CanonicalArticle.objects.filter(
-                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    owner_user_id=user_id,
-                ),
-            ),
-            (
-                "content_migration_ledger",
-                ContentMigrationLedger.objects.filter(owner_user_id=user_id),
-            ),
-        ):
-            count, _ = qs.delete()
-            pg_deleted[label] = count
-
-        pg_deleted.update(_purge_extended_app_rows_if_present(user_id))
-
-        # Delete UserProfile itself (Zone B identity).
-        user_count, _ = UserProfile.objects.filter(id=user_id).delete()
-        pg_deleted["user_profile"] = user_count
-
-        erasure_req.status = ErasureRequest.Status.PURGING_R2
-        erasure_req.save(update_fields=["status", "updated_at"])
-
-        deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
-            user_id
-        )
-
-        erasure_req.status = ErasureRequest.Status.COMPLETED
-        erasure_req.clerk_user_id = ""  # Strip PII on completion
-        erasure_req.save(update_fields=["status", "clerk_user_id", "updated_at"])
-
-        receipt = ErasureAuditReceipt.objects.create(
-            erasure_request_id=erasure_req.id,
-            user_id_sha256=user_id_sha256,
-            pg_rows_deleted_json=pg_deleted,
-            r2_deleted_prefixes_json=deleted_prefixes,
-            r2_objects_deleted=r2_deleted_count,
-            r2_verified_empty=r2_verified_empty,
-            clerk_deleted=True,
-        )
-
-    return erasure_req, receipt, receipt_token
+    # A string-shaped step-up token is not verified issuer authority, and the
+    # old receipt discarded the subject before it could prove no recreation.
+    # Never touch PG, R2, Clerk, or issue a fake pending/completed receipt here.
+    raise ErasureOperationallyUnavailable("Account erasure is currently unavailable.")
 
 
 def get_erasure_status_by_token(
-    *, job_id: UUID, receipt_token: str
+    *, job_id: UUID, receipt_token: str | None
 ) -> tuple[ErasureRequest, ErasureAuditReceipt | None] | None:
+    if not receipt_token or re.fullmatch(r"[A-Za-z0-9_-]{43}", receipt_token) is None:
+        return None
     erasure_req = ErasureRequest.objects.filter(id=job_id).first()
-    if erasure_req is None or not receipt_token:
+    if erasure_req is None:
         return None
     token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
     if not secrets.compare_digest(token_hash, erasure_req.receipt_token_hash):

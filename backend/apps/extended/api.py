@@ -1,3 +1,4 @@
+import hmac
 import os
 import secrets
 from datetime import datetime
@@ -11,6 +12,7 @@ from ninja import Header, Router, Schema, Status
 from ninja.security import HttpBearer
 from pydantic import Field
 
+from apps.accounts.auth import _get_worker_shared_secret
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AiPodcastEpisode,
@@ -27,12 +29,10 @@ from apps.extended.service import (
     authenticate_browser_extension_token,
     complete_document_upload,
     configure_export_integration,
-    connect_gmail_oauth,
     create_ai_podcast_episode,
     create_document_upload,
     disconnect_export_integration,
     disconnect_gmail_oauth,
-    get_gmail_status,
     get_or_provision_newsletter_alias,
     import_from_browser_extension,
     ingest_inbound_newsletter,
@@ -44,6 +44,7 @@ from apps.extended.service import (
     update_blocked_newsletter_senders,
 )
 from apps.extraction.security import UnsafeURLError
+from readerpod.release_readiness import mounted_artifact_id
 
 router = Router(tags=["extended"])
 
@@ -53,9 +54,17 @@ BrowserLiteral = Literal["safari", "chrome", "firefox"]
 
 
 class ExtensionImportAuth(HttpBearer):
-    """Authenticates import-only desktop browser extension opaque bearer tokens."""
+    """Authenticates a same-owner import capability on the private paired link."""
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        secret = _get_worker_shared_secret()
+        provided = request.headers.get("X-Worker-Secret", "")
+        if not secret or not hmac.compare_digest(provided.encode(), secret.encode()):
+            return None
+        mounted = mounted_artifact_id()
+        expected = request.headers.get("X-ReaderPod-Expected-Django-Artifact")
+        if (mounted is not None or expected is not None) and (not mounted or mounted != expected):
+            return None
         return authenticate_browser_extension_token(token)
 
 
@@ -346,28 +355,20 @@ def ingest_inbound_newsletter_email(request: Any, payload: InboundNewsletterPayl
 
 @router.get(
     "/newsletters/gmail",
-    response={200: GmailConnectionSchema},
+    response={503: ErrorResponseSchema},
     operation_id="getGmailConnectionStatus",
 )
-def get_gmail_connection_status(request: Any):
-    user = _get_current_user(request)
-    return Status(200, GmailConnectionSchema(**get_gmail_status(user)))
-
-
 @router.post(
     "/newsletters/gmail",
-    response={200: GmailConnectionSchema},
+    response={503: ErrorResponseSchema},
     operation_id="connectGmailOAuth",
 )
-def connect_gmail_oauth_endpoint(request: Any, payload: ConnectGmailRequestSchema):
-    user = _get_current_user(request)
-    res = connect_gmail_oauth(
-        user=user,
-        authorization_code=payload.authorization_code,
-        selected_senders=payload.selected_senders,
-        selected_labels=payload.selected_labels,
-    )
-    return Status(200, GmailConnectionSchema(**res))
+def gmail_connection_not_available(request: Any):
+    _get_current_user(request)
+    return Status(503, ErrorResponseSchema(
+        error_code="gmail_connection_unavailable",
+        message="Gmail connection is unavailable.",
+    ))
 
 
 @router.delete(
@@ -435,7 +436,8 @@ def revoke_browser_extension_token(request: Any, token_id: UUID):
 
 
 @router.post(
-    "/extensions/imports",
+    "/internal/extensions/imports-v1",
+    include_in_schema=False,
     auth=extension_import_auth,
     response={
         200: DocumentImportResponseSchema,
@@ -472,15 +474,18 @@ def import_from_browser_extension_endpoint(
     except UnsafeURLError as exc:
         return Status(400, ErrorResponseSchema(error_code="invalid_url", message=str(exc)))
 
-    return Status(
-        200 if deduplicated else 201,
-        DocumentImportResponseSchema(
-            library_item_id=item.id,
-            article_id=item.article_id,
-            import_status=item.import_status,  # type: ignore[arg-type]
-            visibility_zone=item.article.visibility_zone,  # type: ignore[arg-type]
-        ),
+    result = DocumentImportResponseSchema(
+        library_item_id=item.id,
+        article_id=item.article_id,
+        import_status=item.import_status,  # type: ignore[arg-type]
+        visibility_zone=item.article.visibility_zone,  # type: ignore[arg-type]
     )
+    response = JsonResponse(result.model_dump(mode="json"), status=200 if deduplicated else 201)
+    response["Cache-Control"] = "private, no-store"
+    mounted = mounted_artifact_id()
+    if mounted:
+        response["X-ReaderPod-Django-Artifact"] = mounted
+    return response
 
 
 # --- DRM-Free PDF & EPUB Documents ---

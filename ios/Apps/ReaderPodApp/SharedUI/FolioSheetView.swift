@@ -882,7 +882,13 @@ public struct FolioSheetView: View {
                         store.folioThreads[targetItem.id] = updated
                     }
                 }
-                if error != .cancelled {
+                if error == .cancelled, streamingMessageID == nil,
+                   store.folioThreads[targetItem.id]?.last?.isUser == true,
+                   store.folioThreads[targetItem.id]?.last?.text == prompt {
+                    store.folioThreads[targetItem.id]?.removeLast()
+                    if promptText.isEmpty { promptText = prompt }
+                    if activeSelectedBlock == nil { activeSelectedBlock = targetBlock }
+                } else if error != .cancelled {
                     errorMessage = error.userFacingMessage(isChineseUI: useChineseUI)
                     failedPrompt = prompt
                 }
