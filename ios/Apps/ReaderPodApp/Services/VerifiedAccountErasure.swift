@@ -8,6 +8,27 @@ struct ErasureResponse: Decodable, Sendable {
     enum State: String, Decodable, Sendable {
         case pending, completed
         case manual = "apple_manual_step_required"
+
+        enum DeviceCleanup {
+            case notAttempted, notFullyVerified, interrupted
+        }
+
+        func confirmationMessage(deviceCleanup: DeviceCleanup) -> String? {
+            guard self != .pending else { return nil }
+            var message = "ReaderPod confirmed your account deletion."
+            switch deviceCleanup {
+            case .notAttempted:
+                message += " This check did not clear files on this device."
+            case .notFullyVerified:
+                message += " Complete cleanup on this device was not verified."
+            case .interrupted:
+                message += " Cleanup on this device did not finish."
+            }
+            if self == .manual {
+                message += " Remove ReaderPod’s Apple access in Settings › your name › Sign in with Apple › ReaderPod."
+            }
+            return message + " Any App Store subscription must be canceled separately."
+        }
     }
 
     enum Apple: String, Decodable, Sendable {

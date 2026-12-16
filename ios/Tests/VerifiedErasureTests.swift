@@ -47,6 +47,24 @@ struct VerifiedErasureTests {
         }
     }
 
+    @Test("Verified server deletion does not imply local erasure, and pending cannot confirm either")
+    func confirmationMessage() throws {
+        typealias State = ErasureResponse.State
+        #expect(State.pending.confirmationMessage(deviceCleanup: .notFullyVerified) == nil)
+        let signed = try #require(State.completed.confirmationMessage(deviceCleanup: .notFullyVerified))
+        #expect(signed.contains("confirmed your account deletion"))
+        #expect(signed.contains("was not verified"))
+        #expect(!signed.contains("account and data were deleted"))
+        #expect(!signed.contains("Remove ReaderPod’s Apple access"))
+        let signedOut = try #require(State.completed.confirmationMessage(deviceCleanup: .notAttempted))
+        #expect(signedOut.contains("did not clear files"))
+        let manual = try #require(State.manual.confirmationMessage(deviceCleanup: .interrupted))
+        #expect(manual.contains("confirmed your account deletion"))
+        #expect(manual.contains("did not finish"))
+        #expect(manual.contains("Remove ReaderPod’s Apple access"))
+        #expect(manual.contains("subscription must be canceled separately"))
+    }
+
     @Test("A ticket cannot be reused for a different account or endpoint")
     func binding() throws {
         let endpoint = try #require(URL(string: "https://reader.invalid/v1/sync/account/erasure-requests"))

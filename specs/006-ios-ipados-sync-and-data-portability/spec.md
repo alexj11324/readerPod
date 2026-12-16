@@ -148,6 +148,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - **SC-005 (Complete Open Data Export)**: Exported ZIP archives pass schema and SHA-256 validation, contain 100% of the user's Zone B library items, highlights, notes (`locator_id` preserved), reading/listening progress, and RSS OPML, and expire automatically from R2 within 24 hours.
 - **SC-006 (Verifiable Complete Erasure)**: Post-erasure audit checks confirm 0 remaining PostgreSQL rows across all Zone B/Zone C user tables, 0 remaining R2 objects under `private/<user_id>/` and `exports/<user_id>/`, Clerk user deletion confirmed, Zone A public catalog intact, and local iOS/iPadOS `GRDB.swift` + `CoreSpotlight` wiped clean.
   - Newly archived original PDFs belong only to the verified signed holder's local account directory. Delete that exact directory only after the terminal receipt with the same owner. Never infer ownership or purge the shared historic original folder.
+  - A completed server receipt confirms server account deletion, not that a signed-out device or an unverified Spotlight operation cleared local data. Keep the original ticket on a local cleanup failure and describe the device result separately from any Apple authorization step.
 
 ## Assumptions
 

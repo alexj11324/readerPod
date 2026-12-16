@@ -484,18 +484,34 @@ struct AccountSettingsView: View {
         isDeletingAccount = true
         Task { @MainActor in
             defer { isDeletingAccount = false }
+            let requestSubject = LiveServicesManager.currentUserID
+            let indicator = AppleSessionBoundary.shared.lockedOwner
+            let result: ErasureResponse.State
             do {
-                let result = try await LiveServicesManager.checkAccountErasure(ticket)
-                guard result != .pending else {
-                    activeInfoAlert = .message(
-                        title: "Deletion in Progress",
-                        message: "Your request is still being processed. Check back here for confirmation."
-                    )
-                    return
-                }
-                // Polling after sign-out is receipt-only. Never wipe a subsequent account.
-                let hasLocalOwner = LiveServicesManager.currentUserID != nil
-                if hasLocalOwner {
+                result = try await LiveServicesManager.checkAccountErasure(ticket)
+            } catch {
+                guard LiveServicesManager.currentUserID == requestSubject,
+                      AppleSessionBoundary.shared.lockedOwner == indicator else { return }
+                activeInfoAlert = .message(
+                    title: "Unable to Confirm Deletion",
+                    message: "Your request may still be processing. Check its status again in Account."
+                )
+                return
+            }
+            guard result != .pending else {
+                activeInfoAlert = .message(
+                    title: "Deletion in Progress",
+                    message: "Your request is still being processed. Check back here for confirmation."
+                )
+                return
+            }
+
+            // Signed-out recovery is receipt-only. Preserve the local ticket if
+            // the original signed owner’s cleanup fails so the status remains recoverable.
+            let originalSubject = LiveServicesManager.currentUserID
+            let cleanup: ErasureResponse.State.DeviceCleanup
+            if let originalSubject {
+                do {
                     let owner = try LiveServicesManager.localErasureOwner(ticket)
                     try store.deleteAccountAndWipeLocalData(owner: owner)
                     userEmail = ""
@@ -503,25 +519,33 @@ struct AccountSettingsView: View {
                     guard LiveServicesManager.currentUserID == nil else {
                         throw LiveServicesManager.AccountActionError.notSignedIn
                     }
+                    cleanup = .notFullyVerified
+                } catch {
+                    if let current = LiveServicesManager.currentUserID, current != originalSubject { return }
+                    showErasureConfirmation(result, cleanup: .interrupted)
+                    return
                 }
-                try await ErasureTicketStore.shared.forget(ticket)
-                receiptLookup = .guest
-                let message: String
-                if result == .manual {
-                    message = "Remove ReaderPod’s Apple access in Settings › your name › Sign in with Apple › ReaderPod. Any App Store subscription must be canceled separately."
-                } else if hasLocalOwner {
-                    message = "Your account and data were deleted. Any App Store subscription must be canceled separately."
-                } else {
-                    message = "Your account deletion was confirmed. This signed-out check did not clear local files. Any App Store subscription must be canceled separately."
-                }
-                activeInfoAlert = .message(title: "ReaderPod Account Deleted", message: message)
-            } catch {
-                activeInfoAlert = .message(
-                    title: "Unable to Confirm Deletion",
-                    message: "Your request may still be processing. Check its status again in Account."
-                )
+            } else {
+                cleanup = .notAttempted
             }
+            do {
+                try await ErasureTicketStore.shared.forget(ticket)
+                guard LiveServicesManager.currentUserID == nil else { return }
+                receiptLookup = .guest
+            } catch {
+                // Keychain failure changes local receipt retention, not the verified server result.
+                guard LiveServicesManager.currentUserID == nil else { return }
+            }
+            showErasureConfirmation(result, cleanup: cleanup)
         }
+    }
+
+    private func showErasureConfirmation(
+        _ result: ErasureResponse.State,
+        cleanup: ErasureResponse.State.DeviceCleanup
+    ) {
+        guard let message = result.confirmationMessage(deviceCleanup: cleanup) else { return }
+        activeInfoAlert = .message(title: "ReaderPod Account Deleted", message: message)
     }
 }
 
