@@ -187,7 +187,9 @@ if [[ "${1-}" == "--ui-entrypoint-integrated" ]]; then
   SIM_BOOTED=no deny ui-not-booted ui_gate
   grep -Fq 'selected simulator must already be booted' "$qa/ui-not-booted.log"
   PEER=shared deny ui-shared ui_gate
+  grep -Fq 'ReaderPod build waiting: shared actual writable output' "$qa/ui-shared.log"
   PEER=unknown deny ui-unknown ui_gate
+  grep -Fq 'ReaderPod build waiting: unknown active iOS destination' "$qa/ui-unknown.log"
   printf 'PASS: actual UI entrypoint and lifecycle (five mock toolchain scenarios only)\n'
   exit 0
 fi
