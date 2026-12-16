@@ -17,7 +17,6 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverRecommendationSnapshot,
     DiscoverySource,
-    EditorialPick,
     ExternalTrendSignal,
     PlatformEngagementSignal,
     ProviderCallLedger,
@@ -235,7 +234,6 @@ class AuthorEnrichmentJobAdmin(admin.ModelAdmin):
 
 admin.site.register(CuratorProfile)
 admin.site.register(ArticleDiscoveryEvidence)
-admin.site.register(EditorialPick)
 admin.site.register(ExternalTrendSignal)
 admin.site.register(PlatformEngagementSignal)
 admin.site.register(DiscoverRecommendationSnapshot)
