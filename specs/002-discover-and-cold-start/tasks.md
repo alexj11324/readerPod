@@ -74,7 +74,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 ## Phase 4: User Story 4 — Explainable Personalization, "Not Interested" & Reset Controls (Priority: P2)
 
 ### Tests for User Story 4
-- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying diversity caps <= 25%, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
+- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying final publisher exposure per ADR-0299, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
 
 ### Implementation for User Story 4
 - [ ] T012 [US4] Implement section assembly & explainable reranker (`Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, `Timeless Classics`) combining topic/author affinity, PlanetScale `pgvector` semantic recall, freshness decay, domain diversity caps, and truthful `RecommendationReason` generation in `backend/apps/discovery/ranking.py`

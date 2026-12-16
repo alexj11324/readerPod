@@ -6350,13 +6350,19 @@ export async function handleDiscoverFeed(
   const excluded = hiddenKeys(profile, projection?.excluded);
   // Scope the live decision to this post-auth window. Never remove rows
   // before taking its continuation offset: a sparse page must still advance.
-  const checkWholeWindow = canCheckTogether(homeItems);
+  // Ranking-only omission must not become an affirmative availability count.
+  // Keep the established bounded proof where the whole inventory fits; for
+  // a larger inventory retain the existing per-window authority budget.
+  const authorityItems = recommendationKeys && canCheckTogether(readableItems) ? readableItems : homeItems;
+  const checkWholeWindow = canCheckTogether(authorityItems);
   const unresolved = new Set<string>();
-  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, homeItems, unresolved) : undefined;
+  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, authorityItems, unresolved) : undefined;
   if (authority === null) return selectionUnavailable();
   // Check before merging public denials into excluded: an independently
   // completed or hidden story can never fill this owner's window.
-  for (const url of unresolved) if (excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
+  for (const url of unresolved) {
+    if (!recommendable({canonical_url: url}) || excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
+  }
   if (authority) {
     for (const item of homeItems) if (!authority(item)) excluded.add(canonicalizeUrl(item.canonical_url)!);
     homeItems = homeItems.filter(authority);
@@ -6550,7 +6556,8 @@ export async function handleDiscoverFeed(
   const visible = [...sections.flatMap(sec => sec.cards), ...topAlternates];
   const clear = authority ?? await servingAuthority(env, snapshot, visible, unresolved);
   if (!clear) return selectionUnavailable();
-  const blocked = new Set((authority ? top.map(x => x.item) : visible).filter(c => !clear(c)).map(c => c.canonical_url));
+  const checked = authority ? recommendationKeys ? authorityItems : top.map(x => x.item) : visible;
+  const blocked = new Set(checked.filter(c => !clear(c)).map(c => c.canonical_url));
   if (blocked.size) readableItems = readableItems.filter(i => !blocked.has(i.canonical_url));
   observation?.authorized(readableItems.length);
   for (const section of sections) section.cards = section.cards.filter(clear);

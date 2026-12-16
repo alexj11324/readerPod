@@ -732,7 +732,7 @@ test("overlapping scheduled deliveries collect one real RSS feed, approve it, an
     const feed=await response.json();
     assert.equal(feed.item_count,2);
     assert.equal(response.headers.get("cache-control"),"no-store");
-    assert.ok(feed.sections.flatMap(s=>s.cards).length>0);
+    assert.equal(feed.sections.flatMap(s=>s.cards).length,0); // Two co-publisher stories cannot fill a 5% slate.
   }
   assert.equal(runs(),1);
   assert.equal(f.posts.length,1);
@@ -2189,6 +2189,7 @@ test("the hourly revoke after an approved acquisition reaches feed, Top Picks an
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
+  await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
   async function result(){
     const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
@@ -2961,6 +2962,7 @@ test("temporary source pause passing the hourly sweep restores exact prior editi
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
+  await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
   async function result(){
     const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
@@ -4081,6 +4083,7 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   assert.equal(pinned,2);
   assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
   assert.match(String(race.find(x=>x.status==="rejected").reason),/publication_changed/);
+  await f.execute(cycle);
   await f.drain();
   const release=await f.read(PUBLISHED_READING_KEY);
   const report=await f.read(base+"complete.json");
