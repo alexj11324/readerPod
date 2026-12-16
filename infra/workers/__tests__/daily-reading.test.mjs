@@ -3374,3 +3374,125 @@ test("ordinary pagination does not advance a validator or request an out-of-scop
   assert.equal(state.continuation,undefined);
   assert.deepEqual(calls,[source.feedUrl]);
 });
+
+test("scheduled publication index captures every safe direct result and drains its own shortlinks without a repeat query",async t=>{
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const index={...PUBLICATION_INDEXES[0],dailyCandidateBudget:1};
+  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/direct-fictional-"+i);
+  const shorts=Array.from({length:8},(_,i)=>"https://reut.rs/short"+i);
+  const valid=shorts.slice(0,7).map((_,i)=>"https://www."+index.domain+"/world/resolved-fictional-"+i);
+  const cards=[...direct,...shorts].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:now},
+    embed:{external:{title:"Fictional long form public research report "+i,uri}}}}));
+  const headCalls=[], queries=[], unsafe=[];
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    const url=String(value);
+    if(url===index.feedUrl){queries.push(url);return Response.json({feed:cards});}
+    if(shorts.includes(url)){
+      assert.equal(init.method,"HEAD");
+      assert.equal(init.redirect,"manual");
+      headCalls.push(url);
+      const target=valid[shorts.indexOf(url)]||"https://wrong.example.org/foreign";
+      return new Response(null,{status:302,headers:{location:target}});
+    }
+    if(url.includes("wrong.example.org")||url.includes(index.domain+"/world/")){unsafe.push(url);throw Error("unexpected destination fetch");}
+    return fetch1(value,init);
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,[index],{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  const keys=result=>new Set(result.items.map(i=>i.canonical_url));
+  const state=async()=> (await f.read("discover/source-state/v1.json"))[index.slug].indexContinuation;
+  assert.deepEqual(keys(await run(0)),new Set([...direct,...valid.slice(0,3)]));
+  assert.equal((await state()).pending.length,5);
+  assert.deepEqual(keys(await run(1)),new Set([...direct,...valid.slice(0,6)]));
+  assert.equal((await state()).pending.length,2);
+  assert.deepEqual(keys(await run(2)),new Set([...direct,...valid]));
+  assert.equal((await state()).pending.length,0);
+  assert.deepEqual(queries,[index.feedUrl]);
+  assert.deepEqual(headCalls,shorts);
+  assert.deepEqual(keys(await run(3)),new Set([...direct,...valid]));
+  assert.equal(queries.length,2,"only the next ordinary fresh sample queries the provider");
+  assert.deepEqual(headCalls,shorts,"a successfully or definitively resolved exact shortlink does not trigger another HEAD");
+  assert.deepEqual(unsafe,[]);
+  assert.equal(f.posts.length,0);
+});
+
+test("previously captured unassessed input cannot bypass the review checkpoint when every source fails",async t=>{
+  const f=await setup(t,[]);
+  const originalAI=f.env.AI;
+  f.env.AI=undefined;
+  const source={slug:"failed-review",domain:"failed-review.example.org",feedUrl:"https://failed-review.example.org/rss",
+    adapter:"rss",name:"Synthetic Review Retry",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:1};
+  const url="https://failed-review.example.org/articles/fictional-owner";
+  let available=true,lost=true;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    if(!available)return new Response(null,{status:503});
+    return new Response('<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Fictional retained review article</title>'+
+      '<link>'+url+"</link><description>Fictional research.</description><pubDate>"+new Date(now).toUTCString()+
+      "</pubDate></item></channel></rss>");
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,[source],{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  assert.equal((await run(0)).feed_review_pending,1);
+  available=false;
+  f.env.AI=originalAI;
+  const put=f.bucket.put.bind(f.bucket);
+  f.bucket.put=async(key,body,...rest)=>{
+    if(key==="discover/acquisition/v1/feed-capture-current.json"&&lost&&JSON.parse(body).review?.result){
+      lost=false;
+      throw Error("synthetic provider result persistence interruption");
+    }
+    return put(key,body,...rest);
+  };
+  await assert.rejects(()=>run(1),/synthetic provider result persistence interruption/);
+  assert.equal(f.assessments.length,1);
+  const after=await run(2);
+  assert.equal(f.assessments.length,1);
+  assert.equal(after.items[0].canonical_url,url);
+  assert.equal(after.feed_review_pending,1);
+  assert.match(after.items[0].feed_review_unknown,/^[a-f0-9]{64}$/);
+  assert.equal(f.posts.length,0);
+});
+
+test("a shortlink-only incomplete source leaves no qualifying raw rows or completion proof and resumes later",async t=>{
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const f=await setup(t,[]);
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  f.env.AI=undefined;
+  const source={...PUBLICATION_INDEXES[0],dailyCandidateBudget:1};
+  const short="https://reut.rs/pending-article";
+  const approved="https://www."+source.domain+"/world/fictional-pending";
+  let reachable=false,queries=0,head=0;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    const url=String(value);
+    if(url===source.feedUrl){
+      queries++;
+      return Response.json({feed:[{post:{author:{handle:source.domain},record:{createdAt:now},
+        embed:{external:{title:"Fictional pending publisher article",uri:short}}}}]});
+    }
+    if(url===short&&init.method==="HEAD"){
+      head++;
+      return new Response(null,{status:reachable?302:503,headers:reachable?{location:approved}:{}});
+    }
+    return fetch1(value,init);
+  });
+  assert.equal((await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day})).items.length,0);
+  assert.equal(await f.read(marker),undefined);
+  assert.equal(await f.read(DISCOVER_CATALOG_R2_KEY),undefined);
+  assert.equal((await f.read("discover/acquisition/v1/feed-capture-current.json")).settled[0].indexContinuation.pending.length,1);
+  reachable=true;
+  const later=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const recovered=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:later});
+  assert.deepEqual(recovered.items.map(item=>item.canonical_url),[approved]);
+  assert.equal(queries,1);
+  assert.equal(head,2,"a real failed shortlink is retried without a second discovery query");
+  assert.equal(f.posts.length,0);
+});

@@ -14,7 +14,12 @@ collection resumes it; no unrelated origin request or page validator may stand
 in for the original head validator. Bytes lost to the wire limit, malformed
 structure, a blocked continuation and an interrupted fetch are incomplete, not
 proof of source totals. Reuse only the proven complete prefix, never a cut-off
-entry. No additional subscription, crawler, or recommendation pool is added.
+entry. No additional subscription, crawler, or recommendation pool is added. The approved publication index captures all
+safe direct results from the existing bounded query or fallback response.
+Unexpanded shortlinks are private continuation work, not captured articles
+or evidence of no matches; bounded HEAD processing and exact source-only
+redirect checks stay in force. Exact already resolved results can be reused
+without another HEAD for the same index observation.
 
 The existing daily reading work namespace keeps one active ordinary-capture
 checkpoint. Known input and a before-dispatch receipt survive uncertain

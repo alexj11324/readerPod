@@ -1,6 +1,6 @@
 import { bodyAuthority, canCheckTogether, servingAuthority, wholeWindowAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
-import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
+import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain, type IndexCaptureContinuation } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
 import {
@@ -3657,6 +3657,7 @@ interface SourceConditionalState {
   // Binds a validator to the exact ordinary source rows committed in the raw catalog.
   captureCoverage?: string;
   continuation?: FeedContinuation;
+  indexContinuation?: IndexCaptureContinuation;
   etag?: string;
   lastModified?: string;
   lastRunDate?: string;
@@ -3855,6 +3856,7 @@ async function fetchSingleFeed(
   captureContinued?: boolean;
   continuationGone?: boolean;
   continuation?: FeedContinuation;
+  indexContinuation?: IndexCaptureContinuation;
   etag?: string;
   lastModified?: string;
 }> {
@@ -3862,7 +3864,11 @@ async function fetchSingleFeed(
     return { source, items: [], ok: false };
   }
   if (source.adapter === "publication_index") {
-    const result = await readPublicationLinks(source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT);
+    const prior = prevState?.sourceDigest === sourceStateDigest(source) ? prevState.indexContinuation : undefined;
+    const result = await readPublicationLinks(
+      source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT,
+      durableCapture ? prior ?? { pending: [], resume: false } : undefined,
+    );
     const items = new Map<string, DiscoverCatalogArticle>();
     for (const link of result.links) {
       const item = buildCuratedLinkItem({
@@ -3870,7 +3876,11 @@ async function fetchSingleFeed(
       }, source, nowIso);
       if (item) items.set(item.canonical_url, { ...item, summary: link.summary || "" });
     }
-    return { source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items" };
+    return {
+      source, items: [...items.values()], ok: items.size > 0, indexContinuation: result.continuation,
+      captureContinued: durableCapture && !!prior?.resume && prior.pending.length > 0,
+      failure: result.failure ?? "no_eligible_items",
+    };
   }
   if (source.adapter === "hn_api") {
     return fetchHackerNewsTopSource(source, nowIso);
@@ -4412,7 +4422,7 @@ export async function refreshDiscoverCatalog(
     }));
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
-      if (!source.dailyCandidateBudget && !(durableCapture && ordinaryRss(source))) continue;
+      if (!source.dailyCandidateBudget && !(durableCapture && (ordinaryRss(source) || source.adapter === "publication_index"))) continue;
       let domain = source.domain.toLowerCase();
       try {
         domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
@@ -4463,12 +4473,17 @@ export async function refreshDiscoverCatalog(
           const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
           for (const source of group) {
             const capture = durableCapture && ordinaryRss(source);
+            const captureIndex = durableCapture && source.adapter === "publication_index";
+            const interruptedIndex = captureIndex && interrupted?.previous.find(row =>
+              sourceStateDigest(row.source) === sourceStateDigest(source))?.indexContinuation;
             const interruptedCursor = capture && interruptedCursors.get(sourceStateDigest(source));
-            const state = interruptedCursor
-              ? { ...sourceStates[source.slug], sourceDigest: sourceStateDigest(source), continuation: interruptedCursor }
+            const state = interruptedCursor || interruptedIndex
+              ? { ...sourceStates[source.slug], sourceDigest: sourceStateDigest(source),
+                  ...(interruptedCursor ? { continuation: interruptedCursor } : {}),
+                  ...(interruptedIndex ? { indexContinuation: interruptedIndex } : {}) }
               : sourceStates[source.slug];
             groupResults.push(await fetchSingleFeed(source, nowIso, state,
-              scheduled ? options?.observer : undefined, runDateUtc, capture, capture));
+              scheduled ? options?.observer : undefined, runDateUtc, capture, capture || captureIndex));
           }
           return groupResults;
         })
@@ -4478,7 +4493,7 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    if (captureBucket && (settled.some(result => result.ok) || recovered?.length)) {
+    if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
         ...(recovered?.length ? { recovered } : {}), ...(parked?.length ? { parked } : {}),
@@ -4565,6 +4580,7 @@ export async function refreshDiscoverCatalog(
           lastModified: legacyHeaders ? res.lastModified : undefined,
           captureCoverage: res.notModified ? sourceStates[res.source.slug]?.captureCoverage : undefined,
           continuation: res.continuation,
+          indexContinuation: res.indexContinuation,
           lastRunDate: runDateUtc,
           platformChecked: !res.notModified || nextSourceStates[res.source.slug]?.platformChecked === true,
         };
@@ -4572,6 +4588,13 @@ export async function refreshDiscoverCatalog(
           failures.set(res.source.slug, res.failure);
         }
       } else {
+        if (durableCapture && res.source.adapter === "publication_index") {
+          // The unresolved input is private and only tied to this exact index.
+          nextSourceStates[res.source.slug] = {
+            ...nextSourceStates[res.source.slug], sourceDigest: sourceStateDigest(res.source),
+            indexContinuation: res.indexContinuation,
+          };
+        }
         if (res.continuationGone && nextSourceStates[res.source.slug]) {
           nextSourceStates[res.source.slug] = {
             ...nextSourceStates[res.source.slug], continuation: undefined, captureCoverage: undefined,
@@ -4792,6 +4815,14 @@ export async function refreshDiscoverCatalog(
           }
         }
         const boundedCandidates = reviewOrder.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
+        if (captureBucket && !checkpoint) {
+          // An all-failed poll may retain earlier unassessed raw work. It
+          // follows the same durable before-dispatch rule as fresh input.
+          const capture = { day: runDateUtc, scope: captureScope, settled, recovered: items, parked };
+          checkpoint = await saveCaptureCheckpoint(captureBucket, {
+            ...capture, id: captureWorkIdentity(capture),
+          }, captureHead);
+        }
         const result = checkpoint ? await assessCaptured(env, checkpoint, boundedCandidates)
           : await assessCatalogBatch(env, boundedCandidates);
         ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd } = result);
