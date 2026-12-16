@@ -3935,7 +3935,8 @@ async function fetchSingleFeed(
       };
     }
     // A legacy ETag alone says nothing about this channel's platform.
-    const mayContinue = durableCapture && source.sourceCategory !== "substack" &&
+    const mayContinue = durableCapture && source.kind === "publisher" && !source.isLinkAggregator &&
+      source.sourceCategory !== "substack" &&
       !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
     const origin = new URL(source.feedUrl).origin;
     const pending = prevState?.continuation;
