@@ -255,6 +255,8 @@ export interface DiscoverCatalogArticle {
 }
 
 export interface DiscoverCatalogSnapshot {
+  /** Private selective-operator snapshot only; never a daily completion receipt. */
+  operator_pending_sources?: number;
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
   collection_verified_empty?: true;
@@ -4365,7 +4367,7 @@ async function assessCaptured(
   return metrics;
 }
 
-type OperatorCapture = { bucket: R2Bucket; prefix: string };
+type OperatorCapture = { bucket: R2Bucket; prefix: string; allowPartial: boolean };
 
 async function readOperatorSource(
   { bucket, prefix }: OperatorCapture, source: DiscoverSourceDef, now: string, feedOnly?: ReadonlySet<string>,
@@ -4601,9 +4603,9 @@ export async function refreshDiscoverCatalog(
 
     // Queue retry resumes the exact isolated source receipts before assessment.
     // Never label scoped capture complete while remote work was only staged.
-    if (operatorCapture && settled.some(row => row.continuation || row.indexContinuation?.pending.length)) {
-      throw Error("discover_operator_capture_pending");
-    }
+    const operatorPending = operatorCapture
+      ? settled.filter(row => row.continuation || row.indexContinuation?.pending.length).length : 0;
+    if (operatorPending && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
     if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
@@ -4878,7 +4880,7 @@ export async function refreshDiscoverCatalog(
     let jevOutputTokens = 0;
     let jevEstimatedCostUsd = 0;
     let jevLastError: string | null = null;
-    if (isJevConfigured(env) && items.length > 0) {
+    if (!operatorPending && isJevConfigured(env) && items.length > 0) {
       const nowMsForPriority = Date.now();
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
@@ -5118,6 +5120,7 @@ export async function refreshDiscoverCatalog(
       run_completed_at: scheduled ? new Date().toISOString() : nowIso,
       daily_run_date: runDateUtc,
       ...(scheduled ? { collection_only: true } : {}),
+      ...(operatorPending ? { operator_pending_sources: operatorPending } : {}),
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,
       synced_sources: syncedSources,

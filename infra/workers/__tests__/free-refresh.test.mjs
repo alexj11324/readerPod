@@ -321,3 +321,53 @@ test("learned RSS-only authority prevents a saved operator archive cursor from b
   assert.deepEqual(sent.flatMap(m=>m.canonical_urls),["https://"+domain+"/p/report"]);
   assert.equal(calls.length,0);
 });
+
+test("legacy queue exhausts bounded shortlink work with explicit partial metadata-only handoff, without paid retry", async t=>{
+  const worker=(await import("../index.ts")).default;
+  const {env,store,calls,sent}=jevFixture(t);
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const index=PUBLICATION_INDEXES[0], prefix="discover/jev-refresh/partial-case/";
+  const date=new Date().toISOString(), short="https://reut.rs/still-unavailable";
+  const direct=Array.from({length:16},(_,i)=>"https://www."+index.domain+"/world/synthetic-terminal-"+i);
+  const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,
+    kind:"curator",is_active:true,is_withdrawn:false,daily_candidate_budget:10};
+  let query=0, head=0, failQueue=true;
+  t.mock.method(globalThis,"fetch",async(input,init)=>{
+    const u=String(input.url||input);
+    if(u.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source]});
+    if(u===index.feedUrl){query++;return Response.json({feed:[...direct,short].map((uri,i)=>({post:{
+      author:{handle:index.domain},record:{createdAt:date},embed:{external:{title:"Synthetic verified result "+i,uri}},
+    }}))});}
+    assert.equal(u,short);assert.equal(init.method,"HEAD");head++;
+    return new Response(null,{status:503});
+  });
+  const send=env.IMPORT_QUEUE.send;
+  env.IMPORT_QUEUE.send=async message=>{
+    if(failQueue)throw Error("synthetic unavailable handoff");
+    return send(message);
+  };
+  let acks=0,retries=0;
+  const deliver=attempts=>worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:{kind:"discover_jev_refresh",scope:"publication_indexes"},id:"partial-case",attempts,
+    ack(){acks++;},retry(){retries++;},
+  }]},env,{waitUntil(){}});
+  await deliver(4);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[0,1,1,1,0,0]);
+  await deliver(5);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[0,2,1,2,0,0]);
+  assert.equal(JSON.parse(store.get(prefix+"snapshot.json")).operator_pending_sources,1);
+  assert.equal(store.has(prefix+"partial.json"),false);
+  assert.equal(store.has(prefix+"complete.json"),false);
+  failQueue=false;
+  t.mock.method(globalThis,"fetch",async()=>assert.fail("final saved snapshot delivery must not request the origin or model"));
+  await deliver(6);
+  await deliver(6);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[2,2,1,2,0,1]);
+  assert.deepEqual(new Set(sent[0].canonical_urls),new Set(direct));
+  const terminal=JSON.parse(store.get(prefix+"partial.json"));
+  assert.deepEqual(terminal,{reason:"source_continuation_remaining",pending_sources:1,metadata_handed_off:16,
+    keys:["free-refresh:operator-partial:jev:partial-case:0"],paid_review:"not_attempted"});
+  assert.equal(store.has(prefix+"complete.json"),false);
+  const pending=[...store.keys()].find(key=>key.startsWith(prefix+"source-"));
+  assert.equal(JSON.parse(store.get(pending)).indexContinuation.pending[0].url,short);
+});

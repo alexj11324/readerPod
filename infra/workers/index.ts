@@ -3932,8 +3932,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") {
             const { scope, retryOf } = message.body as JevRefreshMessage;
-            await runJevRefresh(env, message.id, scope, retryOf);
-          } else await runFreeRefresh(env, message.id);
+            await runJevRefresh(env, message.id, scope, retryOf, message.attempts);
+          } else await runFreeRefresh(env, message.id, message.attempts);
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });
