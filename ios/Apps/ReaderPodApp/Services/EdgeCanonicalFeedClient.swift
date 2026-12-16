@@ -26,19 +26,6 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var inFlight: [String: InFlightEntry] = [:]
 
-    /// Dedicated non-retrying client for Edge `/v1/feeds/fetch` so deterministic upstream 403/404/429/422
-    /// responses surface immediately without amplifying retries or tripping the global breaker.
-    private let httpClient = ResilientHTTPClient(
-        configuration: ResilientHTTPClientConfiguration(
-            defaultTimeout: 16,
-            maxRetries: 0,
-            circuitBreakerFailureThreshold: 10,
-            circuitBreakerCooldownSeconds: 15
-        )
-    )
-
-    private init() {}
-
     /// Fetches a feed through Edge `POST /v1/feeds/fetch` (single-flight deduplicated),
     /// falling back to local `RSSFeedFetcher` ONLY if the Edge gateway itself is unreachable.
     public func fetchCanonicalFeed(
@@ -56,7 +43,10 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             throw RSSFeedFetcherError.invalidURL
         }
 
-        let key = "\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
+        guard let lease = await LiveServicesManager.productReadLease else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let key = "\(lease.session)|\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
         let task = acquireTask(
             key: key,
             feedURL: trimmed,
@@ -178,7 +168,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         request.httpBody = try JSONEncoder().encode(payload)
 
         do {
-            let (data, response) = try await httpClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .feed)
             guard let http = response as? HTTPURLResponse else {
                 return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
             }
@@ -230,7 +220,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             throw CancellationError()
         } catch {
             if let urlErr = error as? URLError,
-               urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost || urlErr.code == .cancelled {
+               urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost || urlErr.code == .cancelled ||
+               urlErr.code == .userAuthenticationRequired {
                 throw urlErr
             }
             Self.logger.debug("Edge /v1/feeds/fetch unreachable; falling back to local parser")

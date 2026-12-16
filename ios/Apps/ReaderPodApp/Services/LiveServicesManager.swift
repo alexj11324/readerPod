@@ -150,6 +150,86 @@ public enum LiveServicesManager {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
+    struct ProductReadLease: Equatable, Sendable {
+        let subject: String
+        let session: String
+        let generation: UInt64
+    }
+
+    private static var productGeneration: UInt64 = 0
+    private static var productSigningOut = false
+
+    // Pin the SDK-owned user and active session before and after token retrieval.
+    // This is the same first-party lease boundary used by the protected native client.
+    static var productReadLease: ProductReadLease? {
+        guard !productSigningOut, isClerkConfigured, let session = Clerk.shared.session, session.status == .active,
+              session.expireAt > Date(), let user = Clerk.shared.user,
+              session.user?.id == user.id, !user.id.isEmpty, !session.id.isEmpty else { return nil }
+        return .init(subject: user.id, session: session.id, generation: productGeneration)
+    }
+
+    nonisolated static func isFirstPartyAPILocation(_ url: URL) -> Bool {
+        ReaderPodProductRequest(baseURL: apiBaseURL).isAPILocation(url)
+    }
+
+    private static var preparedProductLease: ProductReadLease?
+    private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
+
+    fileprivate static func preparedProductToken() async throws -> String? {
+        guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
+              !token.isEmpty, productReadLease == lease, !Task.isCancelled else { return nil }
+        if preparedProductLease != lease {
+            let task: Task<Void, Error>
+            let id: UUID
+            if let current = productSetup, current.lease == lease {
+                task = current.task
+                id = current.id
+            } else {
+                productSetup?.task.cancel()
+                let client = ReaderPodAPIClient(baseURL: apiBaseURL,
+                    tokenProvider: StaticAuthTokenProvider(token: token), transport: ReaderPodURLSessions.api)
+                id = UUID()
+                task = Task { try await client.initializeProductAccount() }
+                productSetup = (lease, id, task)
+            }
+            defer { if productSetup?.id == id { productSetup = nil } }
+            try await task.value
+            guard productReadLease == lease, !Task.isCancelled else { return nil }
+            preparedProductLease = lease
+        }
+        return token
+    }
+
+    static let productHTTP = ResilientHTTPClient(
+        configuration: .init(maxRetries: 0),
+        transport: ReaderPodURLSessions.api,
+        streamingSession: ReaderPodURLSessions.api
+    )
+
+    static func signedProductRequest(
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose
+    ) async throws -> (URLRequest, ProductReadLease) {
+        let boundary = ReaderPodProductRequest(baseURL: apiBaseURL)
+        guard let lease = productReadLease, boundary.permits(original, purpose: purpose),
+              let token = try await ClerkAuthTokenProvider().bearerToken(),
+              productReadLease == lease, !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
+        return (try boundary.authorize(original, purpose: purpose, with: token), lease)
+    }
+
+    static func dataForProductRead(
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose
+    ) async throws -> (Data, URLResponse) {
+        let (request, lease) = try await signedProductRequest(original, purpose: purpose)
+        let result = try await productHTTP.data(for: request)
+        guard productReadLease == lease, result.1.url == request.url, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        if (result.1 as? HTTPURLResponse)?.statusCode == 401 {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return result
+    }
+
     public static var isTelemetryEnabled: Bool {
         !UserDefaults.standard.bool(forKey: telemetryOptOutDefaultsKey)
     }
@@ -574,6 +654,12 @@ public enum LiveServicesManager {
     }
 
     public static func signOut() async {
+        productSigningOut = true
+        productGeneration &+= 1
+        defer { productSigningOut = false }
+        productSetup?.task.cancel()
+        productSetup = nil
+        preparedProductLease = nil
         configureIfNeeded()
         if isClerkConfigured {
             try? await Clerk.shared.auth.signOut()
@@ -829,6 +915,6 @@ public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
     public init() {}
 
     public func bearerToken() async throws -> String? {
-        try await Clerk.shared.auth.getToken()
+        try await LiveServicesManager.preparedProductToken()
     }
 }

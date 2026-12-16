@@ -29,6 +29,8 @@ export function isRetiredCatalogRefresh(path: string, url: URL): boolean {
 
 export function isProductOperatorRequest(method: string, path: string, url: URL): boolean {
   if (method === "GET" && (path === "/v1/email/preview" || isRetiredCatalogRefresh(path, url))) return true;
+  // The existing author service still independently checks the Worker secret.
+  if (method === "POST" && path === "/v1/authors/enrich") return true;
   // Internal token administration retains its own existing per-owner service contract.
   if ((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") return true;
   return method === "DELETE" && /^\/v1\/integrations\/tokens\/[^/]+$/.test(path);

@@ -16,6 +16,7 @@ const product = [
   ["GET","/v1/reader-audio/audio/voices/en-US-AriaNeural/preview"],
   ["HEAD","/v1/reader-audio/audio/voices/en-US-AriaNeural/preview"],
   ["GET","/v1/authors/resolve"], ["POST","/v1/authors/batch"], ["HEAD","/v1/authors/avatar/"+asset],
+  ["POST","/v1/authors/enrich"],
   ["GET","/v1/publishers/brand"], ["GET","/v1/publishers/asset/"+asset],
   ["POST","/v1/extract"], ["POST","/v1/feeds/fetch"], ["GET","/v1/sync/pull"],
 ];
@@ -119,6 +120,9 @@ test("product routes stop before all cache/provider/origin work; only a fresh pa
   assert.notEqual((await send("GET","/v1/integrations/gmail/callback")).status,401);
   assert.equal((await send("GET","/v1/users/session/initialize")).status,401);
   assert.equal((await send("POST","/v1/email/send-template")).status,401);
+  assert.equal((await send("POST","/v1/authors/enrich",null,{headers:{
+    "X-Worker-Secret":"synthetic-only-worker-key",
+  }})).status,400, "existing verified service reaches the scoped input validation without an account");
   assert.equal((await send("GET","/v1/discover/feed?force_sync=1",null,{headers:{
     "X-Worker-Secret":"synthetic-only-worker-key",
   }})).status,410);
