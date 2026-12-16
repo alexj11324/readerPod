@@ -51,6 +51,7 @@ final class ReaderPodPerformanceUITests: XCTestCase {
     // MARK: - Long-Form Reader Scroll & Deceleration Hitch Performance
 
     private enum ReaderBenchmarkGesture: String { case slow, fast }
+    private enum ReaderBenchmarkMode: String { case original, bilingual }
 
     @MainActor
     func testReaderScrollAndDecelerationPerformance() throws {
@@ -68,6 +69,16 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         guard let gestureName = environment["READERPOD_PERF_GESTURE"],
               let gesture = ReaderBenchmarkGesture(rawValue: gestureName) else {
             XCTFail("Select an explicit slow or fast Reader gesture before launch.")
+            return
+        }
+
+        guard let modeName = environment["READERPOD_PERF_MODE"],
+              let mode = ReaderBenchmarkMode(rawValue: modeName),
+              let translatedMarker = environment["READERPOD_PERF_TRANSLATED_BODY"],
+              !translatedMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !translatedMarker.contains(bodyMarker), !bodyMarker.contains(translatedMarker),
+              !translatedMarker.contains(revealedMarker), !revealedMarker.contains(translatedMarker) else {
+            XCTFail("Specify the actual reading mode and distinct adjacent translated prose sentinel.")
             return
         }
 
@@ -104,6 +115,7 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         }
         let (staticMarker, textMarker) = readerMarkers(for: bodyMarker)
         let (belowStaticMarker, belowTextMarker) = readerMarkers(for: revealedMarker)
+        let (translatedStaticMarker, translatedTextMarker) = readerMarkers(for: translatedMarker)
         let window = app.frame
         let viewport = reader.frame.intersection(window.insetBy(dx: 4, dy: 88))
         guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty,
@@ -132,6 +144,13 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         guard let initial = visibleFrame(marker),
               visibleFrame(belowStaticMarker) == nil, visibleFrame(belowTextMarker) == nil else {
             XCTFail("Expected visible starting prose and a separate marker below the Reader viewport.")
+            return
+        }
+
+        let translationIsVisible = visibleFrame(translatedStaticMarker) != nil
+            || visibleFrame(translatedTextMarker) != nil
+        guard translationIsVisible == (mode == .bilingual) else {
+            XCTFail("Rendered Reader prose does not match the declared Original/Bilingual fixture.")
             return
         }
 
@@ -171,20 +190,40 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             return
         }
         scrollReader(up: false)
-        guard marker.waitForExistence(timeout: 8), visibleFrame(marker) != nil else {
-            XCTFail("The synthetic fixture could not return to the measurement start.")
+        func isAtMeasurementStart() -> Bool {
+            guard reader.exists, reader.isHittable, let start = visibleFrame(marker),
+                  abs(start.midY - initial.midY) <= 12,
+                  visibleFrame(belowStaticMarker) == nil, visibleFrame(belowTextMarker) == nil else {
+                return false
+            }
+            let translated = visibleFrame(translatedStaticMarker) != nil
+                || visibleFrame(translatedTextMarker) != nil
+            return translated == (mode == .bilingual)
+        }
+        guard marker.waitForExistence(timeout: 8), isAtMeasurementStart() else {
+            XCTFail("The synthetic fixture could not return to the same section and mode.")
             return
         }
 
         let options = XCTMeasureOptions()
         options.iterationCount = 5
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        var fixtureRemainedValid = true
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                scrollReader(up: true)
-                scrollReader(up: false)
+                let canMeasure = fixtureRemainedValid && isAtMeasurementStart()
+                fixtureRemainedValid = canMeasure
+                startMeasuring()
+                if canMeasure {
+                    scrollReader(up: true)
+                    scrollReader(up: false)
+                }
+                stopMeasuring()
             }
         }
+        XCTAssertTrue(fixtureRemainedValid,
+                      "Reader start position or rendered mode drifted; discard this performance result.")
     }
 
     // MARK: - Reader -> Author Push & Interactive Swipe-Back Navigation Hitch Performance

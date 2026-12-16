@@ -96,6 +96,11 @@ xcodebuild -project ios/ReaderPod.xcodeproj \
 : "${READERPOD_PERF_QUEUE_TITLE:?synthetic Queue title required}"
 : "${READERPOD_PERF_BODY:?synthetic visible prose marker required}"
 : "${READERPOD_PERF_REVEALED_BODY:?distinct synthetic prose marker just below the starting viewport required}"
+: "${READERPOD_PERF_TRANSLATED_BODY:?adjacent localized synthetic prose marker required}"
+case "${READERPOD_PERF_MODE:-}" in
+  original|bilingual) ;;
+  *) echo "Set READERPOD_PERF_MODE to original or bilingual" >&2; exit 2 ;;
+esac
 : "${READERPOD_PERF_DERIVED_DATA:?managed worktree-local DerivedData required}"
 : "${READERPOD_PERF_XCRESULT:?unique retained result path required}"
 case "${READERPOD_PERF_GESTURE:-}" in
@@ -108,6 +113,8 @@ TEST_RUNNER_READERPOD_PERF_QUEUE_TITLE="$READERPOD_PERF_QUEUE_TITLE" \
 TEST_RUNNER_READERPOD_PERF_BODY="$READERPOD_PERF_BODY" \
 TEST_RUNNER_READERPOD_PERF_REVEALED_BODY="$READERPOD_PERF_REVEALED_BODY" \
 TEST_RUNNER_READERPOD_PERF_GESTURE="$READERPOD_PERF_GESTURE" \
+TEST_RUNNER_READERPOD_PERF_MODE="$READERPOD_PERF_MODE" \
+TEST_RUNNER_READERPOD_PERF_TRANSLATED_BODY="$READERPOD_PERF_TRANSLATED_BODY" \
 xcodebuild -project ios/ReaderPod.xcodeproj \
   -scheme ReaderPodReleasePerformance -testPlan ReleasePerformance \
   -configuration Release -destination "platform=iOS,id=$READERPOD_PERF_DEVICE_ID" \
@@ -127,7 +134,13 @@ reveals a distinct, previously offscreen prose marker, and the fixture returns
 to its starting prose. A missing accessibility frame alone is not movement.
 Keep the original XCTest metrics and do not interpret them as a per-phase trace
 without separate profiling. For paired
-Original and prepared Bilingual results, use distinct expected prose markers and
+Original and prepared Bilingual results, use the same fixture and put the localized
+sentinel in the matching passage next to the starting prose. Original must not
+show it in the starting viewport; Bilingual must visibly show it. Each timed
+iteration verifies the same Reader start (within 12 points) and mode outside
+Apple’s measurement window. If either drifts, the test fails and its metrics
+must be discarded. Separately verify position restoration before comparing
+performance. For an accepted comparison,
 record the actual build, hardware, content, reading mode, hitch metrics and result
 bundle. Keep hardware and fixture fixed across the comparison. Record functional
 anchor restoration separately (for example, the same section after an Appearance
