@@ -51,6 +51,35 @@ signed-only activation cannot assume a previous guest-capable build is an
 approved rollback. The historical Worker-only controller remains limited to
 its previous explicit reviewed operation; this change does not activate it.
 
+## Routine main releases (#349)
+
+The Backend and Security workflows run on every `main` push. If a
+non-runtime commit advances main while a runtime change is waiting, check
+the newest SHA and compare it with the **serving** backend and Worker.
+Do not republish if the serving runtime already matches. A PR check,
+superseded main check, or read-only eligibility report cannot authorize
+a release.
+
+The coordinator is held: no workflow or timer invokes it by default.
+Enable only after a real signed forward release and independent review
+have both passed, on a genuine unattended wake that can use the existing
+owner GitHub CLI without sign-in prompts and can read fresh protected
+provider custody. Do not copy credentials to the scheduler or Mac.
+Use the already approved Python base digest and a fixed reviewed control
+commit. Keep one writer and one private journal in the stable Git common
+directory, shared between worktrees. For break-glass, stop the watcher
+and resolve any in-flight attempt before using the existing manual route.
+
+The trusted watcher supplies actual serving custody and a separate
+forward check for the exact signed pair and changed user path. If custody
+or owner authentication is missing, hold rather than guessing. When an
+eligible exact-main attempt builds, consume its unique immutable manifest
+and dispatch the protected pair with that run ID. A lost acknowledgement
+is an unknown attempt, not permission to resend. Review the official run
+evidence without clearing the journal or rerunning the failed candidate.
+A verified rollback is a failed candidate, even when the old service is
+healthy. Completion requires the actual forward pair and online proof.
+
 Offline verification:
 
 ```sh
@@ -58,4 +87,5 @@ python3 -B scripts/readerpod-release-custody-smoke.py
 python3 -B scripts/readerpod-prelaunch-direct-smoke.py
 python3 -B scripts/readerpod-current-capability-smoke.py
 python3 -B scripts/readerpod-resume-worker-smoke.py
+python3 -B scripts/readerpod-release-coordinator-smoke.py
 ```
