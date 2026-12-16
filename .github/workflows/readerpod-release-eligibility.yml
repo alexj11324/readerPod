@@ -1,0 +1,27 @@
+name: ReaderPod release eligibility (read-only)
+on:
+  workflow_run:
+    workflows:
+      - Backend CI
+      - Security & Supply-Chain Scan (CodeQL & Dependency Audit)
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # Never check out the triggering event head, restore its cache, or consume its artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: node --test scripts/readerpod-release-eligibility.test.mjs
+      - name: Report exact canonical gate evidence and protected custody hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/readerpod-release-eligibility.mjs
