@@ -4,29 +4,7 @@ on:
   pull_request:
   push:
     branches: ["main"]
-    paths:
-      - "backend/**"
-      - "infra/**"
-      - "evals/**"
-      - "scripts/extraction-regression-gate.sh"
-      - "scripts/ai-eval-gate.mjs"
-      - "scripts/contract-check.sh"
-      - "scripts/django-migration-safety-guard.py"
-      - "scripts/readerpod-ordered-cloudflare-rollout.py"
-      - "scripts/readerpod-resume-worker*.py"
-      - "scripts/readerpod-paired-release.py"
-      - "scripts/readerpod-prelaunch-direct-smoke.py"
-      - "scripts/readerpod_current_capability.py"
-      - "scripts/readerpod_release_custody.py"
-      - "scripts/readerpod-release-custody-smoke.py"
-      - ".github/workflows/build-readerpod-release.yml"
-      - ".github/workflows/readerpod-release-eligibility.yml"
-      - "scripts/readerpod-release-eligibility.mjs"
-      - "scripts/readerpod-release-eligibility.test.mjs"
-      - "scripts/readerpod-current-capability-smoke.py"
-      - ".github/workflows/deploy-readerpod-paired-protected.yml"
-      - ".github/workflows/resume-readerpod-worker.yml"
-      - ".github/workflows/backend-ci.yml"
+    # Exact-main release checks must exist even when a non-runtime commit advances main.
 
 permissions:
   contents: read

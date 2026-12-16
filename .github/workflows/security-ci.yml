@@ -5,12 +5,7 @@ on:
     - cron: "0 6 * * 1"
   push:
     branches: ["main"]
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - "specs/**"
-      - "LICENSE*"
-      - ".github/**/*.md"
+    # Exact-main release checks must exist even when a non-runtime commit advances main.
   pull_request:
     branches: ["main"]
     paths:
