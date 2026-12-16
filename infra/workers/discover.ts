@@ -221,7 +221,7 @@ export interface DiscoverCatalogArticle {
   acquisition_lane?: "daily" | "recent" | "priority" | "archive";
   catalog_source_id?: string;
   carried_from?: string;
-  approval_proof_cutoff_at?: string | null;
+  approval_proof_cutoff_at?: string;
   quality_weight: number;
   content_kind?: DiscoverContentKind;
   rights_state?: "metadata_only" | "public_or_licensed_full";
@@ -250,6 +250,8 @@ export interface DiscoverCatalogArticle {
 }
 
 export interface DiscoverCatalogSnapshot {
+  // Receipt identity only. Never an input to serving, classification, or acquisition.
+  unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
   version: 1;
   automated?: boolean;
   collection_only?: boolean;
