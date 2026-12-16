@@ -36,6 +36,18 @@ export function matchesPairedDjango(
   return env.RELEASE_PAIR_MODE === "artifact-v1" && /^[0-9a-f]{64}$/.test(expected) && expected === reported;
 }
 
+export function releaseArrivalHeaders(request: Request, env: ReleaseEnv): HeadersInit | undefined {
+  const url = new URL(request.url);
+  const version = env.RELEASE_VERSION?.id ?? "";
+  if (request.method !== "GET" || url.protocol !== "https:" || url.host !== env.RELEASE_VERIFY_HOST ||
+      url.pathname !== "/health" || url.search ||
+      request.headers.get("X-ReaderPod-Observe-Version") !== "1" || env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(version)) return undefined;
+  // This is an arrival marker, not a release attestation.
+  return { "Cache-Control": "private, no-store", "Vary": "X-ReaderPod-Observe-Version",
+    "X-ReaderPod-Worker-Version": version };
+}
+
 export async function privateReleaseProbe(
   request: Request, env: ReleaseEnv,
   workerServiceSecret: string, forward: (request: Request) => Promise<Response>,

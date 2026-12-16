@@ -45,6 +45,7 @@ class Reason(StrEnum):
     COMPETING = "competing_rollout"
     RECEIPT = "invalid_control_receipt"
     UNCHANGED = "rollback_not_owned"
+    EDGE_ARRIVAL = "candidate_edge_version_unconfirmed"
     PROBE_PRIVATE = "proof_not_private"
     PROBE_401 = "proof_http_401"
     PROBE_403 = "proof_http_403"
@@ -232,7 +233,9 @@ DIRECT_PROOF_SECONDS = 100
 # Permit the installed Container SDK to finish cold allocation/port startup
 # before discarding a proof. The overall signed direct proof is still capped.
 DIRECT_ATTEMPT_HTTP_SECONDS = 32
-DIRECT_EDGE_GRACE_SECONDS = 8
+# Measured propagation still served the old Worker at +14.699s.
+# At most 24s for observations inside the existing 100s proof deadline.
+DIRECT_EDGE_ARRIVAL_SECONDS = 24
 
 
 class ProofBudget:
@@ -247,11 +250,6 @@ class ProofBudget:
 
     def timeout(self, maximum):
         return min(maximum, self.remaining())
-
-    def wait_for_edge(self):
-        if self.remaining() <= DIRECT_EDGE_GRACE_SECONDS:
-            raise ReleaseStepError(Reason.DEADLINE)
-        time.sleep(DIRECT_EDGE_GRACE_SECONDS)
 
     def backoff(self):
         # Do not sleep away a whole remaining budget only to retry zero reads.
@@ -276,6 +274,65 @@ def enforce_proof_deadline(budget):
         signal.signal(signal.SIGALRM, previous)
 
 
+@contextmanager
+def enforce_arrival_deadline(budget, deadline):
+    # Use an earlier wall alarm during the unsigned edge observation. DNS and
+    # slow headers need the same protection as the signed proof, not just the
+    # socket timeout. Restore the outer absolute deadline, not its stale timer.
+    delay = deadline - time.monotonic()
+    step_need(delay > 0, Reason.EDGE_ARRIVAL)
+    existing, interval = signal.getitimer(signal.ITIMER_REAL)
+    step_need(existing > 0 and interval == 0, Reason.SCOPE)
+
+    def expired(_signum, _frame):
+        raise ReleaseStepError(Reason.EDGE_ARRIVAL)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        delay = deadline - time.monotonic()
+        step_need(delay > 0, Reason.EDGE_ARRIVAL)
+        signal.setitimer(signal.ITIMER_REAL, delay)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_REAL, budget.remaining())
+
+
+def await_worker_arrival(gate, worker, budget):
+    # The Worker-only health route on the same pinned HTTPS authority as the
+    # signed proof. No ticket, routing override, redirect or backend warmup.
+    request = urllib.request.Request(f"https://{gate.OPERATOR_HOST}/health", headers={
+        "X-ReaderPod-Observe-Version": "1", "Cache-Control": "no-cache",
+        "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
+    })
+    deadline = min(time.monotonic() + DIRECT_EDGE_ARRIVAL_SECONDS, budget.deadline - DIRECT_ATTEMPT_HTTP_SECONDS)
+    with enforce_arrival_deadline(budget, deadline):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                with opener.open(request, timeout=min(2, remaining, budget.remaining())) as response:
+                    if (response.status == 200
+                            and response.headers.get_all("Cache-Control") == ["private, no-store"]
+                            and response.headers.get_all("X-ReaderPod-Worker-Version") == [worker]
+                            and response.headers.get_all("Age") in (None, ["0"])
+                            and response.headers.get_all("CF-Cache-Status") in (None, ["DYNAMIC"], ["BYPASS"], ["MISS"])
+                            and time.monotonic() < deadline):
+                        budget.remaining()
+                        return
+            except urllib.error.HTTPError:
+                raise ReleaseStepError(Reason.EDGE_ARRIVAL) from None
+            except OSError as error:
+                # Retry only known network transients on this credential-free
+                # observation; the sub-alarm, custody and signed gate stand.
+                if safe_reason(error) not in {Reason.TIMEOUT, Reason.NETWORK}:
+                    raise
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(3, remaining))
+    raise ReleaseStepError(Reason.EDGE_ARRIVAL)
+
+
 def pair(gate, plan, signer, phase, worker, *, direct=False):
     if not direct:
         return _pair(gate, plan, signer, phase, worker, budget=None)
@@ -296,9 +353,9 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
         return readback
 
     if budget:
-        # A 100% control-plane deployment can lead the edge. Allow brief
-        # propagation before sending any ticket; a masked 404 remains hard.
-        budget.wait_for_edge()
+        # A control-plane deployment at 100% can still lead the data plane.
+        # Marker is only an arrival fence; signed pair verification stays hard.
+        await_worker_arrival(gate, worker, budget)
         check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
         budget.remaining()
 
@@ -307,8 +364,14 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             if budget and attempt:
                 check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
             kwargs = {"get": scoped_read} if budget else {}
-            ready = gate.verify(expected, **kwargs,
-                probe=lambda nonce: signed_proof(signer, phase, worker, nonce, gate, budget=budget))
+            def probe(nonce):
+                # Authority reads are part of the same deadline. Do not mint
+                # the initial ticket if those reads consumed its HTTP window.
+                if budget and not attempt and budget.remaining() < DIRECT_ATTEMPT_HTTP_SECONDS:
+                    raise ReleaseStepError(Reason.DEADLINE)
+                return signed_proof(signer, phase, worker, nonce, gate, budget=budget)
+
+            ready = gate.verify(expected, **kwargs, probe=probe)
             if budget:
                 budget.remaining()
             return ready

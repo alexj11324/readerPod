@@ -1,0 +1,13 @@
+# Verification Plan: Protected Worker Arrival
+
+**Traceability**: [spec.md](spec.md) · [plan.md](plan.md) · [tasks.md](tasks.md)
+
+| Contract | Test or evidence |
+| --- | --- |
+| FR-001/002: opt-in Worker-only marker and unchanged ordinary behavior | Run the existing Worker release-readiness tests via Backend CI. Verify exact UUID only on the established HTTPS operator host/path/method and opt-in headers; ordinary response, wrong host, malformed marker and wrong method are not treated as evidence. |
+| FR-003: actual candidate precedes ticket | `python -B scripts/readerpod-prelaunch-direct-smoke.py`: old at +14.699 seconds then candidate at +17.699, same fixed wall clock, candidate then owned-position check then a single ticket. Missing, stale, cache-hit, duplicate, wrong version, redirect, and exhausted first-attempt reserve produce no ticket. |
+| FR-003: hard wall limits | Exact simulated blocked opener disregards socket timing and is interrupted by the real inner alarm; a healthy inner exit restores the original absolute outer alarm. No extension of the 100-second wall limit. |
+| FR-004: no bypass or false pairing | Existing direct and custody smoke: signed 404 is hard even after arrival, nonce/source/artifact/schema/DB and ownership remain required, no new credentials or migration path. |
+| Production | Exact required canonical checks plus one separately authorized protected run; report exact source, artifact, Worker sole 100%, running Django digest, database/migration result, and signed pair receipt. If forward is held, record verified rollback and keep the issue open. |
+
+Run the synthetic scenarios without production calls, models or user data. A test pass and an observed health marker each stop short of verifying a production deployment.
