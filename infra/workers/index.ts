@@ -104,6 +104,8 @@ import {
   sectionProjectionFilter,
   DISCOVER_POLICY,
   confirmsPersonalSelection,
+  confirmsVerifiedDiscoverTrending,
+  isVerifiedDiscoverTrendingCard,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
   mergeDiscoverSourceDirectories,
@@ -3566,9 +3568,21 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const rawCursor = url.searchParams.get("cursor");
       const continuation = sectionSlug && rawCursor !== "0" ? rawCursor : null;
       const edgeContinuation = isEdgeSectionCursor(continuation);
-      const backendOwnsSection = !edgeContinuation && (sectionSlug === "for_you" || sectionSlug === "because_you_read");
+      if (sectionSlug === "rising") {
+        return Response.json({ code: "section_not_found" }, {
+          status: 404, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
+      const trending = sectionSlug === "trending";
+      if (trending && !verifiedDiscoverUserId) {
+        return Response.json({ code: "discover_access_denied" }, {
+          status: 401, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
+      const backendOwnsSection = !edgeContinuation &&
+        (sectionSlug === "for_you" || sectionSlug === "because_you_read" || trending);
       if (continuation && (edgeContinuation
-        ? sectionSlug === "because_you_read" || (sectionSlug === "for_you" && hasUserCredential)
+        ? trending || sectionSlug === "because_you_read" || (sectionSlug === "for_you" && hasUserCredential)
         : !backendOwnsSection || !isBackendSectionCursor(continuation))) {
         return invalidDiscoverCursor();
       }
@@ -3647,7 +3661,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (backendOwnsSection && hasUserCredential) {
         const backendResp = canUseBackend ? await loadProjection() : null;
         const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
-        if (backendResp?.status === 200 && confirmsPersonalSelection(backendResp)) {
+        if (backendResp?.status === 200 && confirmsPersonalSelection(backendResp) &&
+            (!trending || confirmsVerifiedDiscoverTrending(backendResp))) {
           try {
             const raw = (await backendResp.json()) as Record<string, unknown>;
             const next = raw.next_cursor;
@@ -3655,6 +3670,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
+              if (trending) {
+                if (raw.section_key !== "trending") {
+                  return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+                }
+                const cards = Array.isArray(raw.cards) ? raw.cards : raw.items as unknown[];
+                raw.cards = raw.items = cards.filter(isVerifiedDiscoverTrendingCard);
+              }
               const selection = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
               if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.

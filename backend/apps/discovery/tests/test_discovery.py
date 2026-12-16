@@ -1169,6 +1169,14 @@ def test_verified_trending_projection_ranks_recent_distinct_readers_only(discove
     assert all(card["reason"]["reason_type"] == "platform_trending" for card in section["cards"])
     assert all("reader_count" not in card and "user_id" not in card for card in section["cards"])
 
+    narrow = discover_client.get("/discover/feed", headers={
+        **projection, "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": low.url_hash,
+    })
+    assert narrow.status_code == 200 and narrow[binding] == "verified-reads-v1"
+    narrow_cards = next(s["cards"] for s in narrow.json()["sections"] if s["section_key"] == "trending")
+    assert [card["catalog_item_id"] for card in narrow_cards] == [str(low.pk)]
+
     section = discover_client.get("/discover/sections/trending", headers=headers)
     assert section.status_code == 200 and section[binding] == "verified-reads-v1"
     assert [card["catalog_item_id"] for card in section.json()["cards"]] == [str(high.pk), str(low.pk)]

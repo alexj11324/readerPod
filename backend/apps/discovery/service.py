@@ -1537,6 +1537,7 @@ def _assemble_section_candidates(
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
+    trending_window: tuple[str, ...] | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     # Keep the canonical visibility/access predicates, but do not fetch article
@@ -1636,6 +1637,9 @@ def _assemble_section_candidates(
     if section_key == "trending":
         if user is None:
             return [], None
+
+        if trending_window is not None:
+            base_qs = base_qs.filter(url_hash__in=trending_window)
 
         # Count only verified published-body readings, never generic activity,
         # external ranks or freshness. The reader IDs and counts stay in SQL.
@@ -1978,7 +1982,7 @@ def build_discover_feed(
     include_cached_translations: bool = False,
     query_topics: list[str] | None = None,
     personalized_only: bool = False,
-    verified_trending_projection: bool = False,
+    verified_trending_window: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
     ts = now or timezone.now()
@@ -1994,7 +1998,7 @@ def build_discover_feed(
     all_item_ids: list[UUID] = []
 
     if personalized_only:
-        section_keys = ("for_you", "because_you_read", "trending") if verified_trending_projection else (
+        section_keys = ("for_you", "because_you_read", "trending") if verified_trending_window is not None else (
             "for_you", "because_you_read",
         )
     else:
@@ -2010,6 +2014,7 @@ def build_discover_feed(
             jev_client=jev_client,
             preferred_topics_override=query_topics,
             recency_cache=recency_cache,
+            trending_window=verified_trending_window,
         )
         windows = _diversified_windows(candidates, limit_per_section)
         page_items = windows[0] if windows else []

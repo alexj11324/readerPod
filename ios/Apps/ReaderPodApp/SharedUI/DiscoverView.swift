@@ -144,16 +144,16 @@ public struct DiscoverView: View {
                         }
                         .padding(.top, 48)
                     } else {
-                        // 1. Top Picks (Lead wide feature + adaptive 2-up / wide mix)
+                        // 1. Worth Reading (Lead wide feature + adaptive 2-up / wide mix)
                         if !visibleTopPicks.isEmpty {
                             adaptiveSectionView(
-                                title: "Top Picks",
+                                title: "Worth Reading",
                                 sectionSlug: "top_picks",
                                 cards: visibleTopPicks
                             )
                         }
 
-                        // 2. Live Recommendation Sections (For You, Deep Reads, 5-Min Reads, Rising, Topics)
+                        // 2. Live Recommendation Sections (For You, Deep Reads, Quick Reads, Trending, Topics)
                         ForEach(visibleSecondarySections) { section in
                             adaptiveSectionView(
                                 title: section.title,
@@ -243,7 +243,7 @@ public struct DiscoverView: View {
     private var discoverLoadingSkeleton: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Text("Top Picks")
+                Text("Worth Reading")
                     .font(.title2.weight(.bold))
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                     .fill(Color.primary.opacity(0.08))
