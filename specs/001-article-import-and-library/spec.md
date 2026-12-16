@@ -161,3 +161,7 @@ Acceptance: a same-URL sibling and its annotations survive normal refresh, recon
 ## Reuse of an existing readable save (#9)
 
 An authenticated ordinary import must return the existing same-owner public save without contacting the origin when the request’s normalized URL is the exact stored canonical URL, current access checks permit reuse, and the stored body is readable. Pending, unavailable, private, other-owner and nonmatching URLs stay on the existing import path. Known resolver wrappers, including Apple News, still use normal URL resolution and final-publisher policy; this fast path does not infer new aliases or redirect destinations.
+
+## One owner paywall policy (#399)
+
+An off-list article must enter normal Reader extraction. Render a ReaderPod paywall badge only from a positive decision by the owner-approved projection; an origin denial or absent body is unavailable instead. Never bypass origin access.

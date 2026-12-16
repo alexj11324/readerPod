@@ -2001,7 +2001,7 @@
       "id": "EDGE_PAYWALL_POLICY_PARITY",
       "source": "infra/workers/__tests__/architecture-guard.test.mjs",
       "category": "static_guard",
-      "title": "Enforce 100% parity of KNOWN_PAYWALLED_DOMAINS & DEFAULT_PAYWALL_ALLOWLIST_DOMAINS between Edge and Django",
+      "title": "Edge, Django and Discover consume the same approved owner paywall projection; no legacy domain roster",
       "official_reference": "AGENTS.md D9 / ADR-0011",
       "scope": "infra/workers/extract.ts, backend/apps/extraction/policy.py",
       "enforcement_level": "pr_blocking",

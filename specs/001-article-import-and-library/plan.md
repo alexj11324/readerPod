@@ -101,3 +101,7 @@ Resolve actual operation receipts before reconciliation. Use the existing accoun
 ## Reuse of an existing readable save (#9)
 
 After existing URL and extraction access checks, and only for inputs outside the existing wrapper adapters, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss, a recognized wrapper, or an older backend without the internal lookup continues the existing resolver/extractor/import path. Reuse the saved canonical copy rather than querying the original site to guess whether it has changed. No new cache, alias table, public endpoint or migration.
+
+## #399 implementation
+
+Use the existing shared approved policy projection in the Worker and Django, and its existing response/read-model envelope in the client. Remove former domain rules. Keep verified stored/offline content and the ordinary reader route. Fail closed on actual origin refusals before provider fallbacks. No policy file write, migration or new service.

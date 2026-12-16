@@ -647,11 +647,11 @@ def test_d_a06_empty_public_windows_advance_without_projecting_withheld_rows(cli
     assert ids(page(client, "verify", ids=[str(UUID(int=n)) for n in [1, 2, 66, 130]])) == [130]
 
 
-def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(client):
+def test_reading_candidates_use_owner_policy_and_not_the_former_extraction_roster(client):
     from apps.discovery.reading_candidates import review_inventory_page
-    from apps.extraction.policy import KNOWN_PAYWALLED_DOMAINS, evaluate_extraction_policy
+    from apps.extraction.policy import evaluate_extraction_policy
 
-    domains = sorted(KNOWN_PAYWALLED_DOMAINS)
+    domains = ["ft.com", "scmp.com", "wsj.com", "bloomberg.com", "aeon.co"]
     for key, host in enumerate(domains, start=1):
         make_articles(1, host, start=key)
     expected = [key for key, host in enumerate(domains, start=1) if host != "ft.com"]
@@ -659,9 +659,10 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     assert ids(page(client, "archive", purpose="metadata")) == expected
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
     assert ids(review_inventory_page().model_dump(mode="json")) == expected
-    assert ids(page(client, "verify", ids=requested)) == []  # old Worker/body check
-    assert ids(page(client, "archive")) == []
-    assert evaluate_extraction_policy("https://www.wsj.com/article/example").decision == "paywall_handoff"
+    assert ids(page(client, "verify", ids=requested)) == expected
+    assert ids(page(client, "archive")) == expected
+    assert evaluate_extraction_policy("https://www.wsj.com/article/example").decision == "open"
+    assert evaluate_extraction_policy("https://www.ft.com/article/example").decision == "paywall_handoff"
 
     CatalogItem.objects.filter(pk=UUID(int=expected[0])).update(
         rights_state=CatalogItem.RightsState.WITHDRAWN,

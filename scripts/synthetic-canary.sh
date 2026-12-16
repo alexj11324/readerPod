@@ -130,24 +130,24 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Check 3: Non-allowlisted paywall fast handoff (WSJ)
+# Check 3: approved owner policy handoff, without traffic to a publisher
 # ---------------------------------------------------------------------------
-WSJ_FILE="$TMP_DIR/wsj.json"
-read -r wsj_http wsj_sec <<<"$(run_post_extract "https://www.wsj.com/tech/ai/openai-anthropic-enterprise-competition" "$WSJ_FILE")"
-wsj_ms="$(to_ms "$wsj_sec")"
-wsj_policy="$(jq -r '.paywall_policy // "null"' "$WSJ_FILE" 2>/dev/null || echo "null")"
-wsj_allowlisted="$(jq -r 'if .is_paywall_allowlisted == null then "null" else (.is_paywall_allowlisted | tostring) end' "$WSJ_FILE" 2>/dev/null || echo "null")"
-
-wsj_errs=()
-[[ "$wsj_http" == "200" ]] || wsj_errs+=("HTTP $wsj_http != 200")
-[[ "$wsj_policy" == "allowlist_handoff" ]] || wsj_errs+=("policy=$wsj_policy != allowlist_handoff")
-[[ "$wsj_allowlisted" == "false" ]] || wsj_errs+=("allowlisted=$wsj_allowlisted != false")
-[[ "$wsj_ms" -lt 3000 ]] || wsj_errs+=("latency ${wsj_ms}ms >= 3000ms")
-
-if [[ ${#wsj_errs[@]} -eq 0 ]]; then
-  record_result "non_allowlisted_paywall" "PASS" "$wsj_http" "$wsj_ms" "policy=${wsj_policy}, allowlisted=${wsj_allowlisted}"
+OWNER_FILE="$TMP_DIR/owner-policy.json"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+owner_domain="$(jq -r '.domains | sort | .[0] // empty' "$script_dir/../backend/apps/discovery/discover_owner_paywall.json")"
+if [[ -z "$owner_domain" ]]; then
+  record_result "non_allowlisted_paywall" "PASS" "200" "0" "empty approved owner policy"
 else
-  record_result "non_allowlisted_paywall" "FAIL" "$wsj_http" "$wsj_ms" "$(IFS='; '; echo "${wsj_errs[*]}")"
+  read -r owner_http owner_sec <<<"$(run_post_extract "https://$owner_domain/" "$OWNER_FILE")"
+  owner_ms="$(to_ms "$owner_sec")"
+  owner_policy="$(jq -r '.paywall_policy // "null"' "$OWNER_FILE")"
+  owner_reason="$(jq -r '.fallback_reason // "null"' "$OWNER_FILE")"
+  owner_blocks="$(jq -r '.blocks | length' "$OWNER_FILE")"
+  if [[ "$owner_http" == "200" && "$owner_policy" == "owner_paywall" && "$owner_reason" == "owner_paywall_policy" && "$owner_blocks" == "0" ]]; then
+    record_result "non_allowlisted_paywall" "PASS" "$owner_http" "$owner_ms" "owner policy, no body"
+  else
+    record_result "non_allowlisted_paywall" "FAIL" "$owner_http" "$owner_ms" "unexpected owner policy response"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

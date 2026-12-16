@@ -202,7 +202,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     }
   });
 
-  it("Fixture 1 (NYT longform): extracts <picture><source srcset>, promotes cover without duplication, preserves inline figure + caption, and enforces allowlist policy", async () => {
+  it("Fixture 1 (NYT longform): extracts <picture><source srcset>, promotes cover without duplication, preserves inline figure + caption, through ordinary public extraction", async () => {
     const html = loadFixture("nyt-longform.html");
     const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
 
@@ -212,8 +212,8 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
 
     assert.equal(data.title, "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America");
     assert.deepEqual(data.authors, ["Shane Goldmacher"]);
-    assert.equal(data.is_paywall_allowlisted, true);
-    assert.equal(data.paywall_policy, "allowlisted");
+    assert.equal(data.is_paywall_allowlisted, false);
+    assert.equal(data.paywall_policy, "open_web");
     assert.ok(data.hero_image_url, "Expected non-null hero_image_url (cover_image_url)");
 
     const coverBlocks = data.blocks.filter((b) => b.block_type === "cover");
@@ -253,7 +253,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (target.includes("nytimes.com")) {
-        return new Response("Forbidden", { status: 403 });
+        return new Response("Synthetic temporary outage", { status: 503 });
       }
       if (target === "https://api.exa.ai/contents") {
         return Response.json({
@@ -302,7 +302,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(response.status, 200);
       const data = await response.json();
       assert.equal(data.extractor_provider, "exa_contents");
-      assert.equal(data.is_paywall_allowlisted, true);
+      assert.equal(data.is_paywall_allowlisted, false);
       assert.equal(data.blocks.filter((b) => b.block_type === "cover").length, 1, "Markdown fallback must promote hero_image_url to cover block");
       assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
       assert.equal(data.quality_signals.has_cover_image, true);
@@ -320,7 +320,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     globalThis.fetch = async (input, init) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (target.includes("nytimes.com")) {
-        return new Response("Forbidden", { status: 403 });
+        return new Response("Synthetic temporary outage", { status: 503 });
       }
       if (target === gatewayUrl) {
         seen.push({ target, headers: init?.headers || {}, body: JSON.parse(String(init?.body || "{}")) });
@@ -466,52 +466,49 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.ok(data.quality_signals.word_count >= 120);
   });
 
-  it("Fixture 4 (Non-allowlisted paywalled publishers wsj.com & ft.com): returns allowlist_handoff with zero Exa/Firecrawl/Apify calls", async () => {
-    const originalFetch = globalThis.fetch;
-    const calledUrls = [];
-
-    globalThis.fetch = async (input) => {
-      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      calledUrls.push(target);
-      if (target.includes("wsj.com") || target.includes("ft.com")) {
-        return new Response(
-          `<!doctype html><html><head><meta property="og:title" content="Markets React to Rate Decision"><meta property="og:description" content="Global bond yields shifted after central bankers signaled a longer pause."></head><body></body></html>`,
-          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
-        );
-      }
-      throw new Error(`Forbidden paid/scraper call made to: ${target}`);
-    };
-
-    try {
-      for (const paywalledUrl of [
-        "https://www.wsj.com/markets/bonds/sample-rate-decision",
-        "https://www.ft.com/content/12345678-sample-article",
-      ]) {
-        const policy = evaluatePaywallPolicy(paywalledUrl);
-        assert.equal(policy.paywallPolicy, "allowlist_handoff");
-        assert.equal(policy.isPaywallAllowlisted, false);
-
-        const response = await handleWebExtract(makeExtractRequest({ url: paywalledUrl }), {
-          EXA_API_KEY: "should-never-be-called",
-          FIRECRAWL_API_KEY: "should-never-be-called",
-          APIFY_API_TOKEN: "should-never-be-called",
-        });
-        assert.equal(response.status, 200);
-        const data = await response.json();
-        assert.equal(data.paywall_policy, "allowlist_handoff");
-        assert.equal(data.is_paywall_allowlisted, false);
-        assert.equal(data.extractor_provider, "paywall_allowlist_policy");
-        assert.deepEqual(data.blocks, []);
-      }
-
-      assert.equal(
-        calledUrls.some((u) => u.includes("exa.ai") || u.includes("firecrawl.dev") || u.includes("apify.com")),
-        false,
-        `Paid fallback providers must NEVER be called for non-allowlisted paywalls. Called: ${calledUrls.join(", ")}`
-      );
-    } finally {
-      globalThis.fetch = originalFetch;
+  it("only owner membership returns a domain paywall; other publishers use normal article extraction", async () => {
+    const feeds = [
+      "https://www.scmp.com/news/world/article/1000001/synthetic-story",
+      "https://www.wsj.com/tech/synthetic-story",
+      "https://www.nytimes.com/2026/12/16/tech/synthetic-story.html",
+    ];
+    const html = loadFixture("personal-blog-essay.html");
+    for (const url of feeds) {
+      assert.equal(evaluatePaywallPolicy(url).decision, "open");
+      const result = await (await handleWebExtract(makeExtractRequest({ url, html, context: "reader" }))).json();
+      assert.equal(result.paywall_policy, "open_web");
+      assert.equal(result.access_state, "public_full");
+      assert.ok(result.blocks.length > 2);
     }
+
+    const url = "https://www.ft.com/content/synthetic-owner-hold";
+    const oldFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async target => {
+      calls.push(String(target));
+      assert.equal(String(target), url);
+      return new Response("<html><head><title>Synthetic owner hold</title></head><body></body></html>", {
+        headers: { "Content-Type": "text/html" },
+      });
+    };
+    try {
+      for (const payload of [{ url }, { url, html }]) {
+        const result = await (await handleWebExtract(makeExtractRequest(payload))).json();
+        assert.equal(result.paywall_policy, "owner_paywall");
+        assert.equal(result.fallback_reason, "owner_paywall_policy");
+        assert.deepEqual(result.blocks, []);
+      }
+      assert.deepEqual(calls, []);
+      const original = "https://www.scmp.com/news/world/article/1000004/redirects-to-owner-hold";
+      globalThis.fetch = async target => {
+        assert.equal(String(target), original, "never fetch the held redirect target");
+        return new Response(null, { status: 302, headers: { Location: url } });
+      };
+      const redirected = await (await handleWebExtract(makeExtractRequest({ url: original }))).json();
+      assert.equal(redirected.fallback_reason, "owner_paywall_policy");
+      assert.equal(redirected.canonical_url, url);
+      assert.deepEqual(redirected.blocks, []);
+    } finally { globalThis.fetch = oldFetch; }
   });
 
   it("Fixture 5 (L2 Extraction Quality Contract): zero silent image drops on editorial fixtures + emits PostHog extraction_image_drop telemetry when images are dropped", async () => {
@@ -702,28 +699,51 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
   });
 
-  it("Fixture 13 (Paywalled preview - Bloomberg): triggers allowlist_handoff with preview metadata", async () => {
-    const html = loadFixture("paywalled-preview.html");
-    const url = "https://www.bloomberg.com/news/articles/2026-05-01/sovereign-ai-cloud-race";
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input) => {
-      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (target.includes("bloomberg.com")) {
-        return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
-      }
-      throw new Error(`Unexpected fetch URL: ${target}`);
-    };
+  it("nonmember upstream HTTP and rich HTML restrictions never become a ReaderPod paywall or provider fallback", async () => {
+    const url = "https://www.scmp.com/news/world/article/1000002/synthetic-restricted";
+    const publicHtml = loadFixture("personal-blog-essay.html");
+    const cases = [
+      [401, ""], [403, ""],
+      [200, publicHtml.replace("</head>", '<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head>')],
+      [200, publicHtml.replace("<body>", '<body><section data-paywall="true">Subscribers only</section>')],
+    ];
+    const oldFetch = globalThis.fetch;
     try {
-      const response = await handleWebExtract(makeExtractRequest({ url }), {});
-      assert.equal(response.status, 200);
-      const data = await response.json();
-      assert.equal(data.paywall_policy, "allowlist_handoff");
-      assert.equal(data.is_paywall_allowlisted, false);
-      assert.equal(data.access_state, "paywall_preview");
-      assert.equal(data.title, "Inside the Sovereign AI Cloud Race");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+      for (const [status, html] of cases) {
+        const calls = [];
+        globalThis.fetch = async target => {
+          calls.push(String(target));
+          assert.equal(String(target), url, "no alternate provider");
+          return new Response(html, { status, headers: { "Content-Type": "text/html" } });
+        };
+        const reply = await handleWebExtract(makeExtractRequest({ url }), {
+          FIRECRAWL_LOCAL_URL: "https://provider.example/scrape",
+          ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        });
+        const result = await reply.json();
+        assert.equal(result.paywall_policy, "open_web");
+        assert.equal(result.access_state, "fetch_failed");
+        assert.equal(result.fallback_reason, "publisher_restricted");
+        assert.deepEqual(result.blocks, []);
+        assert.equal(calls.length, 1);
+      }
+      let freshReads = 0;
+      globalThis.fetch = async (target, init) => {
+        assert.equal(String(target), url, "never follow the changed fallback redirect");
+        assert.equal(init.redirect, "manual");
+        freshReads++;
+        return freshReads === 1
+          ? new Response(null, { status: 503 })
+          : new Response(null, { status: 302, headers: { Location: "https://www.ft.com/content/owner-hold" } });
+      };
+      const lateRepoint = await (await handleWebExtract(makeExtractRequest({ url }), {
+        FIRECRAWL_LOCAL_URL: "https://provider.example/scrape",
+      })).json();
+      assert.equal(freshReads, 2);
+      assert.equal(lateRepoint.access_state, "fetch_failed");
+      assert.equal(lateRepoint.fallback_reason, "publisher_redirect_unverified");
+      assert.deepEqual(lateRepoint.blocks, []);
+    } finally { globalThis.fetch = oldFetch; }
   });
 
   it("Fixture 14 (Malformed HTML): recovers clean paragraphs and strips inline <script>/<style> payloads", async () => {

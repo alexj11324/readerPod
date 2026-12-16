@@ -25,7 +25,6 @@ from apps.discovery.registry import (
     substack_identity_domains,
 )
 from apps.extraction.security import (
-    KNOWN_PAYWALLED_DOMAINS,
     get_extraction_blocklist_domains,
 )
 from apps.library.models import CanonicalArticle
@@ -180,9 +179,6 @@ def _public_reading_rows(
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
     excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
-    if not metadata:
-        # Existing body gates and the mixed-version Worker remain fail closed.
-        excluded |= KNOWN_PAYWALLED_DOMAINS
     # Filter common blocked hosts in SQL, then check subdomains and stored host
     # provenance on each bounded page. Never project any article body or user data.
     rows = (

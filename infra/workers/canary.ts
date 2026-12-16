@@ -5,6 +5,7 @@ import {
   type AuthorResolvePayload,
 } from "./authors";
 import { handleWebExtract, type ExtractEnv } from "./extract";
+import { firstOwnerPaywallDomain } from "./discover-owner-paywall";
 
 export interface CanaryEnv extends ExtractEnv, AuthorResolveEnv {
   INTERNAL_WORKER_SECRET?: string;
@@ -43,7 +44,6 @@ const PAYWALL_MAX_LATENCY_MS = 3000;
 export const CANARY_TARGETS = {
   openEssayUrl: "https://paulgraham.com/think.html",
   authorResolveQuery: "domain=oliverburkeman.com&author=Oliver+Burkeman",
-  paywallUrl: "https://www.wsj.com/tech/ai/openai-anthropic-enterprise-competition",
   illustratedArticleUrl:
     "https://www.theguardian.com/lifeandstyle/2020/sep/04/oliver-burkemans-last-column-the-eight-secrets-to-a-fairly-fulfilled-life",
 } as const;
@@ -211,7 +211,10 @@ async function runPaywallCheck(
   ctx?: ExecutionContext
 ): Promise<CanaryCheckResult> {
   const startedAt = Date.now();
-  const target = CANARY_TARGETS.paywallUrl;
+  const domain = firstOwnerPaywallDomain();
+  const target = domain ? `https://${domain}/` : "owner-policy-empty";
+  if (!domain) return { id: "non_allowlisted_paywall", label: "Owner policy handoff", target,
+    passed: true, http_status: 200, latency_ms: 0, details: "empty approved policy" };
   try {
     const req = new Request("https://canary.readerpod.internal/v1/extract", {
       method: "POST",
@@ -226,8 +229,8 @@ async function runPaywallCheck(
 
     const failures: string[] = [];
     if (resp.status !== 200) failures.push(`HTTP ${resp.status} != 200`);
-    if (paywallPolicy !== "allowlist_handoff") {
-      failures.push(`paywall_policy=${String(paywallPolicy)} != allowlist_handoff`);
+    if (paywallPolicy !== "owner_paywall") {
+      failures.push(`paywall_policy=${String(paywallPolicy)} != owner_paywall`);
     }
     if (isAllowlisted !== false) {
       failures.push(`is_paywall_allowlisted=${String(isAllowlisted)} != false`);
@@ -238,7 +241,7 @@ async function runPaywallCheck(
 
     return {
       id: "non_allowlisted_paywall",
-      label: "Non-allowlisted paywall fast handoff",
+      label: "Owner policy handoff",
       target,
       passed: failures.length === 0,
       http_status: resp.status,
@@ -249,7 +252,7 @@ async function runPaywallCheck(
   } catch (err) {
     return {
       id: "non_allowlisted_paywall",
-      label: "Non-allowlisted paywall fast handoff",
+      label: "Owner policy handoff",
       target,
       passed: false,
       http_status: 0,

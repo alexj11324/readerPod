@@ -470,8 +470,8 @@ def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code):
 
     result = service.extract(url)
 
-    assert result.access_state == "paywall_preview"
-    assert result.fallback_reason == "paywall_401_403"
+    assert result.access_state == "fetch_failed"
+    assert result.fallback_reason == "publisher_restricted"
     assert firecrawl.calls == []  # Must NOT attempt bypass via Firecrawl
 
 

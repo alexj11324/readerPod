@@ -865,12 +865,8 @@ def _upsert_v2_candidate(
     if discover_owner_paywall_held(canonical_url) or policy.is_blocklisted:
         return None, False
 
-    # RSS is metadata. No generic personal allowlist is a public full-body grant.
-    if policy.is_known_paywalled:
-        access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
-        rights_state = CatalogItem.RightsState.METADATA_ONLY
-        rights_basis = "public_rss_metadata_only"
-    elif candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
+    # RSS is metadata. Not being held by policy is not a public full-body grant.
+    if candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = CatalogItem.RightsState.METADATA_ONLY
         rights_basis = "official_podcast_metadata_passthrough"

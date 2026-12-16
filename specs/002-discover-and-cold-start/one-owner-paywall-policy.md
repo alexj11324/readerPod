@@ -8,3 +8,7 @@ Follow-up to [Discover metadata and extraction separation](metadata-extraction-s
 - Personal extraction tiers are descriptive in the seed. Reseeding cannot switch an existing exact endpoint from paused to active or pause it only because of an extraction tier; explicit feed validation and actual replacement lifecycle remain intact. Past 403s affect the specific request, not next-day metadata qualification for other articles from its publisher.
 - Acceptance: former roster domains other than FT and ordinary Reuters/AP/BBC/CNN/Axios candidates qualify as metadata when their exact current feed permits it; inactive/withdrawn neighboring endpoints remain blocked. A synthetic nonempty single policy denies exact/sublabel hosts and cached serving but not an unrelated host or generic extraction. No actual publisher fetch for tests.
 - Rollout: protected paired builds from the same reviewed commit. Body rights and generated owner-policy approval/audit remain separate contracts.
+
+## Ordinary Reader and shared access
+
+The same owner-approved projection applies to ordinary Reader, imports, and Discover. A listed publication may carry a ReaderPod paywall badge only on a positive owner-policy receipt. An off-list origin refusal or missing text is an unavailable article, not a paywall badge. Ordinary public articles do not need a special declaration based on the former roster. Keep the per-article rights, completeness and security checks, established offline reading, and private authorized content. Do not edit the policy snapshot to ship a code change.

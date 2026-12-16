@@ -122,3 +122,8 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 - [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
 - [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.
+
+## #399 verification tasks
+
+- [ ] Verify ordinary and Discover policy use the same owner projection, including prior roster members and explicit owner subdomain matches.
+- [ ] Verify public/unknown/restricted articles and non-badged legacy caches with independent native and backend runtime evidence.

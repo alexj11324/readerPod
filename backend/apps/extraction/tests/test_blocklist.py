@@ -1,4 +1,4 @@
-"""Unit tests for the Paywall Allowlist Policy and Admin Domain Blocklist (ADR 0004)."""
+"""Unit tests for the Owner Paywall Projection and independent safety blocks."""
 
 from __future__ import annotations
 
@@ -6,13 +6,8 @@ import pytest
 
 from apps.extraction.policy import (
     DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS,
-    DEFAULT_PAYWALL_ALLOWLIST_DOMAINS,
-    KNOWN_PAYWALLED_DOMAINS,
     evaluate_extraction_policy,
-    get_paywall_allowlist_domains,
     is_blocklisted_extraction_domain,
-    is_known_paywalled_domain,
-    is_paywall_allowlisted_domain,
 )
 from apps.extraction.service import ContentExtractionService, FetchedDocument
 
@@ -79,88 +74,21 @@ class _FailIfCalledFirecrawl:
         raise AssertionError(f"Firecrawl must NOT be triggered for blocked/handoff URL: {url}")
 
 
-def test_default_policy_constants():
-    assert DEFAULT_PAYWALL_ALLOWLIST_DOMAINS == frozenset({"nytimes.com"})
+def test_only_the_owner_projection_decides_publisher_handoff(monkeypatch):
+    from apps.discovery import metadata_policy
+
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({"held.example.org"}))
+    monkeypatch.setenv("PAYWALL_ALLOWLIST_DOMAINS", "held.example.org")
     assert DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS == frozenset()
-    for required_publisher in (
-        "wsj.com",
-        "washingtonpost.com",
-        "ft.com",
-        "economist.com",
-        "bloomberg.com",
-        "barrons.com",
-        "theathletic.com",
-        "theinformation.com",
-        "newyorker.com",
-        "theatlantic.com",
-        "wired.com",
-        "hbr.org",
-        "stratechery.com",
-        "nytimes.com",
-        "scmp.com",
-        "nikkei.com",
-        "caixin.com",
-    ):
-        assert required_publisher in KNOWN_PAYWALLED_DOMAINS
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "nytimes.com",
-        "www.nytimes.com",
-        "https://www.nytimes.com/2026/05/01/technology/ai-reading.html",
-        "https://cooking.nytimes.com/recipes/12345",
-        "HTTPS://NYTIMES.COM/section/world",
-    ],
-)
-def test_nytimes_is_paywall_allowlisted_by_default(monkeypatch, target):
-    monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)
-    monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
-    monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
-
-    decision = evaluate_extraction_policy(target)
-    assert decision.decision == "allowlisted_paywall"
-    assert decision.is_known_paywalled is True
-    assert decision.is_paywall_allowlisted is True
-    assert decision.paywall_policy == "allowlisted"
-    assert decision.should_scrape is True
-    assert is_known_paywalled_domain(target) is True
-    assert is_paywall_allowlisted_domain(target) is True
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "wsj.com",
-        "www.wsj.com",
-        "blogs.wsj.com",
-        "https://www.wsj.com/economy/global/test-123?utm_source=x",
-        "washingtonpost.com",
-        "www.washingtonpost.com",
-        "https://www.washingtonpost.com/technology/2026/05/01/ai-policy/",
-        "ft.com",
-        "https://www.ft.com/content/abcdef",
-        "https://markets.ft.com/data/equities",
-        "economist.com",
-        "https://www.economist.com/leaders/2026/01/01/test",
-        "https://www.bloomberg.com/news/articles/2026-01-01/test",
-        "https://www.newyorker.com/magazine/2026/01/01/story",
-        "https://stratechery.com/2026/analysis/",
-    ],
-)
-def test_non_allowlisted_known_paywalled_domains_return_paywall_handoff(monkeypatch, target):
-    monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)
-    monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
-    monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
-
-    decision = evaluate_extraction_policy(target)
-    assert decision.decision == "paywall_handoff"
-    assert decision.is_known_paywalled is True
-    assert decision.is_paywall_allowlisted is False
-    assert decision.is_blocklisted is False
-    assert decision.paywall_policy == "allowlist_handoff"
-    assert decision.should_scrape is False
+    for name in ("held.example.org", "www.held.example.org"):
+        verdict = evaluate_extraction_policy(name)
+        assert verdict.decision == "paywall_handoff"
+        assert verdict.paywall_policy == "owner_paywall"
+        assert verdict.should_scrape is False
+    for name in ("notheld.example.org", "wsj.com", "scmp.com", "ft.com", "nytimes.com"):
+        verdict = evaluate_extraction_policy(name)
+        assert verdict.decision == "open"
+        assert verdict.should_scrape is True
 
 
 @pytest.mark.parametrize(
@@ -192,18 +120,6 @@ def test_open_sites_and_suffix_non_collisions_allow_normal_extraction(monkeypatc
     assert decision.should_scrape is True
 
 
-def test_paywall_allowlist_env_var_overrides_default(monkeypatch):
-    monkeypatch.setenv("PAYWALL_ALLOWLIST_DOMAINS", "nytimes.com, https://www.ft.com/ ")
-    assert get_paywall_allowlist_domains() == frozenset({"nytimes.com", "ft.com"})
-    assert evaluate_extraction_policy("https://www.ft.com/content/123").decision == "allowlisted_paywall"
-    assert evaluate_extraction_policy("https://www.wsj.com/articles/123").decision == "paywall_handoff"
-
-    # Explicit empty string disables all allowlisted paywalled publishers
-    monkeypatch.setenv("PAYWALL_ALLOWLIST_DOMAINS", "")
-    assert get_paywall_allowlist_domains() == frozenset()
-    assert evaluate_extraction_policy("https://www.nytimes.com/2026/story.html").decision == "paywall_handoff"
-
-
 def test_explicit_admin_blocklist_env_override_takes_precedence(monkeypatch):
     monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
     monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", "nytimes.com, example-blocked.org")
@@ -212,7 +128,7 @@ def test_explicit_admin_blocklist_env_override_takes_precedence(monkeypatch):
     assert is_blocklisted_extraction_domain("https://sub.example-blocked.org/post") is True
     assert is_blocklisted_extraction_domain("https://notexample-blocked.org/post") is False
 
-    # Admin blocklist overrides even PAYWALL_ALLOWLIST_DOMAINS
+    # An independent admin safety block still denies extraction.
     decision = evaluate_extraction_policy("https://www.nytimes.com/2026/story.html")
     assert decision.decision == "blocklisted"
     assert decision.is_blocklisted is True
@@ -232,14 +148,11 @@ def test_legacy_extraction_blocklist_extra_remains_supported(monkeypatch):
 @pytest.mark.parametrize(
     "url,expected_domain",
     [
-        ("https://wsj.com/articles/market-update?utm_medium=social", "wsj.com"),
-        ("https://www.wsj.com/tech/ai-chips-123", "www.wsj.com"),
-        ("https://www.washingtonpost.com/world/2026/story/", "www.washingtonpost.com"),
         ("https://www.ft.com/content/abcdef", "www.ft.com"),
-        ("https://www.economist.com/leaders/2026/01/01/test", "www.economist.com"),
+        ("https://markets.ft.com/content/abcdef", "markets.ft.com"),
     ],
 )
-def test_extraction_service_short_circuits_non_allowlisted_paywalled_urls_with_zero_fetches(
+def test_extraction_service_short_circuits_owner_held_urls_with_zero_fetches(
     monkeypatch,
     url,
     expected_domain,
@@ -260,9 +173,9 @@ def test_extraction_service_short_circuits_non_allowlisted_paywalled_urls_with_z
     assert primary.calls == []
     assert firecrawl.calls == []
     assert result.access_state == "paywall_preview"
-    assert result.fallback_reason == "paywall_allowlist_handoff"
+    assert result.fallback_reason == "owner_paywall_policy"
     assert result.provider_used == "paywall_allowlist_policy"
-    assert result.paywall_policy == "allowlist_handoff"
+    assert result.paywall_policy == "owner_paywall"
     assert result.is_paywall_allowlisted is False
     assert result.source_domain == expected_domain
     assert result.blocks == []
@@ -278,8 +191,8 @@ def test_extraction_service_allows_nytimes_and_open_sites(monkeypatch):
     service = ContentExtractionService(primary_fetcher=fetcher)
 
     nyt_result = service.extract("https://www.nytimes.com/2026/05/01/technology/sample.html")
-    assert nyt_result.is_paywall_allowlisted is True
-    assert nyt_result.paywall_policy == "allowlisted"
+    assert nyt_result.is_paywall_allowlisted is False
+    assert nyt_result.paywall_policy == "open_web"
     assert nyt_result.access_state == "public_full"
     assert nyt_result.word_count > 20
 
@@ -304,9 +217,44 @@ def test_extraction_service_respects_explicit_admin_blocklist_without_http_fetch
     result = service.extract("https://www.ft.com/content/abcdef")
 
     assert primary.calls == []
-    assert result.access_state == "paywall_preview"
+    assert result.access_state == "fetch_failed"
     assert result.fallback_reason == "domain_blocklisted"
     assert result.provider_used == "domain_blocklist"
     assert result.paywall_policy == "domain_blocklisted"
     assert result.is_paywall_allowlisted is False
     assert result.source_domain == "www.ft.com"
+
+
+@pytest.mark.parametrize("host", ["www.scmp.com", "www.wsj.com", "www.nytimes.com"])
+@pytest.mark.parametrize("kind", ["open", "paid", "http401", "http403"])
+def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
+    fetcher = _RecordingArticleFetcher()
+    original = fetcher.fetch
+
+    def fetch(url, *, timeout_seconds=15.0):
+        result = original(url, timeout_seconds=timeout_seconds)
+        if kind == "paid":
+            result.html = result.html.replace(
+                "</head>",
+                '<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>'
+                "</head>",
+            )
+        elif kind.startswith("http"):
+            result.status_code = int(kind[4:])
+        return result
+
+    fetcher.fetch = fetch
+    firecrawl = _FailIfCalledFirecrawl()
+    service = ContentExtractionService(
+        primary_fetcher=fetcher, firecrawl_provider=firecrawl, allow_paid_fallback=True,
+    )
+    result = service.extract(f"https://{host}/article/example")
+    assert result.paywall_policy == "open_web"
+    assert len(fetcher.calls) == 1 and firecrawl.calls == []
+    if kind == "open":
+        assert result.access_state == "public_full"
+        assert result.blocks
+    else:
+        assert result.access_state == "fetch_failed"
+        assert result.fallback_reason == "publisher_restricted"
+        assert result.blocks == []

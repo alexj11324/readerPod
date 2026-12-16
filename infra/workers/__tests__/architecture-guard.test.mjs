@@ -4,10 +4,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
-  DEFAULT_PAYWALL_ALLOWLIST_DOMAINS,
-  KNOWN_PAYWALLED_DOMAINS,
-} from "../extract.ts";
+import { discoverOwnerPaywallHeld } from "../discover-owner-paywall.ts";
+import { evaluatePaywallPolicy } from "../extract.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKERS_DIR = path.resolve(__dirname, "..");
@@ -15,19 +13,6 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 function readText(relPath) {
   return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
-}
-
-function extractPythonStringSet(source, constantName) {
-  const re = new RegExp(`${constantName}[^=]*=\\s*frozenset\\(\\s*\\{([\\s\\S]*?)\\}\\s*\\)`);
-  const match = re.exec(source);
-  assert.ok(match, `Could not locate ${constantName} in Python policy`);
-  const items = [];
-  const strRe = /"([^"]+)"/g;
-  let m;
-  while ((m = strRe.exec(match[1])) !== null) {
-    items.push(m[1]);
-  }
-  return items.sort();
 }
 
 describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () => {
@@ -96,21 +81,19 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     );
   });
 
-  it("Paywall compliance policy stays 100% in sync between Django policy.py and Edge Worker extract.ts", () => {
+  it("ordinary extraction and Discover read one approved owner projection without legacy domains", () => {
     const pyPolicy = readText("backend/apps/extraction/policy.py");
-    const pyKnownPaywalled = extractPythonStringSet(pyPolicy, "KNOWN_PAYWALLED_DOMAINS");
-    const pyDefaultAllowlist = extractPythonStringSet(pyPolicy, "DEFAULT_PAYWALL_ALLOWLIST_DOMAINS");
-
-    assert.deepEqual(
-      [...KNOWN_PAYWALLED_DOMAINS].sort(),
-      pyKnownPaywalled,
-      "KNOWN_PAYWALLED_DOMAINS drifted between infra/workers/extract.ts and backend/apps/extraction/policy.py"
-    );
-    assert.deepEqual(
-      [...DEFAULT_PAYWALL_ALLOWLIST_DOMAINS].sort(),
-      pyDefaultAllowlist,
-      "DEFAULT_PAYWALL_ALLOWLIST_DOMAINS drifted between infra/workers/extract.ts and backend/apps/extraction/policy.py"
-    );
+    const worker = readText("infra/workers/extract.ts");
+    const projection = readText("infra/workers/discover-owner-paywall.ts");
+    assert.match(pyPolicy, /from apps\.discovery\.metadata_policy import discover_owner_paywall_held/);
+    assert.match(projection, /backend\/apps\/discovery\/discover_owner_paywall\.json/);
+    assert.match(worker, /discoverOwnerPaywallHeld\(host\)/);
+    for (const source of [pyPolicy, worker]) assert.doesNotMatch(source, /KNOWN_PAYWALLED_DOMAINS|PAYWALL_ALLOWLIST_DOMAINS/);
+    const approved = JSON.parse(readText("backend/apps/discovery/discover_owner_paywall.json"));
+    for (const domain of approved.domains) {
+      assert.equal(discoverOwnerPaywallHeld("edition." + domain), true);
+      assert.equal(evaluatePaywallPolicy("edition." + domain).paywallPolicy, "owner_paywall");
+    }
   });
 
   it("one protected main publish follows the existing Backend CI suites", () => {

@@ -2,7 +2,7 @@ import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection } from "../dis
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, sourceStateDigest } from "../discover.ts";
-import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "../extract.ts";
+import { evaluatePaywallPolicy } from "../extract.ts";
 import { activeReadingSources, canConsiderDiscoverMetadata, canReadLink, currentReviewRows, scanCatalog } from "../reading-catalog.ts";
 
 const old = [
@@ -19,18 +19,17 @@ const sample = (domain, host=domain) => ({
   content_kind: "article", rights_state: "metadata_only"
 });
 
-test("old extraction roster is unchanged; Discover metadata honors only the separate FT hold", ()=>{
-  assert.deepEqual([...KNOWN_PAYWALLED_DOMAINS],old);
+test("the former extraction roster has no separate policy authority", ()=>{
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
       assert.equal(discoverOwnerPaywallHeld(hostname),host === "ft.com",hostname);
       assert.equal(canConsiderDiscoverMetadata(item,policyEnv),host !== "ft.com",hostname);
-      assert.equal(canReadLink(item,policyEnv),false,hostname);
-      assert.notEqual(evaluatePaywallPolicy(item.canonical_url).decision,"open",hostname);
+      assert.equal(canReadLink(item,policyEnv),host !== "ft.com",hostname);
+      assert.equal(evaluatePaywallPolicy(item.canonical_url).decision,host === "ft.com" ? "paywall_handoff" : "open",hostname);
     }
   }
-  assert.equal(evaluatePaywallPolicy("https://www.nytimes.com/article/example").decision,"allowlisted_paywall");
+  assert.equal(evaluatePaywallPolicy("https://www.nytimes.com/article/example").decision,"open");
   const ordinary = sample("ordinary.example.org");
   assert.equal(canReadLink(ordinary,policyEnv),true);
   assert.equal(canConsiderDiscoverMetadata(ordinary,{EXTRACTION_DOMAIN_BLOCKLIST:"ordinary.example.org"}),false);

@@ -46,3 +46,7 @@ Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ord
 Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
 
 Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
+
+## #399 acceptance
+
+Use the normal Worker Golden/resolver and Django extraction/Discover suites with synthetic bodies, not paid articles or live replay. Verify ordinary public former-roster articles, exact denied and unknown bodies, actual no-bypass after origin refusal, and positive owner membership, including redirects. On the new signed client distinguish Queue, Inbox and Reader paywall badges from an unverified or unavailable body. Verify an already legitimately saved body reopens offline without reseeding or changing policy. Normal hosted CI and automatic publication remain the existing release path.

@@ -234,7 +234,6 @@ export interface Env
   DISCOVER_JEV_PERSONALIZED_RERANK?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
-  PAYWALL_ALLOWLIST_DOMAINS?: string;
   DISCOVER_VIEWPORT_OWNER_MODE?: string;
   EDGE_REQUIRE_AUTH?: string;
   EDGE_RATE_LIMIT_MAX_PER_MIN?: string;
@@ -908,8 +907,8 @@ export async function handleLibraryImportWithEdgeSSOT(
             access_state: accessState,
             fallback_reason:
               extracted.fallback_reason ||
-              (extracted.paywall_policy === "allowlist_handoff"
-                ? "paywall_allowlist_handoff"
+              (extracted.paywall_policy === "owner_paywall"
+                ? "owner_paywall_policy"
                 : null),
             word_count: extracted.quality_signals?.word_count ?? null,
             hero_image_url: extracted.hero_image_url || null,
@@ -3168,9 +3167,6 @@ export class DjangoBackendContainer extends Container<Env> {
         : {}),
       ...(env.EXTRACTION_BLOCKLIST_EXTRA
         ? { EXTRACTION_BLOCKLIST_EXTRA: env.EXTRACTION_BLOCKLIST_EXTRA }
-        : {}),
-      ...(env.PAYWALL_ALLOWLIST_DOMAINS
-        ? { PAYWALL_ALLOWLIST_DOMAINS: env.PAYWALL_ALLOWLIST_DOMAINS }
         : {}),
       ...(env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: env.TYPESAFE_API_KEY } : {}),
       ...(env.JEV_MODEL ? { JEV_MODEL: env.JEV_MODEL } : {}),

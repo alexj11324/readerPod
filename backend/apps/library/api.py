@@ -555,6 +555,16 @@ def _normalize_authors(raw_authors: Any) -> list[str]:
 
 
 def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
+    from apps.discovery.metadata_policy import discover_owner_paywall_held
+
+    access_state = article.access_state
+    fallback_reason = article.fallback_reason or None
+    if access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW:
+        if discover_owner_paywall_held(article.canonical_url):
+            fallback_reason = "owner_paywall_policy"
+        else:
+            access_state = CanonicalArticle.AccessState.FETCH_FAILED
+            fallback_reason = "publisher_restricted"
     return ArticleSummarySchema(
         id=article.id,
         source_type=article.source_type,  # type: ignore[arg-type]
@@ -564,8 +574,8 @@ def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
         authors=_normalize_authors(article.authors),
         published_at=article.published_at,
         detected_language=article.detected_language,
-        access_state=article.access_state,  # type: ignore[arg-type]
-        fallback_reason=article.fallback_reason or None,
+        access_state=access_state,  # type: ignore[arg-type]
+        fallback_reason=fallback_reason,
         word_count=article.word_count,
         duration_seconds=article.duration_seconds,
         content_version=article.content_version,

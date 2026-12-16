@@ -272,6 +272,19 @@ class DirectHTTPFetcher:
             hops = 0
             response: httpx.Response | None = None
             while True:
+                policy = evaluate_extraction_policy(current_url)
+                if policy.decision != "open":
+                    return FetchedDocument(
+                        url=url,
+                        canonical_url=current_url,
+                        source_domain=domain,
+                        status_code=0,
+                        provider_used=self.provider_name,
+                        error_category=(
+                            "owner_paywall_policy" if policy.decision == "paywall_handoff" else "domain_blocklisted"
+                        ),
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                    )
                 response = client.get(current_url)
                 if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
                     hops += 1
@@ -1419,8 +1432,12 @@ def classify_access_state(
     ):
         return "unsupported_format", "unsupported_mime"
 
-    if fetched.status_code in {401, 403}:
-        return "paywall_preview", "paywall_401_403"
+    if fetched.error_category == "owner_paywall_policy":
+        return "paywall_preview", "owner_paywall_policy"
+    if fetched.error_category == "domain_blocklisted":
+        return "fetch_failed", "domain_blocklisted"
+    if fetched.status_code in {401, 402, 403, 429, 451}:
+        return "paywall_preview", "publisher_restricted"
 
     if fetched.status_code == 0 or fetched.status_code >= 400 or fetched.error_category in {
         "timeout",
@@ -1457,10 +1474,12 @@ def classify_access_state(
 
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
-    if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
-        return "paywall_preview", "http200_incomplete"
-    if parsed.jsonld_accessible_for_free is False and parsed.word_count < 120:
-        return "paywall_preview", "http200_incomplete"
+    hard_wall = re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b|<[^>]+data-paywall\s*=\s*["']?true\b""",
+                          fetched.html, re.IGNORECASE)
+    if not fetched.authorized and (parsed.jsonld_accessible_for_free is False or hard_wall or (
+        has_paywall_marker and parsed.word_count < 180
+    )):
+        return "paywall_preview", "publisher_restricted"
 
     # Detect HTTP 200 cookie-wall / JS-placeholder / bot-challenge pages
     has_cookie_or_js_wall = any(marker in combined_text for marker in COOKIE_OR_JS_WALL_MARKERS)
@@ -1638,7 +1657,7 @@ class ContentExtractionService:
                 authors=[],
                 published_at=None,
                 detected_language="und",
-                access_state="paywall_preview",
+                access_state="fetch_failed",
                 fallback_reason="domain_blocklisted",
                 blocks=[],
                 word_count=0,
@@ -1659,7 +1678,7 @@ class ContentExtractionService:
                 published_at=None,
                 detected_language="und",
                 access_state="paywall_preview",
-                fallback_reason="paywall_allowlist_handoff",
+                fallback_reason="owner_paywall_policy",
                 blocks=[],
                 word_count=0,
                 provider_used="paywall_allowlist_policy",
@@ -1745,7 +1764,12 @@ class ContentExtractionService:
         #   Stage 2a: Firecrawl Local (non-cloud container)
         #   Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
         #   Stage 3: Firecrawl Cloud (ONLY if explicitly approved & non-Discover)
-        if source_type == "web" and authorized_html is None and access_state in {"partial_extraction", "fetch_failed"}:
+        if (
+            source_type == "web"
+            and authorized_html is None
+            and fallback_reason != "domain_blocklisted"
+            and access_state in {"partial_extraction", "fetch_failed"}
+        ):
             escalation_chain: list[ContentAcquisitionProvider] = []
             if (
                 self.firecrawl_local_provider is not None
@@ -1785,6 +1809,10 @@ class ContentExtractionService:
                     access_state, fallback_reason = esc_state, esc_reason
                     all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
 
+        if access_state == "paywall_preview" and fallback_reason != "owner_paywall_policy":
+            # Real origin restriction does not grant a ReaderPod paywall badge.
+            access_state = "fetch_failed"
+        restricted = fallback_reason in {"owner_paywall_policy", "publisher_restricted", "domain_blocklisted"}
         detected_lang = parsed.detected_language
         if transcript is not None and (not parsed.blocks or parsed.word_count < 15):
             detected_lang = transcript.audio_language
@@ -1799,8 +1827,8 @@ class ContentExtractionService:
             detected_language=detected_lang,
             access_state=access_state,
             fallback_reason=fallback_reason,
-            blocks=parsed.blocks,
-            word_count=parsed.word_count,
+            blocks=[] if restricted else parsed.blocks,
+            word_count=0 if restricted else parsed.word_count,
             provider_used=fetched.provider_used,
             duration_seconds=parsed.duration_seconds,
             external_media_id=external_media_id,
@@ -1810,6 +1838,6 @@ class ContentExtractionService:
             resolved_target_url=None,
             latency_ms=fetched.latency_ms,
             cost_units=fetched.cost_units,
-            paywall_policy=policy.paywall_policy,
-            is_paywall_allowlisted=policy.is_paywall_allowlisted,
+            paywall_policy="owner_paywall" if fallback_reason == "owner_paywall_policy" else policy.paywall_policy,
+            is_paywall_allowlisted=False,
         )

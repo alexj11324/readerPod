@@ -721,6 +721,10 @@ async function fetchHopSafe(
   }
 }
 
+export function isOriginRestrictionStatus(status: number): boolean {
+  return status === 401 || status === 402 || status === 403 || status === 429 || status === 451;
+}
+
 export async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
   return new TextDecoder().decode(await readBoundedBytes(resp, maxBytes, timeoutMs));
 }
@@ -1194,6 +1198,7 @@ export async function resolveCanonicalUrl(
   const firecrawlFallbackEligible =
     (status === "unresolved" || status === "failed") &&
     Boolean(activeAdapter) &&
+    !/^http_(?:401|402|403|429|451)$/.test(fallbackReason || "") &&
     !isDiscoverContext &&
     allowPaidFallback;
   const firecrawlGate =
