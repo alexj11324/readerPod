@@ -14,6 +14,33 @@ jobs:
     environment: production
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checked backend on protected main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq ".object.sha")
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Manual collection must use the current protected main."
+            exit 1
+          fi
+          # First-parent history skips unrelated main merges, not changed backend inputs.
+          backend_sha=$(git log --first-parent -1 --format=%H "$GITHUB_SHA" -- \
+            backend infra evals .github/workflows/backend-ci.yml \
+            scripts/extraction-regression-gate.sh scripts/ai-eval-gate.mjs \
+            scripts/contract-check.sh scripts/django-migration-safety-guard.py)
+          [[ $backend_sha =~ ^[0-9a-f]{40}$ ]]
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?branch=main&head_sha=$backend_sha&event=push&status=success" |
+            jq -e --arg revision "$backend_sha" '
+              .workflow_runs | any(.head_sha == $revision and .head_branch == "main" and .event == "push" and .conclusion == "success")
+            ' >/dev/null; then
+            echo "::error::Wait for successful Backend CI on this backend revision."
+            exit 1
+          fi
       - name: Verify approved main run and submit one existing-queue request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -22,8 +49,6 @@ jobs:
           CF_QUEUE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" |
-            jq -e --arg revision "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$revision and .conclusion=="success")' >/dev/null
           OP_STARTED=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
           export OP_STARTED
           python3 - <<'PY'
