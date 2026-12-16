@@ -1,4 +1,4 @@
-import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
+import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -89,6 +89,7 @@ import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
+import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
 import {
   publishedReadingEventKey,
   handleDiscoverFeed,
@@ -163,7 +164,7 @@ export interface Env
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
-    | ManualDiscoverCollectionJob
+    | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -363,6 +364,57 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   // A private ready probe can race a Container replacement. Check the
   // mounted artifact on every successful signed Discover backend response.
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
+}
+
+const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
+const PRODUCT_ACCOUNT_CAPABILITY = "readerpod-native-setup-v1";
+
+async function initializeNativeProductAccount(request: Request, env: Env, url: URL): Promise<Response> {
+  const headers = {"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+  const denied = () => Response.json({code:"sign_in_required"},{status:401,headers:{...headers,"WWW-Authenticate":"Bearer"}});
+  const invalid = () => Response.json({code:"invalid_account_initialization"},{status:400,headers});
+  const unavailable = () => Response.json({code:"account_initialization_unavailable"},{status:503,headers});
+  const authorization = request.headers.get("Authorization") || "";
+  const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization);
+  // This one explicit product setup endpoint accepts no delegated/admin or personal API credential.
+  if (!match || authorization.length > 16392 || request.headers.has("X-Worker-Secret") ||
+      request.headers.has("X-ReaderPod-Api-User-Id")) return denied();
+  const identity = await verifyClerkJWT(match[1], env);
+  if (!identity.ok || !identity.sub) return denied();
+  if (request.method !== "POST") {
+    return Response.json({code:"method_not_allowed"},{status:405,headers:{...headers,Allow:"POST"}});
+  }
+  if (url.pathname !== PRODUCT_ACCOUNT_INITIALIZATION || url.search ||
+      request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return invalid();
+  try {
+    const body = await readBoundedBytes(new Response(request.body),65,8000);
+    if (!body.length || body.length > 64 ||
+        !/^\s*\{\s*\}\s*$/.test(new TextDecoder("utf-8",{fatal:true}).decode(body))) return invalid();
+  } catch {
+    return invalid();
+  }
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return unavailable();
+
+  const reply = await fetchPairedDiscoverBackend(env,new Request(new URL(PRODUCT_ACCOUNT_INITIALIZATION,url),{
+    method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2"},
+    body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+  })).catch(()=>null);
+  if (reply?.status === 401) return denied();
+  const cache = (reply?.headers.get("Cache-Control") || "").split(",").map(v=>v.trim().toLowerCase());
+  if (reply?.status !== 200 || reply.headers.get("X-ReaderPod-Native-Setup") !== PRODUCT_ACCOUNT_CAPABILITY ||
+      !cache.includes("private") || !cache.includes("no-store") || cache.includes("public")) return unavailable();
+  try {
+    const bytes = await readBoundedBytes(reply,129,8000);
+    if (bytes.length > 128) return unavailable();
+    const receipt = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if (receipt?.policy !== "readerpod-account-v1" || receipt.ready !== true ||
+        Object.keys(receipt).length !== 2) return unavailable();
+    return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+  } catch {
+    return unavailable();
+  }
 }
 
 function hasValidWorkerSecret(request: Request, env: Env): boolean {
@@ -2014,7 +2066,7 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
   try {
     const body = (await request.json()) as {
       to?: string;
-      template?: EmailTemplateName;
+      template?: string;
       data?: Record<string, unknown>;
       from_address?: string;
       from_name?: string;
@@ -3266,6 +3318,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
     }
 
+    if (endpointPath === PRODUCT_ACCOUNT_INITIALIZATION) {
+      return initializeNativeProductAccount(request,env,url);
+    }
+
     let verifiedApiUserId: string | undefined;
     if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
@@ -3298,13 +3354,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
-      const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
-      if (tpl === "kindle_setup") return retiredIntegration();
+      const requestedTemplate = url.searchParams.get("template") || "welcome";
+      if (requestedTemplate === "kindle_setup") return retiredIntegration();
       const samplePayloads: EmailTemplatePayloads = {
         welcome: { userName: "Alex", appUrl: "https://getreaderpod.app" },
         verification_code: { code: "482910", expiresMinutes: 10 },
         support_receipt: { ticketId: "RP-1042", topic: "Bilingual Reader", messagePreview: "Love the bilingual mode!" },
-        kindle_setup: { kindleEmail: "reader@kindle.com" },
         reading_digest: {
           userName: "Alex",
           periodLabel: "Weekly Digest",
@@ -3313,8 +3368,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           ],
         },
       };
-      const payload = samplePayloads[tpl] || samplePayloads.welcome;
-      const rendered = renderEmailTemplate(tpl in samplePayloads ? tpl : "welcome", payload as never);
+      const tpl = Object.hasOwn(samplePayloads, requestedTemplate) ? requestedTemplate as EmailTemplateName : "welcome";
+      const rendered = renderEmailTemplate(tpl, samplePayloads[tpl]);
       return new Response(rendered.html, {
         status: 200,
         headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -3655,10 +3710,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
-              const filter = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
-              if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              const selection = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
+              if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
-              const payload = normalizeBackendDiscoverSectionPayload(raw, filter);
+              const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
+              const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
+              if (recommendationKeys && Array.isArray(payload.cards)) {
+                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], recommendationKeys);
+                payload.items = payload.cards;
+              }
               // A backend continuation promises another candidate window, not
               // another public, undisputed article. Never turn a short page
               // into an implicit end or advertise an unverified aggregate.
@@ -3897,7 +3957,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | JevRefreshMessage
       | ReadingJob
       | DailyReadingJob
-      | ManualDiscoverCollectionJob
+      | ManualDiscoverCollectionMessage
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3953,21 +4013,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         message.ack();
       } else if (body?.kind === "discover_manual_collect") {
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
-        const job = message.body as ManualDiscoverCollectionJob;
+        const job = message.body as ManualDiscoverCollectionMessage;
         try {
           const outcome = await runManualDiscoverCollection(env, job, message.attempts);
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
-          if (outcome === "held") observeManualIntakeAdmission(job, message.attempts, "terminal_origin_hold");
           message.ack();
         } catch (error) {
-          if (error instanceof ManualOwnerProofPending) {
+          if (error instanceof ManualIdentityUnavailable) {
             const delay = manualOwnerProofRetryDelay(job, error);
             if (delay === null) {
               observeManualIntakeAdmission(job, message.attempts, "retry_window_closed");
               message.ack();
             } else {
-              observeManualIntakeAdmission(job, message.attempts,
-                error.retryKind === "throttled" ? "throttled_retry" : "transient_retry");
+              observeManualIntakeAdmission(job, message.attempts, "transient_retry");
               message.retry({ delaySeconds: delay });
             }
           } else {

@@ -83,7 +83,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Data We Collect</h2>
        <ul>
-         <li><strong>Account Information:</strong> Email address or Sign in with Apple identifier when you create an account.</li>
+         <li><strong>Account Information:</strong> We use Clerk to authenticate your account. Depending on your sign-in method, Clerk processes your email address or Sign in with Apple identifier. If you choose Sign in with Google, Clerk receives your Google account identifier, email address, and any basic profile information Google provides, such as your name or profile picture. We use this information to sign you in, identify your ReaderPod account, and manage your session. Signing in with Google does not grant ReaderPod access to your Gmail messages; connecting Gmail is a separate opt-in.</li>
          <li><strong>Library &amp; Reading State:</strong> Articles, highlights, notes, and reading preferences you explicitly save to your private library.</li>
          <li><strong>Subscriptions:</strong> Purchase and entitlement status verified via Apple StoreKit and RevenueCat.</li>
        </ul>

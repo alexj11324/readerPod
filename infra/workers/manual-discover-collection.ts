@@ -1,3 +1,4 @@
+import { ManualIdentityUnavailable, verifyManualDiscoverIdentity } from "./manual-discover-identity";
 import type { IndexCaptureContinuation } from "./publication-index";
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
 import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
@@ -11,8 +12,6 @@ const OPERATOR = /^[1-9][0-9]{0,19}$/;
 const SHA = /^[0-9a-f]{40}$/;
 const LEASE_SECONDS = 120;
 const REPOSITORY = "alexj11324/readerpod";
-const WORKFLOW = ".github/workflows/readerpod-manual-discover-collect.yml";
-const SUBMIT_STEP = "Verify approved main run and submit one existing-queue request";
 export const MANUAL_COLLECTION_QUEUE = "readerpod-import-jobs";
 
 export interface ManualCollectionConfig {
@@ -28,6 +27,7 @@ export interface ManualDiscoverCollectionJob {
   issued_at: string;
   head_sha: string;
 }
+export type ManualDiscoverCollectionMessage = ManualDiscoverCollectionJob & { proof?: string };
 type Entry = { kind: "source" | "author"; reference: string };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
 type Position = {
@@ -53,7 +53,6 @@ const syncKey = (run: string, cursor: string, offset: number) => "free-refresh:m
 const ACTIVE_KEY = ROOT + "active.json";
 const ADMIT_MS = 15 * 60_000;
 const RESUME_MS = 6 * 60 * 60_000;
-const FRESH_ORIGIN_AUTHORITY_MS = 15 * 60_000;
 const admissionOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < ADMIT_MS;
 const resumeOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < RESUME_MS;
 const runKey = (job: ManualDiscoverCollectionJob) => ROOT + job.day + "/" + job.run_id + "/";
@@ -74,7 +73,7 @@ async function deterministicRunID(id: string) {
 
 export function observeManualIntakeAdmission(
   job: ManualDiscoverCollectionJob, attempt: number,
-  outcome: "denied" | "throttled_retry" | "transient_retry" | "retry_window_closed" | "retrying_failure" | "terminal_origin_hold" | "terminal_checkpoint_pending",
+  outcome: "denied" | "transient_retry" | "retry_window_closed" | "retrying_failure" | "terminal_checkpoint_pending",
 ) {
   if (!ID.test(job.run_id) || !/^\d{4}-\d\d-\d\d$/.test(job.day) ||
       !Number.isSafeInteger(attempt) || attempt < 1) return;
@@ -95,84 +94,9 @@ function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
     Date.parse(job.issued_at) <= Date.now() + 30_000;
 }
 
-export class ManualOwnerProofPending extends Error {
-  readonly retryAfter: number;
-  readonly retryKind: "transient" | "throttled";
-  readonly renewal: boolean;
-  constructor(retryAfter: number, retryKind: "transient" | "throttled" = "transient", renewal = false) {
-    super("manual_owner_proof_pending");
-    this.retryAfter = retryAfter;
-    this.retryKind = retryKind;
-    this.renewal = renewal;
-  }
-}
-
-function positiveDeltaSeconds(header: string | null, now: number, asEpoch = false): number | null {
-  if (!header) return null;
-  const raw = header.trim();
-  if (/^[0-9]{1,12}$/.test(raw)) {
-    const value = Number(raw);
-    return asEpoch ? (value * 1000 > now ? Math.ceil((value * 1000 - now) / 1000) : null) : Math.max(1, value);
-  }
-  if (asEpoch || !/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(raw)) {
-    return null;
-  }
-  const date = Date.parse(raw);
-  return Number.isFinite(date) && date > now ? Math.ceil((date - now) / 1000) : null;
-}
-
-function confirmOwnerReadStatus(response: Response) {
-  const now = Date.now();
-  const retryAfter = positiveDeltaSeconds(response.headers.get("Retry-After"), now);
-  const rateExhausted = response.headers.get("X-RateLimit-Remaining") === "0";
-  // Ordinary forbidden responses remain hard. Never inspect response text.
-  const throttled = response.status === 429 || response.status === 403 && (retryAfter !== null || rateExhausted);
-  if (throttled) {
-    const reset = rateExhausted ? positiveDeltaSeconds(response.headers.get("X-RateLimit-Reset"), now, true) : null;
-    throw new ManualOwnerProofPending(Math.max(retryAfter ?? 0, reset ?? 0) || 60, "throttled");
-  }
-  if (response.status === 404 || response.status === 408 || response.status >= 500 && response.status <= 599) {
-    throw new ManualOwnerProofPending(45);
-  }
-}
-
-export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualOwnerProofPending) {
-  const remaining = Math.floor((Date.parse(job.issued_at) + (error.renewal ? RESUME_MS : ADMIT_MS) - Date.now()) / 1000);
-  return Number.isFinite(remaining) && error.retryAfter > 0 && error.retryAfter < remaining
-    ? error.retryAfter : null;
-}
-
-async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob, renewal = false) {
-  if (!(renewal ? resumeOpen(job) : admissionOpen(job)) ||
-      await deterministicRunID(job.workflow_run_id) !== job.run_id) return false;
-  // No GitHub credential is sent by the Worker. The production Queue is the
-  // platform boundary, and this bounded public read independently checks the
-  // exact owner dispatch and approved job, before any storage mutation.
-  const url = "https://api.github.com/repos/" + REPOSITORY + "/actions/runs/" + job.workflow_run_id;
-  const options: RequestInit = { redirect:"error", credentials:"omit", signal:AbortSignal.timeout(5000),
-    headers:{Accept:"application/vnd.github+json", "User-Agent":"ReaderPod/1.0"} };
-  const response = await fetch(url, options);
-  confirmOwnerReadStatus(response);
-  if (!response.ok) return false;
-  const run = await response.json() as {
-    id: number; head_sha: string; head_branch: string; path: string; event: string; created_at: string; status?: string;
-    actor?: {id:number}; triggering_actor?: {id:number}; repository?: {full_name:string;owner:{id:number}};
-  };
-  if (!run || String(run.id) !== job.workflow_run_id || run.head_sha !== job.head_sha || run.head_branch !== "main" ||
-      run.path !== WORKFLOW || run.event !== "workflow_dispatch" || run.created_at !== job.issued_at ||
-      run.repository?.full_name?.toLowerCase() !== REPOSITORY ||
-      String(run.repository?.owner.id) !== job.actor_id || String(run.actor?.id) !== job.actor_id ||
-      String(run.triggering_actor?.id) !== job.actor_id) return false;
-  const responseJobs = await fetch(url + "/jobs?per_page=10", {...options, signal:AbortSignal.timeout(5000)});
-  confirmOwnerReadStatus(responseJobs);
-  if (!responseJobs.ok) return false;
-  const listing = await responseJobs.json() as {jobs?: {name:string; steps?: {name:string;status:string;conclusion:string}[]}[]};
-  const authorized = listing?.jobs?.some(candidate => candidate.name === "collect" && candidate.steps?.some(step =>
-    step.name === SUBMIT_STEP && (step.status === "in_progress" || step.conclusion === "success"))) === true;
-  if (!authorized && (run.status === "queued" || run.status === "in_progress" || run.status === "waiting")) {
-    throw new ManualOwnerProofPending(45);
-  }
-  return authorized;
+export { ManualIdentityUnavailable };
+export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualIdentityUnavailable) {
+  return Math.min(Date.parse(job.issued_at) + ADMIT_MS, error.expiresAt) - Date.now() > 45_000 ? 45 : null;
 }
 
 async function acquireLease(env: Env, key: string) {
@@ -345,39 +269,11 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   });
 }
 
-class ManualOriginAuthorityDenied extends Error {
-  readonly withdrawn: boolean;
-  constructor(withdrawn = false) {
-    super("manual_origin_authority_denied");
-    this.withdrawn = withdrawn;
-  }
-}
+class ManualOriginAuthorityDenied extends Error {}
 
-async function authorizeFreshOrigin(env: Env, job: ManualDiscoverCollectionJob, prefix: string) {
-  const [active, renewal] = await Promise.all([
-    env.CONTENT_BUCKET.get(ACTIVE_KEY), env.CONTENT_BUCKET.get(prefix + "origin-authority.json"),
-  ]);
-  const current = await active?.json<ManualDiscoverCollectionJob>();
-  if (!current || !same(current, job) || !resumeOpen(job)) throw new ManualOriginAuthorityDenied();
-  const renewalTimestamp = renewal ? await renewal.json<{verified_at: number}>() : null;
-  const authoritativeAt = Math.max(
-    active?.uploaded.getTime() ?? 0,
-    typeof renewalTimestamp?.verified_at === "number" && renewalTimestamp.verified_at <= Date.now()
-      ? renewalTimestamp.verified_at : 0,
-  );
-  if (Date.now() - authoritativeAt < FRESH_ORIGIN_AUTHORITY_MS) return;
-  try {
-    if (!await confirmProtectedOwnerRun(job, true)) throw new ManualOriginAuthorityDenied(true);
-    if (!resumeOpen(job)) throw new ManualOriginAuthorityDenied();
-  } catch (error) {
-    if (error instanceof ManualOwnerProofPending) {
-      throw new ManualOwnerProofPending(error.retryAfter, error.retryKind, true);
-    }
-    throw error;
-  }
-  if (!await env.CONTENT_BUCKET.put(prefix + "origin-authority.json", JSON.stringify({ verified_at: Date.now() }), {
-    ...objectOptions, onlyIf: renewal ? { etagMatches: renewal.etag } : { etagDoesNotMatch: "*" },
-  })) throw new Error("manual_origin_authority_race");
+async function authorizeFreshOrigin(env: Env, job: ManualDiscoverCollectionJob) {
+  const active = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
+  if (!active || !same(active, job) || !resumeOpen(job)) throw new ManualOriginAuthorityDenied();
 }
 
 async function planCollection(env: Env, key: string): Promise<Plan> {
@@ -398,7 +294,8 @@ async function planCollection(env: Env, key: string): Promise<Plan> {
 
 // Called only from the existing private Queue consumer or repair wake. HTTP
 // requests, including a Discover refresh, never call this entrypoint.
-export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverCollectionJob, attempt = 1) {
+export async function runManualDiscoverCollection(env: Env, input: ManualDiscoverCollectionMessage, attempt = 1) {
+  const { proof, ...job } = input;
   if (!wellFormed(env, job)) return "denied";
   const bucket = env.CONTENT_BUCKET;
   const prefix = runKey(job);
@@ -416,7 +313,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   if (!resumeOpen(job)) return "expired";
   // The only record allowed to repair a lost write of request.json is the
   // exact singleton owner CAS. Past partitions are never moved or renewed.
-  if (!(active && same(active, job)) && (bound || !await confirmProtectedOwnerRun(job))) return "denied";
+  if (!(active && same(active, job)) && (bound || !admissionOpen(job) ||
+      await deterministicRunID(job.workflow_run_id) !== job.run_id || !await verifyManualDiscoverIdentity(job, proof))) return "denied";
   if (!await claimActive(env, job)) return "denied";
   if (!bound && !await bucket.put(prefix + "request.json", JSON.stringify(job), createOnce)) {
     const winning = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");
@@ -424,7 +322,6 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   }
   const leaseKey = prefix + "lease";
   const lease = await acquireLease(env, leaseKey);
-  let originBoundary: { cursor: number; page: number; positionEtag: string | null } | undefined;
   try {
     const global = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
     if (!global || !same(global, job) || await bucket.get(prefix + "hold.json")) return "denied";
@@ -439,7 +336,6 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
     const page = position.indexPage ?? 0;
     if (!Number.isSafeInteger(page) || page < 0) throw new Error("invalid_manual_position");
-    if (position.offset === 0) originBoundary = { cursor: position.cursor, page, positionEtag: stored?.etag ?? null };
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
@@ -456,7 +352,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     let continuationDelay = 2;
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
-        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
+        () => resumeOpen(job), () => authorizeFreshOrigin(env, job));
       if (result !== "continue") {
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
@@ -471,7 +367,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         const previous = page > 0
           ? await read<Capture>(env, prefix + "capture-" + sourcePageKey(position.cursor, page - 1) + ".json") : null;
         if (page > 0 && !previous?.indexContinuation?.pending.length) throw new Error("invalid_manual_capture");
-        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix),
+        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job),
           previous?.indexContinuation);
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
@@ -519,36 +415,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     await env.IMPORT_QUEUE.send(job, { delaySeconds: continuationDelay });
     return "advanced";
   } catch (error) {
-    if (error instanceof ManualOriginAuthorityDenied) {
-      if (error.withdrawn) {
-        // Authority was explicitly refused immediately before an unstarted
-        // origin. The existing leased cursor must also prove nothing at this
-        // boundary was captured or handed to the catalog queue.
-        const [owner, request, plan, position, currentLease] = await Promise.all([
-          bucket.get(ACTIVE_KEY), bucket.get(prefix + "request.json"), bucket.get(prefix + "plan.json"),
-          bucket.get(prefix + "position.json"), bucket.get(leaseKey),
-        ]);
-        const global = await owner?.json<ManualDiscoverCollectionJob>();
-        const bound = await request?.json<ManualDiscoverCollectionJob>();
-        if (!originBoundary || !owner?.etag || !global || !same(global, job) ||
-            !request?.etag || !bound || !same(bound, job) || !plan?.etag ||
-            currentLease?.etag !== lease || (position?.etag ?? null) !== originBoundary.positionEtag ||
-            !await cleanOriginBoundary(env, prefix, originBoundary.cursor, originBoundary.page, (await plan.json<Plan>()).entries[originBoundary.cursor])) {
-          throw new Error("manual_terminal_checkpoint_unverified");
-        }
-        const terminal: StopCheckpoint = {
-          kind: "origin_authority_unavailable", run_id: job.run_id, cursor: originBoundary.cursor,
-          ...(originBoundary.page ? { index_page: originBoundary.page } : {}),
-          request_etag: request.etag, plan_etag: plan.etag, position_etag: originBoundary.positionEtag,
-          active_etag: owner.etag, lease_etag: lease, held_at: stamp(),
-        };
-        if (!await bucket.put(prefix + "hold.json", JSON.stringify(terminal), createOnce)) {
-          throw new Error("manual_terminal_checkpoint_unverified");
-        }
-        return "held";
-      }
-      return "denied";
-    }
+    if (error instanceof ManualOriginAuthorityDenied) return "denied";
     throw error;
   } finally {
     await bucket.put(leaseKey, "", {

@@ -67,12 +67,12 @@ test("retired mail setup never substitutes welcome or sends, unrelated digest st
   assert.doesNotMatch(await preview.text(),/kindle|notion/i);
 });
 
-test("old scopes cannot be issued, rediscovered or silently upgraded, original records survive",async()=>{
+test("old scopes cannot be issued or upgraded, and only the owner can revoke the retained legacy token",async()=>{
   const cache=new Map();
   const env={ WORKER_SHARED_SECRET:secret,
     CONTENT_BUCKET:{ get:async key=>cache.has(key)?{
       json:async()=>JSON.parse(cache.get(key)),text:async()=>cache.get(key)}:null,
-      put:async(key,value)=>cache.set(key,value) } };
+      put:async(key,value)=>cache.set(key,value),delete:async key=>cache.delete(key) } };
   const issue=scopes=>handleIntegrationsRoute(request("integrations/tokens",{name:"old app",scopes},workerAuth),env);
   for(const scopes of [["kindle"],["read","Kindle"],["notion"]]) await rejected(await issue(scopes));
   assert.equal((await issue("kindle")).status,400);
@@ -99,6 +99,18 @@ test("old scopes cannot be issued, rediscovered or silently upgraded, original r
     assert.deepEqual(rows[0].scopes,scopes.length>1?["read"]:[]);
     assert.equal(cache.get(ownerKey),before);
   }
+  const revoke = headers => handleIntegrationsRoute(
+    new Request(api+"integrations/tokens/"+created.id,{method:"DELETE",headers}),env);
+  assert.equal((await revoke({...workerAuth,"X-ReaderPod-User-Id":"actor-b"})).status,404);
+  assert.equal((await verify()).ok,true);
+  const revoked = await revoke(workerAuth);
+  assert.equal(revoked.status,200);
+  assert.equal((await revoked.json()).revoked,true);
+  assert.equal((await verify()).ok,false);
+  const historical = JSON.parse(cache.get(ownerKey)).tokens[0];
+  assert.equal(historical.id,created.id);
+  assert.deepEqual(historical.scopes,["kindle","read"]);
+  assert.ok(historical.revoked_at);
 });
 
 // The decommissioning Worker must be safe before the Django rollout, during

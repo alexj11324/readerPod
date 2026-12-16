@@ -155,7 +155,8 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       return Response.json({items:rows,scanned:rows.length,next_cursor:next[r.lane]||""});
     }
     if(url===directory.feed_url && f.feed) return f.feed(init);
-    if(url.startsWith("https://"+site+"/") || url.startsWith("https://www."+site+"/")){
+    if(url.startsWith("https://"+site+"/") || url.startsWith("https://www."+site+"/") ||
+      f.syntheticOrigins?.has(new URL(url).hostname)){
       assert.equal(init.credentials,"omit");
       calls.push(url);
       if(f.origin)return f.origin(url);
@@ -220,6 +221,13 @@ test("the regular cron performs selection, free verification, paid recovery and 
 
 const cycle = {kind:"discover_cycle", day};
 const dayRoot = "discover/acquisition/v1/";
+async function legacyAuthorityFixture(f) {
+  // These historical transport fixtures intentionally predate ranking-only
+  // membership. Current publisher policy has its own exact-slate fixtures.
+  const {recommendations, ...release} = await f.read(PUBLISHED_READING_KEY);
+  await f.bucket.put(PUBLISHED_READING_KEY, JSON.stringify(release));
+  return release;
+}
 const aged = (n=1) => new Date(Date.now()-n*86400_000).toISOString();
 const progressKey = dayRoot+"progress.json";
 
@@ -724,7 +732,7 @@ test("overlapping scheduled deliveries collect one real RSS feed, approve it, an
     const feed=await response.json();
     assert.equal(feed.item_count,2);
     assert.equal(response.headers.get("cache-control"),"no-store");
-    assert.ok(feed.sections.flatMap(s=>s.cards).length>0);
+    assert.equal(feed.sections.flatMap(s=>s.cards).length,0); // Two co-publisher stories cannot fill a 5% slate.
   }
   assert.equal(runs(),1);
   assert.equal(f.posts.length,1);
@@ -2181,6 +2189,7 @@ test("the hourly revoke after an approved acquisition reaches feed, Top Picks an
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
+  await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
   async function result(){
     const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
@@ -2575,8 +2584,10 @@ async function priorPool(t,n) {
   await f.execute(cycle);
   const prior=await f.read(PUBLISHED_READING_KEY);
   assert.equal(prior.items.length,n);
-  // Only the day marker rolls; body and review timestamps remain real.
+  // Retain body/review timestamps, but roll both parts of the same synthetic
+  // publication epoch; a mismatched current slate must fail closed.
   prior.daily_run_date=aged(1).slice(0,10);
+  prior.recommendations.day=prior.daily_run_date;
   return {prior,f};
 }
 async function nextPool(t,from,n) {
@@ -2754,7 +2765,7 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   f.history.archive.push(article("inside-pg",{published_at:"2020-03-04T00:00:00Z"}));
   await f.start();
   await f.drain();
-  const previous=await f.read(PUBLISHED_READING_KEY);
+  const previous=await legacyAuthorityFixture(f);
   const daily=previous.items.find(i=>!i.catalog_source_id);
   const imported=previous.items.find(i=>i.catalog_source_id);
   assert.equal(previous.items.length,2);
@@ -2845,7 +2856,7 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
   f.history.archive.push(pg);
   await f.start();
   await f.drain();
-  const release=await f.read(PUBLISHED_READING_KEY);
+  const release=await legacyAuthorityFixture(f);
   assert.equal(release.items.length,4);
   const qualified=release.items.find(i=>i.catalog_source_id && i.canonical_url===pg.canonical_url);
   assert.ok(qualified);
@@ -2953,6 +2964,7 @@ test("temporary source pause passing the hourly sweep restores exact prior editi
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
+  await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
   async function result(){
     const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
@@ -4016,4 +4028,300 @@ test("an ordinary head redirect does not delegate cursor scope to a different or
   assert.equal(state.continuation,undefined);
   assert.equal(state.etag,undefined);
   assert.deepEqual(requests,[source.feedUrl,landing]);
+});
+
+
+test("#299 actual Daily starts from all qualified rows, serializes admission, and uses its slate in signed Discover", async t => {
+  const f=await setup(t,[]);
+  const sites = [
+    ["reuters.com", 12, "traditional_media"],
+    ["regular-publisher.example.org", 13, "traditional_media"],
+    ["independent-writer.example.org", 8, "independent_blog"],
+    // A genuine third ordinary story needs a final list of at least 60.
+    ...Array.from({length:55},(_,i)=>["magazine-"+i+".example.org",1,"traditional_media"]),
+  ];
+  const byHost = new Map();
+  f.directoryRows = sites.map(([domain, size, source_category], i) => {
+    const slug = "source-"+i;
+    const feed_url = "https://"+domain+"/specific-feed";
+    byHost.set(domain, source_category);
+    for(let n=0;n<size;n++) f.items.push(article(slug+"-"+n,{
+      canonical_url:"https://"+domain+"/articles/"+slug+"-"+n,
+      source_name:slug,source_slug:slug,source_domain:domain,
+      daily_feed_key:readingDigest(JSON.stringify([feed_url,domain,"rss"])),
+    }));
+    return {domain, slug, name:slug, feed_url, is_active:true, is_withdrawn:false, source_category};
+  });
+  // A qualified six-year-old original participates beside today's articles;
+  // this is not a "today's published_at" list or a replacement of old works.
+  const historic=article("old-unread",{published_at:"2020-03-04T00:00:00Z"});
+  f.history.archive.push(historic);
+  f.syntheticOrigins=new Set(byHost.keys());
+  const prose="Research reports establish a repeatable result under the public reading rules. ".repeat(24);
+  for(const row of [...f.items,historic]) await f.bucket.put(readingKey(row.canonical_url),JSON.stringify({
+    canonical_url:row.canonical_url,access_state:"public_full",markdown_body:prose,
+    quality_signals:{word_count:250},
+    blocks:Array.from({length:3},()=>({plain_text:prose})),
+  }),{customMetadata:{words:"250"}});
+  await assessCatalogBatch(f.env,f.items);
+  await f.save();
+  const acquire=await startFree(f);
+  assert.equal(acquire.length,f.items.length+1);
+  for(const x of acquire) await f.execute(x.body);
+  // Explicit simultaneous wake-up: both try the same authoritative parent.
+  let pinned=0, releaseReaders;
+  const barrier=new Promise(resolve=>{releaseReaders=resolve;});
+  const read=f.bucket.get;
+  f.bucket.get=async key=>{
+    const object=await read(key);
+    if(key===PUBLISHED_READING_KEY && pinned<2) {
+      if(++pinned===2) releaseReaders();
+      await barrier;
+    }
+    return object;
+  };
+  const projection={kind:"discover_publish",day};
+  const race=await Promise.allSettled([f.execute(projection),f.execute(projection)]);
+  f.bucket.get=read;
+  assert.equal(pinned,2);
+  assert.equal(race.filter(x=>x.status==="fulfilled").length,1);
+  assert.match(String(race.find(x=>x.status==="rejected").reason),/publication_changed/);
+  await f.execute(cycle);
+  await f.drain();
+  const release=await f.read(PUBLISHED_READING_KEY);
+  const report=await f.read(base+"complete.json");
+  assert.equal(release.items.length,f.items.length+1);
+  assert.equal(release.recommendations.day,day);
+  assert.deepEqual(report.published.recommendation_keys,release.recommendations.keys);
+  assert.ok(release.recommendations.keys.includes(historic.canonical_url));
+  const concentration = keys => {
+    const counts = new Map();
+    for(const key of keys) {
+      const host=new URL(key).hostname;
+      counts.set(host,(counts.get(host)??0)+1);
+    }
+    for(const [host,n] of counts) assert.ok(n*100<=keys.length*(host==="reuters.com"?10:5),host);
+    assert.ok((counts.get("independent-writer.example.org")??0)<=2);
+    assert.equal(new Set(keys).size,keys.length);
+    return counts;
+  };
+  const dailyCounts=concentration(release.recommendations.keys);
+  assert.equal(dailyCounts.get("regular-publisher.example.org"),3);
+  assert.equal(dailyCounts.get("reuters.com"),6);
+  assert.equal(dailyCounts.get("independent-writer.example.org"),2);
+
+  const readPolicy={"X-ReaderPod-Discover-Policy":"completed-v3"};
+  const membership=new Set(release.recommendations.keys);
+  const oldRead=new Set();
+  const ordinarySingles=release.items.filter(row=>row.source_domain.startsWith("magazine-"));
+  const historicApproved=release.items.find(row=>row.canonical_url===historic.canonical_url);
+  assert.ok(historicApproved && historicApproved.catalog_source_id);
+  const currentIndependent=release.items.filter(row=>
+    row.source_domain==="independent-writer.example.org" && membership.has(row.canonical_url));
+  assert.equal(currentIndependent.length,2);
+  const approvedOthers=release.items.filter(row=>row!==historicApproved &&
+    !ordinarySingles.includes(row) && !currentIndependent.includes(row) && membership.has(row.canonical_url));
+  const omitted=release.items.find(row=>!membership.has(row.canonical_url));
+  // This controlled backend order supplies both pages with real, sufficiently
+  // diverse recommendations. A thin page would legitimately exclude even
+  // the historical row after applying the actual denominator.
+  const backendFirst=[...ordinarySingles.slice(0,27),...approvedOthers.slice(0,4),omitted];
+  const backendNext=[historicApproved,...ordinarySingles.slice(27),...approvedOthers.slice(4),...currentIndependent];
+  const olderCursor="pg.1.0123456789abcdef01234567."+backendFirst.length;
+  const previousIndependent=release.items.filter(row=>
+    row.source_domain==="independent-writer.example.org" && !membership.has(row.canonical_url),
+  ).slice(0,2);
+  assert.equal(previousIndependent.length,2);
+  let lastPath, previousDaySnapshot=false;
+  try {
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-diversity",sub:"diversity-owner-fixture"}));
+    setContainerFetchForTests(async req=>{
+      const endpoint=new URL(req.url);
+      lastPath=endpoint.pathname;
+      const filter=req.headers.get("X-ReaderPod-Discover-Window");
+      const completed=filter?.split(",").flatMap((hash,i)=>oldRead.has(hash)?[i]:[]).join(",")||"-";
+      const headers={...readPolicy,"X-ReaderPod-Discover-Completed-V3":completed};
+      if(endpoint.pathname.endsWith("/top_picks"))return new Response(null,{status:204,headers});
+      if(endpoint.pathname.endsWith("/feed")) return Response.json({sections:[]},{headers});
+      assert.ok(endpoint.pathname.endsWith("/for_you"));
+      const page=endpoint.searchParams.get("cursor")===olderCursor;
+      const cards=page?previousDaySnapshot?[...backendNext,...previousIndependent]:backendNext:backendFirst;
+      return Response.json({cards,next_cursor:page?null:olderCursor},{headers});
+    });
+    const get=path=>worker.fetch(new Request("https://api.example/v1/discover/"+path,{
+      headers:{Authorization:"Bearer fixture-diversity"},
+    }),f.env,context);
+    const checked=async path=>{
+      const response=await get(path);
+      assert.equal(response.status,200, path);
+      const json=await response.json();
+      const keys=(json.cards??json.sections.flatMap(x=>x.cards)).map(x=>x.canonical_url);
+      concentration(keys);
+      assert.ok(keys.every(key=>membership.has(key)),path);
+      return [json,keys];
+    };
+    const [home,ids]=await checked("feed?limit_per_section=20&top_reserve=1");
+    assert.ok(ids.length>=20);
+    assert.equal(home.top_pick_refill,undefined);
+    oldRead.add(readingDigest(ids[0]));
+    const [,refresh]=await checked("feed?limit_per_section=20&refresh=1");
+    assert.ok(!refresh.includes(ids[0]));
+    const [edge,first]=await checked("sections/top_picks?limit=50");
+    assert.equal(lastPath,"/v1/discover/sections/top_picks");
+    assert.ok(first.length>=20 && edge.next_cursor);
+    let edgeNext=edge.next_cursor;
+    const cursors=new Set(), edgeSeen=new Set(first);
+    while(edgeNext) {
+      assert.ok(!cursors.has(edgeNext) && cursors.size <= release.recommendations.keys.length);
+      cursors.add(edgeNext);
+      const [page,keys]=await checked("sections/top_picks?limit=50&cursor="+encodeURIComponent(edgeNext));
+      for(const key of keys) {
+        assert.ok(!edgeSeen.has(key),"opaque continuation must not repeat an article");
+        edgeSeen.add(key);
+      }
+      assert.equal(page.continuation_state,page.next_cursor?"scan":"end");
+      edgeNext=page.next_cursor;
+    }
+    const [pg,pgIds]=await checked("sections/for_you?limit=50");
+    assert.equal(lastPath,"/v1/discover/sections/for_you");
+    assert.equal(pg.next_cursor,olderCursor);
+    const [pgRest,pgOther]=await checked("sections/for_you?limit=50&cursor="+encodeURIComponent(pg.next_cursor));
+    assert.equal(pgRest.next_cursor,null);
+    assert.equal(new Set([...pgIds,...pgOther]).size,pgIds.length+pgOther.length);
+    assert.ok(pgOther.includes(historic.canonical_url));
+    assert.ok(omitted && (await readingFilter(f.env))(omitted));
+
+    // Same signed reader after midnight, before and after today's real slate.
+    // Yesterday's different two independent works remain qualified in the
+    // body inventory and are explicitly offered by the projection.
+    const raw=await f.read(DISCOVER_CATALOG_R2_KEY);
+    const yesterday=aged(1);
+    const previousDay=yesterday.slice(0,10);
+    const previousKeys=previousIndependent.map(row=>row.canonical_url);
+    const oldIndependent=release.recommendations.independent["independent-writer.example.org"];
+    assert.ok(oldIndependent.every(key=>!previousKeys.includes(key)));
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({
+      ...raw,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+    }));
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+      ...release,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+      recommendations:{
+        day:previousDay,
+        keys:release.recommendations.keys.filter(key=>!oldIndependent.includes(key)).concat(previousKeys),
+        independent:{...release.recommendations.independent,"independent-writer.example.org":previousKeys},
+      },
+    }));
+    oldRead.clear();
+    previousDaySnapshot=true;
+    const pgNextRoute="sections/for_you?limit=50&cursor="+encodeURIComponent(olderCursor);
+    const indie = keys=>keys.filter(key=>new URL(key).hostname==="independent-writer.example.org");
+    const [,waiting]=await checked(pgNextRoute);
+    assert.ok(waiting.length>=20);
+    assert.deepEqual(indie(waiting),[]);
+    previousDaySnapshot=false;
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify(raw));
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(release));
+    const [,currentDay]=await checked(pgNextRoute);
+    assert.ok(indie(currentDay).length>0);
+    assert.ok(new Set([...indie(waiting),...indie(currentDay)]).size<=2);
+    // A malformed *present* current slate is not allowed to go down the
+    // legacy recommendation path through any of the three public responses.
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+      ...release,recommendations:{...release.recommendations,keys:17},
+    }));
+    for(const route of ["feed","sections/top_picks?limit=50","sections/for_you?limit=50"]) {
+      assert.equal((await get(route)).status,503,route);
+    }
+    await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(release));
+  } finally {
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  }
+  assert.equal(f.posts.length,0);
+  assert.deepEqual(await f.read(base+"complete.json"),report);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),release);
+});
+
+test("a list removal restores only a current active exact source", async () => {
+  const { sourcePollingDisposition } = await import("../discover.ts");
+  const domain = "journal.fixture.example";
+  const source = Object.freeze({ domain, feedUrl: "https://feeds." + domain + "/rss", isActive: true });
+  const active = Object.freeze({ is_active: true, is_withdrawn: false });
+  const paused = Object.freeze({ is_active: false, is_withdrawn: false });
+  const withdrawn = Object.freeze({ is_active: false, is_withdrawn: true });
+  const approved = new Set([domain]), removed = new Set();
+  assert.equal(sourcePollingDisposition(source, active, true, approved), "policy_hold");
+  assert.equal(sourcePollingDisposition(source, active, true, removed), "active");
+  assert.equal(sourcePollingDisposition({...source, domain: "display.fixture.example"}, active, true, approved), "policy_hold");
+  assert.equal(sourcePollingDisposition({...source, feedUrl: "https://independent.fixture.example/rss"}, active, true, approved), "policy_hold");
+  const neighbor = { ...source, domain: "not-"+domain, feedUrl: "https://not-"+domain+"/rss" };
+  assert.equal(sourcePollingDisposition(neighbor, active, true, approved), "active");
+  for (const policy of [approved, removed]) {
+    assert.equal(sourcePollingDisposition(source, paused, true, policy), "paused");
+    assert.equal(sourcePollingDisposition(source, withdrawn, true, policy), "withdrawn");
+    assert.equal(sourcePollingDisposition(source, undefined, false, policy), "unverified");
+    assert.equal(sourcePollingDisposition(source, active, false, policy), "unverified");
+    assert.equal(sourcePollingDisposition({...source, isActive: false}, active, true, policy), "paused");
+  }
+  assert.deepEqual(active, { is_active: true, is_withdrawn: false });
+});
+
+test("ordinary scheduled polling will not use an incomplete or cached directory to grant a source", async t => {
+  const f = await setup(t, []);
+  const row = (slug, flags) => ({
+    slug, name: "Synthetic journal " + slug, domain: slug+".fixture.example",
+    feed_url: "https://"+slug+".fixture.example/rss", adapter: "rss",
+    kind: "publisher", source_category: "traditional_media", ...flags,
+  });
+  const active = row("approved", {is_active: true, is_withdrawn: false});
+  const paused = row("manual-pause", {is_active: false, is_withdrawn: false});
+  const withdrawn = row("withdrawn", {is_active: false, is_withdrawn: true});
+  const conflict = row("conflict", {is_active: true, is_withdrawn: false});
+  const incompatibleAlias = {...conflict, feed_url: conflict.feed_url+"/", is_active:false};
+  const missingLifecycle = row("missing-lifecycle", {is_active: true, is_withdrawn: false});
+  const embedded = CURATED_DISCOVER_SOURCES.find(s => s.adapter === "rss" && s.isActive !== false);
+  assert.ok(embedded, "fixture needs an independently known embedded feed");
+  const requests = [];
+  let stale = true;
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/catalog/source-directory") || url.endsWith("/catalog/source-states")) {
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.redirect, "manual");
+      assert.equal(new Headers(init.headers).get("x-worker-secret"),"example");
+      return url.endsWith("/source-directory")
+        ? Response.json({sources:[active,paused,withdrawn,conflict,incompatibleAlias,missingLifecycle]},
+          {headers:stale ? {Age:"1"} : {}})
+        : Response.json({sources:[active,paused,withdrawn,conflict,incompatibleAlias,
+          {feed_url:embedded.feedUrl, is_active:true, is_withdrawn:false}]});
+    }
+    if (url === active.feed_url) {
+      requests.push(url);
+      return new Response('<rss version="2.0"><channel><title>Empty Synthetic Journal</title></channel></rss>',
+        {headers:{"content-type":"application/rss+xml"}});
+    }
+    if (url.includes(".fixture.example/") || url === embedded.feedUrl) {
+      requests.push(url);
+      throw Error("an unverified feed was attempted");
+    }
+    return baseFetch(input, init);
+  });
+  const run = () => refreshDiscoverCatalog(f.env, undefined, undefined, {dailyRunDate:day});
+  await f.bucket.delete(marker);
+  await assert.rejects(run, /free_refresh_directory_unavailable/);
+  assert.deepEqual(requests, [], "old cache status cannot authorize any origin");
+  assert.equal(await f.read(marker),undefined);
+  stale = false;
+  await run();
+  assert.deepEqual(requests,[active.feed_url]);
+  const receipt = await f.read(marker);
+  assert.equal(receipt.collection_verified_empty,true);
+  const reasons = reference => receipt.sourceSettlement.find(entry => entry.feedRef === readingDigest(reference))?.notAttempted;
+  const reasonFor = domain => receipt.sourceSettlement.find(entry => entry.publisher === domain)?.notAttempted;
+  assert.equal(reasonFor(paused.domain), "paused");
+  assert.equal(reasonFor(withdrawn.domain), "withdrawn");
+  assert.equal(reasonFor(conflict.domain), "paused");
+  assert.equal(reasonFor(missingLifecycle.domain), "unverified");
+  assert.equal(reasons(embedded.feedUrl), "unverified");
 });
