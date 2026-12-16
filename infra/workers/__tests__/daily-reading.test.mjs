@@ -135,6 +135,9 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       return f.arrivals(JSON.parse(init.body));
     }
     if(f.channels?.some(feed=>feed.feed_url===url))return f.poll(url,init);
+    if(url==="https://backend.example/v1/discover/catalog/source-directory?purpose=acquisition") {
+      return Response.json({purpose:"acquisition",sources:f.unavailable?[]:f.directoryRows??[directory]});
+    }
     if(url==="https://backend.example/v1/discover/catalog/source-directory" ||
       url==="https://backend.example/v1/discover/catalog/source-states") {
       return Response.json({sources:f.unavailable?[]:f.directoryRows??[directory]});
@@ -2102,7 +2105,7 @@ function measuredRawCatalog(f) {
 
 for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","feed-only","expired",
   "missing","new-version","wrong-key","weak","missing-version","wrong-size","partial","failed",
-  "bare-304","cached-directory","malformed-alias","unrecognized-version","weaker-origin"])
+  "bare-304","cached-directory","wrong-purpose","malformed-alias","unrecognized-version","weaker-origin"])
 test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   const f=await setup(t,["free"]);
   const [{body}]=await startFree(f);
@@ -2115,14 +2118,15 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   let directoryCalls=0;
   const orig=globalThis.fetch;
   t.mock.method(globalThis,"fetch",(input,init)=>{
-    if(!String(input).endsWith("/catalog/source-directory"))return orig(input,init);
+    if(!String(input).endsWith("/catalog/source-directory?purpose=acquisition"))return orig(input,init);
     directoryCalls++;
     assert.equal(init.cache,"no-store");
     assert.equal(init.redirect,"manual");
     assert.equal(init.headers["Cache-Control"],"no-store, no-cache");
     if(directoryCalls>1){
       if(mode==="bare-304")return new Response(null,{status:304});
-      if(mode==="cached-directory")return Response.json({sources:[f.directory]},
+      if(mode==="wrong-purpose")return Response.json({sources:[f.directory]});
+      if(mode==="cached-directory")return Response.json({purpose:"acquisition",sources:[f.directory]},
         {headers:{"Age":"1","CF-Cache-Status":"HIT"}});
     }
     return orig(input,init);

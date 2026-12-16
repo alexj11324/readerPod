@@ -518,6 +518,55 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["is_withdrawn"] is True
 
 
+def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    root = "/discover/catalog/source-directory"
+    domains = ["active.publisher.example", "rolling.publisher.example", "withdrawn.publisher.example"]
+    DiscoverySource.objects.bulk_create([
+        DiscoverySource(name=f"Synthetic feed {i}", feed_url=f"https://{domain}/Feed", site_domain=domain,
+                        is_active=i != 2, is_withdrawn=i == 2, default_topics=["science"])
+        for i, domain in enumerate(domains)
+    ] + [
+        DiscoverySource(name="Synthetic peer case variant", feed_url=f"https://{domains[0]}/feed",
+                        site_domain=domains[0], is_active=False),
+    ])
+    author = AuthorProfile.objects.create(display_name="Synthetic rolling author", normalized_name="synthetic rolling author",
+                                          primary_domain=domains[1], feed_url=f"https://{domains[1]}/Feed")
+    AuthorIdentity.objects.create(author=author, platform="substack", domain="www." + domains[1])
+    noise = AuthorProfile.objects.bulk_create([
+        AuthorProfile(display_name=f"Synthetic unrelated author {i}", normalized_name=f"unrelated author {i}",
+                      primary_domain=f"unrelated-{i}.example", feed_url=f"https://unrelated-{i}.example/feed")
+        for i in range(600)
+    ])
+    AuthorIdentity.objects.bulk_create([
+        AuthorIdentity(author=author, platform="web", domain=author.primary_domain, feed_url=author.feed_url)
+        for author in noise
+    ])
+    with CaptureQueriesContext(connection) as legacy_queries:
+        legacy = catalog_sync_client.get(root, headers=_AUTH)
+    with CaptureQueriesContext(connection) as scoped_queries:
+        scoped = catalog_sync_client.get(root + "?purpose=acquisition", headers=_AUTH)
+    assert legacy.status_code == scoped.status_code == 200
+    assert scoped.json()["purpose"] == "acquisition"
+    keys = ("slug", "name", "domain", "feed_url", "adapter", "source_category", "is_active", "is_withdrawn")
+    def exact(rows):
+        return [tuple(row[k] for k in keys) for row in rows]
+    assert exact(legacy.json()["sources"]) == exact(scoped.json()["sources"])
+    assert len(scoped.json()["sources"]) == 4
+    rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
+    assert rows[f"https://{domains[0]}/Feed"]["is_active"]
+    assert not rows[f"https://{domains[0]}/feed"]["is_active"]
+    assert rows[f"https://{domains[1]}/Feed"]["source_category"] == "substack"
+    assert rows[f"https://{domains[2]}/Feed"]["is_withdrawn"]
+    assert all(row["default_author"] is None and not row["topics"] for row in rows.values())
+    assert len(scoped_queries) < len(legacy_queries)
+    sql = " ".join(q["sql"].lower() for q in scoped_queries)
+    assert "discovery_author_profile" not in sql and "substack" in sql
+    assert catalog_sync_client.get(root + "?purpose=acquisition").status_code == 401
+
+
 def test_catalog_source_directory_recognizes_custom_substack_without_an_alias_feed(catalog_sync_client):
     profile = AuthorProfile.objects.create(
         display_name="Research Writer", normalized_name="research writer", primary_domain="essays.example"

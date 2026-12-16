@@ -59,8 +59,9 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 // always wins. A curator cannot authorize a new host by describing it as its own.
 export async function activeReadingSources(
   env: DiscoverEnv, mode: "active" | "withdrawn" = "active", publicationFacts?: ReadonlySet<string>,
+  purpose?: "acquisition",
 ) {
-  const rows = await fetchDiscoverCatalogSourceDirectory(env, "current");
+  const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", purpose);
   if (!rows.length) return null;
   // The exact existing transport digest, not a folded alias or hostname,
   // is authoritative for destructive removal from the published edition.
@@ -224,7 +225,8 @@ function strongCatalogObject(value: R2Object): value is R2Object & { version: st
 
 export function acquisitionEvidence(env: DiscoverEnv, day: string, item: DiscoverCatalogArticle) {
   const pin: CatalogPin = {};
-  return async () => (await verifyArticles(env, day, [item], undefined, pin)).has(item.canonical_url);
+  return async () => (await verifyArticles(env, day, [item], undefined, pin, false, undefined, "acquisition"))
+    .has(item.canonical_url);
 }
 
 export async function readDailyCatalog(env: DiscoverEnv, day: string) {
@@ -327,7 +329,7 @@ async function verifyArticles(
     current: () => ReadonlyMap<string, DiscoverCatalogArticle>;
     facts: () => ReturnType<typeof rssOnlyOrigins>;
     directory: () => ReturnType<typeof activeReadingSources>;
-  },
+  }, purpose?: "acquisition",
 ) {
   const valid = new Set<string>();
   if (!articles.length) return valid;
@@ -336,7 +338,7 @@ async function verifyArticles(
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
     const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
-    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env)) : directory;
+    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", facts, purpose)) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {
