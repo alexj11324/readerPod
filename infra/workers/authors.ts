@@ -5764,25 +5764,30 @@ export function countEditorialBibliographyWorks(
         published_at?: string | null;
         summary?: string | null;
       }>
-    | undefined
+    | undefined,
+  stopAt = Number.POSITIVE_INFINITY,
 ): number {
   if (!Array.isArray(articles)) return 0;
-  return articles.filter((article) => {
+  let count = 0;
+  for (const article of articles) {
     // Count only items that pass objective editorial hygiene. Intermediate archive/index
     // extraction can see catalog, event, chrome, or award-news links before createArticleAppender
     // drops them; counting those rows here would prematurely stop archive/targeted discovery.
-    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) return false;
+    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) continue;
     const kind = normalizeAuthorContentKind(article.content_kind, {
       url: article.url,
       title: article.title,
       audioUrl: article.audio_url,
       authoritative: article.kind_authoritative === true,
     });
-    if (kind === "article" || kind === "newsletter") return true;
     // X timeline volume is not bibliography evidence. Only a positive long-form proof —
     // FxTwitter's article object or a structural `/article/` URL — may satisfy the textual target.
-    return kind === "x_article" && hasVerifiedXArticleEvidence(article);
-  }).length;
+    if (kind === "article" || kind === "newsletter" || (kind === "x_article" && hasVerifiedXArticleEvidence(article))) {
+      count++;
+      if (count >= stopAt) break;
+    }
+  }
+  return count;
 }
 
 function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boolean {
@@ -5821,20 +5826,12 @@ export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRec
     if (cause) return true;
     if (edge.recall_exhausted !== true) return true;
   }
-  const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
-  const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
-  const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
-  if (!needsBackfill) return false;
-  if (record.bibliography_exhausted === true) {
-    // Exhaustion is only terminal for records written by the current discovery strategy.
-    // Older registries may have been marked exhausted before targeted byline/publication-index
-    // discovery existed; those sparse records must be revalidated once instead of staying frozen.
-    return (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
-  }
-  // Revalidate until the textual bibliography reaches the documented initial target (20)
-  // or a legitimate terminal exhausted marker exists. Podcast/video appearances are useful
-  // supplemental works, but they must not satisfy the requirement to find the author's articles.
-  return true;
+  // Exact current exhaustion is already the decision unless earlier checks found
+  // unresolved evidence. Otherwise, only a threshold count is needed on this hot path.
+  if (record.bibliography_exhausted === true &&
+      (record.bibliography_discovery_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION) return false;
+  return (!record.avatar_r2_key && !record.avatar_source_url) ||
+    countEditorialBibliographyWorks(record.articles, MIN_SUFFICIENT_ARTICLES) < MIN_SUFFICIENT_ARTICLES;
 }
 
 export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "native_rss" | "none"; articles: ReadonlyArray<unknown> }): boolean {

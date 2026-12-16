@@ -43,7 +43,7 @@ import {
   normalizeRegistryArticle,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorById, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorById, handleAuthorEnrichQueue, handleAuthorResolve, shouldRevalidateIncompleteAuthorRecord } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -1218,6 +1218,34 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(hannahRes.record?.display_name, "Hannah Wohl");
     assert.equal(hannahRes.record?.articles[0].title, "Hannah Story");
     assert.equal(bareRes.hit, false, "Bare domain lookup MUST fail closed for multi-author publications");
+  });
+
+  it("does not scan a whole bibliography during ordinary repair admission", () => {
+    const work = (i) => ({
+      title: `An editorial essay about bounded reading ${i}`,
+      url: `https://work-bound.example/articles/${i}`,
+      content_kind: "article",
+    });
+    const neverNeeded = {
+      get title() { throw new Error("work beyond the evidence boundary was inspected"); },
+      url: "https://work-bound.example/articles/not-needed",
+    };
+    const resolved = {
+      domain: "work-bound.example",
+      avatar_source_url: "https://work-bound.example/portrait.jpg",
+      enrichment_status: "completed",
+      bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+    };
+    const exhausted = { ...resolved, bibliography_exhausted: true, articles: [neverNeeded] };
+    assert.equal(shouldRevalidateIncompleteAuthorRecord(exhausted, true), false);
+    assert.equal(shouldRevalidateIncompleteAuthorRecord({
+      ...exhausted,
+      next_archive_urls: ["https://work-bound.example/page/2"],
+    }, true), true);
+    const atThreshold = Array.from({ length: 20 }, (_, i) => work(i));
+    assert.equal(shouldRevalidateIncompleteAuthorRecord({ ...resolved, articles: [...atThreshold, neverNeeded] }), false);
+    assert.equal(shouldRevalidateIncompleteAuthorRecord({ ...resolved, articles: atThreshold.slice(1) }), true);
   });
 
   it("serves old complete author views with no enrichment and queues an incomplete author only once", async () => {
