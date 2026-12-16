@@ -1840,7 +1840,29 @@ extension ReaderPodIsolatedJourneyUITests {
             XCTFail(message)
             return nil
         }
-        guard menuItems.firstMatch.waitForExistence(timeout: 8) else {
+        @MainActor func nativeActions() -> [XCUIElement]? {
+            let compact = menuItems.allElementsBoundByIndex.filter { $0.exists && $0.isEnabled && $0.isHittable }
+            // In the captured iOS AX5 tree, expansion rehosts native edit
+            // actions as buttons inside cells of a separate collection, not
+            // in the Edit Note form. Scope to that action signature.
+            let collections = app.collectionViews
+                .containing(NSPredicate(format: "label == %@", "Paste"))
+                .allElementsBoundByIndex
+            let insertion: Set<String> = ["Paste", "Select", "Select All", "AutoFill"]
+            let selection: Set<String> = ["Cut", "Copy", "Paste"]
+            var expanded: [[XCUIElement]] = []
+            for collection in collections where collection.exists {
+                guard !collection.textViews["reader.note.editor"].exists else { continue }
+                let buttons = collection.cells.buttons.allElementsBoundByIndex.filter { $0.exists }
+                let labels = Set(buttons.map(\.label))
+                guard insertion.isSubset(of: labels) || selection.isSubset(of: labels) else { continue }
+                expanded.append(buttons.filter { $0.isEnabled && $0.isHittable })
+            }
+            guard expanded.count <= 1 else { return nil }
+            return compact + (expanded.first ?? [])
+        }
+        if nativeActions()?.isEmpty != false, !menuItems.firstMatch.waitForExistence(timeout: 8),
+           nativeActions()?.isEmpty != false {
             return fail("Native edit menu did not appear for \(title)")
         }
 
@@ -1851,7 +1873,9 @@ extension ReaderPodIsolatedJourneyUITests {
                 return fail("The original seeded note editor is no longer available for \(title)")
             }
 
-            let visible = menuItems.allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+            guard let visible = nativeActions() else {
+                return fail("Multiple native edit collections while looking for \(title)")
+            }
             let labels = visible.map(\.label).sorted()
             guard !labels.isEmpty, visitedPages.insert(labels).inserted else {
                 return fail("Native edit menu is missing or did not advance while looking for \(title)")
@@ -1891,10 +1915,8 @@ extension ReaderPodIsolatedJourneyUITests {
                 predicate: NSPredicate(format: "exists == true AND hittable == true"), object: requested
             )
             if XCTWaiter().wait(for: [ready], timeout: 2) != .completed {
-                let settled = menuItems.allElementsBoundByIndex
-                    .filter { $0.exists && $0.isHittable }
-                    .map(\.label).sorted()
-                guard !settled.isEmpty, settled != labels, !visitedPages.contains(settled) else {
+                guard let settled = nativeActions()?.map(\.label).sorted(),
+                      !settled.isEmpty, settled != labels, !visitedPages.contains(settled) else {
                     return fail("No hittable native \(title) or changed menu page after Next Page")
                 }
             }
