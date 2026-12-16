@@ -96,12 +96,9 @@ public struct ArticleReaderView: View {
         return activeIdx < centeredIdx
     }
 
-    private func updateVisibleBlocks(_ visibleIDs: [String]) {
-        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visibleIDs.isEmpty else { return }
+    private func updateVisibleBlocks(_ blocks: [ContentBlock], visibleIDs: [String]) {
+        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visibleIDs.isEmpty, !blocks.isEmpty else { return }
         let visibleSet = Set(visibleIDs)
-        guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
-        let blocks = displayBlocks
-        guard !blocks.isEmpty else { return }
         let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
         guard !orderedVisible.isEmpty else { return }
         let proseVisible = orderedVisible.filter {
@@ -117,6 +114,7 @@ public struct ArticleReaderView: View {
             let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
             nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
         }
+        guard nextFrames != scrollMetrics.blockFrames else { return }
         scrollMetrics.blockFrames = nextFrames
         recomputeViewportAnchors(blocks: blocks)
     }
@@ -227,6 +225,7 @@ public struct ArticleReaderView: View {
                 let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
                 let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
                 let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
+                let renderedOwnerID = LiveServicesManager.currentUserID
                 let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
                     LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
                 }
@@ -424,7 +423,13 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { visibleIDs in
-                    updateVisibleBlocks(visibleIDs)
+                    let latest = liveItem
+                    guard renderedOwnerID == LiveServicesManager.currentUserID,
+                          currentItem.id == latest.id, currentItem.articleID == latest.articleID,
+                          currentItem.accessState == latest.accessState,
+                          articleContentVersion == ArticleDocumentProjectionCache.shared.contentVersion(for: latest.articleID)
+                    else { return }
+                    updateVisibleBlocks(blocks, visibleIDs: visibleIDs)
                 }
                 .readerPodSoftScrollEdges(hideTopEdge: showBrandMasthead && !isScrolledPastMasthead)
                 .toolbarColorScheme(
