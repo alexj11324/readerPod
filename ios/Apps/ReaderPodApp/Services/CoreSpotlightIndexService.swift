@@ -699,7 +699,7 @@ public actor CoreSpotlightIndexService {
                 }
             } catch {
                 hadClientError = true
-                logger.error("Core Spotlight deleteAllItems failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("Core Spotlight deleteAllItems failed: \(error.localizedDescription, privacy: .private)")
             }
         } else {
             if !plan.domainIdentifiersToDelete.isEmpty {
@@ -714,7 +714,7 @@ public actor CoreSpotlightIndexService {
                     }
                 } catch {
                     hadClientError = true
-                    logger.error("Core Spotlight deleteItems(withDomainIdentifiers:) failed: \(error.localizedDescription, privacy: .public)")
+                    logger.error("Core Spotlight deleteItems(withDomainIdentifiers:) failed: \(error.localizedDescription, privacy: .private)")
                 }
             }
 
@@ -727,7 +727,7 @@ public actor CoreSpotlightIndexService {
                         deletedItemsCount += chunk.count
                     } catch {
                         hadClientError = true
-                        logger.error("Core Spotlight deleteItems(withIdentifiers:) failed: \(error.localizedDescription, privacy: .public)")
+                        logger.error("Core Spotlight deleteItems(withIdentifiers:) failed: \(error.localizedDescription, privacy: .private)")
                     }
                 }
             }
@@ -773,7 +773,7 @@ public actor CoreSpotlightIndexService {
                 }
             } catch {
                 hadClientError = true
-                logger.error("Core Spotlight indexDocuments batch failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("Core Spotlight indexDocuments batch failed: \(error.localizedDescription, privacy: .private)")
             }
             await Task.yield()
         }

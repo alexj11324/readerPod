@@ -38,15 +38,12 @@ struct LanguageAudioSettingsView: View {
                 return .explicit(store.languagePreferences.preferredReadLanguage)
             },
             set: { newChoice in
-                switch newChoice {
-                case .system:
-                    let systemLang = LanguagePreferences.defaultPreferredLanguage()
-                    LanguagePreferences.shared.followsSystemLanguage = true
-                    store.languagePreferences.preferredReadLanguage = systemLang
-                case .explicit(let lang):
-                    LanguagePreferences.shared.followsSystemLanguage = false
-                    store.languagePreferences.preferredReadLanguage = lang
+                let selection: SupportedLanguage? = switch newChoice {
+                case .system: nil
+                case .explicit(let language): language
                 }
+                store.languagePreferences.preferredReadLanguage =
+                    LanguagePreferences.shared.selectReadingLanguage(selection)
             }
         )
     }
@@ -91,6 +88,7 @@ struct LanguageAudioSettingsView: View {
         List {
             translationSection
             audioSection
+            SpeechModelSection(store: store)
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Language & Audio")
@@ -146,20 +144,20 @@ struct LanguageAudioSettingsView: View {
         let systemLangLabel = "System (\(cleanLanguageName(LanguagePreferences.defaultPreferredLanguage())))"
 
         Section {
-            Picker(selection: readingLanguageSelection) {
-                Text(systemLangLabel)
-                    .tag(ReadingLanguageChoice.system)
-                ForEach(SupportedLanguage.allCases) { lang in
-                    Text(cleanLanguageName(lang))
-                        .tag(ReadingLanguageChoice.explicit(lang))
-                }
-            } label: {
-                Text("Reading Language")
-                    .font(DesignTokens.Typography.body)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+            let selected = readingLanguageSelection.wrappedValue
+            let currentLabel = switch selected {
+            case .system: systemLangLabel
+            case .explicit(let language): cleanLanguageName(language)
             }
-            .pickerStyle(.menu)
-            .tint(DesignTokens.Colors.textSecondary)
+            languageMenu("Reading Language", value: currentLabel) {
+                Picker("Reading Language", selection: readingLanguageSelection) {
+                    Text(systemLangLabel).tag(ReadingLanguageChoice.system)
+                    ForEach(SupportedLanguage.allCases) { language in
+                        Text(cleanLanguageName(language)).tag(ReadingLanguageChoice.explicit(language))
+                    }
+                }
+                .pickerStyle(.inline)
+            }
             .accessibilityIdentifier("settings.language.preferred")
 
             Toggle(isOn: $store.languagePreferences.autoTranslateArticles) {
@@ -169,18 +167,13 @@ struct LanguageAudioSettingsView: View {
             }
             .accessibilityIdentifier("settings.language.autoTranslate")
 
-            Picker(selection: translationLayoutSelection) {
-                Text(ReaderLanguageMode.bilingual.shortLabel)
-                    .tag(ReaderLanguageMode.bilingual)
-                Text(ReaderLanguageMode.fullTranslation.shortLabel)
-                    .tag(ReaderLanguageMode.fullTranslation)
-            } label: {
-                Text("Layout")
-                    .font(DesignTokens.Typography.body)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+            languageMenu("Layout", value: translationLayoutSelection.wrappedValue.shortLabel) {
+                Picker("Layout", selection: translationLayoutSelection) {
+                    Text(ReaderLanguageMode.bilingual.shortLabel).tag(ReaderLanguageMode.bilingual)
+                    Text(ReaderLanguageMode.fullTranslation.shortLabel).tag(ReaderLanguageMode.fullTranslation)
+                }
+                .pickerStyle(.inline)
             }
-            .pickerStyle(.menu)
-            .tint(DesignTokens.Colors.textSecondary)
             .accessibilityIdentifier("settings.language.readerMode")
 
             Toggle(isOn: $store.languagePreferences.translateDiscoverCards) {
@@ -274,20 +267,19 @@ struct LanguageAudioSettingsView: View {
             .accessibilityIdentifier("settings.audio.autoDetect")
 
             if !ttsAutoDetectLanguage {
-                Picker(selection: voiceLanguageSelection) {
-                    Text("Match Reading Language")
-                        .tag(VoiceLanguageChoice.followReadingLanguage)
-                    ForEach(SupportedLanguage.allCases) { lang in
-                        Text(cleanLanguageName(lang))
-                            .tag(VoiceLanguageChoice.explicit(lang))
-                    }
-                } label: {
-                    Text("Voice Language")
-                        .font(DesignTokens.Typography.body)
-                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                let label = switch voiceLanguageSelection.wrappedValue {
+                case .followReadingLanguage: "Match Reading Language"
+                case .explicit(let language): cleanLanguageName(language)
                 }
-                .pickerStyle(.menu)
-                .tint(DesignTokens.Colors.textSecondary)
+                languageMenu("Voice Language", value: label) {
+                    Picker("Voice Language", selection: voiceLanguageSelection) {
+                        Text("Match Reading Language").tag(VoiceLanguageChoice.followReadingLanguage)
+                        ForEach(SupportedLanguage.allCases) { lang in
+                            Text(cleanLanguageName(lang)).tag(VoiceLanguageChoice.explicit(lang))
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
                 .accessibilityIdentifier("settings.audio.language")
             }
 
@@ -363,15 +355,29 @@ struct LanguageAudioSettingsView: View {
         }
     }
 
-    private func cleanLanguageName(_ language: SupportedLanguage) -> String {
-        switch language {
-        case .zhHans: return "简体中文"
-        case .en: return "English"
-        case .ja: return "日本語"
-        case .ko: return "한국어"
-        case .es: return "Español"
-        case .fr: return "Français"
+    private func cleanLanguageName(_ language: SupportedLanguage) -> String { language.displayName }
+
+    /// The label, white space and current value are one native menu control.
+    private func languageMenu<Options: View>(
+        _ title: String, value: String, @ViewBuilder options: () -> Options
+    ) -> some View {
+        Menu {
+            options()
+        } label: {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    Text(value).fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.medium))
+                }.foregroundStyle(.secondary)
+            } label: {
+                Text(title).foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 
     private func formattedSpeedLabel(_ rate: Double) -> String {

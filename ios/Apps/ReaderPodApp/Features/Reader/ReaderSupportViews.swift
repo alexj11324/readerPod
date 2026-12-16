@@ -10,6 +10,7 @@ import UIKit
 public struct AccessStateBannerView: View {
     public let accessState: AccessState
     public let fallbackReason: String?
+    let isConfirmedLink: Bool
     public let surfaceColor: Color?
     public let onOpenOriginal: () -> Void
     public let onRetry: (() -> Void)?
@@ -17,12 +18,14 @@ public struct AccessStateBannerView: View {
     public init(
         accessState: AccessState,
         fallbackReason: String? = nil,
+        isConfirmedLink: Bool = false,
         surfaceColor: Color? = nil,
         onOpenOriginal: @escaping () -> Void,
         onRetry: (() -> Void)? = nil
     ) {
         self.accessState = accessState
         self.fallbackReason = fallbackReason
+        self.isConfirmedLink = isConfirmedLink
         self.surfaceColor = surfaceColor
         self.onOpenOriginal = onOpenOriginal
         self.onRetry = onRetry
@@ -80,36 +83,42 @@ public struct AccessStateBannerView: View {
 
     private var iconName: String {
         switch accessState {
+        case .metadataOnly: return "link"
         case .paywallPreview: return "lock.fill"
         case .partialExtraction: return "exclamationmark.triangle.fill"
         case .fetchFailed: return "wifi.exclamationmark"
         case .unsupportedFormat: return "doc.questionmark"
-        case .publicFull, .authorizedFull: return "checkmark.shield"
+        case .publicFull, .authorizedFull: return "doc.questionmark"
         }
     }
 
     private var tintColor: Color {
         switch accessState {
-        case .paywallPreview: return .secondary
+        case .metadataOnly, .paywallPreview: return .secondary
         case .partialExtraction: return .orange
         case .fetchFailed: return .red
         case .unsupportedFormat: return .secondary
-        case .publicFull, .authorizedFull: return .green
+        case .publicFull, .authorizedFull: return .secondary
         }
     }
 
-    private var titleText: String {
+    var titleText: String {
         switch accessState {
+        case .metadataOnly: return isConfirmedLink ? "Link only" : "Article details only"
         case .paywallPreview: return "Subscriber-Only Article"
         case .partialExtraction: return "Preview Only"
         case .fetchFailed: return "Open Original Page"
         case .unsupportedFormat: return "Open in Safari"
-        case .publicFull, .authorizedFull: return "Full Text Available"
+        // This is a warning, never a rights badge. The publisher may
+        // permit full text even though no complete copy has arrived.
+        case .publicFull, .authorizedFull: return "Full text unavailable"
         }
     }
 
-    private var detailText: String {
+    var detailText: String {
         switch accessState {
+        case .metadataOnly:
+            return "Only the article details are available here. Open the publisher’s page to read it."
         case .paywallPreview:
             return "Sign in on the publisher's site to read the full article with your subscription."
         case .partialExtraction:
@@ -119,7 +128,85 @@ public struct AccessStateBannerView: View {
         case .unsupportedFormat:
             return "View this file directly in Safari."
         case .publicFull, .authorizedFull:
-            return ""
+            return onRetry == nil ? "Open the original page to read it." : "Try again or open the original page to read it."
+        }
+    }
+}
+
+/// Only durable deliveries with an authorized, unchanged provisional row
+/// have this affordance. An audio URL uses the transcript reader, not the article reader.
+struct SharedLinkDeliveryNotice: View {
+    let store: ReaderPodAppStore
+    let item: LibraryItemViewModel
+
+    var body: some View {
+        if let choice = store.sharedLinkRetry(item) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Cloud save paused", systemImage: "icloud.slash")
+                    .font(.subheadline.weight(.semibold))
+                Text(store.isOfflineMode
+                     ? "Your link is on this device. Reconnect to retry."
+                     : "Your link is on this device. Automatic retries have stopped.")
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                if store.retryingSharedLinks.contains(choice.delivery.itemID) {
+                    ProgressView("Retrying cloud save")
+                } else {
+                    Button("Retry Cloud Save") {
+                        Task { await store.retrySharedLink(choice) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.isOfflineMode)
+                    .accessibilityIdentifier("reader.retrySharedLink")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// A successful save, copy availability and publisher permissions are
+/// independent. Keep retrying delivery distinct from requesting article text.
+struct ReaderAvailabilityNotices: View {
+    let store: ReaderPodAppStore
+    let item: LibraryItemViewModel
+    let completeness: BodyCompleteness
+    let hasBlocks: Bool
+    let theme: ReaderTheme
+    let openOriginal: () -> Void
+    let retry: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        SharedLinkDeliveryNotice(store: store, item: item)
+
+        let verified = completeness == .full
+        let hasFullAccess = item.accessState == .publicFull || item.accessState == .authorizedFull
+        let showsAccessBanner = item.accessState == .metadataOnly
+            || (!item.isTranscriptItem && (!hasFullAccess || !verified))
+        if !hasBlocks, item.savedVia == .rss, let preview = item.feedPreview,
+           preview.matches(item), item.bodyCompleteness == .summaryOnly {
+            FeedLinkPreviewView(preview: preview)
+        }
+
+        if showsAccessBanner {
+            AccessStateBannerView(
+                accessState: item.accessState,
+                fallbackReason: item.fallbackReason,
+                isConfirmedLink: store.isConfirmedLibraryLink(item),
+                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                onOpenOriginal: openOriginal,
+                onRetry: item.accessState == .metadataOnly ? nil : retry
+            )
+        }
+
+        if !hasBlocks && !showsAccessBanner {
+            ReaderUnavailableFallbackView(
+                theme: theme,
+                onOpenInSafari: openOriginal,
+                onRetry: retry
+            )
         }
     }
 }
@@ -815,8 +902,7 @@ public struct PaywallDirectHandoffView: View {
         if !publisher.isEmpty {
             parts.append(publisher)
         }
-        let dateText = (item.publishedAt ?? item.savedAt).formatted(date: .abbreviated, time: .omitted)
-        parts.append(dateText)
+        if let dateText = item.publisherDateText { parts.append(dateText) }
         return parts.joined(separator: " · ")
     }
 
@@ -1021,30 +1107,39 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
 
 // MARK: - Article Reader Next-Article Navigation
 
+enum ReaderQueueNavigation {
+    /// Match the visible queue order, wrapping from the end. If the open item
+    /// is no longer unread it no longer has a position in that ordering.
+    static func next(in items: [LibraryItemViewModel], currentID: String) -> LibraryItemViewModel? {
+        var first: LibraryItemViewModel?
+        var passedCurrent = false
+        for item in items where item.state == .queue && !item.isCompleted {
+            if item.id == currentID { passedCurrent = true; continue }
+            if passedCurrent { return item }
+            if first == nil { first = item }
+        }
+        return first
+    }
+}
+
 extension ArticleReaderView {
     var nextQueueArticle: LibraryItemViewModel? {
-        let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
-        if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
-            let nextIdx = unreadQueue.index(after: idx)
-            if nextIdx < unreadQueue.endIndex { return unreadQueue[nextIdx] }
-            if let first = unreadQueue.first, first.id != liveItem.id { return first }
-        }
-        return unreadQueue.first(where: { $0.id != liveItem.id })
+        ReaderQueueNavigation.next(in: store.items, currentID: liveItem.id)
     }
+
+    // The gesture and its action must agree, including explicit unread on a
+    // fully scrolled item, and explicit read on one with no saved progress.
+    var hasNextQueueArticle: Bool { nextQueueArticle != nil }
 
     func openNextArticle() {
-        if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
-        } else if let firstSimilar = similarCandidates.first {
-            pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
+        guard let nextItem = nextQueueArticle else { return }
+        if store.selectedArticleID == liveItem.id {
+            store.selectedArticleID = nextItem.id
         } else {
-            activeSheet = .similar
+            pushedSimilarArticle = nextItem
         }
     }
 
-    var similarCandidates: [DiscoverCardItem] {
-        store.localSimilarDiscoverCards(excluding: liveItem)
-    }
     func annotationsForBlock(itemID: String, locatorID: String) -> [ReaderAnnotation] {
         let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: liveItem.articleID)
         return store.annotations(for: itemID).filter {
@@ -1052,7 +1147,7 @@ extension ArticleReaderView {
         }
     }
 
-    var formattedPublishDate: String { (liveItem.publishedAt ?? liveItem.savedAt).formatted(date: .abbreviated, time: .omitted) }
+    var formattedPublishDate: String? { liveItem.publisherDateText }
 
     var appearanceLayoutKey: String {
         "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
@@ -1060,5 +1155,9 @@ extension ArticleReaderView {
     var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
     var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
     var theme: ReaderTheme { store.appearance.theme }
-    var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
+    var targetLanguage: SupportedLanguage {
+        let preferred = store.languagePreferences.preferredReadLanguage
+        return LanguagePreferences.shared.translationTarget(for: detectedArticleLanguage, preferred: preferred)
+            ?? preferred
+    }
 }

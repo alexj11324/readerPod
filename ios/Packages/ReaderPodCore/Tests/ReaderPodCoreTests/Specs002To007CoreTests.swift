@@ -577,10 +577,31 @@ struct Specs002To007CoreTests {
         // 2. Run full ReaderPodDatabase migrator (v2_content_blocks_transcripts_and_fts5 + v2_highlights_translations_sync)
         let db = try ReaderPodDatabase(dbWriter: dbQueue)
 
-        // Verify v1 row survived intact and FTS5 still finds it
+        // Migration preserves the row and the physical FTS index. It cannot
+        // infer a local device owner from the absence of a v1 identity.
         let legacyItem = try db.fetchItem(id: "v1-item")
         #expect(legacyItem?.title == "Legacy V1 Article")
-        #expect(try db.searchOffline(query: "Legacy").map(\.id) == ["v1-item"])
+        let indexed = try dbQueue.read { sql in
+            try String.fetchAll(sql, sql: """
+            SELECT l.id FROM local_library_items l JOIN local_search_fts ON l.rowid=local_search_fts.rowid
+            WHERE local_search_fts MATCH 'Legacy'
+            """)
+        }
+        #expect(indexed == ["v1-item"])
+        let quarantined = try db.scopedLibrary(.device)
+        #expect(quarantined.hasUnverifiedDeviceSaves && quarantined.rows.isEmpty)
+        #expect(try db.searchOffline(query: "Legacy").isEmpty)
+        try db.setShareRecipient("account-after-migration")
+        #expect(try db.searchOffline(query: "Legacy", owner: "account-after-migration").isEmpty)
+        try db.setShareRecipient("guest-v1")
+        // An explicit new local save of the same URL proves only its own
+        // row, not ownership of a prior private body, notes or highlights.
+        try db.upsert(LocalLibraryRecord(
+            id: "new-device-item", articleID: "new-device-article", canonicalURL: "https://example.com/v1",
+            title: "Legacy reimport"
+        ))
+        #expect(try db.searchOffline(query: "Legacy").map(\.id) == ["new-device-item"])
+        #expect(try db.fetchItem(id: "v1-item") == legacyItem)
 
         // Verify local_highlights CRUD + soft delete
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: "Legacy body text")

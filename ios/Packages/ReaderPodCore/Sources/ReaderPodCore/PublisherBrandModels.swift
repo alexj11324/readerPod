@@ -286,7 +286,7 @@ public enum EditorialMastheadPolicy {
                 return "x.com"
             case .youtube:
                 return "youtube.com"
-            case .podcast, .web:
+            case .podcast, .web, .newsletter, .pdf, .epub:
                 break
             }
         }
@@ -323,7 +323,7 @@ public enum EditorialMastheadPolicy {
                 if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
                     return true
                 }
-            case .wechat, .youtube, .web:
+            case .wechat, .youtube, .web, .newsletter, .pdf, .epub:
                 break
             }
         }

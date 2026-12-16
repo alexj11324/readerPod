@@ -91,11 +91,11 @@ struct AuthorEssayRowView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isSaved ? "Remove \(row.essay.title) from Queue" : "Save \(row.essay.title) to Queue")
+            .accessibilityLabel(isSaved ? "Archive \(row.essay.title)" : "Save \(row.essay.title) to Queue")
         }
         .contextMenu {
             Button(action: onToggleSaved) {
-                Label(isSaved ? "Remove from Queue" : "Save to Queue", systemImage: isSaved ? "bookmark.slash" : "bookmark")
+                Label(isSaved ? "Archive" : "Save to Queue", systemImage: isSaved ? "archivebox" : "bookmark")
             }
         }
     }

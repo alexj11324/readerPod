@@ -438,7 +438,7 @@ public enum LocalHTMLMarkdownConverter: Sendable {
                     guard case .element(let cellTag, _, let cellChildren) = cellNode else { continue }
                     let lowerCell = localTagName(cellTag)
                     if lowerCell == "th" || lowerCell == "td" {
-                        cells.append(collapseInlineWhitespace(renderInline(cellChildren)))
+                        cells.append(collapseInlineWhitespace(renderInline(cellChildren, escapeLiterals: true)))
                     }
                 }
                 if !cells.isEmpty {
@@ -452,20 +452,27 @@ public enum LocalHTMLMarkdownConverter: Sendable {
 
     // MARK: - Inline Serialization
 
-    private static func renderInline(_ nodes: [LocalHTMLDOMNode]) -> String {
+    private static func renderInline(_ nodes: [LocalHTMLDOMNode], escapeLiterals: Bool = false) -> String {
         var result = ""
         for node in nodes {
-            result.append(renderInlineNode(node))
+            result.append(renderInlineNode(node, escapeLiterals: escapeLiterals))
         }
         return result
     }
 
-    private static func renderInlineNode(_ node: LocalHTMLDOMNode) -> String {
+    private static func renderInlineNode(_ node: LocalHTMLDOMNode, escapeLiterals: Bool = false) -> String {
         switch node {
         case .text(let text):
-            return text
+            guard escapeLiterals else { return text }
+            // In HTML a bracketed Markdown sample is ordinary text, not
+            // permission to invent a link or an emphasis run. Pipe escaping
+            // happens once in formatRow after the cells are assembled.
+            return text.reduce(into: "") { result, ch in
+                if "\\[]*_`~<>".contains(ch) { result.append("\\") }
+                result.append(ch)
+            }
         case .document(let children):
-            return renderInline(children)
+            return renderInline(children, escapeLiterals: escapeLiterals)
         case .element(let rawTag, let attributes, let children):
             let tag = localTagName(rawTag)
             if skippedContainerTags.contains(tag) {
@@ -475,13 +482,13 @@ public enum LocalHTMLMarkdownConverter: Sendable {
             case "br":
                 return "\n"
             case "strong", "b":
-                let inner = collapseInlineWhitespace(renderInline(children))
+                let inner = collapseInlineWhitespace(renderInline(children, escapeLiterals: escapeLiterals))
                 return inner.isEmpty ? "" : "**\(inner)**"
             case "em", "i":
-                let inner = collapseInlineWhitespace(renderInline(children))
+                let inner = collapseInlineWhitespace(renderInline(children, escapeLiterals: escapeLiterals))
                 return inner.isEmpty ? "" : "*\(inner)*"
             case "del", "s", "strike":
-                let inner = collapseInlineWhitespace(renderInline(children))
+                let inner = collapseInlineWhitespace(renderInline(children, escapeLiterals: escapeLiterals))
                 return inner.isEmpty ? "" : "~~\(inner)~~"
             case "code":
                 let rawCode = collectPlainText(from: children)
@@ -494,7 +501,7 @@ public enum LocalHTMLMarkdownConverter: Sendable {
                 }
                 return "`\(rawCode)`"
             case "a":
-                let label = collapseInlineWhitespace(renderInline(children))
+                let label = collapseInlineWhitespace(renderInline(children, escapeLiterals: escapeLiterals))
                 guard !label.isEmpty else { return "" }
                 if let safeHref = sanitizedLinkURL(attributes["href"]) {
                     return "[\(label)](\(safeHref))"
@@ -503,10 +510,10 @@ public enum LocalHTMLMarkdownConverter: Sendable {
             case "img":
                 return renderImage(attributes: attributes) ?? ""
             case "p", "div":
-                let inner = collapseInlineWhitespace(renderInline(children))
+                let inner = collapseInlineWhitespace(renderInline(children, escapeLiterals: escapeLiterals))
                 return inner.isEmpty ? "" : "\(inner)\n"
             default:
-                return renderInline(children)
+                return renderInline(children, escapeLiterals: escapeLiterals)
             }
         }
     }

@@ -132,15 +132,18 @@ public enum ReaderTranslationPolicy {
     /// generation request; cache misses remain in original mode until an explicit Translate action.
     public static func hasCompleteCachedTranslation(
         articleID: String,
+        scope requestedScope: ReaderTextScope? = nil,
         title: String,
         blocks: [ContentBlock],
         targetLanguage: SupportedLanguage
     ) -> Bool {
         let cache = LiveTranslationCache.shared
+        let scope = requestedScope ?? .current(articleID: articleID, contentVersion: 1)
+        guard scope.isCurrent else { return false }
         let translatableBlocks = blocks.filter { LiveTranslationCache.isTranslatableBlock($0) }
         guard !translatableBlocks.isEmpty else { return false }
         let allBlocksCached = translatableBlocks.allSatisfy { block in
-            cache.committedTranslatedText(for: block, targetLanguage: targetLanguage) != nil
+            cache.committedTranslatedText(for: block, targetLanguage: targetLanguage, scope: scope) != nil
                 || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
         }
         guard allBlocksCached else { return false }
@@ -150,7 +153,7 @@ public enum ReaderTranslationPolicy {
         return cache.translatedTitle(
             for: articleID,
             originalTitle: trimmedTitle,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage, scope: scope, committedOnly: true
         ) != nil
             || ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) != trimmedTitle
     }
@@ -170,16 +173,17 @@ public enum ReaderTranslationPolicy {
     }
 }
 
-/// Native iOS 26 toolbar button for 1-tap translation (`Original <-> Preferred Layout`) with
-/// long-press menu for Display Mode, per-source-language saved-translation display, and Target Language.
-///
-/// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
+/// One tap always exposes the current mode and target language. Matching
+/// source and target languages must never hide the language chooser.
 public struct ReaderTranslateToolbarButton: View {
     public let articleLanguage: ArticleLanguageCode
     public let isTranslating: Bool
     public let isTranslated: Bool
     public let globalAutoTranslate: Bool
     public let isOverDarkMasthead: Bool
+    public let hasOfflineTranslation: Bool
+    public let isOffline: Bool
+    public let targetLanguage: SupportedLanguage
     @Binding public var displayMode: ReaderLanguageMode
     public let onToggleTranslate: () -> Void
     public let onSelectMode: (ReaderLanguageMode) -> Void
@@ -192,6 +196,9 @@ public struct ReaderTranslateToolbarButton: View {
         globalAutoTranslate: Bool = false,
         isOverDarkMasthead: Bool = false,
         displayMode: Binding<ReaderLanguageMode>,
+        hasOfflineTranslation: Bool = false,
+        isOffline: Bool = false,
+        targetLanguage: SupportedLanguage? = nil,
         onToggleTranslate: @escaping () -> Void,
         onSelectMode: @escaping (ReaderLanguageMode) -> Void,
         onSelectTargetLanguage: ((TranslationLanguage) -> Void)? = nil
@@ -202,6 +209,9 @@ public struct ReaderTranslateToolbarButton: View {
         self.globalAutoTranslate = globalAutoTranslate
         self.isOverDarkMasthead = isOverDarkMasthead
         self._displayMode = displayMode
+        self.hasOfflineTranslation = hasOfflineTranslation
+        self.isOffline = isOffline
+        self.targetLanguage = targetLanguage ?? LanguagePreferences.shared.preferredReadingLanguage
         self.onToggleTranslate = onToggleTranslate
         self.onSelectMode = onSelectMode
         self.onSelectTargetLanguage = onSelectTargetLanguage
@@ -219,75 +229,71 @@ public struct ReaderTranslateToolbarButton: View {
     }
 
     public var body: some View {
-        if preferences.shouldOfferTranslation(articleLanguage: articleLanguage) {
+        let validSource = !["und", ""].contains(LanguagePreferences.normalizeLanguageCode(articleLanguage))
+        let needsLanguage = !LanguagePreferences.needsTranslation(from: articleLanguage, to: targetLanguage)
+        let canTranslate = !needsLanguage && (!isOffline || hasOfflineTranslation)
+        Menu {
+            if isTranslating {
+                Button(action: onToggleTranslate) {
+                    Label("Stop Translating", systemImage: "stop.circle")
+                }
+            }
+            Section("Reading Mode") {
+                modeButton(.original, title: "Original")
+                if !validSource {
+                    Text("The article language couldn’t be identified.")
+                } else if !needsLanguage {
+                    modeButton(.bilingual, title: "Bilingual").disabled(!canTranslate)
+                    modeButton(.fullTranslation, title: "Translated").disabled(!canTranslate)
+                    if !canTranslate { Text("Connect to download a translation.") }
+                }
+            }
             Menu {
-                Section("Display Mode") {
-                    modeButton(.original, title: "Original")
-                    modeButton(.bilingual, title: "Bilingual")
-                    modeButton(.fullTranslation, title: "Translated")
-                }
-
-                let langName = LanguagePreferences.displayName(for: articleLanguage)
                 Button {
-                    let nextEnabled = !isAutoTranslateActiveForArticle
-                    ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
+                    let language = preferences.selectReadingLanguage(nil)
+                    onSelectTargetLanguage?(language)
                 } label: {
-                    if isAutoTranslateActiveForArticle {
-                        Label("Stop Auto-Showing \(langName) Translations", systemImage: "xmark.circle")
+                    let title = "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))"
+                    if !needsLanguage && preferences.followsSystemLanguage && targetLanguage == LanguagePreferences.defaultPreferredLanguage() {
+                        Label(title, systemImage: "checkmark")
                     } else {
-                        Label("Always Show \(langName) Translations", systemImage: "wand.and.stars")
+                        Text(title)
                     }
                 }
 
-                Section("Translate To") {
+                ForEach(SupportedLanguage.allCases.filter { LanguagePreferences.needsTranslation(from: articleLanguage, to: $0) }) { lang in
                     Button {
-                        let systemLang = LanguagePreferences.defaultPreferredLanguage()
-                        preferences.followsSystemLanguage = true
-                        preferences.preferredReadingLanguage = systemLang
-                        onSelectTargetLanguage?(systemLang)
+                        preferences.selectReadingLanguage(lang)
+                        onSelectTargetLanguage?(lang)
                     } label: {
-                        let title = "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))"
-                        if preferences.followsSystemLanguage {
-                            Label(title, systemImage: "checkmark")
+                        if targetLanguage == lang && (!preferences.followsSystemLanguage || lang != LanguagePreferences.defaultPreferredLanguage()) {
+                            Label(lang.displayName, systemImage: "checkmark")
                         } else {
-                            Text(title)
-                        }
-                    }
-
-                    ForEach(SupportedLanguage.allCases) { lang in
-                        Button {
-                            preferences.followsSystemLanguage = false
-                            preferences.preferredReadingLanguage = lang
-                            onSelectTargetLanguage?(lang)
-                        } label: {
-                            if !preferences.followsSystemLanguage && preferences.preferredReadingLanguage == lang {
-                                Label(lang.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(lang.displayName)
-                            }
+                            Text(lang.displayName)
                         }
                     }
                 }
             } label: {
-                let activeTint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
-                if isTranslating {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(activeTint)
-                } else {
-                    Image(systemName: "translate")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isTranslated ? activeTint : .primary)
-                }
-            } primaryAction: {
-                onToggleTranslate()
+                Label(needsLanguage ? "Choose Translation Language" : "Translate to \(targetLanguage.displayName)",
+                      systemImage: "globe")
             }
-            .accessibilityLabel(
-                isTranslating
-                    ? "Stop translating"
-                    : (isTranslated ? "Turn off translation" : "Translate article")
-            )
+            .disabled(!validSource)
+            if canTranslate {
+                let langName = targetLanguage.displayName
+                Toggle("Automatically Show Saved \(langName) Translations", isOn: Binding(
+                    get: { isAutoTranslateActiveForArticle },
+                    set: { ReaderTranslationPolicy.setAutoTranslate($0, for: articleLanguage) }
+                ))
+            }
+        } label: {
+            let tint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
+            Label("Reading Mode", systemImage: isTranslating ? "ellipsis.circle" : "translate")
+                .foregroundStyle(isTranslated || isOverDarkMasthead ? tint : .primary)
         }
+        .accessibilityIdentifier("reader.readingMode")
+        .accessibilityLabel("Reading Mode")
+        .accessibilityValue(isTranslating ? "Translating" : displayMode.shortLabel)
+        .accessibilityHint("Choose Original, Bilingual, Translated, or another language.")
     }
 
     @ViewBuilder
@@ -341,8 +347,8 @@ public struct ReaderHeaderTranslatePill: View {
                         .tint(Color(uiColor: .systemBlue))
                     Text("Translating")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: "stop.circle.fill")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Color(uiColor: .systemBlue))
@@ -352,8 +358,8 @@ public struct ReaderHeaderTranslatePill: View {
                         .foregroundStyle(Color(uiColor: .systemBlue))
                     Text(languageMode == .bilingual ? "Bilingual" : "Translated")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(secondaryTextColor)
@@ -362,8 +368,8 @@ public struct ReaderHeaderTranslatePill: View {
                         .font(.footnote.weight(.semibold))
                     Text("Translate")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .foregroundStyle(isActive ? Color(uiColor: .systemBlue) : primaryTextColor)

@@ -35,7 +35,7 @@ public struct NotebookView: View {
             store: store,
             isPresentedAsSheet: false,
             onJumpToHighlight: { ann in
-                guard let targetItem = store.items.first(where: { $0.id == ann.itemID || $0.articleID == ann.articleID }) else {
+                guard let targetItem = store.annotationOwner(ann) else {
                     return
                 }
                 store.pendingJumpLocatorID = ann.locatorID
@@ -56,13 +56,8 @@ public struct NotebookView: View {
             }
         )
         .navigationDestination(item: $pushedArticle) { article in
-            if article.isTranscriptItem {
-                TranscriptReaderView(item: article, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: article, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: article, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
     }
 }
@@ -163,7 +158,7 @@ private struct ArticleNotebookContentView: View {
         guard let target = liveItem else {
             return []
         }
-        let matching = store.annotations.filter { $0.itemID == target.id || $0.articleID == target.articleID }
+        let matching = store.annotations(for: target.id)
         return sortedInDocumentOrder(matching, for: target)
     }
 
@@ -180,7 +175,7 @@ private struct ArticleNotebookContentView: View {
         var byKey: [String: [ReaderAnnotation]] = [:]
 
         for ann in store.annotations {
-            let key = ann.articleID.isEmpty ? ann.itemID : ann.articleID
+            let key = store.annotationOwner(ann)?.id ?? "unbound-" + ann.itemID + ":" + ann.articleID
             if byKey[key] == nil {
                 order.append(key)
             }
@@ -189,7 +184,7 @@ private struct ArticleNotebookContentView: View {
 
         var groups: [ArticleHighlightGroup] = order.compactMap { key in
             guard let groupAnns = byKey[key], let first = groupAnns.first else { return nil }
-            let matchedItem = store.items.first(where: { $0.id == first.itemID || $0.articleID == first.articleID })
+            let matchedItem = store.annotationOwner(first)
             let title = matchedItem?.title ?? (first.articleTitle.isEmpty ? "Untitled Article" : first.articleTitle)
             let domain = matchedItem?.sourceDomain ?? first.sourceDomain
             let trimmedNote = matchedItem?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -204,12 +199,11 @@ private struct ArticleNotebookContentView: View {
         }
 
         let coveredItemIDs = Set(groups.compactMap { $0.item?.id })
-        let coveredArticleIDs = Set(groups.compactMap { $0.item?.articleID })
         for candidate in store.items {
             let trimmedNote = candidate.note.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedNote.isEmpty else { continue }
-            guard !coveredItemIDs.contains(candidate.id), !coveredArticleIDs.contains(candidate.articleID) else { continue }
-            let key = candidate.articleID.isEmpty ? candidate.id : candidate.articleID
+            guard !coveredItemIDs.contains(candidate.id) else { continue }
+            let key = candidate.id
             groups.append(
                 ArticleHighlightGroup(
                     id: key,
@@ -263,7 +257,19 @@ private struct ArticleNotebookContentView: View {
 
     var body: some View {
         ScrollView {
-            if !isPresentedAsSheet && groupedAnnotations.isEmpty {
+            ForEach(store.libraryNoteReviewItems) { row in
+                if !isPresentedAsSheet || row.id == liveItem?.id {
+                    LibraryNoteReviewView(store: store, item: row)
+                }
+            }
+            ForEach(store.libraryAnchorConflicts) { conflict in
+                if conflict.owner == store.signedReadingOwner,
+                   !isPresentedAsSheet || conflict.record.libraryItemID == liveItem?.id {
+                    LibraryAnchorConflictView(store: store, draft: conflict)
+                }
+            }
+            if !isPresentedAsSheet && groupedAnnotations.isEmpty && store.libraryAnchorConflicts.isEmpty
+                && store.libraryNoteReviewItems.isEmpty {
                 ContentUnavailableView(
                     "No Highlights or Notes Yet",
                     systemImage: "highlighter",
@@ -288,6 +294,23 @@ private struct ArticleNotebookContentView: View {
                                 .focused($isArticleNoteFocused)
                         }
                         .frame(minHeight: 44)
+
+                        if let item = liveItem, item.noteLineage.pending {
+                            if let alternate = item.noteLineage.other {
+                                DisclosureGroup("Your note differs from the synced copy") {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(alternate.isEmpty ? "The synced copy is empty." : alternate)
+                                            .textSelection(.enabled)
+                                        Button("Use synced copy") {
+                                            articleNoteDraft = alternate
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            } else if item.noteLineage.baseDigest != nil {
+                                Text("Edited on this device").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
 
                         if scopedAnnotations.isEmpty {
                             ContentUnavailableView(
@@ -505,6 +528,9 @@ private struct ArticleNotebookContentView: View {
             autoSavedItemID = nil
             articleNoteDraft = liveItem?.note ?? ""
         }
+        .onChange(of: liveItem?.noteLineage.other) { previous, current in
+            if previous != nil && current == nil { articleNoteDraft = liveItem?.note ?? "" }
+        }
         .onChange(of: articleNoteDraft) { _, newValue in
             guard let target = liveItem else { return }
             let trimmedNew = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -583,12 +609,14 @@ private struct ArticleNotebookContentView: View {
 
     @MainActor
     private struct ArticleHighlightResolutionContext {
+        let textScope: ReaderTextScope
         let blocksByLocator: [String: ContentBlock]
         let aliases: [String: String]?
         let detectedLanguage: String
 
         init?(item: LibraryItemViewModel?) {
             guard let item, !item.blocks.isEmpty else { return nil }
+            self.textScope = item.textScope
             self.blocksByLocator = Dictionary(
                 item.blocks.map { ($0.locatorID, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -614,7 +642,7 @@ private struct ArticleNotebookContentView: View {
                 return !res.isResolved
             }
             let targetLang = SupportedLanguage(rawValue: anchor.viewLanguage) ?? fallbackLanguage
-            guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang),
+            guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang, scope: textScope),
                   !cachedTranslation.isEmpty else {
                 return false
             }
@@ -850,9 +878,7 @@ private struct ArticleNotebookContentView: View {
     private func performToastUndo(_ action: NotebookToastState.UndoAction) {
         switch action {
         case .restoreAnnotation(let ann):
-            if !store.annotations.contains(where: { $0.id == ann.id }) {
-                store.annotations.insert(ann, at: 0)
-            }
+            store.restoreDeletedAnnotation(ann)
         case .restoreNote(let annotationID, let previousNote):
             store.updateAnnotationNote(id: annotationID, noteBody: previousNote)
         case .restoreArticleNote(let itemID, let previousNote):

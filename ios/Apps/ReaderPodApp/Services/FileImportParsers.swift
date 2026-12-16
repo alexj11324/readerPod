@@ -44,6 +44,7 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
     public let canonicalMarkdown: String?
     public let epubLocatorBridge: EPUBLocatorBridge?
     public let pdfOCRReport: PDFOCRDocumentReport?
+    var stagedPDFOriginal: LocalPDFOriginal? = nil
 
     public init(
         id: String = UUID().uuidString,
@@ -95,7 +96,7 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
         case .emptyFile(let name):
             return "No importable articles, bookmarks, or highlights were found in \"\(name)\"."
         case .unsupportedFileType(let ext):
-            return "Unsupported file format (\(ext)). Choose a Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file."
+            return "Unsupported file format (\(ext)). Choose a CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file."
         case .invalidPDF(let name):
             return "Could not open \"\(name)\" as a PDF document."
         case .lockedPDF(let name):
@@ -111,19 +112,37 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
 }
 
 public struct FileImportSummary: Equatable, Sendable {
+    /// New library rows whose local transaction completed.
     public let itemsAdded: Int
     public let highlightsAdded: Int
     public let feedsAdded: Int
+    public let itemsAlreadyPresent: Int
+    public let feedsAlreadyPresent: Int
+    public let itemsNotSaved: Int
+    public let itemsWaitingForSync: Int
+    public let highlightsNotSaved: Int
+    public let detailsNotSaved: Int
 
-    public init(itemsAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0) {
+    public init(
+        itemsAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0,
+        itemsAlreadyPresent: Int = 0, feedsAlreadyPresent: Int = 0,
+        itemsNotSaved: Int = 0, itemsWaitingForSync: Int = 0,
+        highlightsNotSaved: Int = 0, detailsNotSaved: Int = 0
+    ) {
         self.itemsAdded = itemsAdded
         self.highlightsAdded = highlightsAdded
         self.feedsAdded = feedsAdded
+        self.itemsAlreadyPresent = itemsAlreadyPresent
+        self.feedsAlreadyPresent = feedsAlreadyPresent
+        self.itemsNotSaved = itemsNotSaved
+        self.itemsWaitingForSync = itemsWaitingForSync
+        self.highlightsNotSaved = highlightsNotSaved
+        self.detailsNotSaved = detailsNotSaved
     }
 
-    public var totalAdded: Int {
-        itemsAdded + highlightsAdded + feedsAdded
-    }
+    public var totalAdded: Int { itemsAdded + highlightsAdded + feedsAdded }
+    public var totalAlreadyPresent: Int { itemsAlreadyPresent + feedsAlreadyPresent }
+    public var hasUnconfirmed: Bool { itemsNotSaved > 0 || highlightsNotSaved > 0 || detailsNotSaved > 0 }
 }
 
 // MARK: - Kindle Clippings Parser (`My Clippings.txt`)
@@ -1567,18 +1586,10 @@ public enum LocalDocumentParser {
             .appendingPathComponent("PDFs", isDirectory: true)
     }
 
-    /// Resolves a preserved local PDF file URL from its canonical `readerpod://local-pdf/<id>.pdf` URL.
-    public static func localPDFURL(forCanonicalURL canonicalURL: String) -> URL? {
-        guard let url = URL(string: canonicalURL),
-              url.scheme?.lowercased() == "readerpod",
-              url.host?.lowercased() == "local-pdf" else {
-            return nil
-        }
-        let fileName = url.lastPathComponent
-        guard !fileName.isEmpty, fileName.lowercased().hasSuffix(".pdf") else {
-            return nil
-        }
-        return storedPDFDirectory()?.appendingPathComponent(fileName)
+    /// Resolves the archived original only for the explicitly supplied signed owner.
+    public static func localPDFURL(forCanonicalURL canonicalURL: String, owner: String) -> URL? {
+        guard let root = storedPDFDirectory() else { return nil }
+        return try? LocalPDFOriginal.url(for: canonicalURL, owner: owner, root: root)
     }
 
     /// Extracts selectable text from a local PDF via `PDFKit.PDFDocument` + `PDFTextLayerPolicy`
@@ -1640,9 +1651,9 @@ public enum LocalDocumentParser {
             pages: pages,
             report: report
         )
-        let storedFilename = archiveLocalPDFBinary(rawData, filename: filename)
+        let storedFilename = localPDFName(rawData, filename: filename)
 
-        return ImportedLibraryEntry(
+        var entry = ImportedLibraryEntry(
             title: title,
             author: author,
             domain: "local.pdf",
@@ -1655,6 +1666,8 @@ public enum LocalDocumentParser {
             canonicalMarkdown: assembled.markdown,
             pdfOCRReport: report
         )
+        entry.stagedPDFOriginal = try rawData.map { try LocalPDFOriginal($0) }
+        return entry
     }
 
     /// Hybrid Apple `PDFKit` + on-device `Vision` (`VNRecognizeTextRequest`) PDF importer.
@@ -1695,8 +1708,8 @@ public enum LocalDocumentParser {
             }
         }
 
-        let storedFilename = archiveLocalPDFBinary(rawData, filename: filename)
-        return ImportedLibraryEntry(
+        let storedFilename = localPDFName(rawData, filename: filename)
+        var entry = ImportedLibraryEntry(
             title: extracted.title,
             author: extracted.author,
             domain: "local.pdf",
@@ -1709,9 +1722,11 @@ public enum LocalDocumentParser {
             canonicalMarkdown: extracted.canonicalMarkdown,
             pdfOCRReport: extracted.report
         )
+        entry.stagedPDFOriginal = try LocalPDFOriginal(rawData)
+        return entry
     }
 
-    private static func archiveLocalPDFBinary(_ rawData: Data?, filename: String) -> String {
+    private static func localPDFName(_ rawData: Data?, filename: String) -> String {
         let slug = makeSlug(from: filename)
         let shortHash: String = {
             if let rawData, !rawData.isEmpty {
@@ -1720,20 +1735,7 @@ public enum LocalDocumentParser {
             }
             return String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
         }()
-        let storedFilename = "\(slug)-\(shortHash).pdf"
-        if let pdfData = rawData, !pdfData.isEmpty, let pdfDir = storedPDFDirectory() {
-            do {
-                try FileManager.default.createDirectory(at: pdfDir, withIntermediateDirectories: true)
-                let destination = pdfDir.appendingPathComponent(storedFilename)
-                if !FileManager.default.fileExists(atPath: destination.path) {
-                    try pdfData.write(to: destination, options: .atomic)
-                }
-            } catch {
-                // Keep text import working even if local binary archival encounters a filesystem error.
-                _ = error
-            }
-        }
-        return storedFilename
+        return "\(slug)-\(shortHash).pdf"
     }
 
     /// Parses plain text into paragraph `ContentBlock`s.
@@ -1795,7 +1797,8 @@ public enum LocalDocumentParser {
                     level: block.level,
                     plainText: block.plainText,
                     mediaRef: block.mediaRef,
-                    richSpans: block.richSpans
+                    richSpans: block.richSpans,
+                    tableData: block.tableData
                 )
             }
         }
@@ -1845,7 +1848,8 @@ public enum LocalDocumentParser {
                     level: block.level,
                     plainText: block.plainText,
                     mediaRef: block.mediaRef,
-                    richSpans: block.richSpans
+                    richSpans: block.richSpans,
+                    tableData: block.tableData
                 )
             }
         }
@@ -2321,101 +2325,169 @@ public enum FileImportService {
 
 // MARK: - ReaderPodAppStore File Import Integration
 
+/// A local parser can produce either a web link or a named device document.
+/// Identity follows the same web-key rules as saving a link; opaque local
+/// names and case-sensitive paths must never collapse by title or domain.
+private struct FileImportSource {
+    let key: String
+    let isWeb: Bool
+
+    init?(_ raw: String) {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let web = ShareHandoff.webURL(value) {
+            key = ShareHandoff.libraryURL(web)
+            isWeb = true
+        } else {
+            guard let url = URL(string: value, encodingInvalidCharacters: false),
+                  url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  !url.path.isEmpty, url.path != "/",
+                  (url.scheme == "readerpod" && ["local", "local-pdf"].contains(url.host ?? ""))
+                    || (url.scheme == "readwise" && url.host == "book") else { return nil }
+            key = url.absoluteString
+            isWeb = false
+        }
+    }
+}
+
 @MainActor
 public extension ReaderPodAppStore {
-    /// Inserts parsed file import entries (Kindle Clippings, CSV/HTML bookmarks, PDF/EPUB/TXT/MD)
-    /// into the Queue and attaches all extracted highlights as `ReaderAnnotation`s.
+    /// Commit source rows before exposing them. A failed write or an
+    /// ambiguous existing destination is not a duplicate or a saved item.
     @discardableResult
-    func importParsedEntries(_ entries: [ImportedLibraryEntry]) -> FileImportSummary {
+    func importParsedEntries(
+        _ entries: [ImportedLibraryEntry]
+    ) -> FileImportSummary {
+        guard !entries.isEmpty else { return .init(itemsAdded: 0, highlightsAdded: 0) }
         var itemsAdded = 0
         var feedsAdded = 0
         var highlightsAdded = 0
+        var itemsAlreadyPresent = 0
+        var feedsAlreadyPresent = 0
+        var itemsNotSaved = 0
+        var itemsWaitingForSync = 0
+        var highlightsNotSaved = 0
+        var detailsNotSaved = 0
+
+        guard let scope = localLibraryScope, let libraryStore,
+              let existing = try? libraryStore.database.scopedLibrary(scope).rows else {
+            bannerMessage = "Couldn’t confirm a save in the current library. No import was started."
+            return .init(
+                itemsAdded: 0, highlightsAdded: 0, itemsNotSaved: entries.count,
+                highlightsNotSaved: entries.reduce(0) { $0 + $1.highlights.count }
+            )
+        }
+        var savedBySource: [String: [LocalLibraryRecord]] = [:]
+        for row in existing {
+            guard let source = FileImportSource(row.canonicalURL) else { continue }
+            savedBySource[source.key, default: []].append(row)
+        }
 
         for entry in entries {
+            let importBlocks = entry.blocks
+            guard localLibraryScope == scope, let source = FileImportSource(entry.sourceURL),
+                  !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                itemsNotSaved += 1
+                highlightsNotSaved += entry.highlights.count
+                continue
+            }
             if entry.isFeedSubscription {
-                let alreadySubscribed = subscriptions.contains(where: {
-                    $0.feedURL.caseInsensitiveCompare(entry.sourceURL) == .orderedSame
-                })
-                if !alreadySubscribed && subscribeFeed(urlString: entry.sourceURL, title: entry.title) {
+                if source.isWeb, subscriptions.contains(where: { FollowActionIdentity.same($0.feedURL, entry.sourceURL) }) {
+                    feedsAlreadyPresent += 1
+                } else if source.isWeb, subscribeFeed(urlString: entry.sourceURL, title: entry.title) {
                     feedsAdded += 1
+                } else {
+                    itemsNotSaved += 1
                 }
+                highlightsNotSaved += entry.highlights.count
                 continue
             }
 
-            let isRemoteBookmark = entry.blocks.isEmpty && isHTTPURL(entry.sourceURL)
-
-            if isRemoteBookmark {
-                if let result = saveURL(
-                    entry.sourceURL,
-                    tags: entry.tags,
-                    note: entry.note,
-                    silentDuplicateBanner: true
+            let candidates = savedBySource[source.key] ?? []
+            let target: LibraryItemViewModel
+            if !candidates.isEmpty {
+                // A local file can share a filename with a different
+                // document. Only a verified same-body copy is a duplicate.
+                let exact: [LocalLibraryRecord]
+                if importBlocks.isEmpty {
+                    exact = candidates
+                } else if let bodies = try? libraryStore.cachedLibraryBodies(
+                    for: candidates, owner: scope.owner, includeMarkdown: false
                 ) {
-                    var targetItem = result.item
-                    if !result.deduplicated {
-                        itemsAdded += 1
-                        if let idx = items.firstIndex(where: { $0.id == targetItem.id }) {
-                            var didMutate = false
-                            if !entry.title.isEmpty {
-                                items[idx].title = entry.title
-                                didMutate = true
-                            }
-                            if let author = entry.author, !author.isEmpty, items[idx].authors.isEmpty {
-                                items[idx].authors = [author]
-                                didMutate = true
-                            }
-                            if didMutate {
-                                targetItem = items[idx]
-                                persistImportedItem(targetItem, includeContent: false)
-                            }
-                        }
+                    exact = candidates.filter { bodies[$0.id]?.blocks == importBlocks }
+                } else {
+                    exact = []
+                }
+                guard exact.count == 1, let saved = exact.first else {
+                    itemsNotSaved += 1
+                    highlightsNotSaved += entry.highlights.count
+                    continue
+                }
+                itemsAlreadyPresent += 1
+                if Self.importAwaitsCloud(saved) { itemsWaitingForSync += 1 }
+                guard !entry.highlights.isEmpty else { continue }
+                guard let current = items.first(where: {
+                    $0.id == saved.id && $0.articleID == saved.articleID && $0.readOwnerKey == scope.owner
+                }), isVisibleLibraryItem(current) else {
+                    highlightsNotSaved += entry.highlights.count
+                    continue
+                }
+                target = current
+            } else if source.isWeb && importBlocks.isEmpty {
+                // Do not enter saveURL's interactive "re-save" branch: it
+                // intentionally moves Queue state and applies incoming notes.
+                // A live-only or looser public-story alias is not durable proof.
+                guard matchingLibraryItemIndex(forCanonicalURL: source.key, articleID: "") == nil,
+                      let saved = saveURL(
+                        source.key, tags: entry.tags, note: entry.note, silentDuplicateBanner: true
+                      ), !saved.deduplicated else {
+                    itemsNotSaved += 1
+                    highlightsNotSaved += entry.highlights.count
+                    continue
+                }
+                var confirmed = saved.item
+                if let index = items.firstIndex(where: { $0.id == confirmed.id && $0.readOwnerKey == scope.owner }) {
+                    var proposed = confirmed
+                    proposed.title = entry.title
+                    if let author = entry.author, !author.isEmpty, proposed.authors.isEmpty {
+                        proposed.authors = [author]
                     }
-
-                    for (hIdx, highlight) in entry.highlights.enumerated() {
-                        let locator = highlight.blockLocatorID
-                            ?? LocatorBuilder.blockLocator(position: hIdx, plainText: highlight.quotedText)
-                        let beforeCount = annotations.count
-                        upsertAnnotation(
-                            item: targetItem,
-                            locatorID: locator,
-                            quotedText: highlight.quotedText,
-                            noteBody: highlight.noteBody,
-                            color: .yellow,
-                            viewLanguage: "en"
-                        )
-                        if annotations.count > beforeCount {
-                            highlightsAdded += 1
+                    if proposed.title != confirmed.title || proposed.authors != confirmed.authors {
+                        if persistImportedItem(proposed, includeContent: false) {
+                            items[index] = proposed
+                            confirmed = proposed
+                        } else {
+                            detailsNotSaved += 1
                         }
                     }
                 }
-                continue
-            }
-
-            // Local document or Kindle/Readwise highlights with extracted content blocks.
-            let targetItem: LibraryItemViewModel
-            if let existing = items.first(where: {
-                $0.canonicalURL.caseInsensitiveCompare(entry.sourceURL) == .orderedSame
-            }) {
-                targetItem = existing
+                let record = confirmed.toLocalRecord
+                savedBySource[source.key] = [record]
+                itemsAdded += 1
+                if Self.importAwaitsCloud(record) { itemsWaitingForSync += 1 }
+                target = confirmed
             } else {
+                guard !importBlocks.isEmpty || entry.highlights.contains(where: {
+                    !$0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }) else {
+                    itemsNotSaved += 1
+                    highlightsNotSaved += entry.highlights.count
+                    continue
+                }
                 let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-                let totalWords = entry.blocks.reduce(0) { partial, block in
+                let totalWords = importBlocks.reduce(0) { partial, block in
                     partial + block.plainText.split(whereSeparator: \.isWhitespace).count
                 }
-                let estimatedMinutes = max(1, totalWords / 225)
-                let summaryText = entry.blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
-                    ?? entry.blocks.first(where: { !$0.plainText.isEmpty })?.plainText
-                    ?? entry.note
-                let authorsList: [String] = entry.author.map { [$0] } ?? []
-
+                let summaryText = importBlocks.first(where: {
+                    $0.blockType == "paragraph" && !$0.plainText.isEmpty
+                })?.plainText ?? importBlocks.first(where: { !$0.plainText.isEmpty })?.plainText ?? entry.note
                 let created = LibraryItemViewModel(
                     id: UUID().uuidString,
                     articleID: UUID().uuidString,
                     sourceType: .web,
-                    canonicalURL: entry.sourceURL,
+                    canonicalURL: source.key,
                     sourceDomain: entry.domain,
                     title: entry.title,
-                    authors: authorsList,
+                    authors: entry.author.map { [$0] } ?? [],
                     summary: summaryText,
                     state: .queue,
                     queueOrder: topOrder,
@@ -2424,65 +2496,110 @@ public extension ReaderPodAppStore {
                     tags: entry.tags,
                     note: entry.note,
                     accessState: .publicFull,
-                    fallbackReason: nil,
                     importStatus: "ready",
-                    estimatedMinutes: estimatedMinutes,
-                    publishedAt: entry.publishedAt ?? Date(),
+                    estimatedMinutes: max(1, totalWords / 225),
+                    publishedAt: entry.publishedAt,
                     savedAt: Date(),
                     progressLocatorID: nil,
                     progressRatio: 0,
-                    blocks: entry.blocks,
+                    readOwnerKey: scope.owner,
+                    blocks: importBlocks,
                     transcriptMetadata: nil,
-                    transcriptSegments: []
+                    transcriptSegments: [],
+                    savedVia: .fileImport,
+                    bodyCompleteness: importBlocks.isEmpty ? .empty : .full
                 )
+                guard persistImportedItem(created) else {
+                    itemsNotSaved += 1
+                    highlightsNotSaved += entry.highlights.count
+                    continue
+                }
+                if let original = entry.stagedPDFOriginal, let owner = scope.owner {
+                    do {
+                        guard let root = LocalDocumentParser.storedPDFDirectory() else {
+                            throw LocalPDFOriginal.Failure.invalidLocation
+                        }
+                        try original.commit(canonicalURL: source.key, owner: owner, root: root)
+                    } catch {
+                        detailsNotSaved += 1
+                    }
+                }
                 items.insert(created, at: 0)
-                persistImportedItem(created, includeContent: true)
+                savedBySource[source.key] = [created.toLocalRecord]
                 itemsAdded += 1
-                targetItem = created
+                target = created
             }
 
-            for (hIdx, highlight) in entry.highlights.enumerated() {
+            // Parsed external highlights have no verified server-edition
+            // anchors. Persist a local copy in this owner scope, with no
+            // inferred upload and no edits to earlier notes or colors.
+            var additions: [ReaderAnnotation] = []
+            for (index, highlight) in entry.highlights.enumerated() {
+                let text = highlight.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    highlightsNotSaved += 1
+                    continue
+                }
                 let locator = highlight.blockLocatorID
-                    ?? LocatorBuilder.blockLocator(position: hIdx, plainText: highlight.quotedText)
-                let beforeCount = annotations.count
-                upsertAnnotation(
-                    item: targetItem,
-                    locatorID: locator,
-                    quotedText: highlight.quotedText,
-                    noteBody: highlight.noteBody,
-                    color: .yellow,
-                    viewLanguage: "en"
-                )
-                if annotations.count > beforeCount {
-                    highlightsAdded += 1
+                    ?? LocatorBuilder.blockLocator(position: index, plainText: highlight.quotedText)
+                if annotations.contains(where: {
+                    $0.itemID == target.id && $0.articleID == target.articleID &&
+                    $0.locatorID == locator && Self.importQuoteKey($0.quotedText) == Self.importQuoteKey(text)
+                }) || additions.contains(where: {
+                    $0.locatorID == locator && Self.importQuoteKey($0.quotedText) == Self.importQuoteKey(text)
+                }) {
+                    continue
+                }
+                let createdAt = highlight.createdAt ?? Date()
+                additions.append(ReaderAnnotation(
+                    itemID: target.id, articleID: target.articleID, articleTitle: target.title,
+                    sourceDomain: target.sourceDomain, locatorID: locator, quotedText: text,
+                    isLegacyTrackInferred: true, contentVersion: target.contentVersion,
+                    noteBody: highlight.noteBody, createdAt: createdAt, updatedAt: createdAt
+                ))
+            }
+            if !additions.isEmpty {
+                if persistImportedAnnotations(additions, scope: scope) {
+                    highlightsAdded += additions.count
+                } else {
+                    highlightsNotSaved += additions.count
                 }
             }
         }
 
-        if feedsAdded > 0 && itemsAdded == 0 && highlightsAdded == 0 {
-            bannerMessage = "Subscribed to \(feedsAdded) feed\(feedsAdded == 1 ? "" : "s")."
-        } else if itemsAdded > 0 || highlightsAdded > 0 || feedsAdded > 0 {
-            var parts: [String] = []
-            if itemsAdded > 0 {
-                parts.append("\(itemsAdded) item\(itemsAdded == 1 ? "" : "s")")
-            }
-            if highlightsAdded > 0 {
-                parts.append("\(highlightsAdded) highlight\(highlightsAdded == 1 ? "" : "s")")
-            }
-            if feedsAdded > 0 {
-                parts.append("\(feedsAdded) feed\(feedsAdded == 1 ? "" : "s")")
-            }
-            bannerMessage = "Imported \(parts.joined(separator: ", ")) into your library."
-        } else if !entries.isEmpty {
-            bannerMessage = "All \(entries.count) item\(entries.count == 1 ? "" : "s") \(entries.count == 1 ? "is" : "are") already in your library."
-        }
-        return FileImportSummary(
-            itemsAdded: itemsAdded,
-            highlightsAdded: highlightsAdded,
-            feedsAdded: feedsAdded
+        let summary = FileImportSummary(
+            itemsAdded: itemsAdded, highlightsAdded: highlightsAdded, feedsAdded: feedsAdded,
+            itemsAlreadyPresent: itemsAlreadyPresent, feedsAlreadyPresent: feedsAlreadyPresent,
+            itemsNotSaved: itemsNotSaved, itemsWaitingForSync: itemsWaitingForSync,
+            highlightsNotSaved: highlightsNotSaved, detailsNotSaved: detailsNotSaved
         )
+        var messages: [String] = []
+        if summary.totalAdded > 0 {
+            messages.append("Saved \(summary.totalAdded) to this device.")
+        }
+        if itemsWaitingForSync > 0 {
+            messages.append("\(itemsWaitingForSync) links awaiting cloud confirmation.")
+        }
+        if summary.hasUnconfirmed {
+            let outstanding = itemsNotSaved + highlightsNotSaved + detailsNotSaved
+            messages.append("\(outstanding) entries or details couldn’t be saved.")
+        } else if summary.totalAdded == 0 && summary.totalAlreadyPresent == entries.count {
+            messages.append("These entries are already in your library.")
+        }
+        bannerMessage = messages.isEmpty ? nil : messages.joined(separator: " ")
+        return summary
+    }
+
+    private static func importQuoteKey(_ value: String) -> String {
+        value.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    private static func importAwaitsCloud(_ row: LocalLibraryRecord) -> Bool {
+        row.readOwnerKey != nil && row.readRevision == nil &&
+            [SavedVia.manual.rawValue, SavedVia.shareExtension.rawValue].contains(row.savedVia)
     }
 }
+
 
 // MARK: - Internal Text Utilities
 

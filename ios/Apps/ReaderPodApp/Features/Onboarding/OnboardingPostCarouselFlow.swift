@@ -15,7 +15,7 @@ struct OnboardingPostCarouselFlow: View {
     let onDismissToCarousel: () -> Void
     let onComplete: () -> Void
     let onExplorePro: () -> Void
-    let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
+    let onImportEntries: (@MainActor ([ImportedLibraryEntry]) -> FileImportSummary?)?
 
     private enum OnboardingAlertAction {
         case none
@@ -39,7 +39,14 @@ struct OnboardingPostCarouselFlow: View {
     @State private var resendTrigger: Int = 0
     @State private var selectedUseCases: Set<String> = []
     @State private var isPresentingImportPicker: Bool = false
-    @State private var importedFileCount: Int = 0
+    @State private var didImport = false
+    @State private var commitSelectedImport: (@MainActor ([ImportedLibraryEntry]) -> FileImportSummary?)?
+
+    private func openImportPicker() {
+        // Bind the audience when the picker opens, not after a long parse.
+        commitSelectedImport = onImportEntries
+        isPresentingImportPicker = true
+    }
     @State private var activeImportTask: Task<Void, Never>?
     @State private var hasOpenedShareMenu: Bool = false
     @State private var copiedForwardingAddress: Bool = false
@@ -52,7 +59,7 @@ struct OnboardingPostCarouselFlow: View {
         onDismissToCarousel: @escaping () -> Void,
         onComplete: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
-        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil
+        onImportEntries: (@MainActor ([ImportedLibraryEntry]) -> FileImportSummary?)? = nil
     ) {
         self.mode = mode
         _step = State(initialValue: initialStep)
@@ -64,7 +71,7 @@ struct OnboardingPostCarouselFlow: View {
 
     private let useCaseOptions: [(id: String, title: String, subtitle: String)] = [
         ("read_later", "Read later", "Save articles from the web"),
-        ("newsletters", "Newsletters", "Sync your newsletters"),
+        ("newsletters", "Newsletters", "Follow newsletters from your feeds"),
         ("rss", "RSS", "Follow feeds"),
         ("discovery", "Discovery", "Discover new things to read")
     ]
@@ -78,8 +85,11 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     private var onboardingForwardingAddress: String {
-        ReaderPodAppStore.current?.newsletterForwardingAddress
-            ?? ReaderPodAppStore.loadOrCreateForwardingAddress()
+        ReaderPodAppStore.current?.newsletterForwardingAddress ?? ""
+    }
+
+    private var canSetUpForwarding: Bool {
+        IntegrationsService.forwardingProductAvailable && !onboardingForwardingAddress.isEmpty
     }
 
     private var sanitizedOTP: String {
@@ -150,7 +160,7 @@ struct OnboardingPostCarouselFlow: View {
             case .retryImport:
                 Button("Try Again") {
                     alertAction = .none
-                    isPresentingImportPicker = true
+                    openImportPicker()
                 }
                 Button("Cancel", role: .cancel) { alertAction = .none }
             case .none:
@@ -562,15 +572,15 @@ struct OnboardingPostCarouselFlow: View {
 
                 glassButtonRow {
                     Button {
-                        if importedFileCount > 0 {
+                        if didImport {
                             step = .linkSaving
                         } else {
-                            isPresentingImportPicker = true
+                            openImportPicker()
                         }
                     } label: {
                         Group {
-                            if importedFileCount > 0 {
-                                Label("Continue (\(importedFileCount) Ready)", systemImage: "checkmark")
+                            if didImport {
+                                Label("Continue", systemImage: "checkmark")
                             } else {
                                 Text("Import File")
                             }
@@ -589,7 +599,7 @@ struct OnboardingPostCarouselFlow: View {
                     Button {
                         step = .linkSaving
                     } label: {
-                        Text(importedFileCount > 0 ? "Next" : "Skip")
+                        Text(didImport ? "Next" : "Skip")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 96)
@@ -742,7 +752,7 @@ struct OnboardingPostCarouselFlow: View {
                     }
 
                     Button {
-                        step = .syncNewsletters
+                        step = canSetUpForwarding ? .syncNewsletters : .proIntro
                     } label: {
                         Text(hasOpenedShareMenu ? "Continue" : "Skip")
                             .font(.system(size: 16, weight: .semibold))
@@ -872,7 +882,7 @@ struct OnboardingPostCarouselFlow: View {
                 VStack(spacing: 16) {
                     HStack {
                         circularBackButton {
-                            step = .syncNewsletters
+                            step = canSetUpForwarding ? .syncNewsletters : .linkSaving
                         }
                         Spacer()
                     }
@@ -1089,6 +1099,8 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     private func handleOnboardingFileImport(_ result: Result<URL, Error>) {
+        let commit = commitSelectedImport
+        commitSelectedImport = nil
         switch result {
         case .success(let url):
             activeImportTask?.cancel()
@@ -1105,12 +1117,16 @@ struct OnboardingPostCarouselFlow: View {
                         alertAction = .retryImport
                         alertTitle = "Nothing Imported"
                         alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
+                    } else if let summary = commit?(entries) {
+                        didImport = summary.totalAdded > 0 && !summary.hasUnconfirmed
+                        alertAction = summary.hasUnconfirmed ? .retryImport : .none
+                        alertTitle = summary.importHeading
+                        alertMessage = summary.importReport
                     } else {
-                        onImportEntries?(entries)
-                        importedFileCount += entries.count
-                        alertAction = .none
-                        alertTitle = "Import Complete"
-                        alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                        didImport = false
+                        alertAction = .retryImport
+                        alertTitle = "Nothing Imported"
+                        alertMessage = "Couldn’t confirm your library. Open the file again to try again."
                     }
                     isShowingAlert = true
                 } catch is CancellationError {

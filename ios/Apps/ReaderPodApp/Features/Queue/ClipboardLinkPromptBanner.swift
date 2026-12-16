@@ -16,7 +16,7 @@ private enum ClipboardPatternDetector {
                 case .success(let detected):
                     continuation.resume(returning: detected.contains(\.probableWebURL))
                 case .failure(let error):
-                    Self.logger.debug("Clipboard URL pattern check skipped: \(error.localizedDescription, privacy: .public)")
+                    Self.logger.debug("Clipboard URL pattern check skipped: \(error.localizedDescription, privacy: .private)")
                     continuation.resume(returning: nil)
                 }
             }

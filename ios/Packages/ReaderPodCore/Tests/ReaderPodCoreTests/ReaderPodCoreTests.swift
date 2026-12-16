@@ -49,7 +49,8 @@ private func sampleLibraryItemDTO(
     articleID: String = "22222222-2222-2222-2222-222222222222",
     title: String = "How to Do Great Work",
     url: String = "https://paulgraham.com/greatwork.html",
-    state: LibraryState = .queue
+    state: LibraryState = .queue,
+    note: String = "Saved from iOS"
 ) -> LibraryItemDTO {
     LibraryItemDTO(
         id: id,
@@ -59,7 +60,7 @@ private func sampleLibraryItemDTO(
         isPinned: false,
         isFavorite: false,
         tags: ["essays", "craft"],
-        note: "Saved from iOS",
+        note: note,
         progressLocatorID: nil,
         progressRatio: 0,
         savedVia: .shareExtension,
@@ -85,6 +86,302 @@ private func sampleLibraryItemDTO(
 
 @Suite("ReaderPodCore Foundation & Sync Tests")
 struct ReaderPodCoreTests {
+
+    @Test("A link-only library item decodes without promoting stale content or breaking siblings")
+    func metadataOnlyWire() throws {
+        let encoder = ReaderPodAPIClient.makeEncoder()
+        let decoder = ReaderPodAPIClient.makeDecoder()
+        let full = sampleLibraryItemDTO()
+        let linked = sampleLibraryItemDTO(id: "link", articleID: "link-article", url: "https://example.org/link")
+        var wire = try #require(JSONSerialization.jsonObject(with: encoder.encode(linked)) as? [String: Any])
+        var article = try #require(wire["article"] as? [String: Any])
+        article["access_state"] = "metadata_only"
+        wire["article"] = article
+        let data = try JSONSerialization.data(withJSONObject: [
+            "items": [wire, try JSONSerialization.jsonObject(with: encoder.encode(full))]
+        ])
+        let list = try decoder.decode(LibraryItemListResponseDTO.self, from: data)
+        #expect(list.items.map(\.article.accessState) == [.metadataOnly, .publicFull])
+        let state = try #require(list.items.first?.article.accessState)
+        #expect(BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: .full, accessState: state, importStatus: "ready", blocks: []
+        ) == .empty)
+        for media in [true, false] {
+            #expect(BodyCompletenessPolicy.decideReaderOpenAction(
+                accessState: state, bodyCompleteness: .full, importStatus: "ready",
+                proseBlockCount: 7, isTranscriptOrMedia: media
+            ) == .showHonestError)
+            #expect(!BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+                bodyCompleteness: .full, accessState: state, isTranscriptItem: media
+            ))
+        }
+    }
+
+    @Test("A changed note, including intentional empty, survives a refresh; a clean one follows the server")
+    func readingNoteLineage() throws {
+        let known = NoteLineage.confirmed("old")
+        #expect(known.reconcile(local: "old", remote: "new from cloud").text == "new from cloud")
+        let cleared = known.editing("").reconcile(local: "", remote: "old")
+        #expect(cleared.text.isEmpty && cleared.lineage.pending && cleared.lineage.other == nil)
+        let both = known.editing("local").reconcile(local: "local", remote: "remote")
+        #expect(both.text == "local" && both.lineage.pending && both.lineage.other == "remote")
+        #expect(both.lineage.editing("remote") == .confirmed("remote"))
+        #expect(!both.lineage.reconcile(local: "local", remote: "local").lineage.pending)
+        let legacy = NoteLineage().reconcile(local: "legacy", remote: "unrelated")
+        #expect(legacy.text == "legacy" && legacy.lineage.other == "unrelated")
+    }
+
+    @Test("A save receipt cannot retire a sibling or erase a local edit while import was waiting")
+    func readingSaveReceiptIdentity() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let store = LibraryStore(database: db)
+        let p = LocalLibraryRecord(
+            id: "p", articleID: "pending", canonicalURL: "https://example.org/same",
+            title: "Import", readOwnerKey: "alpha", importStatus: "queued"
+        )
+        let sibling = LocalLibraryRecord(
+            id: "sibling", articleID: "private", canonicalURL: p.canonicalURL,
+            title: "Private", note: "Independent annotation", readOwnerKey: "alpha"
+        )
+        let original = LocalLibraryRecord(
+            id: "receipt", articleID: "public", canonicalURL: p.canonicalURL,
+            title: "From import", readOwnerKey: "alpha"
+        )
+        var arrived = original
+        arrived.note = "Changed elsewhere"
+        arrived.progressRatio = 0.82
+        try store.upsert(p)
+        try store.upsert(sibling)
+        try store.upsert(arrived)
+        do {
+            try store.acceptImportReceipt(placeholder: p, receipt: original, alreadyPresent: nil)
+            Issue.record("Must compare against the exact arriving receipt")
+        } catch ReaderPodDatabaseError.invalidStateTransition {}
+        try store.acceptImportReceipt(placeholder: p, receipt: original, alreadyPresent: arrived)
+        #expect(try store.fetchItem(id: p.id) == nil)
+        #expect(try store.fetchItem(id: arrived.id)?.note == arrived.note)
+        #expect(try store.fetchItem(id: sibling.id)?.note == sibling.note)
+        try store.upsert(p)
+        try store.setNote(itemID: p.id, note: "New local text", expected: p)
+        do {
+            try store.acceptImportReceipt(placeholder: p, receipt: original, alreadyPresent: arrived)
+            Issue.record("An edited provisional save must survive a delayed receipt")
+        } catch ReaderPodDatabaseError.invalidStateTransition {}
+        #expect(try store.fetchItem(id: p.id)?.note == "New local text")
+    }
+
+    @Test("A reading delivery keeps its owner and identity through retry; no stale receipt overwrites newer status")
+    func readingOutboxIdentity() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let store = LibraryStore(database: db)
+        let save = LocalLibraryRecord(
+            id: UUID().uuidString.lowercased(), articleID: UUID().uuidString.lowercased(),
+            canonicalURL: "https://example.org/s", title: "Saved",
+            readCompleted: false, readRevision: 0, readOwnerKey: "alpha"
+        )
+        try store.upsert(save)
+        let reached = try store.updateProgress(itemID: save.id, locatorID: "end", ratio: 1)
+        #expect(!reached.isCompleted && reached.progressRatio == 1)
+        let saved = try #require(ReadingIntent(
+            ownerKey: "alpha", itemID: save.id, articleID: save.articleID, contentVersion: 1,
+            observedRevision: 0, desiredCompletion: true, duration: 20
+        ))
+        let unsaved = try #require(ReadingIntent(
+            ownerKey: "alpha", canonicalURL: "https://example.org/not-saved", duration: 15
+        ))
+        #expect(ReadingIntent(ownerKey: "alpha", canonicalURL: "https://example.org/bounce", duration: 14) == nil)
+        try store.enqueueReading([saved, unsaved])
+        let other = LibraryStore(database: db)
+        #expect(try other.pendingReading(owner: "beta", after: 0).isEmpty)
+        let queued = try other.pendingReading(owner: "alpha", after: 0)
+        #expect(queued.map { $0.1 } == [saved, unsaved])
+        let device = try other.readingDeviceID(owner: "alpha")
+        #expect(try store.readingDeviceID(owner: "alpha") == device)
+        #expect(try store.readingDeviceID(owner: "beta") != device)
+        var newer = reached
+        newer.readRevision = 2
+        newer.readCompleted = false
+        try store.upsert(newer)
+        #expect(try other.acceptReading(saved) == nil)
+        #expect(try other.acceptReading(unsaved) == nil)
+        #expect(try other.acceptReading(saved) == nil)
+        #expect(try other.fetchItem(id: save.id)?.readRevision == 2)
+        #expect(try other.fetchItem(id: save.id)?.readCompleted == false)
+        #expect(try other.fetchItems().count == 1)
+        #expect(try other.pendingReading(owner: "alpha", after: 0).isEmpty)
+        try store.enqueueReading([unsaved])
+        try db.wipeAllTables()
+        #expect(try store.pendingReading(owner: "alpha", after: 0).isEmpty)
+    }
+
+    @Test("A 200 without an identity-bound receipt does not advance to status; stale leases never send")
+    func readingLegacyReceipt() async throws {
+        let intent = try #require(ReadingIntent(
+            ownerKey: "alpha", itemID: UUID().uuidString.lowercased(), articleID: UUID().uuidString.lowercased(),
+            contentVersion: 1, observedRevision: 0, desiredCompletion: true, duration: 22
+        ))
+        let transport = MockHTTPTransport { request in
+            let result = #"{"results":[{"mutation_id":"\#(intent.id)","status":"applied","server_seq":1}]}"#
+            return (Data(result.utf8), makeHTTPResponse(url: try #require(request.url), statusCode: 200))
+        }
+        let client = ReaderPodAPIClient(
+            baseURL: try #require(URL(string: "https://fixture.invalid/v1")),
+            tokenProvider: StaticAuthTokenProvider(token: "synthetic"), transport: transport
+        )
+        do {
+            try await client.submitReading(intent, deviceID: "stub") { false }
+            Issue.record("The abandoned lease must not send")
+        } catch is CancellationError {}
+        #expect(transport.recordedRequests.isEmpty)
+        do {
+            try await client.submitReading(intent, deviceID: "stub", editionAuthority: .init(owner: intent.ownerKey, client: client)) { true }
+            Issue.record("Legacy success did not prove application")
+        } catch ReaderPodAPIError.decodingFailed {}
+        #expect(transport.recordedRequests.count == 1)
+        let body = try #require(transport.recordedRequests.first?.body)
+        let sent = String(decoding: body, as: UTF8.self)
+        #expect(sent.contains("history_event") && !sent.contains("mark_read"))
+    }
+
+    @Test("Confirmed reading retries require the same instant before any status change")
+    func readingReceiptTime() async throws {
+        let item = UUID().uuidString.lowercased()
+        let article = UUID().uuidString.lowercased()
+        let visit = try #require(ReadingIntent(
+            ownerKey: "reader", itemID: item, articleID: article,
+            contentVersion: 1, observedRevision: 0, desiredCompletion: true, duration: 35,
+            occurredAt: Date(timeIntervalSince1970: 1_700_000_000.125)
+        ))
+        let encoded = try JSONEncoder().encode(visit)
+        let resumed = try JSONDecoder().decode(ReadingIntent.self, from: encoded)
+        #expect(resumed == visit)
+        let raw = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let oldBody = try JSONSerialization.data(withJSONObject: raw.filter { $0.key != "observationStamp" })
+        let oldVisit = try JSONDecoder().decode(ReadingIntent.self, from: oldBody)
+        #expect(oldVisit.observationStamp == nil)
+        let cases: [(String?, Bool)] = [
+            ("2023-11-14T22:13:20.125000+00:00", true),
+            ("2023-11-15T03:43:20.125+05:30", true),
+            ("2023-11-14T22:13:21.125Z", false),
+            ("2023-11-14T22:13:20.125001Z", false),
+            ("2023-11-14T22:13:20.1250001Z", false),
+            ("2023-11-14T22:13:20.125", false),
+            (nil, false)
+        ]
+        for (receiptTime, shouldAccept) in cases {
+            let transport = MockHTTPTransport { request in
+                let requestBody = try #require(request.httpBody)
+                let object = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+                let list = try #require(object["mutations"] as? [[String: Any]])
+                let mutation = try #require(list.first)
+                let id = try #require(mutation["mutation_id"] as? String)
+                var payload: [String: Any]
+                if id == visit.id {
+                    payload = [
+                        "id": visit.id, "article_id": article, "library_item_id": item,
+                        "reading_evidence": "foreground-v1", "event_type": "read_session",
+                        "duration_seconds": 35
+                    ]
+                    if let receiptTime { payload["occurred_at"] = receiptTime }
+                } else {
+                    #expect(id == visit.acknowledgementID)
+                    payload = ["id": item, "article_id": article, "is_completed": true,
+                               "read_revision": 1, "read_content_version": 1]
+                }
+                let reply: [String: Any] = [
+                    "mutation_id": id, "status": "duplicate_ignored", "server_seq": 1, "merged_payload": payload
+                ]
+                let data = try JSONSerialization.data(withJSONObject: ["results": [reply]])
+                return (data, makeHTTPResponse(url: try #require(request.url), statusCode: 200))
+            }
+            let client = ReaderPodAPIClient(
+                baseURL: try #require(URL(string: "https://fixture.invalid/v1")),
+                tokenProvider: StaticAuthTokenProvider(token: "synthetic"), transport: transport
+            )
+            for intent in [visit, resumed, oldVisit] {
+                do {
+                    try await client.submitReading(
+                        intent, deviceID: "device-fixture", editionAuthority: .init(owner: intent.ownerKey, client: client)
+                    ) { true }
+                    #expect(shouldAccept)
+                } catch ReaderPodAPIError.decodingFailed {
+                    #expect(!shouldAccept)
+                }
+            }
+            #expect(transport.recordedRequests.count == (shouldAccept ? 6 : 3))
+            let bodies = try transport.recordedRequests.map { request in
+                let data = try #require(request.body)
+                let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let entries = try #require(body["mutations"] as? [[String: Any]])
+                return try #require(entries.first)
+            }
+            let visits = bodies.filter { $0["mutation_id"] as? String == visit.id }
+            #expect(visits.count == 3)
+            for entry in visits {
+                let payload = try #require(entry["payload"] as? [String: Any])
+                #expect(payload["occurred_at"] as? String == "2023-11-14T22:13:20.125Z")
+                #expect(payload["occurred_at"] as? String == entry["client_ts"] as? String)
+            }
+        }
+    }
+
+    @Test("Read status is independent of resume position and reversible only by command")
+    func readingCompletionContract() throws {
+        let database = try ReaderPodDatabase.inMemory()
+        let store = LibraryStore(database: database)
+        let a = LocalLibraryRecord(
+            id: "a", articleID: "art-a", canonicalURL: "https://example.org/a",
+            title: "An article", progressLocatorID: "para-4", progressRatio: 0.97
+        )
+        var b = a
+        b.id = "b"
+        b.articleID = "art-b"
+        b.progressRatio = 1
+        try store.upsert(a)
+        try store.upsert(b)
+        #expect(try store.fetchItems(readStatus: .read).map(\.id) == ["b"])
+        #expect(try store.fetchItems(readStatus: .inProgress).map(\.id) == ["a"])
+        let resumed = try store.updateProgress(itemID: b.id, locatorID: "para-1", ratio: 0.31)
+        #expect(resumed.isCompleted)
+        #expect(resumed.progressRatio == 0.31)
+        try store.setLocalReadStatus(targets: [a], isRead: true, archiveAfter: true)
+        let marked = try #require(try store.fetchItem(id: a.id))
+        #expect(marked.isCompleted && marked.progressRatio == 0.97 && marked.progressLocatorID == "para-4")
+        #expect(marked.readRevision == nil)
+        #expect(marked.state == "archive")
+        #expect(try store.fetchItems(readStatus: .read).count == 2)
+        do {
+            try store.setLocalReadStatus(targets: [resumed, a], isRead: false, archiveAfter: false)
+            Issue.record("An out-of-date bulk action must not be applied")
+        } catch ReaderPodDatabaseError.invalidStateTransition { }
+        #expect(try store.fetchItem(id: b.id)?.isCompleted == true)
+        try store.setLocalReadStatus(targets: [marked], isRead: false, archiveAfter: false)
+        let unread = try #require(try store.fetchItem(id: a.id))
+        #expect(!unread.isCompleted && unread.progressRatio == 0 && unread.progressLocatorID == nil)
+        #expect(try store.fetchItems(readStatus: .unread).map(\.id) == ["a"])
+    }
+
+    @Test("Legacy library rows cannot acknowledge a new read mutation")
+    func pairedReadReceipt() throws {
+        let sample = sampleLibraryItemDTO()
+        let data = try ReaderPodAPIClient.makeEncoder().encode(sample)
+        let decoder = ReaderPodAPIClient.makeDecoder()
+        let old = try decoder.decode(LibraryItemDTO.self, from: data)
+        #expect(old.readCompleted == nil && old.readRevision == nil)
+        var wire = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func decode(_ value: [String: Any]) throws -> LibraryItemDTO {
+            try decoder.decode(LibraryItemDTO.self, from: JSONSerialization.data(withJSONObject: value))
+        }
+        wire["is_completed"] = true
+        #expect(throws: DecodingError.self) { try decode(wire) }
+        wire["read_revision"] = -1
+        #expect(throws: DecodingError.self) { try decode(wire) }
+        wire["read_revision"] = 3
+        let verified = try decode(wire)
+        #expect(verified.readCompleted == true && verified.readRevision == 3)
+        #expect(LocalLibraryRecord(from: verified).isCompleted)
+        #expect(ReadingProjection.ownerKey("a") != ReadingProjection.ownerKey("b"))
+    }
 
     // MARK: - Locator Parity with Backend
 
@@ -303,6 +600,161 @@ struct ReaderPodCoreTests {
 
     // MARK: - Pending Import Queue & Offline Sync Engine
 
+    @Test("The app and extension use the same owner boundary; switching cannot replay another account's queue")
+    func accountScopedRecovery() async throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let target = sampleLibraryItemDTO()
+        let transport = MockHTTPTransport { request in
+            let data = try ReaderPodAPIClient.makeEncoder().encode(
+                ImportResponseDTO(deduplicated: false, libraryItem: target)
+            )
+            return (data, makeHTTPResponse(url: try #require(request.url), statusCode: 200))
+        }
+        let client = ReaderPodAPIClient(
+            baseURL: try #require(URL(string: "https://fixture.invalid/v1")),
+            tokenProvider: StaticAuthTokenProvider(token: "synthetic"), transport: transport
+        )
+        let pinned = try await client.authorizedSnapshot()
+        let capture = PendingImportRecord(
+            idempotencyKey: "shared_002", submittedURL: "https://example.org/shared", note: "A"
+        )
+        #expect(try db.captureSharedImport(capture, expected: nil) == nil)
+        try db.setShareRecipient("alpha")
+        let binding = try #require(try db.captureSharedImport(capture, expected: nil))
+        #expect(binding.recipient == "alpha")
+        try db.setShareRecipient("beta")
+        #expect(try db.captureSharedImport(capture, expected: "alpha") == nil)
+        do {
+            try db.removeSharedImport(capture.idempotencyKey, recipient: "beta")
+            Issue.record("A different share recipient cannot remove a captured link")
+        } catch ReaderPodDatabaseError.invalidStateTransition {}
+        try db.enqueuePendingImport(PendingImportRecord(
+            idempotencyKey: "unknown_003", submittedURL: "https://example.org/old"
+        ))
+        let engine = OfflineImportSyncEngine(database: db, apiClient: client)
+        try engine.enqueueSave(
+            url: target.article.canonicalURL, idempotencyKey: "private_001", ownerKey: "alpha"
+        )
+        _ = await engine.flushPendingImports(ownerKey: "beta", pinned: pinned)
+        _ = await engine.flushPendingImports(ownerKey: "alpha", pinned: pinned) { false }
+        #expect(transport.recordedRequests.isEmpty)
+        let confirmed = await engine.flushPendingImports(ownerKey: "alpha", pinned: pinned) { true }
+        #expect(confirmed.succeeded.count == 1)
+        #expect(transport.recordedRequests.count == 1)
+        #expect(try db.fetchItem(id: target.id)?.readOwnerKey == "alpha")
+        #expect(try db.fetchPendingImports().count == 2)
+        try db.wipeAllTables()
+        #expect(try db.captureSharedImport(capture, expected: nil) == nil)
+    }
+
+    @Test("Unsaved activity restores the original time without making a Library item")
+    func unsavedRecentReading() async throws {
+        let intent = try #require(ReadingIntent(
+            ownerKey: "owner", canonicalURL: "https://example.org/current", duration: 31,
+            occurredAt: Date(timeIntervalSince1970: 1_700_000_000)
+        ))
+        let work = UUID().uuidString.lowercased()
+        let transport = MockHTTPTransport { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "POST" {
+                let result = #"{"session_id":"\#(intent.id)","accepted":true,"event_type":"valid_read"}"#
+                return (Data(result.utf8), makeHTTPResponse(url: url, statusCode: 202))
+            }
+            let result = #"{"entity_type":"recent_read","snapshot_cursor":4,"items":[{"id":"\#(intent.id)","article_id":"\#(work)","library_item_id":null,"canonical_url":"https://example.org/current","title":"A read","occurred_at":"2023-11-14T22:13:20+00:00"}]}"#
+            return (Data(result.utf8), makeHTTPResponse(url: url, statusCode: 200))
+        }
+        let client = ReaderPodAPIClient(
+            baseURL: try #require(URL(string: "https://fixture.invalid/v1")),
+            tokenProvider: StaticAuthTokenProvider(token: "synthetic"), transport: transport
+        )
+        try await client.submitReading(intent, deviceID: "stub") { true }
+        let page = try await client.recentReading()
+        #expect(page.items.count == 1)
+        #expect(page.items.first?.libraryItemID == nil)
+        #expect(page.items.first?.occurredAt == intent.occurredAt)
+        #expect(transport.recordedRequests.count == 2)
+        #expect(transport.recordedRequests[0].url.hasSuffix("/discover/reading-events"))
+        #expect(transport.recordedRequests[1].url.contains("/sync/snapshot?entity_type=recent_read"))
+    }
+
+    @Test("An import receipt is not permission to merge same-URL saves")
+    func offlineReceiptPreservesSiblingsAndNewerWrites() async throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let owner = "signed-owner"
+        try db.setShareRecipient(owner)
+        let target = sampleLibraryItemDTO(url: "https://example.org/synthetic")
+        let mismatch = sampleLibraryItemDTO(articleID: "conflicting-body", url: target.article.canonicalURL)
+        let sibling = LocalLibraryRecord(
+            id: "independent", articleID: "different-body", canonicalURL: target.article.canonicalURL,
+            title: "Other save", isFavorite: true, note: "Private sibling note",
+            progressRatio: 0.37, readCompleted: true, readRevision: 3, readOwnerKey: owner, cachedContentText: "Other body"
+        )
+        try db.upsert(sibling)
+        let transport = MockHTTPTransport { request in
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+            if key == "replaced_004" {
+                try db.enqueuePendingImport(PendingImportRecord(
+                    idempotencyKey: key, submittedURL: "https://example.org/replacement", note: "Replacement"
+                ))
+            }
+            let receipt = ImportResponseDTO(
+                deduplicated: true, libraryItem: key == "conflict_003" ? mismatch : target
+            )
+            let data = try ReaderPodAPIClient.makeEncoder().encode(receipt)
+            return (data, makeHTTPResponse(url: request.url!, statusCode: 200))
+        }
+        let client = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.readerpod.example/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "fixture"), transport: transport
+        )
+        let pinned = try await client.authorizedSnapshot()
+        let engine = OfflineImportSyncEngine(database: db, apiClient: client)
+        try engine.enqueueSave(url: target.article.canonicalURL, idempotencyKey: "accepted_001", ownerKey: owner)
+        let first = await engine.flushPendingImports(ownerKey: owner, pinned: pinned)
+        #expect(first.succeeded.count == 1)
+        #expect(try db.fetchItem(id: sibling.id)?.note == sibling.note)
+        var current = try #require(try db.fetchItem(id: target.id))
+        #expect(!current.isFavorite && current.cachedContentText.isEmpty)
+        current.note = "Later local edit"
+        current.readCompleted = true
+        current.readRevision = 4
+        current.progressRatio = 0.24
+        try db.upsert(current)
+        try engine.enqueueSave(url: target.article.canonicalURL, idempotencyKey: "no_clobber_002", ownerKey: owner)
+        let second = await engine.flushPendingImports(ownerKey: owner, pinned: pinned)
+        #expect(second.succeeded.count == 1)
+        let after = try #require(try db.fetchItem(id: target.id))
+        #expect(after.note == current.note && after.readRevision == 4 && after.isCompleted)
+        #expect(after.progressRatio == 0.24)
+        // A local identity swap must fail. A conflicting article can
+        // still arrive in a transport response; test both guards.
+        var rekeyed = current
+        rekeyed.articleID = mismatch.articleID
+        let invalidIdentity = rekeyed
+        #expect(throws: (any Error).self) { try db.upsert(invalidIdentity) }
+        try engine.enqueueSave(url: target.article.canonicalURL, idempotencyKey: "conflict_003", ownerKey: owner)
+        let conflict = await engine.flushPendingImports(ownerKey: owner, pinned: pinned)
+        #expect(conflict.deferredKeys == ["conflict_003"])
+        let preserved = try #require(try db.fetchItem(id: current.id))
+        #expect(preserved.articleID == target.articleID && preserved.note == current.note)
+        #expect(preserved.readRevision == 4 && preserved.progressRatio == 0.24)
+        try engine.enqueueSave(url: target.article.canonicalURL, idempotencyKey: "replaced_004", ownerKey: owner)
+        let replaced = await engine.flushPendingImports(ownerKey: owner, pinned: pinned)
+        #expect(replaced.skippedMaxRetriesKeys == ["conflict_003"])
+        #expect(replaced.deferredKeys == ["replaced_004"])
+        #expect(try db.fetchPendingImports().contains { $0.note == "Replacement" })
+        #expect(try db.fetchItem(id: sibling.id)?.cachedContentText == "Other body")
+        let separate = try ReaderPodDatabase.inMemory()
+        let conflictEngine = OfflineImportSyncEngine(database: separate, apiClient: client)
+        try conflictEngine.enqueueSave(
+            url: target.article.canonicalURL, note: "Pending text", idempotencyKey: "new_note_005"
+        )
+        let pending = await conflictEngine.flushPendingImports()
+        #expect(pending.deferredKeys == ["new_note_005"])
+        #expect(try separate.fetchPendingImports().first?.note == "Pending text")
+        #expect(try separate.fetchItem(id: target.id) == nil)
+    }
+
     @Test("OfflineImportSyncEngine enqueues synchronously under 1s and flushes idempotently with retries")
     func offlineImportQueueEnqueueAndFlush() async throws {
         let db = try ReaderPodDatabase.inMemory()
@@ -325,7 +777,7 @@ struct ReaderPodCoreTests {
                 throw URLError(.notConnectedToInternet)
             }
 
-            let dto = sampleLibraryItemDTO()
+            let dto = sampleLibraryItemDTO(note: "Read on flight")
             let resp = ImportResponseDTO(deduplicated: false, importJobID: "job-1", libraryItem: dto)
             let data = try ReaderPodAPIClient.makeEncoder().encode(resp)
             return (data, makeHTTPResponse(url: url, statusCode: 201))
@@ -486,5 +938,46 @@ struct ReaderPodCoreTests {
                 containerURLProvider: { _ in nil }
             )
         }
+    }
+}
+
+
+@Test func privateSessionOwnerReceiptRequiresAuthorityAndNeverRegisters() async throws {
+    let base = try #require(URL(string: "https://readerpod.example/v1"))
+    let owner = "rp_owner_" + String(repeating: "f", count: 64)
+    let other = "rp_owner_" + String(repeating: "a", count: 64)
+    for (status, cache, vary, policy, billing, accepted) in [
+        (200, "private, no-store", "Authorization", "readerpod-identity-v1", "user_OldCase123", true),
+        (200, "private, no-store", "Authorization", "readerpod-identity-v1", owner, true),
+        (200, "private, no-store", "Authorization", "readerpod-identity-v1", other, false),
+        (200, "private, no-store", "Authorization", "readerpod-identity-v1", "reader@example.invalid", false),
+        (200, "private, no-store", "Authorization", "old-policy", owner, false),
+        (200, "public, max-age=60", "Authorization", "readerpod-identity-v1", owner, false),
+        (200, "private, no-store", "Origin", "readerpod-identity-v1", owner, false),
+        (404, "private, no-store", "Authorization", "readerpod-identity-v1", owner, false),
+        (409, "private, no-store", "Authorization", "readerpod-identity-v1", owner, false),
+        (503, "private, no-store", "Authorization", "readerpod-identity-v1", owner, false)
+    ] {
+        let transport = MockHTTPTransport { request in
+            let url = try #require(request.url)
+            let head = ["Cache-Control": cache, "Vary": vary]
+            let reply = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: head))
+            let json = ["policy": policy, "owner_handle": owner, "billing_identity": billing]
+            return (try JSONSerialization.data(withJSONObject: json), reply)
+        }
+        let client = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "fixture"),
+                                        transport: transport)
+        if accepted {
+            let receipt = try await client.sessionOwnerReceipt()
+            #expect(receipt.ownerHandle == owner)
+            #expect(receipt.billingIdentity == billing)
+        } else {
+            await #expect(throws: ReaderPodAPIError.self) { try await client.sessionOwnerReceipt() }
+        }
+        #expect(transport.recordedRequests.count == 1)
+        #expect(transport.recordedRequests.first?.method == "GET")
+        #expect(transport.recordedRequests.first?.url == "https://readerpod.example/v1/users/session/owner")
+        #expect(transport.recordedRequests.first?.headers["Authorization"] == "Bearer fixture")
+        #expect(transport.recordedRequests.first?.body == nil)
     }
 }

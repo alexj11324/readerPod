@@ -16,6 +16,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         public let parserPath: String
         public let upstreamStatus: Int
         public let requestID: String?
+        public let canonicalPodcastEntries: [EdgeFeedEntryDTO]
     }
 
     private struct InFlightEntry {
@@ -47,7 +48,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         etag: String? = nil,
         lastModified: String? = nil,
         discover: Bool = true,
-        operationID: String? = nil
+        operationID: String? = nil,
+        requireCanonical: Bool = false
     ) async throws -> CanonicalFeedResult {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let validatedURL = URL(string: trimmed),
@@ -56,7 +58,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             throw RSSFeedFetcherError.invalidURL
         }
 
-        let key = "\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
+        let key = "\(requireCanonical ? trimmed : trimmed.lowercased())|\(requireCanonical)|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
         let task = acquireTask(
             key: key,
             feedURL: trimmed,
@@ -65,7 +67,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             etag: etag,
             lastModified: lastModified,
             discover: discover,
-            operationID: operationID
+            operationID: operationID,
+            requireCanonical: requireCanonical
         )
 
         let releaseOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -99,7 +102,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         etag: String?,
         lastModified: String?,
         discover: Bool,
-        operationID: String?
+        operationID: String?,
+        requireCanonical: Bool
     ) -> Task<CanonicalFeedResult, Error> {
         lock.lock()
         defer { lock.unlock() }
@@ -120,7 +124,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 etag: etag,
                 lastModified: lastModified,
                 discover: discover,
-                operationID: operationID
+                operationID: operationID,
+                requireCanonical: requireCanonical
             )
         }
         inFlight[key] = InFlightEntry(task: task, waiterCount: 1)
@@ -156,7 +161,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         etag: String?,
         lastModified: String?,
         discover: Bool,
-        operationID: String?
+        operationID: String?,
+        requireCanonical: Bool
     ) async throws -> CanonicalFeedResult {
         let apiBase = LiveServicesManager.apiBaseURL
         let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
@@ -178,9 +184,9 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         request.httpBody = try JSONEncoder().encode(payload)
 
         do {
-            let (data, response) = try await httpClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .feed, client: httpClient)
             guard let http = response as? HTTPURLResponse else {
-                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
+                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover, allowed: !requireCanonical)
             }
             let responseReqID = ReliabilityPrivacySanitizer.sanitizeRequestID(
                 http.value(forHTTPHeaderField: "X-Request-Id")
@@ -195,7 +201,10 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                     resolvedFeedURL: resolvedURL,
                     parserPath: "edge_canonical",
                     upstreamStatus: decoded.upstreamStatus,
-                    requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(decoded.requestID) ?? responseReqID
+                    requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(decoded.requestID) ?? responseReqID,
+                    canonicalPodcastEntries: decoded.contractVersion == 1 && decoded.parserVersion == "feedsmith_v1"
+                        && decoded.status == "ok" && !decoded.notModified
+                        ? decoded.entries.filter { $0.podcast != nil } : []
                 )
             }
 
@@ -215,7 +224,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
 
             // Edge route missing (404 on old deployment) or transient 503 gateway -> fall back to local direct parser.
             if http.statusCode == 404 || http.statusCode == 503 {
-                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
+                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover, allowed: !requireCanonical)
             }
 
             throw RSSFeedFetcherError.categorized(
@@ -230,19 +239,23 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             throw CancellationError()
         } catch {
             if let urlErr = error as? URLError,
-               urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost || urlErr.code == .cancelled {
+               urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost ||
+                  urlErr.code == .cancelled || urlErr.code == .userAuthenticationRequired {
                 throw urlErr
             }
+            if requireCanonical { throw error }
             Self.logger.debug("Edge /v1/feeds/fetch unreachable; falling back to local parser")
-            return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
+            return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover, allowed: !requireCanonical)
         }
     }
 
     private func fallbackLocalFetch(
         urlString: String,
         maxEntries: Int,
-        discover: Bool
+        discover: Bool,
+        allowed: Bool
     ) async throws -> CanonicalFeedResult {
+        guard allowed else { throw RSSFeedFetcherError.parseFailed("Canonical feed unavailable.") }
         if discover {
             let (feed, resolved) = try await RSSFeedFetcher.shared.fetchFeedDirectlyWithDiscovery(
                 from: urlString,
@@ -253,7 +266,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 resolvedFeedURL: resolved,
                 parserPath: "local_fallback",
                 upstreamStatus: 200,
-                requestID: nil
+                requestID: nil,
+                canonicalPodcastEntries: []
             )
         } else {
             let feed = try await RSSFeedFetcher.shared.fetchFeedDirectly(
@@ -266,7 +280,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 resolvedFeedURL: resolved,
                 parserPath: "local_fallback",
                 upstreamStatus: 200,
-                requestID: nil
+                requestID: nil,
+                canonicalPodcastEntries: []
             )
         }
     }
@@ -299,6 +314,9 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 title: item.title,
                 link: item.canonicalURL.isEmpty ? item.url : item.canonicalURL,
                 summary: summaryText,
+                summaryRichSpans: !item.hasFullContent && item.bodyCompleteness == .summaryOnly
+                    && item.summaryText?.utf8.elementsEqual(summaryText.utf8) == true
+                    ? item.summaryRichSpans : nil,
                 paragraphs: paragraphs,
                 blocks: blocks,
                 author: item.primaryAuthor ?? item.authors.first,

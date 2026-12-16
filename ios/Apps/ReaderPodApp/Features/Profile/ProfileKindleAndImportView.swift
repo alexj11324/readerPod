@@ -5,339 +5,6 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-// MARK: - Send to Kindle Detail View
-
-struct SendToKindleDetailView: View {
-    @Bindable var store: ReaderPodAppStore
-    @State private var draftKindleEmail: String = ""
-    @State private var savedConfirmation: Bool = false
-    @State private var copiedSender: Bool = false
-    @State private var isSetupGuideExpanded: Bool = false
-    @State private var isConfirmingDisconnect: Bool = false
-    @State private var isSending: Bool = false
-    @State private var isKindleVerified: Bool = IntegrationsService.isKindleVerified
-    @State private var retryKindleArticle: LibraryItemViewModel?
-    @State private var deliveryStatusMessage: String?
-    @State private var preparedHTMLFileURL: URL?
-    @State private var alertTitle: String = ""
-    @State private var alertMessage: String?
-
-    private var trimmedDraft: String {
-        draftKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var isDraftValid: Bool {
-        KindleEmailValidator.isValidKindleEmail(trimmedDraft)
-    }
-
-    private var isConfigured: Bool {
-        KindleEmailValidator.isValidKindleEmail(store.userKindleEmail)
-    }
-
-    private var canSaveDraft: Bool {
-        isDraftValid && trimmedDraft.lowercased() != store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private var activeKindleEmail: String {
-        store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var approvedKindleSender: String {
-        let configured = store.kindleDeliveryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configured.isEmpty || configured.lowercased().hasPrefix("kindle_delivery_") {
-            return "kindle@getreaderpod.app"
-        }
-        return configured
-    }
-
-    private var latestQueueArticle: LibraryItemViewModel? {
-        store.items
-            .filter { $0.state == .queue }
-            .sorted { $0.queueOrder < $1.queueOrder }
-            .first ?? store.items.first
-    }
-
-    private var isShowingAlert: Binding<Bool> {
-        Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )
-    }
-
-    private func buildHTML(for item: LibraryItemViewModel) -> String {
-        let paragraphs = item.blocks.map(\.plainText).filter { !$0.isEmpty }
-        let effective = paragraphs.isEmpty ? [item.summary].filter { !$0.isEmpty } : paragraphs
-        return KindleHTMLFormatter.buildHTML(
-            title: item.title,
-            author: item.authors.joined(separator: ", "),
-            url: item.canonicalURL,
-            paragraphs: effective
-        )
-    }
-
-    var body: some View {
-        List {
-            Section {
-                IntegrationHeroHeader(
-                    assetName: "BrandKindle",
-                    fallbackSymbol: "book",
-                    title: "Send to Kindle",
-                    subtitle: "Deliver formatted articles directly to your Kindle library.",
-                    isConnected: isConfigured ? true : nil,
-                    connectedLabel: isKindleVerified ? "Connected" : "Configured",
-                    disconnectedLabel: "Not Connected",
-                    badgeTint: isKindleVerified ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary
-                )
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                .listRowBackground(Color.clear)
-            }
-
-            Section {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    TextField("yourname@kindle.com", text: $draftKindleEmail)
-                        .font(DesignTokens.Typography.body)
-                        .textContentType(.emailAddress)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .onSubmit {
-                            saveKindleEmail()
-                        }
-                    if isDraftValid {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(DesignTokens.Colors.success)
-                            .accessibilityHidden(true)
-                    }
-                }
-            } header: {
-                Text("Kindle Email")
-            } footer: {
-                if !trimmedDraft.isEmpty && !isDraftValid {
-                    Text("Enter a valid @kindle.com or @free.kindle.com address.")
-                        .foregroundStyle(DesignTokens.Colors.destructive)
-                } else {
-                    Text("Find your Kindle email in Amazon Send-to-Kindle Settings.")
-                }
-            }
-
-            if !isConfigured || canSaveDraft || savedConfirmation {
-                Section {
-                    Button {
-                        saveKindleEmail()
-                    } label: {
-                        HStack(spacing: DesignTokens.Spacing.sm) {
-                            if savedConfirmation {
-                                Image(systemName: "checkmark")
-                                    .font(DesignTokens.Typography.subheadlineSemibold)
-                            }
-                            Text(savedConfirmation ? "Kindle Email Saved" : "Save Kindle Email")
-                        }
-                    }
-                    .buttonStyle(
-                        IntegrationPrimaryButtonStyle(
-                            fillColor: savedConfirmation ? DesignTokens.Colors.success : DesignTokens.Colors.textPrimary
-                        )
-                    )
-                    .disabled(!canSaveDraft && !savedConfirmation)
-                    .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
-                    .listRowBackground(Color.clear)
-                }
-            }
-
-            Section {
-                DisclosureGroup("Amazon Send-to-Kindle Settings", isExpanded: $isSetupGuideExpanded) {
-                    Text("Approve this sender in Amazon Send-to-Kindle Settings so your Kindle accepts deliveries:")
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
-
-                    CopyableAddressRow(
-                        address: approvedKindleSender,
-                        isCopied: copiedSender
-                    ) {
-                        UIPasteboard.general.string = approvedKindleSender
-                        ClipboardLinkPromptModifier.markInternalCopyHandled()
-                        copiedSender = true
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(2))
-                            copiedSender = false
-                        }
-                    }
-
-                    if let amazonURL = URL(string: "https://www.amazon.com/hz/mycd/myx#/home/settings/pdoc") {
-                        Link(destination: amazonURL) {
-                            Label("Open Amazon Send-to-Kindle Settings", systemImage: "arrow.up.right.square")
-                                .font(DesignTokens.Typography.subheadlineMedium)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-            }
-
-            if isConfigured {
-                Section {
-                    if let article = latestQueueArticle {
-                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                            Text(article.title)
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                .lineLimit(2)
-                            Text(article.authorsDisplay)
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.vertical, 2)
-
-                        Button {
-                            sendArticleToKindle(article)
-                        } label: {
-                            HStack(spacing: DesignTokens.Spacing.sm) {
-                                if isSending {
-                                    ProgressView()
-                                } else {
-                                    Image(systemName: "paperplane.fill")
-                                }
-                                Text(isSending ? "Sending to Kindle..." : "Send Latest Article")
-                                    .font(DesignTokens.Typography.subheadlineSemibold)
-                            }
-                        }
-                        .disabled(isSending)
-
-                        if let deliveryStatusMessage {
-                            Label(deliveryStatusMessage, systemImage: "checkmark.circle.fill")
-                                .font(DesignTokens.Typography.footnote)
-                                .foregroundStyle(DesignTokens.Colors.success)
-                        }
-
-                        if let fileURL = preparedHTMLFileURL {
-                            ShareLink(item: fileURL) {
-                                Label("Share to Kindle App", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                    } else {
-                        Text("Save an article to your Queue to send it to Kindle.")
-                            .font(DesignTokens.Typography.subheadline)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                    }
-                } header: {
-                    Text("Test Delivery")
-                } footer: {
-                    Text("Sends articles directly to \(activeKindleEmail).")
-                }
-
-                Section {
-                    Button("Disconnect Kindle", role: .destructive) {
-                        isConfirmingDisconnect = true
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(DesignTokens.Spacing.md)
-        .navigationTitle("Send to Kindle")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            draftKindleEmail = store.userKindleEmail
-            isKindleVerified = IntegrationsService.isKindleVerified
-            isSetupGuideExpanded = !isConfigured
-        }
-        .task(id: "\(isConfigured)-\(latestQueueArticle?.articleID ?? "")") {
-            guard isConfigured, let article = latestQueueArticle else {
-                preparedHTMLFileURL = nil
-                return
-            }
-            preparedHTMLFileURL = try? KindleHTMLFormatter.writeTemporaryHTMLFile(
-                title: article.title,
-                htmlContent: buildHTML(for: article)
-            )
-        }
-        .confirmationDialog(
-            "Disconnect Kindle?",
-            isPresented: $isConfirmingDisconnect,
-            titleVisibility: .visible
-        ) {
-            Button("Disconnect Kindle", role: .destructive) {
-                store.userKindleEmail = ""
-                IntegrationsService.setKindleVerified(false)
-                isKindleVerified = false
-                draftKindleEmail = ""
-                deliveryStatusMessage = nil
-                preparedHTMLFileURL = nil
-                isSetupGuideExpanded = true
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Your saved Kindle email will be removed from ReaderPod.")
-        }
-        .alert(alertTitle, isPresented: isShowingAlert) {
-            if let article = retryKindleArticle {
-                Button("Try Again") {
-                    retryKindleArticle = nil
-                    sendArticleToKindle(article)
-                }
-                Button("Cancel", role: .cancel) { retryKindleArticle = nil }
-            } else {
-                Button("OK", role: .cancel) {}
-            }
-        } message: {
-            Text(alertMessage ?? "")
-        }
-    }
-
-    private func saveKindleEmail() {
-        guard canSaveDraft else { return }
-        store.userKindleEmail = trimmedDraft
-        IntegrationsService.setKindleVerified(false)
-        isKindleVerified = false
-        savedConfirmation = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            savedConfirmation = false
-        }
-    }
-
-    private func sendArticleToKindle(_ article: LibraryItemViewModel) {
-        let recipient = activeKindleEmail
-        guard KindleEmailValidator.isValidKindleEmail(recipient) else {
-            retryKindleArticle = nil
-            alertTitle = "Invalid Kindle Email"
-            alertMessage = "Please save a valid @kindle.com or @free.kindle.com address first."
-            return
-        }
-        isSending = true
-        deliveryStatusMessage = nil
-        retryKindleArticle = nil
-        let html = buildHTML(for: article)
-
-        Task { @MainActor in
-            defer { isSending = false }
-            do {
-                _ = try await IntegrationsService.shared.sendToKindle(
-                    email: recipient,
-                    title: article.title,
-                    author: article.authors.joined(separator: ", "),
-                    url: article.canonicalURL,
-                    htmlContent: html
-                )
-                IntegrationsService.setKindleVerified(true)
-                isKindleVerified = true
-                deliveryStatusMessage = "Sent to \(recipient)."
-            } catch {
-                preparedHTMLFileURL = try? KindleHTMLFormatter.writeTemporaryHTMLFile(
-                    title: article.title,
-                    htmlContent: html
-                )
-                retryKindleArticle = article
-                alertTitle = "Couldn’t Send to Kindle"
-                alertMessage = "ReaderPod couldn’t deliver this article right now. You can try again or use Share to Kindle App below."
-            }
-        }
-    }
-}
-
-
 // MARK: - 06C · Import a library (In-App File Importer)
 
 struct ImportLibraryView: View {
@@ -348,12 +15,12 @@ struct ImportLibraryView: View {
     @State private var importAlertMessage: String = ""
     @State private var importAlertAllowRetry: Bool = false
     @State private var isPresentingImportAlert: Bool = false
+    @State private var importScope: LocalImportScope?
     @State private var activeImportTask: Task<Void, Never>?
 
     private let supportedBrands: [(name: String, asset: String)] = [
         ("Instapaper", "BrandInstapaper"),
         ("Readwise", "BrandReadwise"),
-        ("Kindle", "BrandKindle"),
         ("PDF", "BrandPDF")
     ]
 
@@ -382,7 +49,7 @@ struct ImportLibraryView: View {
 
             Section {
                 Button {
-                    isPresentingFileImporter = true
+                    beginFileSelection()
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
                         Image(systemName: "doc.badge.plus")
@@ -394,7 +61,7 @@ struct ImportLibraryView: View {
                 .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
                 .listRowBackground(Color.clear)
             } footer: {
-                Text("Import directly on this device from Pocket, Instapaper, Readwise, Omnivore, Kindle Clippings, OPML, JSON, HTML, PDF, EPUB, TXT, or Markdown.")
+                Text("Import directly on this device from Pocket, Instapaper, Readwise, Omnivore, OPML, JSON, HTML, PDF, EPUB, TXT, or Markdown.")
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
             }
@@ -402,7 +69,7 @@ struct ImportLibraryView: View {
             Section {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     ImportStepCardHeader(number: "1", title: "Export from your current app")
-                    Text("Download your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or Kindle My Clippings.txt from Pocket, Instapaper, Readwise, Omnivore, or your RSS reader.")
+                    Text("Download your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or TXT from Pocket, Instapaper, Readwise, Omnivore, or your RSS reader.")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
@@ -440,7 +107,7 @@ struct ImportLibraryView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                guard let url = urls.first else { return }
+                guard let url = urls.first, let selection = importScope, selection.current(store) else { return }
                 activeImportTask?.cancel()
                 activeImportTask = Task {
                     defer {
@@ -450,26 +117,16 @@ struct ImportLibraryView: View {
                     }
                     do {
                         let entries = try await FileImportService.importFileAsync(at: url)
-                        guard !Task.isCancelled else { return }
+                        guard selection.current(store) else { return }
                         let summary = store.importParsedEntries(entries)
-                        if summary.totalAdded == 0 {
-                            importAlertTitle = "Nothing Imported"
-                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
-                            importAlertAllowRetry = true
-                        } else {
-                            importAlertTitle = "Import Complete"
-                            importAlertMessage = Self.formattedImportSummary(
-                                articlesAdded: summary.itemsAdded,
-                                highlightsAdded: summary.highlightsAdded,
-                                feedsAdded: summary.feedsAdded
-                            )
-                            importAlertAllowRetry = false
-                        }
+                        importAlertTitle = summary.importHeading
+                        importAlertMessage = summary.importReport
+                        importAlertAllowRetry = false
                         isPresentingImportAlert = true
                     } catch is CancellationError {
                         return
                     } catch {
-                        guard !Task.isCancelled else { return }
+                        guard selection.current(store) else { return }
                         importAlertTitle = "Couldn’t Import File"
                         importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         importAlertAllowRetry = true
@@ -490,7 +147,7 @@ struct ImportLibraryView: View {
         .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
             if importAlertAllowRetry {
                 Button("Choose Another File") {
-                    isPresentingFileImporter = true
+                    beginFileSelection()
                 }
                 Button("Cancel", role: .cancel) {}
             } else {
@@ -521,24 +178,15 @@ struct ImportLibraryView: View {
         return "ReaderPod couldn’t read this file. Make sure it’s a supported export format and choose another file."
     }
 
-    private static func formattedImportSummary(articlesAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0) -> String {
-        if feedsAdded > 0 && articlesAdded == 0 && highlightsAdded == 0 {
-            return "Subscribed to \(feedsAdded == 1 ? "1 feed" : "\(feedsAdded) feeds")."
+    private func beginFileSelection() {
+        guard let scope = LocalImportScope(store) else {
+            importAlertTitle = "Library Unavailable"
+            importAlertMessage = "Finish signing in or unlock your library before importing."
+            isPresentingImportAlert = true
+            return
         }
-        var parts: [String] = []
-        if articlesAdded > 0 {
-            parts.append(articlesAdded == 1 ? "1 article" : "\(articlesAdded) articles")
-        }
-        if highlightsAdded > 0 {
-            parts.append(highlightsAdded == 1 ? "1 highlight" : "\(highlightsAdded) highlights")
-        }
-        if feedsAdded > 0 {
-            parts.append(feedsAdded == 1 ? "1 feed" : "\(feedsAdded) feeds")
-        }
-        guard !parts.isEmpty else {
-            return "No new articles, highlights, or feeds were found in this file."
-        }
-        return "Imported \(parts.joined(separator: ", ")) into your library."
+        importScope = scope
+        isPresentingFileImporter = true
     }
 }
 

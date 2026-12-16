@@ -32,6 +32,8 @@ public struct InboxListView: View {
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var isConfirmingMarkAllRead: Bool = false
+    @State private var pendingInboxRead: ReaderPodAppStore.InboxReadSelection?
+    @State private var readSelectionChanged = false
     @State private var isRefreshingInbox: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
@@ -61,7 +63,7 @@ public struct InboxListView: View {
     }
 
     private var unreadInboxItems: [LibraryItemViewModel] {
-        visibleItems.filter { $0.progressRatio < 0.95 }
+        visibleItems.filter { !$0.isCompleted }
     }
 
     private var groupedBuckets: [DateBucket] {
@@ -176,7 +178,8 @@ public struct InboxListView: View {
                                         .selectionDisabled(true)
 
                                     ForEach(bucket.items) { item in
-                                        let isRead = item.progressRatio >= 0.95
+                                        let isRead = item.isCompleted
+                                        let readSelection = store.readSelection(item)
                                         rowContainer(for: item)
                                             .listRowBackground(surfaceBackground)
                                             .listRowSeparator(.hidden)
@@ -188,7 +191,7 @@ public struct InboxListView: View {
                                                     Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
                                                 }
                                                 Button {
-                                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                                    if !store.toggleReadStatus(readSelection) { readSelectionChanged = true }
                                                 } label: {
                                                     Label(
                                                         isRead ? "Mark as Unread" : "Mark as Read",
@@ -249,13 +252,8 @@ public struct InboxListView: View {
             }
         }
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store)
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .navigationDestination(isPresented: $isPushingFollowing) {
             SubscriptionsView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
@@ -388,6 +386,11 @@ public struct InboxListView: View {
                         .disabled(visibleItems.isEmpty)
 
                         Button {
+                            guard let selection = store.inboxReadSelection(unreadInboxItems) else {
+                                readSelectionChanged = true
+                                return
+                            }
+                            pendingInboxRead = selection
                             isConfirmingMarkAllRead = true
                         } label: {
                             Label("Mark All as Read", systemImage: "envelope.open")
@@ -463,17 +466,30 @@ public struct InboxListView: View {
         } message: {
             Text("Selected items will be removed from your library. You can still undo immediately afterward.")
         }
-        .alert("Mark All as Read?", isPresented: $isConfirmingMarkAllRead) {
+        .onChange(of: store.relatedSession?.epoch) { _, _ in
+            isConfirmingMarkAllRead = false
+            pendingInboxRead = nil
+            readSelectionChanged = false
+            isConfirmingBulkDelete = false
+            activeReaderItem = nil
+            if isBulkSelecting { exitBulkSelect() }
+        }
+        .alert("Mark All as Read?", isPresented: $isConfirmingMarkAllRead, presenting: pendingInboxRead) { choice in
             Button("Mark All as Read") {
-                markAllVisibleUnreadAsRead(archiveAfter: false)
+                markAllVisibleUnreadAsRead(choice, archiveAfter: false)
             }
             Button("Mark Read & Archive") {
-                markAllVisibleUnreadAsRead(archiveAfter: true)
+                markAllVisibleUnreadAsRead(choice, archiveAfter: true)
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { pendingInboxRead = nil }
+        } message: { choice in
+            let count = choice.count
+            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in the current Inbox view as read?")
+        }
+        .alert("Read Status Not Updated", isPresented: $readSelectionChanged) {
+            Button("OK", role: .cancel) {}
         } message: {
-            let count = unreadInboxItems.count
-            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Inbox as read?")
+            Text("Refresh the Inbox and review the current items before trying again.")
         }
     }
 
@@ -675,23 +691,23 @@ public struct InboxListView: View {
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
         if usesSplitDetailSelection {
             if isBulkSelecting {
-                InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                InboxArticleRowView(player: store.audioPlayer, item: item, previewStyle: store.previewStyle, confirmedLink: store.isConfirmedLibraryLink(item))
             } else {
                 Button {
                     store.selectedArticleID = item.id
                 } label: {
-                    InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                    InboxArticleRowView(player: store.audioPlayer, item: item, previewStyle: store.previewStyle, confirmedLink: store.isConfirmedLibraryLink(item))
                 }
                 .buttonStyle(.plain)
             }
         } else {
             if isBulkSelecting {
-                InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                InboxArticleRowView(player: store.audioPlayer, item: item, previewStyle: store.previewStyle, confirmedLink: store.isConfirmedLibraryLink(item))
             } else {
                 Button {
                     activeReaderItem = item
                 } label: {
-                    InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                    InboxArticleRowView(player: store.audioPlayer, item: item, previewStyle: store.previewStyle, confirmedLink: store.isConfirmedLibraryLink(item))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -749,35 +765,26 @@ public struct InboxListView: View {
         case .xPost: return "X Posts"
         case .xArticle: return "X Articles"
         case .wechat: return "WeChat"
+        case .newsletter: return "Newsletter"
+        case .pdf: return "PDF"
+        case .epub: return "EPUB"
         case .youtube: return "YouTube"
         case .podcast: return "Podcasts"
         }
     }
 
-    private func markAllVisibleUnreadAsRead(archiveAfter: Bool) {
-        let unread = unreadInboxItems
-        guard !unread.isEmpty else { return }
-        let count = unread.count
-        let ids = Set(unread.map(\.id))
-
-        if archiveAfter {
-            // Record bulk undo snapshot BEFORE mutating read progress so Undo restores unread items to Inbox.
-            store.bulkArchive(ids)
-            for item in unread {
-                store.updateReadingProgress(
-                    itemID: item.id,
-                    locatorID: item.blocks.last?.locatorID ?? "",
-                    ratio: 1.0
-                )
-            }
-        } else {
-            for item in unread {
-                store.updateReadingProgress(
-                    itemID: item.id,
-                    locatorID: item.blocks.last?.locatorID ?? "",
-                    ratio: 1.0
-                )
-            }
+    private func markAllVisibleUnreadAsRead(
+        _ approved: ReaderPodAppStore.InboxReadSelection, archiveAfter: Bool
+    ) {
+        pendingInboxRead = nil
+        guard store.confirmInboxRead(approved, visibleUnread: unreadInboxItems, archiveAfter: archiveAfter) else {
+            readSelectionChanged = true
+            return
+        }
+        if store.isAuthenticated {
+            showStatusToast("Syncing read status…")
+        } else if !archiveAfter {
+            let count = approved.count
             showStatusToast("Marked \(count) \(count == 1 ? "item" : "items") as read")
         }
     }
@@ -788,6 +795,7 @@ public struct InboxListView: View {
         isRefreshingInbox = true
         defer { isRefreshingInbox = false }
 
+        let restoredLibrary = await store.refreshLibrary(forceInventory: true)
         let activeSubs = store.subscriptions.filter { $0.status != .paused }
         let hasRSS = !activeSubs.isEmpty
         let hasGmail = IntegrationsService.hasGmailCredentials()
@@ -796,6 +804,7 @@ public struct InboxListView: View {
         let hasForwarding = !forwardingAddress.isEmpty
 
         guard hasRSS || hasGmail || hasForwarding else {
+            if restoredLibrary { return }
             showStatusToast("Add a feed or connect newsletters to receive articles")
             return
         }
@@ -852,7 +861,7 @@ public struct InboxListView: View {
                 } else {
                     gmailFailed = true
                 }
-                Self.logger.error("Inbox Gmail pull-to-refresh failed: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Inbox Gmail pull-to-refresh failed: \(error.localizedDescription, privacy: .private)")
             }
         }
         gmailHealth = IntegrationsService.gmailConnectionHealth
@@ -868,7 +877,7 @@ public struct InboxListView: View {
                 forwardingAdded = store.ingestGmailNewsletters(forwarded)
             case .failure(let error):
                 forwardingFailed = true
-                Self.logger.error("Inbox forwarding pull-to-refresh failed: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Inbox forwarding pull-to-refresh failed: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -942,11 +951,13 @@ public struct InboxListView: View {
 // MARK: - Inbox Row View (with relative age e.g. "18h ago", "3d ago")
 
 private struct InboxArticleRowView: View {
+    let player: AudioPlayerController
     let item: LibraryItemViewModel
     let previewStyle: ListPreviewStyle
+    let confirmedLink: Bool
 
     private var isInProgress: Bool {
-        item.progressRatio > 0.05 && item.progressRatio < 0.95
+        item.readingStatus == .inProgress
     }
 
     private var publisherDisplay: String {
@@ -956,7 +967,7 @@ private struct InboxArticleRowView: View {
     private var readingTimeLabel: String {
         let minutes = max(1, item.estimatedMinutes)
         if isInProgress {
-            let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
+            let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.visibleReadingRatio))))
             return "\(remaining) min left"
         }
         return "\(minutes) min"
@@ -999,7 +1010,7 @@ private struct InboxArticleRowView: View {
                 }
 
                 HStack(spacing: 5) {
-                    if item.progressRatio >= 0.95 {
+                    if item.isCompleted {
                         Image(systemName: "checkmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
@@ -1011,12 +1022,12 @@ private struct InboxArticleRowView: View {
                             Circle()
                                 .stroke(Color.secondary.opacity(0.28), lineWidth: 1.75)
                             Circle()
-                                .trim(from: 0, to: item.progressRatio)
+                                .trim(from: 0, to: item.visibleReadingRatio)
                                 .stroke(Color.primary, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                         }
                         .frame(width: 12, height: 12)
-                        .accessibilityLabel("\(Int(item.progressRatio * 100))% read")
+                        .accessibilityLabel("\(Int(item.visibleReadingRatio * 100))% read")
                         Text("·")
                             .accessibilityHidden(true)
                     }
@@ -1039,6 +1050,9 @@ private struct InboxArticleRowView: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                         .fixedSize()
+                    if let media = item.mediaStateLabel(player, confirmedLink: confirmedLink) {
+                        Text(media).fixedSize(horizontal: false, vertical: true)
+                    }
                     if item.shouldDisplayReadingTime {
                         Text("·")
                             .accessibilityHidden(true)

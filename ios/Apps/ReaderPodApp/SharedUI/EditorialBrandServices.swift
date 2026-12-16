@@ -653,15 +653,15 @@ public actor PublisherBrandRegistryClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await httpClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .publisher, client: httpClient)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.debug("Publisher brand lookup returned HTTP \(status) for \(domain, privacy: .public)")
+                logger.debug("Publisher brand lookup returned HTTP \(status) for \(domain, privacy: .private)")
                 return nil
             }
             return try JSONDecoder().decode(PublisherBrandProfile.self, from: data)
         } catch {
-            logger.debug("Publisher brand lookup failed for \(domain, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.debug("Publisher brand lookup failed for \(domain, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }

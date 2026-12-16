@@ -47,6 +47,8 @@ public enum ReliabilitySourceType: String, CaseIterable, Sendable {
         case .wechat: self = .wechat
         case .youtube: self = .youtube
         case .podcast: self = .podcast
+        case .newsletter: self = .newsletter
+        case .pdf, .epub: self = .unknown
         }
     }
 }
@@ -116,8 +118,12 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
             switch urlError.code {
             case .cancelled:
                 return .cancelled
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            case .notConnectedToInternet:
                 return .offline
+            case .networkConnectionLost:
+                return .network
+            case .dataNotAllowed, .internationalRoamingOff:
+                return .network
             case .timedOut:
                 return .timeout
             case .badURL, .unsupportedURL:
@@ -135,7 +141,7 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
         if nsError.domain == NSURLErrorDomain {
             if nsError.code == NSURLErrorCancelled { return .cancelled }
             if nsError.code == NSURLErrorTimedOut { return .timeout }
-            if nsError.code == NSURLErrorNotConnectedToInternet || nsError.code == NSURLErrorNetworkConnectionLost {
+            if nsError.code == NSURLErrorNotConnectedToInternet {
                 return .offline
             }
             return .network
@@ -158,6 +164,7 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
     public static func fromFeedCategory(_ category: FeedRefreshErrorCategory) -> ReliabilityErrorCategory {
         switch category {
         case .offline: return .offline
+        case .connectionInterrupted, .dataRestricted: return .network
         case .timeout: return .timeout
         case .http401: return .http401
         case .http403: return .http403

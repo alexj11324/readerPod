@@ -9,6 +9,7 @@ public enum StreamingMP3Error: Error, Sendable {
     case converterCreationFailed
     case invalidHTTPResponse
     case httpStatus(Int)
+    case voiceUnavailable
     case rejectedResponseHeader(String)
     case emptyAudioStream
     case engineStartFailed(String)
@@ -387,6 +388,7 @@ public final class StreamingMP3AudioPlayer {
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamingMP3Error.invalidHTTPResponse
                 }
+                if http.readerPodVoiceUnavailable { throw StreamingMP3Error.voiceUnavailable }
                 guard (200...299).contains(http.statusCode) else {
                     throw StreamingMP3Error.httpStatus(http.statusCode)
                 }

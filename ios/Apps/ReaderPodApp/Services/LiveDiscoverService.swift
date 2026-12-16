@@ -4,29 +4,226 @@ import ReaderPodCore
 
 // MARK: - Live Discover API DTOs (`GET /v1/discover/feed`, `GET /v1/discover/related`, `POST /v1/discover/signals`)
 
+public struct LiveDiscoverRefill: Codable, Equatable, Sendable {
+    public let order: [String]
+    public let cards: [LiveDiscoverCard]
+}
+
+/// Ephemeral receipt for one authenticated reader's selection. Never a claim that
+/// an unexamined cohort contains any unread articles, never stored as feed data.
+enum DiscoverHomeScan: Equatable, Sendable, Decodable {
+    case more(String)
+    case manual(String)
+    case end
+
+    var continuation: (token: String, manual: Bool)? {
+        switch self {
+        case let .more(token): (token, false)
+        case let .manual(token): (token, true)
+        case .end: nil
+        }
+    }
+
+    enum Fields: String, CodingKey {
+        case state
+        case nextCursor = "next_cursor"
+        case nextAction = "next_action"
+    }
+
+    static let start = "start.lossless"
+
+    enum CursorKind: Equatable { case ordinary, manual }
+
+    static func cursorKind(_ token: String) -> CursorKind? {
+        // Same current protocol, two signed shapes. Do not parse, edit or
+        // derive the server's work progress, lease, ordinals or MAC.
+        guard token.utf8.count <= 1_100 else { return nil }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 6 || parts.count == 7, parts[0] == "home", parts[1] == "2" else { return nil }
+        func hex(_ part: Substring) -> Bool {
+            part.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+        let history = parts[4]
+        let count = history.utf8.count
+        guard parts[2].utf8.count == 64, hex(parts[2]),
+              parts[3].utf8.count == 48, hex(parts[3]),
+              history == "-" || ((32...608).contains(count) && count % 32 == 0 && hex(history)),
+              let proof = parts.last, proof.utf8.count == 64, hex(proof) else { return nil }
+        guard parts.count == 7 else { return .ordinary }
+        let work = parts[5].split(separator: "~", omittingEmptySubsequences: false)
+        guard let head = work.first, work.count <= 2 else { return nil }
+        let headCount = head.utf8.count
+        guard (56...216).contains(headCount), headCount % 8 == 0, hex(head) else { return nil }
+        if work.count == 2 {
+            let reclaim = work[1]
+            guard reclaim.utf8.count == 40, hex(reclaim) else { return nil }
+        }
+        return .manual
+    }
+
+    static func validCursor(_ token: String) -> Bool { cursorKind(token) != nil }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: Fields.self)
+        let state = try values.decode(String.self, forKey: .state)
+        switch state {
+        case "more":
+            let next = try values.decode(String.self, forKey: .nextCursor)
+            switch Self.cursorKind(next) {
+            case .manual:
+                guard try values.decode(String.self, forKey: .nextAction) == "manual" else {
+                    throw URLError(.cannotParseResponse)
+                }
+                self = .manual(next)
+            case .ordinary:
+                guard !values.contains(.nextAction) else { throw URLError(.cannotParseResponse) }
+                self = .more(next)
+            case nil:
+                throw URLError(.cannotParseResponse)
+            }
+        case "end":
+            guard try values.decodeNil(forKey: .nextCursor), !values.contains(.nextAction) else {
+                throw URLError(.cannotParseResponse)
+            }
+            self = .end
+        default:
+            throw URLError(.cannotParseResponse)
+        }
+    }
+}
+
+struct DiscoverAdvance: Equatable, Sendable {
+    let scope: DiscoverScope
+    let forceRefresh: Bool
+    let token: String
+    // A signed empty server window has not yet supplied the opening selection.
+    // This is local response validation, never a client override of the cursor.
+    var awaitingFirstHistory = false
+    // An authenticated work cursor advances only after an explicit UI action.
+    // This property is never sent or interpreted as a cursor field.
+    var requiresExplicitAdvance = false
+
+    /// Continuations belong to the effective scan, not the user's first tap.
+    /// At negotiation the Worker normalizes an accepted viewport offer to a
+    /// non-randomized scan, stripping refresh. Every cursor otherwise binds
+    /// the effective request, including refresh mode.
+    static func continuation(
+        scope: DiscoverScope, requestedRefresh: Bool, token: String, acceptedViewport: Bool,
+        awaitingFirstHistory: Bool = false, requiresExplicitAdvance: Bool = false
+    ) -> Self {
+        Self(scope: scope, forceRefresh: !acceptedViewport && requestedRefresh, token: token,
+             awaitingFirstHistory: awaitingFirstHistory, requiresExplicitAdvance: requiresExplicitAdvance)
+    }
+
+    static func header(scope: DiscoverScope, forceRefresh: Bool, after: Self?) throws -> String {
+        guard let owner = scope.ownerID, !owner.isEmpty else { throw URLError(.userAuthenticationRequired) }
+        if let after {
+            guard after.scope == scope, after.forceRefresh == forceRefresh,
+                  let shape = DiscoverHomeScan.cursorKind(after.token),
+                  (shape == .manual) == after.requiresExplicitAdvance else { throw URLError(.badURL) }
+            return after.token
+        }
+        return DiscoverHomeScan.start
+    }
+}
+
+
+struct DiscoverIssuedViewport: Codable, Equatable, Sendable {
+    let ticket: String
+    let tags: [String: String]
+
+    static func validTag(_ value: String) -> Bool {
+        let bytes = value.utf8
+        return bytes.count == 32 && bytes.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    var valid: Bool {
+        !ticket.isEmpty && ticket.utf8.count <= 3300 && tags.count <= 96 &&
+            tags.allSatisfy { !$0.key.isEmpty && Self.validTag($0.value) }
+    }
+}
+
+struct DiscoverTrialPull: Equatable, Sendable {
+    let scope: DiscoverScope
+    let ticket: String?
+    let visibleTags: [String]
+
+    func header(for current: DiscoverScope) throws -> String {
+        guard current == scope, scope.ownerID != nil,
+              visibleTags.count <= 96, Set(visibleTags).count == visibleTags.count,
+              visibleTags.allSatisfy(DiscoverIssuedViewport.validTag) else { throw URLError(.badURL) }
+        guard let ticket else {
+            guard visibleTags.isEmpty else { throw URLError(.badURL) }
+            return "start"
+        }
+        guard !ticket.isEmpty, ticket.utf8.count <= 3300, !ticket.contains(":") else { throw URLError(.badURL) }
+        return ticket + ":" + visibleTags.sorted().joined()
+    }
+}
+
+private struct DiscoverWireFeed: Decodable {
+    let feed: LiveDiscoverFeedResponse
+
+    private enum Metadata: String, CodingKey {
+        case scan = "home_scan"
+        case viewport = "home_viewport"
+        case readPolicy = "home_read_policy"
+        case historyPolicy = "home_history_policy"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let meta = try decoder.container(keyedBy: Metadata.self)
+        var value = try LiveDiscoverFeedResponse(from: decoder)
+        if meta.contains(.scan) {
+            value.homeScan = try meta.decode(DiscoverHomeScan.self, forKey: .scan)
+        }
+        if meta.contains(.readPolicy) {
+            value.privateReadPolicy = try meta.decode(String.self, forKey: .readPolicy)
+        }
+        if meta.contains(.historyPolicy) {
+            value.privateHistoryPolicy = try meta.decode(String.self, forKey: .historyPolicy)
+        }
+        if meta.contains(.viewport) {
+            value.issuedViewport = try meta.decode(DiscoverIssuedViewport.self, forKey: .viewport)
+        }
+        feed = value
+    }
+}
+
 public struct LiveDiscoverFeedResponse: Codable, Equatable, Sendable {
+    // Does not participate in CodingKeys. Only the transient network wrapper decodes it.
+    var homeScan: DiscoverHomeScan? = nil
+    var issuedViewport: DiscoverIssuedViewport? = nil
+    var privateReadPolicy: String? = nil
+    var privateHistoryPolicy: String? = nil
+    // Not Codable. Positive response provenance, never inferred from TTL == 0.
+    var isPrivateLivePresentation = false
     public let personalizationState: String?
     public let rankingEngine: String?
     public let generatedAt: String?
     public let sections: [LiveDiscoverSection]
+    public let topPickRefill: LiveDiscoverRefill?
 
     enum CodingKeys: String, CodingKey {
         case personalizationState = "personalization_state"
         case rankingEngine = "ranking_engine"
         case generatedAt = "generated_at"
         case sections
+        case topPickRefill = "top_pick_refill"
     }
 
     public init(
         personalizationState: String? = nil,
         rankingEngine: String? = nil,
         generatedAt: String? = nil,
-        sections: [LiveDiscoverSection]
+        sections: [LiveDiscoverSection],
+        topPickRefill: LiveDiscoverRefill? = nil
     ) {
         self.personalizationState = personalizationState
         self.rankingEngine = rankingEngine
         self.generatedAt = generatedAt
         self.sections = sections
+        self.topPickRefill = topPickRefill
     }
 }
 
@@ -66,13 +263,9 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         self.sectionKey = resolvedKey
         self.title = Self.firstString(in: container, keys: [.title]) ?? Self.defaultTitle(for: resolvedKey)
         self.subtitle = Self.firstString(in: container, keys: [.subtitle])
-        if let decodedCards = try? container.decodeIfPresent([LiveDiscoverCard].self, forKey: .cards) {
-            self.cards = decodedCards
-        } else if let decodedItems = try? container.decodeIfPresent([LiveDiscoverCard].self, forKey: .items) {
-            self.cards = decodedItems
-        } else {
-            self.cards = []
-        }
+        self.cards = try container.decode(
+            [LiveDiscoverCard].self, forKey: container.contains(.cards) ? .cards : .items
+        )
     }
 
     private static func firstString(
@@ -145,6 +338,8 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public var id: String { catalogItemID }
     public let catalogItemID: String
+    /// A listing pin only. Never send this value directly with a save or visit.
+    public let advertisedPublicationVersion: String?
     public let articleID: String
     public let canonicalURL: String
     public let title: String
@@ -203,6 +398,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case catalogItemID = "catalog_item_id"
+        case advertisedPublicationVersion = "publication_version"
         case id
         case articleID = "article_id"
         case canonicalURL = "canonical_url"
@@ -273,7 +469,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         coverImageAspectRatio: Double? = nil,
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
-        publishedAt: String = Date().formatted(.iso8601),
+        publishedAt: String = "",
         contentKind: String = "article",
         audioEnclosureURL: String? = nil,
         durationSeconds: Int? = nil,
@@ -288,6 +484,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         publisherIconURL: String? = nil
     ) {
         self.catalogItemID = catalogItemID
+        self.advertisedPublicationVersion = nil
         self.articleID = articleID
         self.canonicalURL = canonicalURL
         self.title = title
@@ -326,6 +523,10 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         let resolvedURL = Self.firstString(in: container, keys: [.canonicalURL, .url]) ?? ""
         let resolvedID = Self.firstString(in: container, keys: [.catalogItemID, .id]) ?? resolvedURL
         self.catalogItemID = resolvedID.isEmpty ? UUID().uuidString : resolvedID
+        self.advertisedPublicationVersion = try container.decodeIfPresent(String.self, forKey: .advertisedPublicationVersion)
+        guard advertisedPublicationVersion.map(PublishedReadingEdition.isValid) != false else {
+            throw URLError(.cannotParseResponse)
+        }
         self.articleID = Self.firstString(in: container, keys: [.articleID]) ?? self.catalogItemID
         self.canonicalURL = resolvedURL
         self.title = Self.firstString(in: container, keys: [.title]) ?? "Untitled Article"
@@ -372,7 +573,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         }
         let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 5
         self.readingTimeMinutes = max(1, minutes)
-        self.publishedAt = Self.firstString(in: container, keys: [.publishedAt]) ?? Date().formatted(.iso8601)
+        self.publishedAt = Self.firstString(in: container, keys: [.publishedAt]) ?? ""
         self.contentKind = Self.firstString(in: container, keys: [.contentKind]) ?? "article"
         self.audioEnclosureURL = Self.firstString(in: container, keys: [.audioEnclosureURL])
         self.durationSeconds = Self.firstInt(in: container, keys: [.durationSeconds])
@@ -423,6 +624,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(catalogItemID, forKey: .catalogItemID)
+        try container.encodeIfPresent(advertisedPublicationVersion, forKey: .advertisedPublicationVersion)
         try container.encode(articleID, forKey: .articleID)
         try container.encode(canonicalURL, forKey: .canonicalURL)
         try container.encode(title, forKey: .title)
@@ -456,33 +658,27 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(publisherIconURL, forKey: .publisherIconURL)
     }
 
-    public func toDiscoverCardItem(index: Int, sectionKey: String = "top_picks") -> DiscoverCardItem {
+    public func toDiscoverCardItem(index: Int, sectionKey: String = "top_picks", promoted: Bool = false) -> DiscoverCardItem {
         let tones: [EditorialCoverTone] = [.terracotta, .navy, .slate, .sage, .deepInk, .warmPaper]
         let parsedDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(publishedAt))
             ?? (try? Date.ISO8601FormatStyle().parse(publishedAt))
-            ?? Date()
+            ?? .distantPast
         // `authors` is semantic attribution evidence only. Presentation may still fall back to
         // `primaryAuthor`/`sourceName`, but a discovery channel must never become an implicit author
         // that can be muted across unrelated publishers.
         let resolvedAuthors = authors
-        let fallbackTopic = topics.first?.capitalized ?? sourceName
-        let resolvedReasonKind: DiscoverReasonKind = {
-            if let reasonType, let parsed = DiscoverReasonKind(rawValue: reasonType) {
-                return parsed
-            }
-            switch sectionKey {
-            case "deep_reads", "timeless_classics":
-                return .timelessClassic
-            case "rising", "trending":
-                return .externalTrending
-            case "for_you", "topics":
-                return .topicMatch
-            case "five_min_reads", "because_you_read":
-                return .becauseYouRead
-            default:
-                return .editorialPick
-            }
-        }()
+        // Neither a tag nor a section placement is evidence of a reader's interest.
+        let resolvedReasonKind = promoted ? DiscoverReasonKind.editorialPick
+            : (reasonType.flatMap { DiscoverReasonKind(rawValue: $0) } ?? .editorialPick)
+        let mediaKind = contentKind.lowercased()
+        let episode = mediaKind == "podcast_episode" || mediaKind == "podcast"
+        // Link metadata is not playback permission. Do not prefetch an audio
+        // resource or infer that it remains available at playback time.
+        let mediaURL = audioEnclosureURL.flatMap { raw -> String? in
+            guard episode, let url = URL(string: raw), url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+            return raw
+        }
 
         return DiscoverCardItem(
             id: catalogItemID,
@@ -506,18 +702,21 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             editorialTone: tones[abs(index) % tones.count],
             topics: topics,
             reasonKind: resolvedReasonKind,
-            reasonLabel: reasonLabel ?? fallbackTopic,
+            reasonLabel: promoted ? "Top Pick" : (reasonLabel ?? ""),
             publishedAt: parsedDate,
             // Leave blocks empty before on-demand extraction so ArticleReaderView shows its native loading skeleton
             // instead of flashing a truncated RSS snippet or colliding on a shared placeholder locator ID.
             blocks: [],
+            contentKind: episode ? "podcast" : mediaKind,
+            audioURL: mediaURL,
             publisherSiteName: publisherSiteName,
             publisherBrandColor: publisherBrandColor,
             publisherDarkSurfaceColor: publisherDarkSurfaceColor,
             publisherLogoURL: publisherLogoURL,
             publisherLogoDarkURL: publisherLogoDarkURL,
             publisherLogoSVGURL: publisherLogoSVGURL,
-            publisherIconURL: publisherIconURL
+            publisherIconURL: publisherIconURL,
+            advertisedPublicationVersion: advertisedPublicationVersion
         )
     }
 }
@@ -550,40 +749,373 @@ private struct LiveDiscoverRelatedResponse: Decodable {
     let items: [LiveDiscoverCard]?
     let cards: [LiveDiscoverCard]?
     let related: [LiveDiscoverCard]?
+}
 
-    var resolvedCards: [LiveDiscoverCard] {
-        items ?? cards ?? related ?? []
+/// UI context only: never serialize account identifiers or locally saved
+/// titles into a request. An explicit, public Discover seed may carry its title.
+struct DiscoverRelatedSeed: Equatable, Sendable {
+    let title: String
+    let url: String?
+    let publicTitle: String?
+    let cardID: String?
+    let articleID: String
+
+    init(card: DiscoverCardItem) {
+        title = card.title
+        url = DiscoverProjection.storyKey(card.canonicalURL)
+        publicTitle = card.title
+        cardID = card.id
+        articleID = card.articleID
     }
+
+    init(reader item: LibraryItemViewModel) {
+        title = item.title
+        let isPublic = item.accessState == .publicFull && item.savedVia != .authorizedWeb
+            && !ReaderPodAppStore.isEmailNewsletterItem(item)
+        // Never forward unknown query values from manually saved URLs.
+        // Tracking-only aliases have already been normalized away.
+        let canonical = isPublic ? DiscoverProjection.storyKey(item.canonicalURL) : nil
+        url = canonical.flatMap { key in
+            guard let parts = URLComponents(string: key), parts.query == nil else { return nil }
+            return key
+        }
+        publicTitle = nil
+        cardID = nil
+        articleID = item.articleID
+    }
+}
+
+struct DiscoverRelatedSession: Equatable, Sendable {
+    let scope: DiscoverScope
+    let epoch: UUID
+}
+
+
+struct DiscoverSignalSession: Equatable, Sendable {
+    let ownerID: String?
+    let epoch: UUID
 }
 
 private struct LiveDiscoverSignalPayload: Encodable, Sendable {
     let itemURL: String
     let signal: String
     let section: String?
-    let userID: String?
     let timestamp: String
 
     enum CodingKeys: String, CodingKey {
         case itemURL = "item_url"
         case signal
         case section
-        case userID = "user_id"
         case timestamp
     }
 }
 
-private struct CachedDiscoverFeedEnvelope: Codable, Sendable {
-    let cachedAt: Date
-    let topicsKey: String
-    let response: LiveDiscoverFeedResponse
+/// Owner identity never enters a URL, a persistent cache key or diagnostics.
+struct DiscoverScope: Equatable, Sendable {
+    let ownerID: String?
+    let personalization: Bool?
+    let topics: [String]
+
+    init(ownerID: String?, personalization: Bool?, topics: [String] = []) {
+        self.ownerID = ownerID
+        self.personalization = ownerID == nil ? nil : personalization
+        self.topics = ownerID != nil && personalization == true
+            ? Array(Set(topics.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && !$0.contains(",") })).sorted()
+            : []
+    }
+
+    func viewportReceiptScope(
+        current: Self, serverPersonalizationDisabled: Bool, isInitialCohort: Bool
+    ) -> Self? {
+        guard let ownerID, ownerID == current.ownerID, topics == current.topics else { return nil }
+        if self == current { return current }
+        // The request was accepted for a signed actor but did not yet know the
+        // setting. The same paired response proves opt-out for this scope.
+        guard isInitialCohort, serverPersonalizationDisabled, personalization == nil,
+              current.personalization == false, topics.isEmpty else { return nil }
+        return current
+    }
 }
 
-// MARK: - Live Discover Service (ResilientHTTPClient + Bounded Disk Cache)
+struct DiscoverTicket: Equatable, Sendable {
+    let scope: DiscoverScope
+    let generation = UUID()
+    func remainsCurrent(_ pending: Self?, scope currentScope: DiscoverScope) -> Bool {
+        pending == self && scope == currentScope
+    }
+}
+
+struct DiscoverPresentation: Sendable {
+    let scope: DiscoverScope
+    let received: Date
+    let lifetime: TimeInterval
+
+    /// A currently drawn, authenticated Home is UI state, not an HTTP cache.
+    /// This witness never contains a card, a token or a reusable response.
+    struct Window: Sendable, Equatable {
+        let epoch: UUID
+        let generation: UUID
+    }
+    var window: Window? = nil
+
+    static func isPrivateNoStore(_ response: HTTPURLResponse) -> Bool {
+        let cache = response.value(forHTTPHeaderField: "Cache-Control") ?? ""
+        let directives = cache.lowercased().split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        return directives.count == 2 && Set(directives) == ["private", "no-store"]
+            && (response.value(forHTTPHeaderField: "Age") ?? "0") == "0"
+    }
+
+    static func isLiveHome(_ response: HTTPURLResponse) -> Bool {
+        let vary = response.value(forHTTPHeaderField: "Vary") ?? ""
+        return response.statusCode == 200 && isPrivateNoStore(response)
+            && vary.lowercased().split(separator: ",").contains {
+                $0.trimmingCharacters(in: .whitespaces) == "authorization"
+            }
+    }
+
+    func mayKeepOnScreen(
+        for current: DiscoverScope, echoing visible: Window?, at now: Date = Date()
+    ) -> Bool {
+        if mayRetain(for: current, at: now) { return true }
+        // Don't turn an expired cache lifetime into a fresh result. Only the
+        // same live selection that supplied this refresh's viewport can stay.
+        guard lifetime == 0, current == scope, current.ownerID != nil, now >= received,
+              let window, window == visible else { return false }
+        return true
+    }
+
+    func mayRetain(for current: DiscoverScope, at now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(received)
+        return current == scope && age >= 0 && age < lifetime
+    }
+
+    static func lifetime(cacheControl: String?, age: String?) -> TimeInterval {
+        guard let cacheControl else { return 0 }
+        let directives = cacheControl.lowercased().split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        guard !directives.contains("no-store"), !directives.contains("no-cache"),
+              !directives.contains("must-revalidate"),
+              let raw = directives.first(where: { $0.hasPrefix("max-age=") }),
+              let ttl = Int(raw.dropFirst(8)), ttl > 0,
+              let elapsed = Int(age ?? "0"), elapsed >= 0, elapsed < ttl else { return 0 }
+        return TimeInterval(min(1800, ttl - elapsed))
+    }
+}
+
+/// A rejected cursor, unavailable server and disconnected device are
+/// different events. Neither state nor artwork is inferred from prose.
+enum DiscoverReloadIssue: Equatable, Sendable {
+    case offline, unreachable, timeout, service, changed, invalid, invalidNext, access, signIn, preferences
+
+    var title: String {
+        switch self {
+        case .changed: "Refresh Discover"
+        case .offline: "You’re Offline"
+        case .access: "Access Unavailable"
+        case .signIn: "Sign In to Discover"
+        case .preferences: "Refresh Discover"
+        default: "Unable to Load Discover"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .changed, .preferences: "arrow.clockwise"
+        case .offline: "wifi.slash"
+        case .timeout: "clock"
+        case .access: "lock"
+        case .signIn: "person.crop.circle"
+        default: "exclamationmark.circle"
+        }
+    }
+
+    func message(showingLast: Bool) -> String {
+        switch self {
+        case .offline: showingLast
+            ? "Offline. Showing your last selection."
+            : "Connect to the internet and try again."
+        case .unreachable: showingLast
+            ? "Couldn’t reach Discover. Showing your last selection."
+            : "Couldn’t reach Discover. Please try again."
+        case .timeout: showingLast
+            ? "Refresh timed out. Showing your last selection."
+            : "Discover took too long. Please try again."
+        case .service: showingLast
+            ? "Discover is temporarily unavailable. Showing your last selection."
+            : "Discover is temporarily unavailable. Please try again."
+        case .changed: "This selection has changed. Refresh to start again."
+        case .invalid: "Discover couldn't load this selection. Please try again."
+        case .invalidNext: "Couldn't verify the next selection. Refresh to start again."
+        case .access: "Discover isn’t available for this account. Check your access and try again."
+        case .signIn: "Sign in again to see your recommendations."
+        case .preferences: "Refresh Discover to load your latest preferences."
+        }
+    }
+}
+
+enum DiscoverResult<Value: Sendable>: Sendable {
+    case loaded(Value, lifetime: TimeInterval)
+    case offline
+    case transportUnavailable
+    case serviceUnavailable
+    case selectionChanged
+    case insufficientDiversity
+    case timedOut
+    case signInRequired
+    case accessDenied
+    case invalidResponse
+    case cancelled
+
+    static func failedTransport(_ error: URLError) -> Self {
+        switch error.code {
+        case .cancelled: .cancelled
+        case .timedOut: .timedOut
+        case .notConnectedToInternet: .offline
+        case .cannotConnectToHost, .networkConnectionLost, .cannotFindHost, .dnsLookupFailed:
+            .transportUnavailable
+        default: .invalidResponse
+        }
+    }
+
+    var reloadIssue: DiscoverReloadIssue? {
+        switch self {
+        case .transportUnavailable: .unreachable
+        case .serviceUnavailable: .service
+        case .offline: .offline
+        case .timedOut: .timeout
+        case .accessDenied: .access
+        case .signInRequired: .signIn
+        case .selectionChanged: .changed
+        case .invalidResponse: .invalid
+        case .loaded, .insufficientDiversity, .cancelled: nil
+        }
+    }
+}
+
+private struct DiscoverPreferenceDTO: Codable, Sendable {
+    let enabled: Bool
+    enum CodingKeys: String, CodingKey {
+        case enabled = "personalization_enabled"
+    }
+}
+
+/// Discovery is rendered from this response only, not from an ownerless on-disk cache.
+/// Project a feed exactly once per render. Discard neither the source rows nor
+/// the reserve: reversing Mark Read can restore the original order.
+enum DiscoverProjection {
+    private static let tracking = Set(["traffic_source", "ref", "src", "ref_src", "source",
+                                        "fbclid", "gclid", "mc_cid", "mc_eid"])
+
+    static func storyKey(_ raw: String) -> String? {
+        guard var value = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = value.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = value.host?.lowercased(), !host.isEmpty,
+              value.user == nil, value.password == nil else { return nil }
+        value.scheme = scheme
+        value.host = host
+        if (scheme == "https" && value.port == 443) || (scheme == "http" && value.port == 80) {
+            value.port = nil
+        }
+        value.fragment = nil
+        var path = value.percentEncodedPath
+        while path.count > 1 && path.last == "/" { path.removeLast() }
+        value.percentEncodedPath = path.isEmpty ? "/" : path
+        let parts = (value.queryItems ?? []).filter {
+            let name = $0.name.lowercased()
+            return !name.hasPrefix("utm_") && !tracking.contains(name) && !($0.value ?? "").isEmpty
+        }.sorted { $0.name < $1.name }
+        value.queryItems = parts.isEmpty ? nil : parts
+        return value.string
+    }
+
+    static func completedKeys(_ items: [LibraryItemViewModel], ownerKey: String? = nil) -> Set<String> {
+        Set(items.compactMap { item in
+            guard item.readOwnerKey == ownerKey, item.isCompleted, item.accessState == .publicFull,
+                  !item.isTranscriptItem else { return nil }
+            return storyKey(item.canonicalURL)
+        })
+    }
+
+    static func alternatives(_ response: LiveDiscoverFeedResponse) -> [DiscoverCardItem] {
+        guard let reserve = response.topPickRefill else { return [] }
+        // Only use references to authorized cards from this very response.
+        var cards = [String: LiveDiscoverCard]()
+        for card in response.sections.flatMap(\.cards) + Array(reserve.cards.prefix(12)) {
+            if let key = storyKey(card.canonicalURL), cards[key] == nil { cards[key] = card }
+        }
+        return reserve.order.prefix(12).enumerated().compactMap { index, url in
+            guard let key = storyKey(url), let row = cards.removeValue(forKey: key) else { return nil }
+            return row.toDiscoverCardItem(index: index, sectionKey: "top_picks", promoted: true)
+        }
+    }
+
+    /// Re-evaluate local exclusions at presentation time, not just when a
+    /// response first arrives. An empty server result remains terminal.
+    static func related(
+        _ rows: [LiveDiscoverCard], seed: DiscoverRelatedSeed,
+        completed: Set<String>, dismissed: (DiscoverCardItem) -> Bool
+    ) -> [DiscoverCardItem] {
+        guard let seedKey = seed.url else { return [] }
+        var urls = Set([seedKey])
+        var ids = Set([seed.cardID].compactMap { $0 })
+        var works = Set([seed.articleID])
+        var output: [DiscoverCardItem] = []
+        for (index, row) in rows.enumerated() {
+            guard let key = storyKey(row.canonicalURL), !completed.contains(key),
+                  !urls.contains(key), !ids.contains(row.catalogItemID),
+                  !works.contains(row.articleID) else { continue }
+            let card = row.toDiscoverCardItem(index: index, sectionKey: "related")
+            guard !dismissed(card) else { continue }
+            urls.insert(key)
+            ids.insert(card.id)
+            works.insert(card.articleID)
+            output.append(card)
+            if output.count == 6 { break }
+        }
+        return output
+    }
+
+
+    static func visible(
+        _ source: [LiveDiscoverSectionModel], reserve: [DiscoverCardItem],
+        completed: Set<String>, personal: Bool, dismissed: (DiscoverCardItem) -> Bool
+    ) -> [LiveDiscoverSectionModel] {
+        var used = Set<String>()
+        var usedIDs = Set<String>()
+        var output: [LiveDiscoverSectionModel] = []
+        let ordered = source.filter { $0.slug == "top_picks" } + source.filter { $0.slug != "top_picks" }
+        for section in ordered {
+            if section.isPersonalized && !personal { continue }
+            let top = section.slug == "top_picks"
+            var publishers = Set<String>()
+            var cards: [DiscoverCardItem] = []
+            let candidates = top ? section.items + reserve : section.items
+            for card in candidates {
+                if cards.count == section.items.count { break }
+                guard let key = storyKey(card.canonicalURL),
+                      !completed.contains(key), !used.contains(key), !usedIDs.contains(card.id),
+                      !dismissed(card) else { continue }
+                if top && !publishers.insert(card.sourceDomain.lowercased()).inserted { continue }
+                used.insert(key)
+                usedIDs.insert(card.id)
+                cards.append(card)
+            }
+            guard !cards.isEmpty else { continue }
+            output.append(LiveDiscoverSectionModel(
+                slug: section.slug, title: section.title, subtitle: section.subtitle,
+                isPersonalized: section.isPersonalized, items: cards
+            ))
+        }
+        return output
+    }
+}
 
 public actor LiveDiscoverService {
     public static let shared = LiveDiscoverService()
-    public static let cacheTTLSeconds: TimeInterval = 30 * 60
-    public static let maxCacheBytes: Int = 2 * 1024 * 1024
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveDiscoverService")
     private let httpClient: ResilientHTTPClient
@@ -601,170 +1133,382 @@ public actor LiveDiscoverService {
             .appendingPathComponent("discover_feed_v1.json")
     }
 
-    /// Synchronously loads the persisted disk-cached Discover feed for instant launch hydration.
-    public nonisolated static func loadCachedFeedSnapshot(allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
-        guard let envelope = readCacheEnvelope() else { return nil }
-        if !allowExpired, Date().timeIntervalSince(envelope.cachedAt) > cacheTTLSeconds {
-            return nil
+    private func perform<Value: Sendable>(
+        _ original: URLRequest, ownerID: String?, singleAttempt: Bool = false,
+        isHome: Bool = false, decode: @Sendable (Data, HTTPURLResponse) throws -> Value
+    ) async -> DiscoverResult<Value> {
+        var request = original
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let account = await LiveServicesManager.productAccount
+        do {
+            try Task.checkCancellation()
+            guard await LiveServicesManager.currentUserID == ownerID,
+                  await LiveServicesManager.productAccount == account else { return .cancelled }
+            if let ownerID {
+                guard let token = try await LiveServicesManager.discoverCredential(endpoint: request.url, owner: ownerID),
+                      !token.isEmpty else { return isHome ? .signInRequired : .accessDenied }
+                guard await LiveServicesManager.currentUserID == ownerID,
+                  await LiveServicesManager.productAccount == account else { return .cancelled }
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            try Task.checkCancellation()
+            let (data, response): (Data, URLResponse)
+            if singleAttempt {
+                (data, response) = try await httpClient.dataOnce(for: request)
+            } else {
+                (data, response) = try await httpClient.data(for: request)
+            }
+            try Task.checkCancellation()
+            guard await LiveServicesManager.currentUserID == ownerID,
+                  await LiveServicesManager.productAccount == account else { return .cancelled }
+            guard let http = response as? HTTPURLResponse else { return .invalidResponse }
+            if let account, account.subject == ownerID,
+               await LiveServicesManager.fenceRejectedProductRequest(account, request: request, data: data, response: http) {
+                return .signInRequired
+            }
+            return Self.interpret(data, response: http, isHome: isHome) { try decode($0, http) }
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as URLError {
+            return .failedTransport(error)
+        } catch {
+            return .invalidResponse
         }
-        return envelope.response
     }
 
-    /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL.
-    public func fetchFeed(topics: [String] = [], forceRefresh: Bool = false) async -> LiveDiscoverFeedResponse? {
-        let normalizedTopics = Self.normalizeTopics(topics)
-        let topicsKey = normalizedTopics.joined(separator: ",")
-
-        if !forceRefresh,
-           let cached = Self.readCacheEnvelope(),
-           cached.topicsKey == topicsKey,
-           Date().timeIntervalSince(cached.cachedAt) <= Self.cacheTTLSeconds,
-           !cached.response.sections.isEmpty {
-            return cached.response
+    nonisolated static func interpret<Value: Sendable>(
+        _ data: Data, response: HTTPURLResponse, isHome: Bool = false, decode: (Data) throws -> Value
+    ) -> DiscoverResult<Value> {
+        // Expired identity and denied rights both invalidate the old view.
+        // Only an actual authentication challenge asks to reconnect.
+        if isHome, response.statusCode == 401 { return .signInRequired }
+        if response.statusCode == 401 || response.statusCode == 403 { return .accessDenied }
+        // The signed Home cursor was rejected before the viewport was
+        // acknowledged. Only the private request-start-over response is
+        // eligible for a one-shot handoff. Never retain cards on this error.
+        if isHome, response.statusCode == 400, response.mimeType == "application/json",
+           DiscoverPresentation.isPrivateNoStore(response),
+           response.value(forHTTPHeaderField: "WWW-Authenticate") == nil,
+           data.elementsEqual(#"{"code":"invalid_cursor","message":"This selection has changed or the cursor is invalid. Refresh to start again."}"#.utf8) {
+            return .selectionChanged
         }
+        // A verified but too narrow remaining set is an editorial outcome,
+        // not an outage, invalid cursor, or authoritative true exhaustion.
+        if isHome, response.statusCode == 409, response.mimeType == "application/json",
+           DiscoverPresentation.isPrivateNoStore(response),
+           response.value(forHTTPHeaderField: "WWW-Authenticate") == nil,
+           response.value(forHTTPHeaderField: "Vary")?.trimmingCharacters(in: .whitespaces).lowercased() == "authorization",
+           data.elementsEqual(#"{"code":"discover_insufficient_diversity"}"#.utf8) {
+            return .insufficientDiversity
+        }
+        // A bare status cannot distinguish a gateway outage from a failed
+        // authority check. In particular, selection and viewport failures
+        // can also be 503. Unknown or mixed envelopes must never retain cards.
+        if isHome, response.statusCode == 503, response.mimeType == "application/json",
+           DiscoverPresentation.isPrivateNoStore(response),
+           response.value(forHTTPHeaderField: "WWW-Authenticate") == nil,
+           response.value(forHTTPHeaderField: "Vary") == nil,
+           // This is the canonical pre-projection gateway envelope. Match
+           // exact bytes: duplicate JSON keys must not mask an authority error.
+           data.elementsEqual(#"{"code":"service_unavailable"}"#.utf8) {
+            return .serviceUnavailable
+        }
+        guard response.statusCode == 200, let value = try? decode(data) else { return .invalidResponse }
+        let lifetime = DiscoverPresentation.lifetime(
+            cacheControl: response.value(forHTTPHeaderField: "Cache-Control"),
+            age: response.value(forHTTPHeaderField: "Age")
+        )
+        return .loaded(value, lifetime: lifetime)
+    }
 
+    // Budget covers token acquisition, HTTP and decode together. Structured
+    // cancellation never publishes a late success or starts a guest retry.
+    nonisolated static func interactive<Value: Sendable>(
+        budget: Duration = .seconds(15),
+        operation: @escaping @Sendable () async -> DiscoverResult<Value>
+    ) async -> DiscoverResult<Value> {
+        guard !Task.isCancelled else { return .cancelled }
+        guard budget > .zero else { return .timedOut }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: budget)
+        let result = await withTaskGroup(of: DiscoverResult<Value>.self) { group in
+            group.addTask {
+                guard !Task.isCancelled else { return .cancelled }
+                guard clock.now < deadline else { return .timedOut }
+                let value = await operation()
+                guard !Task.isCancelled else { return .cancelled }
+                return clock.now < deadline ? value : .timedOut
+            }
+            group.addTask {
+                do {
+                    try await clock.sleep(until: deadline)
+                    return .timedOut
+                } catch {
+                    return .cancelled
+                }
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? DiscoverResult<Value>.cancelled
+        }
+        return Task.isCancelled ? .cancelled : result
+    }
+
+    func fetchFeed(
+        scope: DiscoverScope, forceRefresh: Bool, after: DiscoverAdvance? = nil,
+        trial: DiscoverTrialPull? = nil, offerViewport: Bool = false
+    ) async -> DiscoverResult<LiveDiscoverFeedResponse> {
+        guard let ownerID = scope.ownerID, !ownerID.isEmpty else { return .signInRequired }
+        guard let request = try? Self.feedRequest(
+            scope: scope, forceRefresh: forceRefresh, after: after, trial: trial, offerViewport: offerViewport
+        ) else { return .invalidResponse }
+        return await Self.interactive {
+            await self.perform(request, ownerID: ownerID, singleAttempt: true, isHome: true) { data, response in
+                guard DiscoverPresentation.isLiveHome(response) else { throw URLError(.cannotParseResponse) }
+                var decoded = try Self.decodeFeed(
+                    data, request: request, awaitingFirstHistory: after?.awaitingFirstHistory == true,
+                    signedLiveTraversal: true
+                )
+                decoded.isPrivateLivePresentation = true
+                return decoded
+            }
+        }
+    }
+
+    /// The wire contract is a property of the request. Use it both at the
+    /// network boundary and in deterministic, transport-free acceptance tests.
+    nonisolated static func feedRequest(
+        scope: DiscoverScope, forceRefresh: Bool, after: DiscoverAdvance?,
+        trial: DiscoverTrialPull?, offerViewport: Bool
+    ) throws -> URLRequest {
+        let scanHeader = try DiscoverAdvance.header(scope: scope, forceRefresh: forceRefresh, after: after)
+        let trialHeader = try trial?.header(for: scope)
+        guard trialHeader == nil || !forceRefresh else { throw URLError(.badURL) }
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            throw URLError(.badURL)
         }
-
         var queryItems: [URLQueryItem] = []
-        if !topicsKey.isEmpty {
-            queryItems.append(URLQueryItem(name: "topics", value: topicsKey))
+        if !scope.topics.isEmpty {
+            queryItems.append(URLQueryItem(name: "topics", value: scope.topics.joined(separator: ",")))
         }
-        if let userID = await MainActor.run(body: { LiveServicesManager.currentUserID }), !userID.isEmpty {
-            queryItems.append(URLQueryItem(name: "user_id", value: userID))
+        if forceRefresh { queryItems.append(URLQueryItem(name: "refresh", value: "1")) }
+        components.queryItems = queryItems
+        guard let url = components.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(scanHeader, forHTTPHeaderField: "X-ReaderPod-Discover-Scan")
+        if let trialHeader {
+            request.setValue(trialHeader, forHTTPHeaderField: "X-ReaderPod-Discover-Viewport")
+        } else if offerViewport, scope.ownerID != nil, after == nil {
+            request.setValue("imp5", forHTTPHeaderField: "X-ReaderPod-Discover-Viewport-Accepts")
         }
-        if forceRefresh {
-            queryItems.append(URLQueryItem(name: "refresh", value: "1"))
-        }
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
+        return request
+    }
 
-        guard let requestURL = components.url else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-        }
+    nonisolated static func decodeFeed(
+        _ data: Data, request: URLRequest, awaitingFirstHistory: Bool = false,
+        signedLiveTraversal: Bool = false
+    ) throws -> LiveDiscoverFeedResponse {
+        try decodeFeed(
+            data, scanHeader: request.value(forHTTPHeaderField: "X-ReaderPod-Discover-Scan"),
+            expectsViewport: request.value(forHTTPHeaderField: "X-ReaderPod-Discover-Viewport") != nil,
+            acceptsViewportOffer: request.value(forHTTPHeaderField: "X-ReaderPod-Discover-Viewport-Accepts") == "imp5",
+            awaitingFirstHistory: awaitingFirstHistory, signedLiveTraversal: signedLiveTraversal
+        )
+    }
 
-        var request = URLRequest(url: requestURL)
-        request.httpMethod = "GET"
-        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
-        request.timeoutInterval = forceRefresh ? 25 : 15
+    nonisolated static func decodeFeed(
+        _ data: Data, scanHeader: String? = nil, expectsViewport: Bool = false, acceptsViewportOffer: Bool = false,
+        awaitingFirstHistory: Bool = false, signedLiveTraversal: Bool = false
+    ) throws -> LiveDiscoverFeedResponse {
+        let feed = try JSONDecoder().decode(DiscoverWireFeed.self, from: data).feed
+        if expectsViewport || acceptsViewportOffer {
+            guard feed.privateReadPolicy == "completed-v3" else { throw URLError(.cannotParseResponse) }
+        }
+        if expectsViewport || (acceptsViewportOffer && feed.issuedViewport != nil) {
+            guard let viewport = feed.issuedViewport, viewport.valid, feed.topPickRefill == nil,
+                  Set(feed.sections.flatMap(\.cards).map(\.catalogItemID)) == Set(viewport.tags.keys) else {
+                throw URLError(.cannotParseResponse)
+            }
+        } else if feed.issuedViewport != nil {
+            throw URLError(.cannotParseResponse)
+        }
+        guard let scanHeader,
+              scanHeader == DiscoverHomeScan.start || DiscoverHomeScan.validCursor(scanHeader),
+              let scan = feed.homeScan, feed.topPickRefill == nil else {
+            throw URLError(.cannotParseResponse)
+        }
+        guard signedLiveTraversal,
+              feed.privateReadPolicy == "completed-v3", feed.privateHistoryPolicy == "meaningful-v1",
+              !awaitingFirstHistory || scanHeader != DiscoverHomeScan.start else {
+            throw URLError(.cannotParseResponse)
+        }
+        if scan.continuation?.token == scanHeader {
+            // The server signs the cursor; the client never interprets position.
+            throw URLError(.cannotParseResponse)
+        }
+        let cards = feed.sections.flatMap(\.cards) + (feed.topPickRefill?.cards ?? [])
+        guard cards.allSatisfy({ DiscoverProjection.storyKey($0.canonicalURL) != nil }),
+              Set(feed.sections.map(\.sectionKey)).count == feed.sections.count else {
+            throw URLError(.cannotParseResponse)
+        }
+        return feed
+    }
+
+    func preferenceCommand(
+        _ command: DiscoverPreferenceAction?, expected: DiscoverSignalSession,
+        current: @escaping @MainActor @Sendable () -> DiscoverSignalSession?,
+        authorize: (@Sendable () async throws -> String?)? = nil
+    ) async -> DiscoverCommandReply {
+        guard let owner = expected.ownerID, !owner.isEmpty, !Task.isCancelled,
+              await current() == expected else { return .cancelled }
+        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/preferences/commands-v1")
+        guard endpoint.query == nil, endpoint.fragment == nil else { return .unsupported }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        if let command {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = command.body
         }
-
         do {
-            let (data, response) = try await httpClient.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                Self.logger.warning("Live discover feed returned HTTP \(status)")
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            let credential: String?
+            if let authorize {
+                credential = try await authorize()
+            } else {
+                credential = try await LiveServicesManager.discoverCredential(endpoint: endpoint, owner: owner)
             }
-            let decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
-            guard !decoded.sections.isEmpty else {
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-            }
-            Self.writeCacheEnvelope(
-                CachedDiscoverFeedEnvelope(cachedAt: Date(), topicsKey: topicsKey, response: decoded)
-            )
-            return decoded
+            guard let token = credential, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return .unknown }
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            guard await current() == expected, !Task.isCancelled else { return .cancelled }
+            let (body, response) = try await httpClient.dataOnce(for: request)
+            guard await current() == expected, !Task.isCancelled else { return .cancelled }
+            guard let http = response as? HTTPURLResponse, http.url == endpoint else { return .unknown }
+            return DiscoverCommandReply.decode(body, response: http, command: command)
         } catch {
-            Self.logger.warning("Live discover feed fetch failed: \(error.localizedDescription, privacy: .public)")
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            guard await current() == expected, !Task.isCancelled else { return .cancelled }
+            return .unknown
         }
     }
 
-    /// Fires a non-blocking user feedback signal (`open`, `save`, `thumbs_up`, `thumbs_down`, `dismiss`)
-    /// to `POST <API_BASE_URL>/discover/signals`.
-    public func sendSignal(itemURL: String, signal: String, section: String? = nil) async {
+    func preference(ownerID: String, setting: Bool?) async -> DiscoverResult<Bool> {
+        let url = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/preferences")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        if let setting {
+            request.httpMethod = "PATCH"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            guard let data = try? JSONEncoder().encode(DiscoverPreferenceDTO(enabled: setting)) else {
+                return .invalidResponse
+            }
+            request.httpBody = data
+        }
+        return await perform(request, ownerID: ownerID) { data, _ in
+            try Self.confirmedPreference(data, expected: setting)
+        }
+    }
+
+    nonisolated static func confirmedPreference(_ data: Data, expected: Bool?) throws -> Bool {
+        let result = try JSONDecoder().decode(DiscoverPreferenceDTO.self, from: data)
+        guard expected == nil || expected == result.enabled else { throw URLError(.cannotParseResponse) }
+        return result.enabled
+    }
+
+    /// Freeze identity at interaction time; never attribute a prior tap to the
+    /// credential available after an account change. No guest downgrade.
+    func sendSignal(
+        itemURL: String, signal: String, section: String? = nil,
+        occurredAt: Date, expected: DiscoverSignalSession,
+        current: @MainActor @Sendable () -> DiscoverSignalSession?,
+        authorize: (@MainActor @Sendable () async throws -> String?)? = nil
+    ) async {
         let trimmedURL = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
-
+        guard !trimmedURL.isEmpty, !Task.isCancelled, await current() == expected else { return }
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/signals")
-        let userID = await MainActor.run(body: { LiveServicesManager.currentUserID })
         let payload = LiveDiscoverSignalPayload(
-            itemURL: trimmedURL,
-            signal: signal,
-            section: section,
-            userID: userID,
-            timestamp: Date().formatted(.iso8601)
+            itemURL: trimmedURL, signal: signal, section: section,
+            timestamp: Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(occurredAt)
         )
-
         guard let body = try? JSONEncoder().encode(payload) else { return }
-
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+        if let owner = expected.ownerID {
+            let credential: String?
+            if let authorize {
+                credential = try? await authorize()
+            } else {
+                credential = try? await LiveServicesManager.discoverCredential(endpoint: endpoint, owner: owner)
+            }
+            guard let token = credential,
+                  !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-
+        guard await current() == expected, !Task.isCancelled else { return }
         do {
-            let (_, response) = try await httpClient.data(for: request)
+            // A ranking hint is best effort. Only the durable reading outbox
+            // owns verifiable, identity-bound replay.
+            let (_, response) = try await httpClient.dataOnce(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                Self.logger.warning("Discover signal '\(signal, privacy: .public)' returned HTTP \(http.statusCode)")
+                Self.logger.warning("Discover signal returned HTTP \(http.statusCode)")
             }
         } catch {
-            Self.logger.debug("Discover signal '\(signal, privacy: .public)' skipped: \(error.localizedDescription, privacy: .public)")
+            Self.logger.debug("Discover signal not delivered")
         }
     }
 
-    /// Queries `GET <API_BASE_URL>/discover/related` for live `"More like this"` recommendations.
-    public func fetchRelated(url: String, title: String, limit: Int = 6) async -> [LiveDiscoverCard] {
+    /// No personal fallback, no ownerless URL cache, no raw query diagnostics.
+    func fetchRelated(
+        seed: DiscoverRelatedSeed, session: DiscoverRelatedSession, limit: Int = 6
+    ) async -> DiscoverResult<[LiveDiscoverCard]> {
+        guard let owner = session.scope.ownerID, !owner.isEmpty else { return .signInRequired }
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/related")
-        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
-            return []
+        guard let url = seed.url,
+              var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            return .invalidResponse
         }
-
-        var queryItems: [URLQueryItem] = [
-            URLQueryItem(name: "limit", value: String(max(1, min(limit, 20))))
+        var query = [
+            URLQueryItem(name: "limit", value: String(max(1, min(limit, 20)))),
+            URLQueryItem(name: "url", value: url)
         ]
-        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedURL.isEmpty {
-            queryItems.append(URLQueryItem(name: "url", value: trimmedURL))
+        if let title = seed.publicTitle, !title.isEmpty {
+            query.append(URLQueryItem(name: "title", value: title))
         }
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTitle.isEmpty {
-            queryItems.append(URLQueryItem(name: "title", value: trimmedTitle))
-        }
-        components.queryItems = queryItems
-
-        guard let requestURL = components.url else { return [] }
-
+        components.queryItems = query
+        guard let requestURL = components.url else { return .invalidResponse }
         var request = URLRequest(url: requestURL)
-        request.httpMethod = "GET"
         request.timeoutInterval = 12
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-
-        do {
-            let (data, response) = try await httpClient.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                Self.logger.warning("Discover related endpoint returned HTTP \(status)")
-                return []
-            }
-            if let wrapped = try? JSONDecoder().decode(LiveDiscoverRelatedResponse.self, from: data) {
-                return wrapped.resolvedCards
-            }
-            if let direct = try? JSONDecoder().decode([LiveDiscoverCard].self, from: data) {
-                return direct
-            }
-            Self.logger.warning("Discover related response decoding yielded no recognized payload")
-            return []
-        } catch {
-            Self.logger.warning("Discover related fetch failed: \(error.localizedDescription, privacy: .public)")
-            return []
+        return await perform(request, ownerID: owner) { data, _ in
+            try Self.decodeRelated(data)
         }
     }
+
+    nonisolated static func decodeRelated(_ data: Data) throws -> [LiveDiscoverCard] {
+        let decoder = JSONDecoder()
+        let rows: [LiveDiscoverCard]
+        if let wrapped = try? decoder.decode(LiveDiscoverRelatedResponse.self, from: data) {
+            let arrays = [wrapped.items, wrapped.cards, wrapped.related].compactMap { $0 }
+            guard let first = arrays.first, arrays.dropFirst().allSatisfy({ $0 == first }) else {
+                throw URLError(.cannotParseResponse)
+            }
+            rows = first
+        } else {
+            rows = try decoder.decode([LiveDiscoverCard].self, from: data)
+        }
+        guard rows.count <= 20,
+              rows.allSatisfy({ DiscoverProjection.storyKey($0.canonicalURL) != nil }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return rows
+    }
+
 
     /// Converts a live API response into UI-ready section models and legacy `DiscoverSectionModel` arrays.
     public nonisolated static func mapSections(
@@ -802,53 +1546,5 @@ public actor LiveDiscoverService {
             return DiscoverSectionModel(key: key, items: cards)
         }
         return (liveSections, catalogSections)
-    }
-
-    // MARK: - Private Disk Cache Helpers
-
-    private static func normalizeTopics(_ topics: [String]) -> [String] {
-        var seen: Set<String> = []
-        return topics
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-            .sorted()
-    }
-
-    private nonisolated static func readCacheEnvelope() -> CachedDiscoverFeedEnvelope? {
-        guard let url = cacheFileURL,
-              FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            guard data.count <= maxCacheBytes else {
-                try? FileManager.default.removeItem(at: url)
-                return nil
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
-        } catch {
-            logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
-    }
-
-    private nonisolated static func writeCacheEnvelope(_ envelope: CachedDiscoverFeedEnvelope) {
-        guard let url = cacheFileURL else { return }
-        do {
-            let directory = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(envelope)
-            guard data.count <= maxCacheBytes else {
-                logger.warning("Skipping Discover disk cache write (\(data.count) bytes exceeds cap)")
-                return
-            }
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            logger.warning("Failed to persist Discover disk cache: \(error.localizedDescription, privacy: .public)")
-        }
     }
 }

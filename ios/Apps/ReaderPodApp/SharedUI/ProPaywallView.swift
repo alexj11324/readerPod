@@ -2,11 +2,7 @@ import ReaderPodShaders
 import RevenueCat
 import SwiftUI
 
-/// Grok-inspired obsidian monochrome Pro Paywall with GPU-native `@paper-design/shaders`
-/// silver Liquid Metal `PRO` badge, continuous auto-scrolling publication marquee,
-/// unified 5-benefit obsidian feature card, side-by-side Annual / Monthly plan selector,
-/// live StoreKit 2 / RevenueCat pricing (zero hardcoded prices), fail-closed trial eligibility,
-/// and App Store Guideline 3.1.2(c) auto-renewal + Restore · Privacy · Terms compliance.
+/// Display only verified ReaderPod subscriptions, using App Store metadata for this storefront.
 public struct ProPaywallView: View {
     public enum PlanOption: String, CaseIterable, Identifiable, Sendable {
         case annual
@@ -28,7 +24,6 @@ public struct ProPaywallView: View {
         let headlinePrice: String
         let periodSuffix: String
         let subCaption: String
-        let savingsBadge: String?
         let trialNote: String?
 
         var id: String { option.id }
@@ -38,20 +33,7 @@ public struct ProPaywallView: View {
         case loading
         case loaded([LoadedPlan])
         case unavailable(String)
-    }
-
-    private struct ProBenefit: Identifiable {
-        let id: String
-        let icon: String
-        let title: String
-        let subtitle: String
-    }
-
-    private struct ComparisonRow: Identifiable {
-        let id = UUID()
-        let feature: String
-        let inFree: Bool
-        let inPro: Bool
+        case awaitingApproval
     }
 
     public let isProEntitled: Bool
@@ -64,9 +46,11 @@ public struct ProPaywallView: View {
     @State private var planTrackWidth: CGFloat = 0
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
-    @State private var isShowingComparisonSheet: Bool = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @State private var loadedForSubject: String?
+    private var inlineActions: Bool { typeSize.isAccessibilitySize || verticalSize == .compact }
     private enum PaywallRetryAction {
-        case purchase(LoadedPlan)
         case restore
     }
 
@@ -74,59 +58,6 @@ public struct ProPaywallView: View {
     @State private var feedbackAlertTitle: String = ""
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
-
-    private let marqueeWordmarks: [(asset: String, height: CGFloat)] = [
-        ("WordmarkWSJ", 17),
-        ("WordmarkNewYorker", 18),
-        ("WordmarkAtlantic", 21),
-        ("WordmarkNYT", 21),
-        ("WordmarkFastCompany", 17),
-        ("WordmarkBloomberg", 18)
-    ]
-
-    private let proBenefits: [ProBenefit] = [
-        ProBenefit(
-            id: "tts",
-            icon: "waveform",
-            title: "Natural Audio Voices",
-            subtitle: "Listen to articles in 75+ languages with lifelike narration."
-        ),
-        ProBenefit(
-            id: "ai",
-            icon: "text.alignleft",
-            title: "Folio AI Summaries & Q&A",
-            subtitle: "Ask Folio questions, get key takeaways, and cite exact passages."
-        ),
-        ProBenefit(
-            id: "translate",
-            icon: "globe",
-            title: "Side-by-Side Translation",
-            subtitle: "Read original and translated text together as you scroll."
-        ),
-        ProBenefit(
-            id: "transcripts",
-            icon: "mic",
-            title: "Podcast & Video Transcripts",
-            subtitle: "Read along with synced transcripts and tap any line to jump."
-        ),
-        ProBenefit(
-            id: "sync",
-            icon: "highlighter",
-            title: "Unlimited Highlights & Exports",
-            subtitle: "Save highlights and notes, and take them anywhere."
-        )
-    ]
-
-    private let comparisonRows: [ComparisonRow] = [
-        ComparisonRow(feature: "Offline reading", inFree: true, inPro: true),
-        ComparisonRow(feature: "Tags, feeds & newsletters", inFree: true, inPro: true),
-        ComparisonRow(feature: "Natural audio voices", inFree: false, inPro: true),
-        ComparisonRow(feature: "Studio AI voices & monthly AI allowance", inFree: false, inPro: true),
-        ComparisonRow(feature: "Side-by-side translation", inFree: false, inPro: true),
-        ComparisonRow(feature: "Folio AI Q&A with passage quotes", inFree: false, inPro: true),
-        ComparisonRow(feature: "Podcast & video transcripts", inFree: false, inPro: true),
-        ComparisonRow(feature: "Unlimited highlights & exports", inFree: false, inPro: true)
-    ]
 
     public init(
         isProEntitled: Bool = false,
@@ -136,6 +67,11 @@ public struct ProPaywallView: View {
         self.isProEntitled = isProEntitled
         self.onActivatePro = onActivatePro
         self.onDismiss = onDismiss
+    }
+
+    private var awaitingApproval: Bool {
+        if case .awaitingApproval = offeringState { return true }
+        return false
     }
 
     private var activeLoadedPlan: LoadedPlan? {
@@ -192,45 +128,28 @@ public struct ProPaywallView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: DesignTokens.Spacing.lg) {
-                    VStack(spacing: DesignTokens.Spacing.sm) {
-                        Text("Read and listen to articles you save from")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.70))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, DesignTokens.Spacing.xl)
-
-                        ContinuousPressMarquee(
-                            wordmarks: marqueeWordmarks,
-                            isAnimated: !reduceMotion
-                        )
-                    }
-
-                    // Editorial Headline
-                    VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text("Get the most out of every article")
-                            .font(DesignTokens.Typography.editorialTitle(size: 30))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(2)
-
-                        if let trialNote = activeLoadedPlan?.trialNote {
-                            Text(trialNote)
-                                .font(DesignTokens.Typography.subheadlineMedium)
-                                .foregroundStyle(.white.opacity(0.84))
-                        } else {
-                            Text("Natural voices, instant translation, and AI reading tools.")
-                                .font(DesignTokens.Typography.subheadline)
-                                .foregroundStyle(.white.opacity(0.76))
+                    if let plan = activeLoadedPlan {
+                        VStack(spacing: DesignTokens.Spacing.md) {
+                            Text("ReaderPod Pro · \(plan.option.title)")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text(verbatim: plan.package.storeProduct.localizedDescription)
+                                .font(.body)
+                                .foregroundStyle(.white.opacity(0.90))
+                            Text("Your subscription doesn’t include paid access to publishers.")
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.75))
+                            if let trial = plan.trialNote {
+                                Text("\(trial), then \(plan.headlinePrice)\(plan.periodSuffix).")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                            }
                         }
-                    }
-                    .padding(.horizontal, DesignTokens.Spacing.xxl)
-
-                    // Grok-style Single Obsidian Benefits Card
-                    benefitsCard
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, DesignTokens.Spacing.xl)
-
-                    comparePlansButton
-                        .padding(.bottom, DesignTokens.Spacing.lg)
+                    }
+                    if inlineActions { pinnedBottomDock }
                 }
                 .padding(.top, DesignTokens.Spacing.xs)
             }
@@ -238,17 +157,12 @@ public struct ProPaywallView: View {
                 topHeaderBar
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                pinnedBottomDock
+                if !inlineActions { pinnedBottomDock }
             }
         }
         .preferredColorScheme(.dark)
         .task {
             await loadOfferings()
-        }
-        .sheet(isPresented: $isShowingComparisonSheet) {
-            comparisonMatrixSheet
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
         }
         .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
             if let retryAction = pendingRetryAction {
@@ -256,8 +170,6 @@ public struct ProPaywallView: View {
                     pendingRetryAction = nil
                     Task {
                         switch retryAction {
-                        case .purchase(let plan):
-                            await purchase(plan)
                         case .restore:
                             await restorePurchases()
                         }
@@ -334,48 +246,6 @@ public struct ProPaywallView: View {
         .accessibilityLabel("Close")
     }
 
-    // MARK: - Unified Grok-Style Feature Card
-
-    private var benefitsCard: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-            ForEach(proBenefits) { benefit in
-                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
-                            .frame(width: 36, height: 36)
-                        Image(systemName: benefit.icon)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(benefit.title)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white)
-                        Text(benefit.subtitle)
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white.opacity(0.76))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .fill(DesignTokens.Colors.obsidianSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-        )
-        .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
-    }
-
     // MARK: - Side-by-Side 2-Column Plan Selector & Primary CTA
 
     @ViewBuilder
@@ -399,6 +269,21 @@ public struct ProPaywallView: View {
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
                     .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
             )
+
+        case .awaitingApproval:
+            VStack(spacing: DesignTokens.Spacing.md) {
+                Text("Purchase Pending").font(.headline)
+                Text("Follow Apple’s instructions to complete or approve this purchase. ReaderPod Pro will be available once the subscription is verified.")
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                Button("Check Subscription Status") {
+                    Task { await loadOfferings(checkPending: true) }
+                }
+                .frame(minHeight: 44)
+            }
+            .foregroundStyle(.white)
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity)
 
         case .unavailable(let reason):
             VStack(spacing: DesignTokens.Spacing.md) {
@@ -438,8 +323,19 @@ public struct ProPaywallView: View {
         }
     }
 
+    @ViewBuilder
     private func planSelectorContainer(_ plans: [LoadedPlan]) -> some View {
-        planSelectorTrack(plans)
+        if typeSize.isAccessibilitySize {
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                ForEach(plans) { plan in
+                    planTileButton(plan)
+                        .background(Color.white.opacity(plan.option == selectedPlan ? 0.15 : 0.06),
+                                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg))
+                }
+            }
+        } else {
+            planSelectorTrack(plans)
+        }
     }
 
     private func planSelectorTrack(_ plans: [LoadedPlan]) -> some View {
@@ -516,23 +412,10 @@ public struct ProPaywallView: View {
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
 
-                if let savings = plan.savingsBadge {
-                    Text(savings)
-                        .font(DesignTokens.Typography.badge)
-                        .tracking(0.3)
-                        .foregroundStyle(.black)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
-                        .background(
-                            LinearGradient(
-                                colors: [.white, .white.opacity(0.82)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            in: Capsule()
-                        )
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.white)
+                        .accessibilityHidden(true)
                 }
             }
 
@@ -583,7 +466,7 @@ public struct ProPaywallView: View {
                                 ? "ReaderPod Pro Active"
                                 : (
                                     activePlan.trialNote != nil
-                                        ? "Start Free Trial"
+                                        ? "Start Trial · then \(activePlan.headlinePrice)\(activePlan.periodSuffix)"
                                         : "Subscribe for \(activePlan.headlinePrice)\(activePlan.periodSuffix)"
                                 )
                         )
@@ -591,7 +474,10 @@ public struct ProPaywallView: View {
                     }
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 52)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, DesignTokens.Spacing.sm)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .frame(minHeight: 52)
                     .background(.white, in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -623,7 +509,7 @@ public struct ProPaywallView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isRestoring || purchasingPlan != nil)
+                .disabled(isRestoring || purchasingPlan != nil || awaitingApproval || LiveServicesManager.hasPendingPurchaseApproval)
 
                 Text("·")
                     .font(DesignTokens.Typography.caption)
@@ -674,143 +560,83 @@ public struct ProPaywallView: View {
         }
     }
 
-    private var comparePlansButton: some View {
-        Button {
-            isShowingComparisonSheet = true
-        } label: {
-            Text("Compare Free vs Pro")
-                .font(DesignTokens.Typography.captionSemibold)
-                .foregroundStyle(.white.opacity(0.76))
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .frame(minHeight: 44)
-                .background(Color.white.opacity(0.08), in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Full Comparison Sheet
-
-    private var comparisonMatrixSheet: some View {
-        NavigationStack {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 0) {
-                    HStack {
-                        Text("Feature")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white.opacity(0.65))
-                        Spacer()
-                        Text("Free")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white.opacity(0.65))
-                            .frame(width: 56)
-                        Text("Pro")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white)
-                            .frame(width: 56)
-                    }
-                    .padding(.horizontal, DesignTokens.Spacing.lg)
-                    .padding(.vertical, DesignTokens.Spacing.md)
-
-                    Divider().overlay(Color.white.opacity(0.12))
-
-                    ForEach(Array(comparisonRows.enumerated()), id: \.element.id) { index, row in
-                        HStack {
-                            Text(row.feature)
-                                .font(DesignTokens.Typography.subheadline)
-                                .foregroundStyle(.white.opacity(0.90))
-                            Spacer()
-                            Image(systemName: row.inFree ? "checkmark" : "minus")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(row.inFree ? .white.opacity(0.72) : .white.opacity(0.24))
-                                .frame(width: 56)
-                            Image(systemName: row.inPro ? "checkmark" : "minus")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(.white)
-                                .frame(width: 56)
-                        }
-                        .padding(.horizontal, DesignTokens.Spacing.lg)
-                        .padding(.vertical, DesignTokens.Spacing.md)
-
-                        if index < comparisonRows.count - 1 {
-                            Divider()
-                                .overlay(Color.white.opacity(0.08))
-                                .padding(.leading, DesignTokens.Spacing.lg)
-                        }
-                    }
-                }
-                .background(
-                    DesignTokens.Colors.obsidianSurface,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-                )
-                .padding(DesignTokens.Spacing.lg)
-            }
-            .background(DesignTokens.Colors.obsidianCanvas.ignoresSafeArea())
-            .navigationTitle("Free vs Pro")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { isShowingComparisonSheet = false }
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-
     // MARK: - RevenueCat Offerings & Purchase Flow
 
     @MainActor
-    private func loadOfferings() async {
+    private func loadOfferings(checkPending: Bool = false) async {
         offeringState = .loading
         LiveServicesManager.configureIfNeeded()
-
-        guard Purchases.isConfigured else {
-            offeringState = .unavailable("Check your connection and try again.")
+        loadedForSubject = nil
+        guard let subject = LiveServicesManager.currentUserID, !subject.isEmpty else {
+            offeringState = .unavailable("Sign in to ReaderPod to check your subscription and view plans.")
             return
         }
-
         do {
-            let offerings = try await Purchases.shared.offerings()
+            let info = try await LiveServicesManager.withBillingAuthority {
+                // An explicit status check should not repeat a cached denial.
+                // This is read-only: never invoke purchase or restore here.
+                if checkPending { return try await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent) }
+                return try await Purchases.shared.customerInfo()
+            }
+            let lease = LiveServicesManager.paywallBillingLease
+            guard subject == LiveServicesManager.currentUserID, let lease else {
+                throw ReaderPodProPolicy.Failure.unverified
+            }
+            if try ReaderPodProPolicy.entitlement(in: info) != nil {
+                LiveServicesManager.clearPendingPurchaseApproval(lease)
+                onActivatePro()
+                return
+            }
+            if LiveServicesManager.hasPendingPurchaseApproval {
+                offeringState = .awaitingApproval
+                return
+            }
+            let offerings = try await LiveServicesManager.withBillingAuthority { try await Purchases.shared.offerings() }
             guard let current = offerings.current else {
-                offeringState = .unavailable("Check your connection and try again.")
+                offeringState = .unavailable("No subscription plans are currently available.")
                 return
             }
 
-            let annualPackage = current.annual ?? current.availablePackages.first(where: { $0.packageType == .annual })
-            let monthlyPackage = current.monthly ?? current.availablePackages.first(where: { $0.packageType == .monthly })
+            let annualPackage = current.availablePackages.first { $0.packageType == .annual && ReaderPodProPolicy.canOffer($0) }
+            let monthlyPackage = current.availablePackages.first { $0.packageType == .monthly && ReaderPodProPolicy.canOffer($0) }
+            guard annualPackage != nil || monthlyPackage != nil else {
+                offeringState = .unavailable("No ReaderPod plans are available in this storefront right now.")
+                return
+            }
 
             // Fail-closed trial eligibility check: ONLY show introductory/trial copy when StoreKit confirms `.eligible`
             let productIDs = [annualPackage, monthlyPackage].compactMap { $0?.storeProduct.productIdentifier }
-            let eligibilityMap = await Purchases.shared.checkTrialOrIntroDiscountEligibility(productIdentifiers: productIDs)
+            let eligibilityMap = try await LiveServicesManager.withBillingAuthority {
+                await Purchases.shared.checkTrialOrIntroDiscountEligibility(productIdentifiers: productIDs)
+            }
 
             var builtPlans: [LoadedPlan] = []
             if let annual = annualPackage {
                 let isTrialEligible = eligibilityMap[annual.storeProduct.productIdentifier]?.status == .eligible
-                builtPlans.append(makeLoadedPlan(option: .annual, package: annual, monthlyReference: monthlyPackage, isTrialEligible: isTrialEligible))
+                builtPlans.append(makeLoadedPlan(option: .annual, package: annual, isTrialEligible: isTrialEligible))
             }
             if let monthly = monthlyPackage {
                 let isTrialEligible = eligibilityMap[monthly.storeProduct.productIdentifier]?.status == .eligible
-                builtPlans.append(makeLoadedPlan(option: .monthly, package: monthly, monthlyReference: nil, isTrialEligible: isTrialEligible))
+                builtPlans.append(makeLoadedPlan(option: .monthly, package: monthly, isTrialEligible: isTrialEligible))
             }
 
-            if builtPlans.isEmpty {
-                offeringState = .unavailable("Check your connection and try again.")
-            } else {
-                offeringState = .loaded(builtPlans)
+            guard let first = builtPlans.first, subject == LiveServicesManager.currentUserID,
+                  LiveServicesManager.billingIdentityIsCurrent else {
+                throw ReaderPodProPolicy.Failure.unverified
             }
+            selectedPlan = first.option
+            loadedForSubject = subject
+            offeringState = .loaded(builtPlans)
         } catch {
-            offeringState = .unavailable("Check your connection and try again.")
+            offeringState = LiveServicesManager.hasPendingPurchaseApproval
+                ? .awaitingApproval
+                : .unavailable("We couldn’t verify your account and available plans. Check your connection and try again.")
         }
     }
 
     private func makeLoadedPlan(
         option: PlanOption,
         package: Package,
-        monthlyReference: Package?,
         isTrialEligible: Bool
     ) -> LoadedPlan {
         let product = package.storeProduct
@@ -818,16 +644,12 @@ public struct ProPaywallView: View {
 
         switch option {
         case .annual:
-            let monthlyEquivalent = Self.formattedMonthlyEquivalent(for: product)
-            let savingsBadge = Self.formattedSavingsBadge(annual: product, monthly: monthlyReference?.storeProduct)
-            let caption = monthlyEquivalent.map { "\($0)/mo" } ?? "Billed yearly"
             return LoadedPlan(
                 option: .annual,
                 package: package,
                 headlinePrice: package.localizedPriceString,
                 periodSuffix: "/yr",
-                subCaption: caption,
-                savingsBadge: savingsBadge,
+                subCaption: "Billed yearly",
                 trialNote: trialNote
             )
 
@@ -838,30 +660,9 @@ public struct ProPaywallView: View {
                 headlinePrice: package.localizedPriceString,
                 periodSuffix: "/mo",
                 subCaption: "Billed monthly",
-                savingsBadge: nil,
                 trialNote: trialNote
             )
         }
-    }
-
-    private static func formattedMonthlyEquivalent(for product: StoreProduct) -> String? {
-        let annualDecimal = product.price as Decimal
-        guard annualDecimal > 0 else { return nil }
-        let monthlyDecimal = annualDecimal / Decimal(12)
-        if let currencyCode = product.currencyCode, !currencyCode.isEmpty {
-            return monthlyDecimal.formatted(.currency(code: currencyCode))
-        }
-        return monthlyDecimal.formatted(.currency(code: Locale.current.currency?.identifier ?? "USD"))
-    }
-
-    private static func formattedSavingsBadge(annual: StoreProduct, monthly: StoreProduct?) -> String? {
-        guard let monthly else { return nil }
-        let annualCost = Double("\(annual.price)") ?? 0
-        let yearlyMonthlyCost = (Double("\(monthly.price)") ?? 0) * 12.0
-        guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else { return nil }
-        let percentSaved = Int(((1.0 - (annualCost / yearlyMonthlyCost)) * 100.0).rounded())
-        guard percentSaved >= 5 else { return nil }
-        return "Save \(percentSaved)%"
     }
 
     private static func formattedTrialNote(for product: StoreProduct) -> String? {
@@ -871,47 +672,82 @@ public struct ProPaywallView: View {
             return nil
         }
         let unit = intro.subscriptionPeriod.unit
-        let value = intro.subscriptionPeriod.value
+        let (value, overflow) = intro.subscriptionPeriod.value.multipliedReportingOverflow(by: intro.numberOfPeriods)
+        guard !overflow, value > 0, intro.numberOfPeriods > 0 else { return nil }
         let unitLabel: String
         switch unit {
         case .day: unitLabel = value == 1 ? "day" : "days"
         case .week: unitLabel = value == 1 ? "week" : "weeks"
         case .month: unitLabel = value == 1 ? "month" : "months"
         case .year: unitLabel = value == 1 ? "year" : "years"
-        @unknown default: unitLabel = "days"
+        @unknown default: return nil
         }
         return "Try free for \(value) \(unitLabel)"
     }
 
     @MainActor
     private func purchase(_ plan: LoadedPlan) async {
+        guard purchasingPlan == nil, !isRestoring, !isProEntitled, !awaitingApproval,
+              !LiveServicesManager.hasPendingPurchaseApproval else { return }
+        guard let subject = loadedForSubject, subject == LiveServicesManager.currentUserID,
+              let lease = LiveServicesManager.paywallBillingLease,
+              activeLoadedPlan?.option == plan.option else {
+            offeringState = .unavailable("Your sign-in changed. Reload plans before purchasing.")
+            return
+        }
         purchasingPlan = plan.option
         defer { purchasingPlan = nil }
 
+        let observed: PaywallPurchaseResolution.Observation
         do {
-            let result = try await Purchases.shared.purchase(package: plan.package)
-            if result.userCancelled {
-                return
+            switch try await LiveServicesManager.purchasePro(package: plan.package) {
+            case .some(true): observed = .verifiedActive
+            case .some(false): observed = .notVerified
+            case .none: observed = .cancelled
             }
-            if !result.customerInfo.entitlements.active.isEmpty {
-                pendingRetryAction = nil
-                onActivatePro()
-            } else {
-                pendingRetryAction = nil
-                feedbackAlertTitle = "Purchase Pending"
-                feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
-                isPresentingFeedbackAlert = true
-            }
+        } catch LiveServicesManager.ProPurchaseError.approvalPending {
+            observed = .approvalPending
+        } catch let error as RevenueCat.ErrorCode where error == .paymentPendingError {
+            observed = .approvalPending
+        } catch let error as RevenueCat.ErrorCode where error == .purchaseCancelledError {
+            observed = .cancelled
         } catch {
-            pendingRetryAction = .purchase(plan)
-            feedbackAlertTitle = "Purchase Failed"
-            feedbackAlertMessage = "Couldn’t complete your purchase. Check your connection and try again."
-            isPresentingFeedbackAlert = true
+            observed = .notVerified
         }
+
+        switch PaywallPurchaseResolution.resolve(observed, started: lease, current: LiveServicesManager.paywallBillingLease) {
+        case .changedAccount:
+            loadedForSubject = nil
+            offeringState = .unavailable("Your sign-in changed. Reload plans for your current account.")
+        case .pendingApproval:
+            LiveServicesManager.recordPendingPurchaseApproval(lease)
+            pendingRetryAction = nil
+            loadedForSubject = nil
+            offeringState = .awaitingApproval
+        case .cancelled:
+            break
+        case .active:
+            pendingRetryAction = nil
+            onActivatePro()
+        case .unverified:
+            showUnverifiedPurchase()
+        }
+    }
+
+    private func showUnverifiedPurchase() {
+        // A network failure can occur after App Store confirmation. Never retry a charge here.
+        pendingRetryAction = nil
+        loadedForSubject = nil
+        offeringState = .unavailable("Check your Apple subscriptions or restore purchases before trying again.")
+        feedbackAlertTitle = "Subscription Not Verified"
+        feedbackAlertMessage = "We couldn’t verify an active ReaderPod Pro subscription. Check your subscriptions with Apple or restore purchases before you try again."
+        isPresentingFeedbackAlert = true
     }
 
     @MainActor
     private func restorePurchases() async {
+        guard purchasingPlan == nil, !isRestoring, !awaitingApproval,
+              !LiveServicesManager.hasPendingPurchaseApproval else { return }
         isRestoring = true
         defer { isRestoring = false }
 
@@ -928,73 +764,8 @@ public struct ProPaywallView: View {
         } catch {
             pendingRetryAction = .restore
             feedbackAlertTitle = "Restore Failed"
-            feedbackAlertMessage = "Couldn’t restore your purchases. Check your connection and try again."
+            feedbackAlertMessage = "Sign in to ReaderPod and check your connection, then try again."
             isPresentingFeedbackAlert = true
         }
-    }
-}
-
-// MARK: - Smooth 60fps Auto-Scrolling Press Marquee
-
-private struct ContinuousPressMarquee: View {
-    let wordmarks: [(asset: String, height: CGFloat)]
-    let isAnimated: Bool
-
-    @State private var singleTrackWidth: CGFloat = 0
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimated)) { context in
-            let speed: CGFloat = 32.0 // points per second
-            let elapsed = context.date.timeIntervalSinceReferenceDate
-            let offset: CGFloat = {
-                guard isAnimated, singleTrackWidth > 1 else { return 0 }
-                let raw = CGFloat(elapsed) * speed
-                return -raw.truncatingRemainder(dividingBy: singleTrackWidth)
-            }()
-
-            Color.clear
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
-                .overlay(alignment: .leading) {
-                    HStack(spacing: 0) {
-                        wordmarkRow
-                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                                if width > 1 { singleTrackWidth = width }
-                            }
-                        wordmarkRow
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .offset(x: offset)
-                }
-                .clipped()
-        }
-        .frame(height: 28)
-        .mask(
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .white, location: 0.10),
-                    .init(color: .white, location: 0.90),
-                    .init(color: .clear, location: 1.0)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        )
-        .accessibilityHidden(true)
-    }
-
-    private var wordmarkRow: some View {
-        HStack(spacing: DesignTokens.Spacing.xxxl) {
-            ForEach(Array(wordmarks.enumerated()), id: \.offset) { _, mark in
-                Image(mark.asset)
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: mark.height)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-        }
-        .padding(.trailing, DesignTokens.Spacing.xxxl)
     }
 }

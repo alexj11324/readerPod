@@ -50,12 +50,40 @@ public enum FolioSummaryLanguageMode: Equatable, Hashable, Sendable {
 public final class LanguagePreferences {
     public static let shared = LanguagePreferences()
 
+    private static let recentTargetsKey = "readerpod.lang.recentTargets.v1"
     private static let preferredReadingLanguageKey = "readerpod.lang.preferredReadingLanguage.v1"
     private static let followsSystemLanguageKey = "readerpod.lang.followsSystemLanguage.v1"
     private static let folioSummaryLanguageModeKey = "readerpod.lang.folioSummaryLanguageMode.v1"
     private nonisolated static let autoTranslateKeyPrefix = "readerpod.lang.autoTranslate."
 
     private let defaults: UserDefaults
+    private var recentTargets: [TranslationLanguage]
+
+    /// Record only a deliberate choice. The device language is a preference,
+    /// not consent to generate a translation or send any text.
+    @discardableResult
+    func selectReadingLanguage(_ selected: TranslationLanguage?) -> TranslationLanguage {
+        followsSystemLanguage = selected == nil
+        let resolved = selected ?? Self.defaultPreferredLanguage()
+        if let selected {
+            recentTargets.removeAll { $0 == selected }
+            recentTargets.insert(selected, at: 0)
+            defaults.set(recentTargets.map(\.rawValue), forKey: Self.recentTargetsKey)
+        }
+        preferredReadingLanguage = resolved
+        return resolved
+    }
+
+    /// A matching source is not a sensible destination. Respect the last
+    /// distinct selection or a supported device language; never invent one.
+    func translationTarget(
+        for source: ArticleLanguageCode,
+        preferred: TranslationLanguage,
+        locales: [String] = Locale.preferredLanguages
+    ) -> TranslationLanguage? {
+        let candidates = [preferred] + recentTargets + locales.compactMap { Self.supportedLanguage(for: $0) }
+        return candidates.first { Self.needsTranslation(from: source, to: $0) }
+    }
 
     /// When `true`, `preferredReadingLanguage` dynamically follows `Locale.preferredLanguages`.
     public var followsSystemLanguage: Bool {
@@ -91,6 +119,8 @@ public final class LanguagePreferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.recentTargets = (defaults.stringArray(forKey: Self.recentTargetsKey) ?? [])
+            .compactMap(TranslationLanguage.init(rawValue:))
 
         let storedFollowsSystem = defaults.object(forKey: Self.followsSystemLanguageKey) as? Bool
         if let storedLang = defaults.string(forKey: Self.preferredReadingLanguageKey),

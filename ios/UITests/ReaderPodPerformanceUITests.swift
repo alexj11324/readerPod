@@ -7,21 +7,31 @@ import XCTest
 final class ReaderPodPerformanceUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
+        #if DEBUG || targetEnvironment(simulator)
+        throw FixtureError("Release performance baselines require a Release build on approved physical hardware.")
+        #else
+        guard ProcessInfo.processInfo.environment["READERPOD_PERF_PREPARED"] == "1" else {
+            throw FixtureError("Prepare and verify the approved release performance account/device before collecting metrics.")
+        }
+        #endif
     }
 
     // MARK: - Cold Launch Performance
 
     @MainActor
     func testApplicationColdLaunchPerformance() throws {
+        let expected = try fixture("QUEUE_TITLE")
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(metrics: [XCTApplicationLaunchMetric()], options: options) {
             MainActor.assumeIsolated {
                 let app = XCUIApplication()
-                app.launchArguments = ["--acceptance-screen", "queue"]
                 app.launch()
                 XCTAssertEqual(app.state, .runningForeground)
+                XCTAssertTrue(queuePicker(in: app).waitForExistence(timeout: 12))
+                XCTAssertTrue(queueRow(in: app, title: expected).waitForExistence(timeout: 8),
+                              "Measure a real prepared Queue, not onboarding or an empty fallback.")
             }
         }
     }
@@ -30,20 +40,16 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testQueueScrollAndDecelerationPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "queue"]
-        app.launch()
-
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(scrollContainer.waitForExistence(timeout: 8), "Queue scroll container must exist before measuring scroll hitches.")
+        let (app, row) = try preparedQueue()
+        let scrollContainer = app.collectionViews.containing(.any, identifier: "queue.article.row").firstMatch
+        try requireVisible(scrollContainer, "Queue list with rendered saved rows.")
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                verifyScroll(scrollContainer, relativeTo: row)
             }
         }
     }
@@ -52,20 +58,15 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testReaderScrollAndDecelerationPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
-        app.launch()
-
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(scrollContainer.waitForExistence(timeout: 8), "Reader scroll container must exist before measuring scroll hitches.")
+        let (app, anchor) = try preparedReader()
+        let scrollContainer = try readerScroll(in: app, anchor: anchor)
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                verifyScroll(scrollContainer, relativeTo: anchor)
             }
         }
     }
@@ -74,19 +75,17 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testReaderToAuthorPushAndInteractiveSwipeBackPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
-        app.launch()
-
-        let authorHeaderButton = resolveReaderAuthorHeaderButton(in: app)
+        let (app, _) = try preparedReader()
+        let author = try fixture("AUTHOR")
+        let authorHeaderButton = app.buttons.matching(NSPredicate(format: "label == %@", "Author: " + author)).firstMatch
         XCTAssertTrue(
             authorHeaderButton.waitForExistence(timeout: 8),
             "Reader author header button must exist before measuring Reader -> Author navigation transitions."
         )
 
-        let authorDetailMarker = resolveAuthorDetailMarker(in: app)
+        let authorDetailMarker = app.buttons["Author options"].firstMatch
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(metrics: [XCTOSSignpostMetric.navigationTransitionMetric], options: options) {
             MainActor.assumeIsolated {
@@ -100,7 +99,7 @@ final class ReaderPodPerformanceUITests: XCTestCase {
                     authorDetailMarker.waitForExistence(timeout: 8),
                     "AuthorDetailView must appear after tapping the Reader author header button."
                 )
-                waitForElementToBeHittable(authorDetailMarker, timeout: 4)
+                XCTAssertEqual(waitForElementToBeHittable(authorDetailMarker, timeout: 4), .completed)
 
                 performLeftEdgeInteractiveSwipeBack(in: app)
                 if waitForElementToDisappear(authorDetailMarker, timeout: 4) != .completed {
@@ -123,26 +122,12 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testQueueToReaderPushAndInteractiveSwipeBackPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "queue"]
-        app.launch()
-
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(
-            scrollContainer.waitForExistence(timeout: 8),
-            "Queue scroll container must exist before measuring Queue -> Reader navigation transitions."
-        )
-
-        let firstArticleRow = resolveFirstQueueArticleButton(in: app, container: scrollContainer)
-        XCTAssertTrue(
-            firstArticleRow.waitForExistence(timeout: 8),
-            "First Queue article row must exist before measuring Queue -> Reader navigation transitions."
-        )
-
+        let (app, firstArticleRow) = try preparedQueue()
+        let bodyMarker = try fixture("BODY")
         let readerFolioButton = app.buttons["reader.toolbar.folio"].firstMatch
-        let queueSegmentPicker = app.segmentedControls["queue.segment.picker"].firstMatch
+        let queueSegmentPicker = queuePicker(in: app)
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 10
 
         measure(metrics: [XCTOSSignpostMetric.navigationTransitionMetric], options: options) {
             MainActor.assumeIsolated {
@@ -157,7 +142,9 @@ final class ReaderPodPerformanceUITests: XCTestCase {
                     readerFolioButton.waitForExistence(timeout: 8),
                     "ArticleReaderView must appear after tapping the first Queue article row."
                 )
-                waitForElementToBeHittable(readerFolioButton, timeout: 4)
+                XCTAssertEqual(waitForElementToBeHittable(readerFolioButton, timeout: 4), .completed)
+                XCTAssertTrue(readerAnchor(in: app, text: bodyMarker).waitForExistence(timeout: 8),
+                              "Navigation must land on the confirmed article body, not a missing-body fallback.")
 
                 performLeftEdgeInteractiveSwipeBack(in: app)
                 if waitForElementToDisappear(readerFolioButton, timeout: 4) != .completed {
@@ -182,21 +169,15 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testFollowingListScrollAndResourcePerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "subscriptions"]
-        app.launch()
-
-        let scrollContainer = resolveIdentifiedScrollContainer(
-            in: app,
-            identifier: "subscriptions.scrollView"
-        )
+        let (app, row) = try preparedFollowing()
+        let scrollContainer = app.descendants(matching: .any)["subscriptions.scrollView"].firstMatch
         XCTAssertTrue(
             scrollContainer.waitForExistence(timeout: 8),
             "Following (SubscriptionsView) scroll container must exist before measuring scroll and resource metrics."
         )
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(
             metrics: [
@@ -208,35 +189,26 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             options: options
         ) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                verifyScroll(scrollContainer, relativeTo: row)
             }
         }
     }
 
-    // MARK: - Add Feeds & Writers Vertical + Horizontal LazyHStack Carousel Performance (Issue #30)
+    // MARK: - Add Sources Vertical + Horizontal LazyHStack Carousel Performance (Issue #30)
 
     @MainActor
     func testDiscoverWritersCarouselScrollAndResourcePerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "discover_writers"]
-        app.launch()
-
-        let verticalContainer = resolveIdentifiedScrollContainer(
-            in: app,
-            identifier: "discover.writers.scrollView"
-        )
-        XCTAssertTrue(
-            verticalContainer.waitForExistence(timeout: 8),
-            "Discover Writers vertical scroll container must exist before measuring carousel hitches."
-        )
-
-        let primaryCarousel = resolveDiscoverWritersCarousel(
-            in: app,
-            verticalContainer: verticalContainer
-        )
+        let app = try preparedInbox()
+        let add = app.buttons["inbox.toolbar.addSourcesButton"].firstMatch
+        try requireVisible(add, "Open Add Sources from Inbox.")
+        add.tap()
+        let verticalContainer = app.descendants(matching: .any)["addSources.feedsAndWritersContent"].firstMatch
+        try requireVisible(verticalContainer, "The actual Add Sources list must be available.")
+        let firstWriter = NSPredicate(format: "identifier BEGINSWITH %@", "addSources.writerCard.")
+        let primaryCarousel = verticalContainer.scrollViews.containing(firstWriter).firstMatch
+        try requireVisible(primaryCarousel, "A populated shipped writer carousel is required; no substitute scroll view.")
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(
             metrics: [
@@ -247,10 +219,14 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             options: options
         ) {
             MainActor.assumeIsolated {
-                if primaryCarousel.exists {
-                    primaryCarousel.swipeLeft(velocity: .fast)
-                    primaryCarousel.swipeRight(velocity: .fast)
-                }
+                XCTAssertTrue(primaryCarousel.isHittable)
+                let card = primaryCarousel.descendants(matching: .any).matching(firstWriter).firstMatch
+                XCTAssertTrue(card.exists)
+                let before = card.frame.minX
+                primaryCarousel.swipeLeft(velocity: .fast)
+                XCTAssertTrue(!card.exists || abs(card.frame.minX - before) > 12,
+                              "The horizontal carousel must actually move.")
+                primaryCarousel.swipeRight(velocity: .fast)
                 verticalContainer.swipeUp(velocity: .fast)
                 verticalContainer.swipeDown(velocity: .fast)
             }
@@ -261,11 +237,7 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testFollowingToFeedDetailNavigationPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "subscriptions"]
-        app.launch()
-
-        let firstFeedRow = resolveFirstFollowingRowButton(in: app)
+        let (app, firstFeedRow) = try preparedFollowing()
         XCTAssertTrue(
             firstFeedRow.waitForExistence(timeout: 8),
             "First Following feed row must exist before measuring Following -> FeedDetail navigation."
@@ -273,7 +245,7 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
         let feedDetailMarker = app.buttons["feed.detail.followButton"].firstMatch
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(
             metrics: [
@@ -316,18 +288,11 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testReaderMemoryCPUAndStorageFootprintPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
-        app.launch()
-
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(
-            scrollContainer.waitForExistence(timeout: 8),
-            "Reader scroll container must exist before measuring memory, CPU, and storage metrics."
-        )
+        let (app, anchor) = try preparedReader()
+        let scrollContainer = try readerScroll(in: app, anchor: anchor)
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(
             metrics: [
@@ -338,109 +303,143 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             options: options
         ) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                verifyScroll(scrollContainer, relativeTo: anchor)
             }
         }
     }
 
     // MARK: - Helpers
 
-    @MainActor
-    private func resolveScrollContainer(in app: XCUIApplication) -> XCUIElement {
-        let collectionView = app.collectionViews.firstMatch
-        if collectionView.waitForExistence(timeout: 3) {
-            return collectionView
+    private struct FixtureError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    private func fixture(_ name: String) throws -> String {
+        guard let value = ProcessInfo.processInfo.environment["READERPOD_PERF_" + name],
+              !value.isEmpty else {
+            throw FixtureError("Missing prepared performance fixture field: " + name)
         }
-        let scrollView = app.scrollViews.firstMatch
-        if scrollView.waitForExistence(timeout: 3) {
-            return scrollView
-        }
-        return app.tables.firstMatch
+        return value
     }
 
     @MainActor
-    private func resolveIdentifiedScrollContainer(
-        in app: XCUIApplication,
-        identifier: String
-    ) -> XCUIElement {
-        let identified = app.scrollViews[identifier].firstMatch
-        if identified.waitForExistence(timeout: 4) {
-            return identified
+    private func requireVisible(_ element: XCUIElement, _ description: String) throws {
+        guard element.waitForExistence(timeout: 12), element.isHittable else {
+            throw FixtureError(description)
         }
-        return resolveScrollContainer(in: app)
     }
 
     @MainActor
-    private func resolveDiscoverWritersCarousel(
-        in app: XCUIApplication,
-        verticalContainer: XCUIElement
-    ) -> XCUIElement {
-        let popularCarousel = app.scrollViews["discover.writers.carousel.Popular on ReaderPod"].firstMatch
-        if popularCarousel.waitForExistence(timeout: 3) {
-            return popularCarousel
+    private func tabOrSidebar(_ title: String, in app: XCUIApplication) throws {
+        let tab = app.tabBars.buttons[title].firstMatch
+        if tab.exists && tab.isHittable {
+            tab.tap()
+        } else {
+            let sidebar = app.buttons[title].firstMatch
+            try requireVisible(sidebar, "Needed native tab or iPad destination: " + title)
+            sidebar.tap()
         }
-        return verticalContainer.scrollViews.firstMatch
     }
 
     @MainActor
-    private func resolveFirstFollowingRowButton(in app: XCUIApplication) -> XCUIElement {
-        let identified = app.buttons["subscriptions.row.sub-1"].firstMatch
-        if identified.waitForExistence(timeout: 4) {
-            return identified
-        }
-        return app.buttons.matching(
-            NSPredicate(
-                format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@",
-                "Simon Willison",
-                "Stratechery",
-                "Quanta"
-            )
-        ).firstMatch
+    private func queuePicker(in app: XCUIApplication) -> XCUIElement {
+        app.segmentedControls["queue.segment.picker"].firstMatch
     }
 
     @MainActor
-    private func resolveReaderAuthorHeaderButton(in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Author: ")
-        ).firstMatch
+    private func queueRow(in app: XCUIApplication, title: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "queue.article.row").matching(
+            NSPredicate(format: "label CONTAINS %@", title)).firstMatch
     }
 
     @MainActor
-    private func resolveAuthorDetailMarker(in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(
-            NSPredicate(format: "label == %@ OR label == %@ OR label == %@", "Author options", "Follow", "Following")
-        ).firstMatch
+    private func preparedQueue() throws -> (XCUIApplication, XCUIElement) {
+        let title = try fixture("QUEUE_TITLE")
+        let app = XCUIApplication()
+        app.launch()
+        if !queuePicker(in: app).exists {
+            try tabOrSidebar("Queue", in: app)
+        }
+        try requireVisible(queuePicker(in: app), "Expected Queue after ordinary navigation.")
+        let row = queueRow(in: app, title: title)
+        try requireVisible(row, "Required prepared saved article must be visible in the real Queue.")
+        return (app, row)
     }
 
     @MainActor
-    private func resolveFirstQueueArticleButton(
-        in app: XCUIApplication,
-        container: XCUIElement
-    ) -> XCUIElement {
-        let identifiedRow = app.buttons["queue.article.row"].firstMatch
-        if identifiedRow.waitForExistence(timeout: 6) {
-            return identifiedRow
+    private func preparedInbox() throws -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launch()
+        if !app.buttons["inbox.toolbar.followingButton"].firstMatch.exists {
+            try tabOrSidebar("Inbox", in: app)
         }
-        let rowInContainer = container.buttons.matching(
-            NSPredicate(
-                format: "label CONTAINS[c] %@ AND NOT (label CONTAINS[c] %@) AND NOT (label CONTAINS[c] %@)",
-                " min",
-                "Set Up",
-                "Dismiss"
-            )
-        ).firstMatch
-        if rowInContainer.waitForExistence(timeout: 4) {
-            return rowInContainer
+        try requireVisible(app.buttons["inbox.toolbar.followingButton"].firstMatch, "Expected ordinary Inbox.")
+        return app
+    }
+
+    @MainActor
+    private func preparedFollowing() throws -> (XCUIApplication, XCUIElement) {
+        let title = try fixture("FEED")
+        let app = try preparedInbox()
+        app.buttons["inbox.toolbar.followingButton"].tap()
+        let list = app.descendants(matching: .any)["subscriptions.scrollView"].firstMatch
+        try requireVisible(list, "The Following list must be available before measurement.")
+        let row = list.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "subscriptions.row.", title)).firstMatch
+        try requireVisible(row, "Use a prepared, real followable feed, not a random account's first row.")
+        return (app, row)
+    }
+
+    @MainActor
+    private func readerAnchor(in app: XCUIApplication, text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    @MainActor
+    private func preparedReader() throws -> (XCUIApplication, XCUIElement) {
+        let (app, row) = try preparedQueue()
+        row.tap()
+        try requireVisible(app.buttons["reader.toolbar.folio"].firstMatch, "Expected the native reader.")
+        let body = try readerAnchor(in: app, text: fixture("BODY"))
+        try requireVisible(body, "The prepared long document body must be present.")
+        let mode = app.buttons["reader.readingMode"].firstMatch
+        try requireVisible(mode, "The actual reader mode must be known before measurement.")
+        switch try fixture("READER_MODE") {
+        case "original":
+            guard mode.value as? String == "Original" else {
+                throw FixtureError("Expected the prepared Original mode.")
+            }
+        case "bilingual":
+            guard mode.value as? String == "Bilingual" else {
+                throw FixtureError("Expected the prepared Bilingual mode without starting a model.")
+            }
+            // Sample already-cached bilingual content selected in normal app settings.
+            // This harness never taps Translate or contacts a paid provider.
+            try requireVisible(readerAnchor(in: app, text: fixture("TRANSLATED_BODY")),
+                               "No verified, already displayed bilingual text; do not run translation to warm this benchmark.")
+        default:
+            throw FixtureError("Set fixture reader mode to original or bilingual.")
         }
-        return app.buttons.matching(
-            NSPredicate(
-                format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@",
-                "Why Books",
-                "Deep Attention",
-                "river"
-            )
-        ).firstMatch
+        return (app, body)
+    }
+
+    @MainActor
+    private func readerScroll(in app: XCUIApplication, anchor: XCUIElement) throws -> XCUIElement {
+        let body = NSPredicate(format: "label CONTAINS %@", anchor.label)
+        let scroll = app.scrollViews.containing(body).firstMatch
+        try requireVisible(scroll, "A scroll container holding the actual reader body must be visible.")
+        return scroll
+    }
+
+    @MainActor
+    private func verifyScroll(_ scroll: XCUIElement, relativeTo anchor: XCUIElement) {
+        XCTAssertTrue(anchor.isHittable, "Required seeded visible text/row before each iteration.")
+        let before = anchor.frame.minY
+        scroll.swipeUp(velocity: .fast)
+        XCTAssertTrue(!anchor.exists || !anchor.isHittable || abs(anchor.frame.minY - before) > 12,
+                      "Measure an actual scroll, not an empty list.")
+        scroll.swipeDown(velocity: .fast)
     }
 
     @MainActor

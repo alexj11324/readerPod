@@ -107,7 +107,7 @@ public struct MainTabView: View {
         TabView(selection: $store.selectedPrimaryTab) {
             Tab(PrimaryDestination.discover.title, systemImage: PrimaryDestination.discover.systemImage, value: PrimaryDestination.discover) {
                 NavigationStack {
-                    DiscoverView(store: store)
+                    DiscoverView(store: store, isSelected: store.selectedPrimaryTab == .discover)
                         .navigationDestination(item: $discoverAudioJumpItem) { item in
                             audioJumpReaderView(for: item)
                         }
@@ -128,15 +128,9 @@ public struct MainTabView: View {
                     QueueListView(store: store)
                         .navigationDestination(item: $store.selectedArticleID) { articleID in
                             if let item = store.item(for: articleID) {
-                                if item.isTranscriptItem {
-                                    TranscriptReaderView(item: item, store: store)
-                                        .id(articleID)
-                                        .toolbarVisibility(.hidden, for: .tabBar)
-                                } else {
-                                    ArticleReaderView(item: item, store: store)
-                                        .id(articleID)
-                                        .toolbarVisibility(.hidden, for: .tabBar)
-                                }
+                                ReaderContentDestination(item: item, store: store)
+                                    .id(articleID)
+                                    .toolbarVisibility(.hidden, for: .tabBar)
                             } else {
                                 ContentUnavailableView {
                                     Label("Article Unavailable", systemImage: "doc.questionmark")
@@ -161,7 +155,7 @@ public struct MainTabView: View {
                 }
             }
 
-            Tab(PrimaryDestination.search.title, systemImage: PrimaryDestination.search.systemImage, value: PrimaryDestination.search, role: .search) {
+            Tab(PrimaryDestination.search.title, systemImage: PrimaryDestination.search.systemImage, value: PrimaryDestination.search) {
                 NavigationStack {
                     LibrarySearchView(store: store)
                         .navigationDestination(item: $searchAudioJumpItem) { item in
@@ -175,15 +169,9 @@ public struct MainTabView: View {
 
     @ViewBuilder
     private func audioJumpReaderView(for item: LibraryItemViewModel) -> some View {
-        if item.isTranscriptItem {
-            TranscriptReaderView(item: item, store: store)
-                .id(item.id)
-                .toolbarVisibility(.hidden, for: .tabBar)
-        } else {
-            ArticleReaderView(item: item, store: store)
-                .id(item.id)
-                .toolbarVisibility(.hidden, for: .tabBar)
-        }
+        ReaderContentDestination(item: item, store: store)
+            .id(item.id)
+            .toolbarVisibility(.hidden, for: .tabBar)
     }
 }
 
@@ -193,6 +181,7 @@ struct SignInSheet: View {
     private enum AuthAction { case apple, google, sendCode, verifyCode }
     @Bindable var store: ReaderPodAppStore
     var reauthenticate: Bool = false
+    var recoversAppleLibrary: Bool = false
     var onSignedIn: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var emailInput: String = ""
@@ -345,9 +334,11 @@ struct SignInSheet: View {
             do {
                 switch action {
                 case .apple:
-                    if try await LiveServicesManager.signInWithApple(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithApple(reauthenticate: reauthenticate) {
+                        await finishSignIn(appleOrigin: true)
+                    }
                 case .google:
-                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: reauthenticate) { await finishSignIn() }
                 case .sendCode:
                     emailFlow = try await LiveServicesManager.sendEmailCode(to: trimmedEmail, reauthenticate: reauthenticate)
                     otpCode = ""
@@ -355,7 +346,7 @@ struct SignInSheet: View {
                     guard let flow = emailFlow else { return }
                     let cleanCode = otpCode.trimmingCharacters(in: .whitespacesAndNewlines)
                     try await LiveServicesManager.verifyEmailCode(cleanCode, flow: flow)
-                    finishSignIn()
+                    await finishSignIn()
                 }
             } catch {
                 guard !LiveServicesManager.isUserCancelledAuthError(error) else { return }
@@ -364,8 +355,21 @@ struct SignInSheet: View {
         }
     }
 
-    private func finishSignIn() {
+    private func finishSignIn(appleOrigin: Bool = false) async {
+        if recoversAppleLibrary {
+            guard await LiveServicesManager.recoverVerifiedSession(appleOrigin: appleOrigin) else {
+                alertPresentation = .init(title: "Library Still Locked",
+                    message: "ReaderPod couldn’t verify recovery. Use the original account or check your deletion status.",
+                    recovery: .retry)
+                return
+            }
+        }
         store.completeSignIn()
+        guard store.hasCurrentProductAccount else {
+            alertPresentation = .init(title: "Sign In Not Confirmed",
+                message: "ReaderPod couldn’t confirm an active account. Try signing in again.", recovery: .retry)
+            return
+        }
         onSignedIn()
         dismiss()
     }

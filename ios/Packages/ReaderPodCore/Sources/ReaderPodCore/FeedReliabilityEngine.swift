@@ -17,6 +17,8 @@ public enum FeedRefreshState: String, Codable, Equatable, Sendable {
 /// NEVER conflates 403/404/429/5xx/timeout/parse/decode with offline.
 public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, Sendable {
     case offline
+    case connectionInterrupted = "connection_interrupted"
+    case dataRestricted = "data_restricted"
     case timeout
     case http401 = "http_401"
     case http403 = "http_403"
@@ -61,8 +63,12 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
             switch urlError.code {
             case .cancelled:
                 return .cancelled
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            case .notConnectedToInternet:
                 return .offline
+            case .networkConnectionLost:
+                return .connectionInterrupted
+            case .dataNotAllowed, .internationalRoamingOff:
+                return .dataRestricted
             case .timedOut:
                 return .timeout
             case .badURL, .unsupportedURL:
@@ -86,6 +92,10 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
             return nil
         case .offline:
             return "You're offline. Connect to the internet to refresh this feed."
+        case .connectionInterrupted:
+            return "The connection was interrupted. Try refreshing this feed again."
+        case .dataRestricted:
+            return "Network access is restricted. Check your data settings or try Wi-Fi."
         case .timeout:
             return "This feed took too long to respond. Tap Retry to try again."
         case .http401, .http403:
@@ -111,11 +121,34 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
         }
     }
 
+    /// Retrying a rejected resource cannot grant permission. Only a user
+    /// gesture on an individual transient failure may start another transfer.
+    public var canRetryImage: Bool {
+        switch self {
+        case .offline, .timeout, .connectionInterrupted, .dataRestricted,
+             .http429, .http5xx, .unknown, .cancelled: return true
+        default: return false
+        }
+    }
+
+    /// An article has its own navigation destination. Neither a failing CDN
+    /// URL nor a network request header is a substitute for the original.
+    public static func originalForImageFailure(article: URL?, image: URL) -> URL? {
+        guard let article, article.scheme?.lowercased() == "https",
+              let host = article.host, !host.isEmpty, article.user == nil, article.password == nil,
+              article.baseURL == nil, article != image else { return nil }
+        return article
+    }
+
     /// Honest user-facing image load error message. NEVER says offline unless genuinely offline.
     public var imageUserFacingMessage: String {
         switch self {
         case .offline:
             return "Image unavailable offline"
+        case .connectionInterrupted:
+            return "Image connection interrupted"
+        case .dataRestricted:
+            return "Network access restricted"
         case .timeout:
             return "Image timed out"
         case .http401, .http403:
@@ -281,6 +314,27 @@ public struct EdgeFeedMediaDTO: Codable, Equatable, Sendable {
     }
 }
 
+public struct EdgeFeedPodcastTranscriptDTO: Codable, Equatable, Sendable {
+    public let url: String
+    public let type: String?
+    public let language: String?
+    public let rel: String?
+}
+
+public struct EdgeFeedPodcastDTO: Codable, Equatable, Sendable {
+    public let audioURL: String?
+    public let audioLanguage: String?
+    public let transcriptInventory: String?
+    public let transcripts: [EdgeFeedPodcastTranscriptDTO]?
+
+    enum CodingKeys: String, CodingKey {
+        case audioURL = "audio_url"
+        case audioLanguage = "audio_language"
+        case transcriptInventory = "transcript_inventory"
+        case transcripts
+    }
+}
+
 public struct EdgeFeedEntryDTO: Codable, Equatable, Sendable {
     public let guid: String?
     public let url: String
@@ -291,6 +345,7 @@ public struct EdgeFeedEntryDTO: Codable, Equatable, Sendable {
     public let authors: [String]
     public let primaryAuthor: String?
     public let summaryText: String?
+    public var summaryRichSpans: [RichSpan]? = nil
     public let contentHTML: String?
     public let contentText: String?
     public let hasFullContent: Bool
@@ -300,6 +355,7 @@ public struct EdgeFeedEntryDTO: Codable, Equatable, Sendable {
     public let coverImageURL: String?
     public let media: [EdgeFeedMediaDTO]
     public let categories: [String]
+    public let podcast: EdgeFeedPodcastDTO?
 
     enum CodingKeys: String, CodingKey {
         case guid
@@ -311,6 +367,7 @@ public struct EdgeFeedEntryDTO: Codable, Equatable, Sendable {
         case authors
         case primaryAuthor = "primary_author"
         case summaryText = "summary_text"
+        case summaryRichSpans = "summary_rich_spans"
         case contentHTML = "content_html"
         case contentText = "content_text"
         case hasFullContent = "has_full_content"
@@ -320,6 +377,15 @@ public struct EdgeFeedEntryDTO: Codable, Equatable, Sendable {
         case coverImageURL = "cover_image_url"
         case media
         case categories
+        case podcast
+    }
+}
+
+// Enrichment is optional. A malformed annotation must never make an
+// otherwise valid subscription unusable. Keep all non-span fields strict.
+private extension KeyedDecodingContainer where Key == EdgeFeedEntryDTO.CodingKeys {
+    func decodeIfPresent(_ type: [RichSpan].Type, forKey key: Key) throws -> [RichSpan]? {
+        try? decode(type, forKey: key)
     }
 }
 

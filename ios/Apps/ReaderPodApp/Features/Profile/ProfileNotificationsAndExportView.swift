@@ -19,7 +19,7 @@ private struct SettingsRowIcon: View {
     }
 }
 
-private struct SettingsIconLabel: View {
+struct SettingsIconLabel: View {
     let icon: String
     let title: String
     var subtitle: String? = nil
@@ -125,6 +125,7 @@ struct CustomizeSettingsView: View {
                 Text("Keep Screen Awake prevents your screen from dimming while reading.")
             }
 
+            DiscoverPreferenceSection(store: store)
             SpotlightPrivacySettingsSection(store: store)
         }
         .listStyle(.insetGrouped)
@@ -228,6 +229,10 @@ enum ReaderPodDailyReminderScheduler {
     }
 
     static func schedule(store: ReaderPodAppStore, hour: Int? = nil, minute: Int? = nil) async {
+        guard store.hasCurrentProductAccount, let account = store.productAccount else {
+            clearAccountReminder()
+            return
+        }
         let defaults = UserDefaults.standard
         let resolvedHour = min(max(hour ?? (defaults.object(forKey: hourKey) != nil ? defaults.integer(forKey: hourKey) : 9), 0), 23)
         let resolvedMinute = min(max(minute ?? (defaults.object(forKey: minuteKey) != nil ? defaults.integer(forKey: minuteKey) : 0), 0), 59)
@@ -241,14 +246,25 @@ enum ReaderPodDailyReminderScheduler {
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: UNCalendarNotificationTrigger(dateMatching: comps, repeats: true))
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [identifier])
-        do { try await center.add(request) } catch { logger.error("Failed to schedule daily reading reminder: \(error.localizedDescription, privacy: .public)") }
+        do {
+            try await center.add(request)
+            if !store.hasCurrentProductAccount || store.productAccount != account { clearAccountReminder() }
+        } catch {
+            logger.error("Failed to schedule daily reading reminder: \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     static func cancel() { UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier]) }
 
+    static func clearAccountReminder() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+    }
+
     private static func reminderBody(for store: ReaderPodAppStore) -> String {
-        let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }.count
-        let unreadInbox = store.items.filter { $0.state == .inbox && $0.progressRatio < 0.95 }.count
+        let unreadQueue = store.items.filter { $0.state == .queue && !$0.isCompleted }.count
+        let unreadInbox = store.items.filter { $0.state == .inbox && !$0.isCompleted }.count
         let priorityWriters = store.subscriptions.filter {
             UserDefaults.standard.bool(forKey: WriterNotificationsListView.notificationStorageKey(feedURL: $0.feedURL, siteDomain: $0.siteDomain, title: $0.title))
         }
@@ -615,100 +631,6 @@ struct WriterNotificationsListView: View {
     }
 }
 
-// MARK: - Send Feedback Sheet
-
-struct SendFeedbackSheet: View {
-    private enum FeedbackCategory: String, CaseIterable, Identifiable {
-        case idea = "Feature Idea"
-        case bug = "Bug Report"
-        case reading = "Reading & Audio"
-        case other = "Other"
-        var id: String { rawValue }
-    }
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
-    @State private var selectedCategory: FeedbackCategory = .idea
-    @State private var feedbackText: String = ""
-    @State private var isSubmitting: Bool = false
-    @State private var didSubmit: Bool = false
-    @State private var isPresentingMailUnavailableAlert: Bool = false
-
-    private var trimmedFeedback: String {
-        feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var feedbackMailtoURL: URL? {
-        var components = URLComponents()
-        components.scheme = "mailto"
-        components.path = "support@getreaderpod.app"
-        components.queryItems = [
-            URLQueryItem(name: "subject", value: "ReaderPod iOS Feedback · \(selectedCategory.rawValue)"),
-            URLQueryItem(name: "body", value: trimmedFeedback)
-        ]
-        return components.url
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Topic", selection: $selectedCategory) {
-                        ForEach(FeedbackCategory.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.menu)
-                }
-
-                Section {
-                    TextField("Tell us what's working or what we can improve…", text: $feedbackText, axis: .vertical)
-                        .lineLimit(5...10)
-                } header: { Text("Message") } footer: {
-                    Text("Opens Mail to send your message to support@getreaderpod.app.")
-                }
-            }
-            .navigationTitle("Send Feedback")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(didSubmit ? "Opened" : "Send") { submitFeedback() }
-                        .disabled(trimmedFeedback.isEmpty || isSubmitting)
-                }
-            }
-            .alert("Mail Unavailable", isPresented: $isPresentingMailUnavailableAlert) {
-                Button("Copy Feedback") {
-                    UIPasteboard.general.string = trimmedFeedback
-                    ClipboardLinkPromptModifier.markInternalCopyHandled()
-                }
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("No Mail app is configured on this device. Copy your message and email it to support@getreaderpod.app.")
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func submitFeedback() {
-        guard let mailURL = feedbackMailtoURL else {
-            isPresentingMailUnavailableAlert = true
-            return
-        }
-        isSubmitting = true
-        openURL(mailURL) { accepted in
-            isSubmitting = false
-            if accepted {
-                didSubmit = true
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    dismiss()
-                }
-            } else {
-                isPresentingMailUnavailableAlert = true
-            }
-        }
-    }
-}
-
 // MARK: - Data Portability Export Preview Sheet (JSON / Markdown)
 
 struct PersonalDataExportSheet: View {
@@ -721,8 +643,8 @@ struct PersonalDataExportSheet: View {
     private var formatLabel: String { selectedFormat == 0 ? "Markdown" : "JSON" }
     private var formatDescription: String {
         selectedFormat == 0
-            ? "Readable notes for Obsidian, Notion, Bear, or any text editor."
-            : "Full structured backup for archiving or developer tools."
+            ? "A readable list of saved links, highlights and notes. Includes a count of followed feeds."
+            : "Structured library details, reading progress, annotations and followed feeds. Not a full account backup."
     }
     private var hasExportableData: Bool { !(store.items.isEmpty && store.annotations.isEmpty && store.subscriptions.isEmpty) }
 
@@ -757,17 +679,22 @@ struct PersonalDataExportSheet: View {
                 Section {
                     exportSummaryRow(icon: "books.vertical", title: "Library Articles", count: store.items.count)
                     exportSummaryRow(icon: "highlighter", title: "Highlights & Notes", count: store.annotations.count)
-                    exportSummaryRow(icon: "dot.radiowaves.up.forward", title: "Followed Feeds", count: store.subscriptions.count)
+                    exportSummaryRow(icon: "dot.radiowaves.up.forward", title: selectedFormat == 0 ? "Followed Feed Count" : "Followed Feeds", count: store.subscriptions.count)
                 } header: { Text("Included in Export") } footer: {
-                    Text("Your data stays yours. Exports are generated locally on this device.")
+                    Text("Generated on this device. Full article text and complete reading history aren’t included. Share only with a trusted destination.")
                 }
 
                 Section {
                     Group {
+                        let payload = hasExportableData ? exportText : ""
                         if !hasExportableData {
                             Button { exportAlertMessage = "There is no library data to export yet." } label: { exportButtonLabel }
                         } else {
-                            ShareLink(item: exportText) { exportButtonLabel }
+                            if payload.isEmpty || payload == "{}" {
+                                Button { exportAlertMessage = "We couldn’t prepare this export. Try another format." } label: { exportButtonLabel }
+                            } else {
+                                ShareLink(item: payload) { exportButtonLabel }
+                            }
                         }
                     }
                     .buttonStyle(.plain)

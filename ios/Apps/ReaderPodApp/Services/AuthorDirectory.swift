@@ -142,6 +142,7 @@ public enum AuthorDirectory {
                 avatarURL: "https://unavatar.io/x/waitbutwhy",
                 feedURL: "https://waitbutwhy.com/feed"
             ),
+            // Project owner reports Aeon authorization. Use the ordinary publisher pipeline.
             AuthorEntityProfile(
                 domain: "aeon.co",
                 displayName: "Aeon",
@@ -478,7 +479,7 @@ public enum AuthorDirectory {
             request.httpBody = body
 
             do {
-                let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+                let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .author)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     hadNetworkFailure = true
                     continue
@@ -493,7 +494,7 @@ public enum AuthorDirectory {
                 totalHydrated += hydrated
             } catch {
                 hadNetworkFailure = true
-                logger.debug("Read-only author batch hydration skipped: \(error.localizedDescription, privacy: .public)")
+                logger.debug("Read-only author batch hydration skipped: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -545,7 +546,7 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .author)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -561,7 +562,7 @@ public enum AuthorDirectory {
                 fallbackAuthorID: trimmedID
             )
         } catch {
-            logger.debug("Fast author registry read failed for id=\(trimmedID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.debug("Fast author registry read failed for id=\(trimmedID, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }
@@ -607,10 +608,10 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .author)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.warning("Author articles page HTTP \(status) for id=\(trimmedID, privacy: .public)")
+                logger.warning("Author articles page HTTP \(status) for id=\(trimmedID, privacy: .private)")
                 return nil
             }
             let decoded = try JSONDecoder().decode(AuthorArticlesPageResponseDTO.self, from: data)
@@ -623,7 +624,7 @@ public enum AuthorDirectory {
             )
             return decoded
         } catch {
-            logger.debug("Author articles page fetch failed for id=\(trimmedID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.debug("Author articles page fetch failed for id=\(trimmedID, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }
@@ -657,7 +658,7 @@ public enum AuthorDirectory {
             if let cleanedAuthorHint,
                !AuthorRegistryCacheStore.isAuthorNameCompatible(requested: cleanedAuthorHint, candidate: byID.displayName) {
                 // Fail-closed: if the ID returned a conflicting name, fall through to explicit domain+author resolve.
-                logger.warning("Author ID \(cleanedAuthorID, privacy: .public) name mismatch; falling back to /v1/authors/resolve")
+                logger.warning("Author ID \(cleanedAuthorID, privacy: .private) name mismatch; falling back to /v1/authors/resolve")
             } else {
                 return byID
             }
@@ -709,10 +710,10 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .author)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .private)")
                 LiveServicesManager.trackAuthorFeedLoadFailed(
                     domain: normalized,
                     author: authorLabel,
@@ -731,7 +732,7 @@ public enum AuthorDirectory {
                 fallbackAuthorID: cleanedAuthorID
             )
         } catch {
-            logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.warning("Remote author resolve failed for \(normalized, privacy: .private): \(error.localizedDescription, privacy: .private)")
             LiveServicesManager.trackAuthorFeedLoadFailed(
                 domain: normalized,
                 author: authorLabel,
@@ -1464,7 +1465,7 @@ public enum AuthorDirectory {
                     }
                 } catch {
                     lastError = error
-                    logger.debug("HTML essay index fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    logger.debug("HTML essay index fetch failed for \(feedURL.absoluteString, privacy: .private): \(error.localizedDescription, privacy: .private)")
                 }
                 continue
             }
@@ -1488,7 +1489,7 @@ public enum AuthorDirectory {
                 }
             } catch {
                 lastError = error
-                logger.debug("Live RSS fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                logger.debug("Live RSS fetch failed for \(feedURL.absoluteString, privacy: .private): \(error.localizedDescription, privacy: .private)")
             }
         }
         return ([], nil, lastError)

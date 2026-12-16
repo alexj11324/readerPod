@@ -7,6 +7,39 @@ public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
     case invalidStateTransition(String)
 }
 
+/// Only a previously acknowledged note can be clean. Unknown ancestry
+/// never permits discarding a nonempty draft, and clearing is an edit.
+public struct NoteLineage: Equatable, Hashable, Sendable {
+    public let baseDigest: String?
+    public let pending: Bool
+    public let other: String?
+
+    public init(baseDigest: String? = nil, pending: Bool = false, other: String? = nil) {
+        self.baseDigest = baseDigest
+        self.pending = pending
+        self.other = other
+    }
+
+    public static func confirmed(_ value: String) -> Self {
+        Self(baseDigest: LocatorBuilder.sha256Hex(value))
+    }
+
+    public func editing(_ value: String) -> Self {
+        if let other, other == value { return .confirmed(value) }
+        let changed = other != nil || baseDigest != LocatorBuilder.sha256Hex(value)
+        return Self(baseDigest: baseDigest, pending: changed, other: other)
+    }
+
+    public func reconcile(local: String, remote: String) -> (text: String, lineage: Self) {
+        if local == remote { return (remote, .confirmed(remote)) }
+        let knownClean = !pending && (baseDigest == LocatorBuilder.sha256Hex(local) ||
+            (baseDigest == nil && local.isEmpty))
+        if knownClean { return (remote, .confirmed(remote)) }
+        let unchanged = baseDigest == LocatorBuilder.sha256Hex(remote)
+        return (local, Self(baseDigest: baseDigest, pending: true, other: unchanged ? nil : remote))
+    }
+}
+
 public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable, Identifiable {
     public static let databaseTableName = "local_library_items"
 
@@ -14,6 +47,8 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
     public var articleID: String
     public var sourceType: String
     public var canonicalURL: String
+    public var audioEnclosureURL: String?
+    public var transcriptSource: String?
     public var sourceDomain: String
     public var title: String
     public var authorsText: String
@@ -28,6 +63,24 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
     public var fallbackReason: String?
     public var progressLocatorID: String?
     public var progressRatio: Double
+    public var readCompleted: Bool?
+    public var readRevision: Int?
+    public var readOwnerKey: String?
+    public var noteBaseDigest: String?
+    public var notePending: Bool?
+    public var otherNote: String?
+    public var noteLineage: NoteLineage {
+        get { NoteLineage(baseDigest: noteBaseDigest, pending: notePending == true, other: otherNote) }
+        set {
+            noteBaseDigest = newValue.baseDigest
+            notePending = newValue.pending ? true : nil
+            otherNote = newValue.other
+        }
+    }
+    public var isCompleted: Bool {
+        ReadingProjection.status(completed: readCompleted, ratio: progressRatio,
+                                 sourceType: SourceType(rawValue: sourceType)) == .read
+    }
     public var savedVia: String
     public var importStatus: String
     public var wordCount: Int
@@ -45,6 +98,8 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         articleID: String,
         sourceType: String = "web",
         canonicalURL: String,
+        audioEnclosureURL: String? = nil,
+        transcriptSource: String? = nil,
         sourceDomain: String = "",
         title: String,
         authorsText: String = "",
@@ -59,6 +114,10 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         fallbackReason: String? = nil,
         progressLocatorID: String? = nil,
         progressRatio: Double = 0,
+        readCompleted: Bool? = nil,
+        readRevision: Int? = nil,
+        readOwnerKey: String? = nil,
+        noteLineage: NoteLineage = NoteLineage(),
         savedVia: String = "manual",
         importStatus: String = "ready",
         wordCount: Int = 0,
@@ -75,6 +134,8 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         self.articleID = articleID
         self.sourceType = sourceType
         self.canonicalURL = canonicalURL
+        self.audioEnclosureURL = audioEnclosureURL
+        self.transcriptSource = transcriptSource
         self.sourceDomain = sourceDomain
         self.title = title
         self.authorsText = authorsText
@@ -103,6 +164,12 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         self.fallbackReason = fallbackReason
         self.progressLocatorID = progressLocatorID
         self.progressRatio = min(max(progressRatio, 0), 1)
+        self.readCompleted = readCompleted
+        self.readRevision = readRevision
+        self.readOwnerKey = readOwnerKey
+        self.noteBaseDigest = noteLineage.baseDigest
+        self.notePending = noteLineage.pending ? true : nil
+        self.otherNote = noteLineage.other
         self.savedVia = savedVia
         self.importStatus = importStatus
         self.wordCount = wordCount
@@ -131,6 +198,8 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
     public init(from dto: LibraryItemDTO, cachedContentText: String = "") {
         let normalizedTags = Self.normalizeTags(dto.tags)
         let inferredCompleteness: BodyCompleteness = {
+            // A ready article summary is not evidence of an offline body.
+            if cachedContentText.isEmpty { return .empty }
             if dto.article.accessState == .paywallPreview { return .partial }
             if dto.importStatus == .queued { return .empty }
             if dto.savedVia == .rss && dto.article.wordCount < 120 { return .summaryOnly }
@@ -144,6 +213,9 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
             articleID: dto.articleID,
             sourceType: dto.article.sourceType.rawValue,
             canonicalURL: dto.article.canonicalURL,
+            audioEnclosureURL: dto.article.sourceType == .podcast
+                && (dto.article.accessState == .publicFull || dto.article.accessState == .authorizedFull)
+                ? dto.article.audioEnclosureURL : nil,
             sourceDomain: dto.article.sourceDomain,
             title: dto.article.title,
             authorsText: dto.article.authors.joined(separator: ", "),
@@ -158,6 +230,9 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
             fallbackReason: dto.article.fallbackReason,
             progressLocatorID: dto.progressLocatorID,
             progressRatio: dto.progressRatio,
+            readCompleted: dto.readCompleted,
+            readRevision: dto.readRevision,
+            noteLineage: .confirmed(dto.note),
             savedVia: dto.savedVia.rawValue,
             importStatus: dto.importStatus.rawValue,
             wordCount: dto.article.wordCount,
@@ -276,6 +351,13 @@ public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableReco
         let resolvedSpansJSON: String
         if let richSpansJSON {
             resolvedSpansJSON = richSpansJSON
+        } else if let table = block.tableData,
+                  let data = try? JSONEncoder().encode(table),
+                  let json = String(data: data, encoding: .utf8) {
+            // Table offsets are cell-local, never flat article ranges. Old
+            // readers already ignore unrecognized per-block decorations;
+            // the original plain text and locator stay byte identical.
+            resolvedSpansJSON = json
         } else if let spans = block.richSpans, !spans.isEmpty,
                   let data = try? JSONEncoder().encode(spans),
                   let json = String(data: data, encoding: .utf8) {
@@ -298,6 +380,11 @@ public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableReco
 
     public func toContentBlock() -> ContentBlock {
         let decodedSpans: [RichSpan]?
+        let table: MarkdownTableData? = if blockType == "table", richSpansJSON.hasPrefix("{") {
+            try? JSONDecoder().decode(MarkdownTableData.self, from: Data(richSpansJSON.utf8))
+        } else {
+            nil
+        }
         if richSpansJSON != "[]",
            !richSpansJSON.isEmpty,
            let data = richSpansJSON.data(using: .utf8),
@@ -314,7 +401,8 @@ public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableReco
             level: level,
             plainText: plainText,
             mediaRef: mediaRef,
-            richSpans: decodedSpans
+            richSpans: decodedSpans,
+            tableData: table
         )
     }
 }
@@ -433,6 +521,11 @@ public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, 
     public var createdAt: Date
     public var retryCount: Int
     public var lastError: String?
+    public var ownerKey: String? = nil
+    public var shareCapture: Bool? = nil
+    var shareItemID: String? = nil
+    var shareArticleID: String? = nil
+    var shareOrder: Double? = nil
 
     public init(
         idempotencyKey: String,
@@ -731,24 +824,172 @@ public final class ReaderPodDatabase: Sendable {
                 END
                 """)
         }
+        migrator.registerMigration("v8_local_reading_projection") { db in
+            try db.alter(table: "local_library_items") { t in
+                t.add(column: "readCompleted", .boolean)
+                t.add(column: "readRevision", .integer)
+                t.add(column: "readOwnerKey", .text)
+            }
+        }
+        migrator.registerMigration("v9_local_note_lineage") { db in
+            try db.alter(table: "local_library_items") { t in
+                t.add(column: "noteBaseDigest", .text)
+                t.add(column: "notePending", .boolean)
+                t.add(column: "otherNote", .text)
+            }
+        }
+        migrator.registerMigration("v10_private_reading_delivery") { db in
+            try db.create(table: "reading_delivery") { table in
+                table.autoIncrementedPrimaryKey("seq")
+                table.column("operationID", .text).notNull().unique()
+                table.column("ownerKey", .text).notNull()
+                table.column("statusItem", .text)
+                table.column("payload", .blob).notNull()
+                table.uniqueKey(["ownerKey", "statusItem"])
+            }
+            try db.create(index: "reading_owner_seq", on: "reading_delivery", columns: ["ownerKey", "seq"])
+        }
+        migrator.registerMigration("v11_import_owner") { db in
+            try db.alter(table: "pending_import_queue") { table in
+                table.add(column: "ownerKey", .text)
+                table.add(column: "shareCapture", .boolean)
+            }
+            try db.create(table: "share_recipient") { table in
+                table.primaryKey("slot", .integer)
+                table.column("ownerKey", .text).notNull()
+            }
+        }
+        migrator.registerMigration("v12_library_replica") { db in
+            try db.create(table: "library_replica") { table in
+                table.primaryKey("ownerKey", .text)
+                table.column("generation", .text).notNull()
+                table.column("payload", .blob).notNull()
+            }
+            try db.create(table: "library_delivery") { table in
+                table.autoIncrementedPrimaryKey("seq")
+                table.column("operationID", .text).notNull().unique()
+                table.column("ownerKey", .text).notNull()
+                table.column("itemID", .text).notNull()
+                table.column("plane", .text).notNull()
+                table.column("payload", .blob).notNull()
+            }
+            try db.create(index: "library_owner_seq", on: "library_delivery", columns: ["ownerKey", "seq"])
+        }
+        migrator.registerMigration("v13_library_anchor_delivery") { db in
+            try db.create(table: "library_anchor_delivery") { table in
+                table.autoIncrementedPrimaryKey("seq")
+                table.column("operationID", .text).notNull().unique()
+                table.column("ownerKey", .text).notNull()
+                table.column("anchorID", .text).notNull()
+                table.column("payload", .blob).notNull()
+            }
+            try db.create(index: "library_anchor_owner_seq", on: "library_anchor_delivery", columns: ["ownerKey", "seq"])
+        }
+        migrator.registerMigration("v14_episode_media_identity") { db in
+            try db.alter(table: "local_library_items") { t in
+                t.add(column: "audioEnclosureURL", .text)
+                t.add(column: "transcriptSource", .text)
+            }
+        }
+        migrator.registerMigration("v15_verified_share_handoff") { db in
+            // No backfill from filename or URL. Legacy queue entries remain intact.
+            try db.alter(table: "pending_import_queue") { t in
+                t.add(column: "shareItemID", .text)
+                t.add(column: "shareArticleID", .text)
+                t.add(column: "shareOrder", .double)
+            }
+            try db.execute(sql: """
+                CREATE TABLE pending_share_handoffs (
+                    idempotencyKey TEXT NOT NULL PRIMARY KEY REFERENCES pending_import_queue(idempotencyKey) ON DELETE CASCADE,
+                    ownerKey TEXT NOT NULL,
+                    submittedURL TEXT NOT NULL,
+                    capturedHTML TEXT
+                )
+                """)
+        }
+        migrator.registerMigration("v16_device_library_receipts") { db in
+            // No bulk backfill: an old NULL is not proof of a guest save.
+            try db.execute(sql: """
+                CREATE TABLE library_session_guard (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1))
+                """)
+            try db.execute(sql: """
+                INSERT INTO library_session_guard(singleton) SELECT 1 WHERE EXISTS(SELECT 1 FROM share_recipient)
+                """)
+            try db.execute(sql: """
+                CREATE TABLE library_device_receipts (
+                    itemID TEXT NOT NULL PRIMARY KEY REFERENCES local_library_items(id) ON DELETE CASCADE,
+                    articleID TEXT NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE library_scoped_annotations (
+                    ownerKey TEXT NOT NULL PRIMARY KEY,
+                    payload BLOB NOT NULL
+                )
+                """)
+            // Snapshot only the historical ownership we can actually prove,
+            // never future associations created by a later import or pull.
+            try db.execute(sql: """
+                CREATE TABLE library_legacy_annotation_owners AS
+                SELECT l.id AS itemID, l.articleID, l.readOwnerKey AS ownerKey,
+                       l.contentVersion, l.accessState,
+                       l.readRevision IS NULL AND NOT EXISTS(
+                         SELECT 1 FROM local_library_items s WHERE s.articleID=l.articleID AND s.id!=l.id
+                       ) AND EXISTS(
+                         SELECT 1 FROM local_content_blocks b WHERE b.articleID=l.articleID
+                         UNION ALL
+                         SELECT 1 FROM local_transcript_segments t WHERE t.articleID=l.articleID
+                       ) AS uniqueBody
+                FROM local_library_items l WHERE l.readOwnerKey IS NOT NULL AND l.readOwnerKey != ''
+                """)
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX library_legacy_items ON library_legacy_annotation_owners(itemID)
+                """)
+        }
+        migrator.registerMigration("v17_scoped_rss_receipts") { db in
+            try db.execute(sql: """
+                CREATE TABLE library_feed_catalog (
+                    ownerKey TEXT NOT NULL PRIMARY KEY,
+                    generation TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE library_feed_origins (
+                    itemID TEXT NOT NULL PRIMARY KEY REFERENCES local_library_items(id) ON DELETE CASCADE,
+                    articleID TEXT NOT NULL, ownerKey TEXT NOT NULL, subscriptionID TEXT NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE INDEX library_feed_source ON library_feed_origins(ownerKey, subscriptionID)
+                """)
+        }
+        migrator.registerMigration("v18_authenticated_share_opening") { db in
+            try db.execute(sql: "ALTER TABLE share_recipient ADD COLUMN ownerSession TEXT")
+            try db.execute(sql: "ALTER TABLE share_recipient ADD COLUMN validThrough DOUBLE")
+        }
         return migrator
     }
 
-    public func containsLibraryURL(_ rawURL: String) throws -> Bool {
+    public func containsLibraryURL(_ rawURL: String, owner: String? = nil) throws -> Bool {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let canonical = Self.canonicalizeTrackingFreeURL(trimmed)
         return try dbWriter.read { db in
-            try Int.fetchOne(
+            guard try LibraryScope.authorized(db, owner: owner) else { return false }
+            return try Int.fetchOne(
                 db,
-                sql: "SELECT COUNT(*) FROM local_library_items WHERE canonicalURL = ? OR canonicalURL = ?",
-                arguments: [canonical, trimmed]
+                sql: "SELECT COUNT(*) FROM local_library_items l WHERE \(LibraryScope.eligible) AND canonicalURL IN (?,?)",
+                arguments: [owner, canonical, trimmed]
             ).map { $0 > 0 } ?? false
         }
     }
 
-    public func fetchAllDistinctTags() throws -> [String] {
+    public func fetchAllDistinctTags(owner: String? = nil) throws -> [String] {
         try dbWriter.read { db in
-            let rows = try String.fetchAll(db, sql: "SELECT tagsJSON FROM local_library_items WHERE tagsJSON != '[]'")
+            guard try LibraryScope.authorized(db, owner: owner) else { return [] }
+            let rows = try String.fetchAll(db, sql: """
+                SELECT tagsJSON FROM local_library_items l WHERE \(LibraryScope.eligible) AND tagsJSON != '[]'
+                """, arguments: [owner])
             var tagSet = Set<String>()
             for json in rows {
                 for tag in LocalLibraryRecord.decodeTagsJSON(json) ?? [] {
@@ -777,11 +1018,16 @@ public final class ReaderPodDatabase: Sendable {
 
     public func upsert(_ item: LocalLibraryRecord) throws {
         try dbWriter.write { db in
+            try DiscoverSaveIntent.checkProvisionalWrite(db, record: item)
+            let previous = try LocalLibraryRecord.fetchOne(db, key: item.id)
             var record = item
-            if record.cachedContentText.isEmpty {
-                record.cachedContentText = try Self.aggregateCachedText(db: db, articleID: record.articleID)
+            if !record.acceptsLibraryBody {
+                record.cachedContentText = ""
+            } else if record.cachedContentText.isEmpty {
+                record.cachedContentText = try Self.aggregateCachedText(db: db, articleID: record.bodyStorageKey)
             }
             try record.save(db)
+            try LibraryScope.recordInsertion(db, row: record, previous: previous)
         }
     }
 
@@ -891,39 +1137,181 @@ public final class ReaderPodDatabase: Sendable {
 
     // MARK: - Full-Text Offline Search (FTS5)
 
-    public func searchOffline(query: String, state: LibraryState? = nil) throws -> [LocalLibraryRecord] {
+    public func searchOffline(
+        query: String, state: LibraryState? = nil, owner: String? = nil
+    ) throws -> [LocalLibraryRecord] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         return try dbWriter.read { db in
-            guard let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else {
-                return []
-            }
-            if let state {
-                let sql = """
-                    SELECT local_library_items.*
-                    FROM local_library_items
-                    JOIN local_search_fts ON local_search_fts.rowid = local_library_items.rowid
-                    WHERE local_search_fts MATCH ? AND local_library_items.state = ?
-                    ORDER BY local_library_items.isPinned DESC, local_library_items.queueOrder ASC, local_library_items.savedAt DESC
+            guard try LibraryScope.authorized(db, owner: owner), let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else { return [] }
+            let args: StatementArguments = [pattern, owner, state?.rawValue, state?.rawValue]
+            let sql = """
+                SELECT l.* FROM local_library_items AS l
+                JOIN local_search_fts ON local_search_fts.rowid = l.rowid
+                WHERE local_search_fts MATCH ?
+                    AND \(LibraryScope.eligible)
+                    AND (? IS NULL OR l.state = ?)
+                ORDER BY l.isPinned DESC, l.queueOrder ASC, l.savedAt DESC, l.id
                 """
-                return try LocalLibraryRecord.fetchAll(db, sql: sql, arguments: [pattern, state.rawValue])
-            } else {
-                let sql = """
-                    SELECT local_library_items.*
-                    FROM local_library_items
-                    JOIN local_search_fts ON local_search_fts.rowid = local_library_items.rowid
-                    WHERE local_search_fts MATCH ?
-                    ORDER BY local_library_items.isPinned DESC, local_library_items.queueOrder ASC, local_library_items.savedAt DESC
-                """
-                return try LocalLibraryRecord.fetchAll(db, sql: sql, arguments: [pattern])
+            let hits = try LocalLibraryRecord.fetchAll(db, sql: sql, arguments: args)
+            let verified = try LibraryStore.bodyKeys(db, records: hits, owner: owner)
+            guard hits.contains(where: { verified[$0.id] == nil }) else { return hits }
+            // A stale pre-upgrade text column may match a withdrawn article.
+            // Its title, tags and the reader's own note remain searchable.
+            let metadata = Set(try String.fetchAll(db, sql: """
+                SELECT l.id FROM local_library_items AS l
+                JOIN local_search_fts ON local_search_fts.rowid = l.rowid
+                WHERE local_search_fts MATCH ('{title authorsText tagsText note} : (' || ? || ')')
+                    AND \(LibraryScope.eligible)
+                    AND (? IS NULL OR l.state = ?)
+                """, arguments: args))
+            return hits.compactMap { row in
+                if verified[row.id] != nil { return row }
+                guard metadata.contains(row.id) else { return nil }
+                var safe = row
+                safe.cachedContentText = ""
+                return safe
             }
         }
     }
 
     // MARK: - Pending Import Queue
 
+    /// The extension cannot ask the SDK for a bearer. This single local
+    /// routing marker is not an authorization grant. The main app must
+    /// independently revalidate the live principal and pin its credential.
+    public func setShareRecipient(_ key: String?) throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "INSERT OR IGNORE INTO library_session_guard(singleton) VALUES(1)")
+            try db.execute(sql: "DELETE FROM share_recipient")
+            if let key, !key.isEmpty {
+                try db.execute(sql: "INSERT INTO share_recipient(slot, ownerKey) VALUES(1,?)", arguments: [key])
+            }
+        }
+    }
+
+    public struct ShareAccountOpening: Equatable, Sendable {
+        public let ownerKey: String
+        public let session: UUID
+        public let pairedScope: UUID
+    }
+
+    /// A local routing witness only, never a bearer or authority to sync.
+    /// The Share extension never sees the SDK identity or its credentials.
+    @discardableResult
+    public func setSignedShareOpening(ownerKey: String, session: UUID, pairedScope: UUID,
+                                      validThrough: Date) throws -> ShareAccountOpening {
+        guard ownerKey.utf8.count == 64,
+              ownerKey.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              validThrough.timeIntervalSince1970.isFinite, validThrough > Date()
+        else { throw ReaderPodDatabaseError.invalidStateTransition("No current signed share account") }
+        try dbWriter.write { db in
+            try db.execute(sql: "INSERT OR IGNORE INTO library_session_guard(singleton) VALUES(1)")
+            try db.execute(sql: "DELETE FROM share_recipient")
+            try db.execute(sql: """
+                INSERT INTO share_recipient(slot, ownerKey, ownerSession, validThrough) VALUES(1,?,?,?)
+                """, arguments: [ownerKey,
+                    "linked-v1." + session.uuidString.lowercased() + "." + pairedScope.uuidString.lowercased(),
+                    validThrough.timeIntervalSince1970,
+                ])
+        }
+        return .init(ownerKey: ownerKey, session: session, pairedScope: pairedScope)
+    }
+
+    public func signedShareOpening() throws -> ShareAccountOpening? {
+        try dbWriter.read { try Self.signedShareOpening($0) }
+    }
+
+    private static func signedShareOpening(_ db: Database) throws -> ShareAccountOpening? {
+        guard let row = try Row.fetchOne(db, sql: """
+            SELECT ownerKey, ownerSession FROM share_recipient
+            WHERE slot = 1 AND validThrough > ?
+            """, arguments: [Date().timeIntervalSince1970]),
+              let ownerKey: String = row["ownerKey"], ownerKey.utf8.count == 64,
+              ownerKey.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let marker: String = row["ownerSession"]
+        else { return nil }
+        let parts = marker.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "linked-v1",
+              let session = UUID(uuidString: String(parts[1])),
+              let pairedScope = UUID(uuidString: String(parts[2])) else { return nil }
+        return .init(ownerKey: ownerKey, session: session, pairedScope: pairedScope)
+    }
+
+    public func captureSharedImport(
+        _ input: PendingImportRecord, expected: String?,
+        openingFor: String? = nil, capturedHTML: String? = nil,
+        signedOpening: ShareAccountOpening? = nil
+    ) throws -> (recipient: String, exists: Bool, tags: [String])? {
+        try dbWriter.write { db in
+            if let signedOpening, try Self.signedShareOpening(db) != signedOpening { return nil }
+            guard let recipient = try String.fetchOne(db, sql: "SELECT ownerKey FROM share_recipient WHERE slot=1"),
+                  !recipient.isEmpty, expected == nil || expected == recipient,
+                  openingFor == nil || openingFor == recipient,
+                  signedOpening == nil || signedOpening?.ownerKey == recipient,
+                  input.savedVia == SavedVia.shareExtension.rawValue, input.xSaveMode == nil,
+                  ShareHandoff.webURL(input.submittedURL) != nil, PendingShare.validHTML(capturedHTML),
+                  capturedHTML == nil || (openingFor != nil && expected == nil),
+                  openingFor == nil || ShareHandoff.validKey(input.idempotencyKey) else { return nil }
+            var record = input
+            if let old = try PendingImportRecord.fetchOne(db, key: input.idempotencyKey) {
+                guard expected == recipient, old.shareCapture == true, old.ownerKey == recipient,
+                      old.submittedURL == input.submittedURL, old.savedVia == input.savedVia,
+                      openingFor != nil,
+                      try PendingShare.read(db, key: input.idempotencyKey, recipient: recipient) != nil
+                else { return nil }
+                record.createdAt = old.createdAt
+            } else if expected != nil {
+                // A late editor must never recreate an already consumed operation.
+                return nil
+            }
+            record.ownerKey = recipient
+            record.shareCapture = true
+            try record.save(db)
+            if openingFor != nil && expected == nil {
+                try db.execute(sql: """
+                    INSERT INTO pending_share_handoffs(idempotencyKey, ownerKey, submittedURL, capturedHTML)
+                    VALUES(?, ?, ?, ?)
+                    """, arguments: [record.idempotencyKey, recipient, record.submittedURL, capturedHTML])
+            }
+            let owner: String? = recipient == "guest-v1" ? nil : recipient
+            let url = Self.canonicalizeTrackingFreeURL(input.submittedURL)
+            let exists = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM local_library_items l
+                WHERE \(LibraryScope.eligible) AND canonicalURL IN (?, ?))
+                """, arguments: [owner, url, input.submittedURL]) ?? false
+            let raw = try String.fetchAll(db, sql: """
+                SELECT DISTINCT tagsJSON FROM local_library_items l
+                WHERE \(LibraryScope.eligible) AND tagsJSON != '[]'
+                """, arguments: [owner])
+            let tags = Set(raw.flatMap { LocalLibraryRecord.decodeTagsJSON($0) ?? [] }).sorted()
+            return (recipient, exists, tags)
+        }
+    }
+
+    public func removeSharedImport(
+        _ key: String, recipient: String, matching snapshot: PendingImportRecord? = nil,
+        signedOpening: ShareAccountOpening? = nil
+    ) throws {
+        try dbWriter.write { db in
+            if let signedOpening, try Self.signedShareOpening(db) != signedOpening {
+                throw ReaderPodDatabaseError.invalidStateTransition("Shared account changed")
+            }
+            guard let old = try PendingImportRecord.fetchOne(db, key: key),
+                  old.shareCapture == true, old.ownerKey == recipient,
+                  snapshot == nil || old == snapshot,
+                  signedOpening == nil || signedOpening?.ownerKey == recipient,
+                  try String.fetchOne(db, sql: "SELECT ownerKey FROM share_recipient WHERE slot=1") == recipient
+            else { throw ReaderPodDatabaseError.invalidStateTransition("Shared import changed") }
+            _ = try PendingImportRecord.deleteOne(db, key: key)
+        }
+    }
+
     public func enqueuePendingImport(_ record: PendingImportRecord) throws {
         try dbWriter.write { db in
+            guard record.shareCapture != true,
+                  try PendingImportRecord.fetchOne(db, key: record.idempotencyKey)?.shareCapture != true
+            else { throw ReaderPodDatabaseError.invalidStateTransition("Share requires the active recipient") }
             try record.save(db)
         }
     }
@@ -939,6 +1327,8 @@ public final class ReaderPodDatabase: Sendable {
 
     public func deletePendingImport(idempotencyKey: String) throws {
         try dbWriter.write { db in
+            guard try PendingImportRecord.fetchOne(db, key: idempotencyKey)?.shareCapture != true
+            else { throw ReaderPodDatabaseError.invalidStateTransition("Share requires the active recipient") }
             _ = try PendingImportRecord.deleteOne(db, key: idempotencyKey)
         }
     }
@@ -946,7 +1336,7 @@ public final class ReaderPodDatabase: Sendable {
     public func recordPendingImportFailure(idempotencyKey: String, error: String) throws {
         try dbWriter.write { db in
             try db.execute(
-                sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ?",
+                sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ? AND COALESCE(shareCapture, 0) = 0",
                 arguments: [error, idempotencyKey]
             )
         }
@@ -1043,14 +1433,17 @@ public final class ReaderPodDatabase: Sendable {
     public func wipeAllTables() throws {
         try dbWriter.write { db in
             let tables = [
-                "local_library_items",
+                "library_feed_origins", "library_feed_catalog",
+                "library_scoped_annotations", "library_legacy_annotation_owners",
+                "library_device_receipts", "local_library_items",
                 "local_content_blocks",
                 "local_article_documents",
                 "local_transcript_segments",
                 "local_highlights",
                 "local_translations",
                 "local_sync_cursor",
-                "pending_import_queue"
+                "pending_share_handoffs", "pending_import_queue", "reading_delivery", "share_recipient",
+                "library_replica", "library_delivery", "library_anchor_delivery"
             ]
             for table in tables {
                 try db.execute(sql: "DELETE FROM \(table)")
@@ -1079,7 +1472,11 @@ public final class ReaderPodDatabase: Sendable {
     private static func refreshCachedContentText(db: Database, articleID: String) throws {
         let aggregated = try aggregateCachedText(db: db, articleID: articleID)
         try db.execute(
-            sql: "UPDATE local_library_items SET cachedContentText = ? WHERE articleID = ?",
+            sql: """
+                UPDATE local_library_items SET cachedContentText = ? WHERE articleID = ?
+                    AND readOwnerKey IS NULL AND readRevision IS NULL
+                    AND accessState NOT IN ('metadata_only','unsupported_format')
+                """,
             arguments: [aggregated, articleID]
         )
     }

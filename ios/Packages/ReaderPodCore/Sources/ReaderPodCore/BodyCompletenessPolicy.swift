@@ -114,6 +114,7 @@ public enum BodyCompletenessPolicy {
         isTranscriptOrMedia: Bool,
         isFromVerifiedFullFeed: Bool = false
     ) -> ReaderOpenAction {
+        if accessState == .metadataOnly { return .showHonestError }
         if isTranscriptOrMedia {
             return proseBlockCount > 0 ? .renderCachedFull : .showSkeletonAndFetchFull
         }
@@ -190,13 +191,14 @@ public enum BodyCompletenessPolicy {
         )
     }
 
-    /// Completion (`progressRatio >= 0.95`), auto-archive, and full reading-time estimates
+    /// Automatic completion at the real end of verified content, auto-archive, and full reading-time estimates
     /// MUST remain disabled until `bodyCompleteness == .full` (or verified transcript media).
     public static func canRecordCompletionOrAutoArchive(
         bodyCompleteness: BodyCompleteness,
         accessState: AccessState,
         isTranscriptItem: Bool
     ) -> Bool {
+        if accessState == .metadataOnly { return false }
         if isTranscriptItem {
             return true
         }
@@ -215,6 +217,7 @@ public enum BodyCompletenessPolicy {
         blocks: [ContentBlock],
         savedVia: String = ""
     ) -> BodyCompleteness {
+        if accessState == .metadataOnly { return .empty }
         guard stored == .unknown else { return stored }
         return inferLegacyCompleteness(
             accessState: accessState,
@@ -231,6 +234,7 @@ public enum BodyCompletenessPolicy {
         blocks: [ContentBlock],
         savedVia: String = ""
     ) -> BodyCompleteness {
+        if accessState == .metadataOnly { return .empty }
         if accessState == .paywallPreview || accessState == .partialExtraction {
             return .partial
         }

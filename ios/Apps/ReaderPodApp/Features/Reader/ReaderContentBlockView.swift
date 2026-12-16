@@ -15,6 +15,7 @@ import UIKit
 /// - **Fixed Image Geometry**: Inline images render via `FixedAspectImage` with an explicit height.
 struct ReaderContentBlockView: View {
     let block: ContentBlock
+    var textScope: ReaderTextScope = .current(articleID: "", contentVersion: 0)
     let languageMode: ReaderLanguageMode
     let targetLanguage: SupportedLanguage
     var articleDetectedLanguage: String = "en"
@@ -32,6 +33,7 @@ struct ReaderContentBlockView: View {
     var translationSearchMatchRanges: [NSRange] = []
     var activeTranslationSearchMatchRange: NSRange? = nil
     let isCitationFlash: Bool
+    var allowsPassageEdits: Bool = true
     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
     let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
@@ -45,6 +47,7 @@ struct ReaderContentBlockView: View {
     var tableData: MarkdownTableData? = nil
     var codeLanguage: String? = nil
     var articleRefererURL: URL? = nil
+    var originalArticleURL: URL? = nil
     var isDeviceOffline: Bool = false
 
     @Environment(\.colorScheme) private var systemColorScheme
@@ -71,8 +74,18 @@ struct ReaderContentBlockView: View {
         paragraphAnnotations.first { !$0.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
+    private var richTranslation: ReaderStructuredTranslation.Rendered? {
+        guard languageMode != .original else { return nil }
+        return LiveTranslationCache.shared.structuredText(for: block, targetLanguage: targetLanguage, scope: textScope)
+    }
+
+    private func translatedSpans(for text: String) -> [RichSpan] {
+        if let rendered = richTranslation, rendered.text.utf8.elementsEqual(text.utf8) { return rendered.spans }
+        return ReaderInlineLinks.translated(from: block.plainText, to: text, spans: block.richSpans)
+    }
+
     private var translatedText: String {
-        if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
+        if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage, scope: textScope) {
             return live
         }
         return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
@@ -122,6 +135,7 @@ struct ReaderContentBlockView: View {
 
             if languageMode == .bilingual
                 && block.blockType != "code"
+                && block.blockType != "table"
                 && block.blockType != "formula"
                 && block.blockType != "divider"
                 && block.blockType != "cover"
@@ -178,7 +192,7 @@ struct ReaderContentBlockView: View {
                 .offset(y: -26)
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
                 .accessibilityLabel("Play from here")
-            } else if let noted = firstNotedAnnotation {
+            } else if allowsPassageEdits, let noted = firstNotedAnnotation {
                 Button {
                     onEditNote(noted.highlightAnchor(articleDetectedLanguage: articleDetectedLanguage), noted.quotedText)
                 } label: {
@@ -216,7 +230,7 @@ struct ReaderContentBlockView: View {
                     italic: block.blockType == "blockquote" || block.blockType == "quote"
                 ),
                 textColor: theme.secondaryTextColor(for: systemColorScheme),
-                richSpans: [],
+                richSpans: translatedSpans(for: translatedText),
                 track: .translation,
                 viewLanguage: targetLanguage.rawValue,
                 isBilingualSecondaryTrack: true
@@ -239,7 +253,9 @@ struct ReaderContentBlockView: View {
         _ text: String,
         track: HighlightTrack = .original
     ) -> AttributedString {
-        var attr = AttributedString(text)
+        var attr = ReaderInlineAttributedText.make(
+            text, source: text, spans: track == .translation ? translatedSpans(for: text) : block.richSpans, translated: false
+        )
         if isAudioPlayingBlock, let audioTickState {
             let primary = theme.primaryTextColor(for: systemColorScheme)
             SpokenTextHighlighter.apply(
@@ -294,7 +310,9 @@ struct ReaderContentBlockView: View {
             : block.plainText
         let primaryTrack: HighlightTrack = isFullTranslated ? .translation : .original
         let primaryViewLanguage = primaryTrack == .translation ? targetLanguage.rawValue : articleDetectedLanguage
-        let effectiveSpans: [RichSpan] = languageMode != .fullTranslation ? (block.richSpans ?? []) : []
+        let effectiveSpans: [RichSpan] = isFullTranslated
+            ? translatedSpans(for: displayText)
+            : block.richSpans ?? []
 
         switch block.blockType {
         case "heading":
@@ -350,7 +368,9 @@ struct ReaderContentBlockView: View {
 
         case "table":
             ReaderTableBlockView(
-                tableData: tableData ?? MarkdownBlockProjector.parseTableData(from: block.plainText),
+                tableData: block.tableData ?? tableData ?? MarkdownBlockProjector.parseTableData(from: block.plainText),
+                translation: richTranslation?.table,
+                mode: languageMode,
                 fallbackPlainText: block.plainText,
                 theme: theme,
                 systemColorScheme: systemColorScheme
@@ -428,6 +448,7 @@ struct ReaderContentBlockView: View {
                     NaturalFitRemoteImage(
                         url: url,
                         refererURL: articleRefererURL,
+                        originalArticleURL: originalArticleURL,
                         isDeviceOffline: isDeviceOffline,
                         cornerRadius: 10,
                         maxHeight: 460,
@@ -506,35 +527,89 @@ struct ReaderContentBlockView: View {
             activeSearchMatchRange: activeMatchRange,
             isAudioPlayingBlock: isAudioPlayingBlock && !isBilingualSecondaryTrack,
             audioTickState: isBilingualSecondaryTrack ? nil : audioTickState,
-            onHighlightSelection: { anchor, color, style in
+            onHighlightSelection: allowsPassageEdits ? { anchor, color, style in
                 onQuickHighlight(anchor, color, style)
-            },
-            onNoteSelection: { anchor, selected in
+            } : nil,
+            onNoteSelection: allowsPassageEdits ? { anchor, selected in
                 onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
-            },
+            } : nil,
             onAskFolioSelection: { selected in
                 onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
             },
             onCopyHighlight: onCopyText,
-            onRemoveHighlight: onRemoveHighlight,
+            onRemoveHighlight: allowsPassageEdits ? onRemoveHighlight : nil,
             onListenFromHere: onListenFromHere,
             paragraphAnnotations: trackAnnotations,
             richSpans: richSpans,
-            onChangeHighlightColor: onChangeHighlightColor,
-            onChangeHighlightStyle: onChangeHighlightStyle,
-            onRemoveSpecificHighlight: onRemoveSpecificHighlight
+            onChangeHighlightColor: allowsPassageEdits ? onChangeHighlightColor : nil,
+            onChangeHighlightStyle: allowsPassageEdits ? onChangeHighlightStyle : nil,
+            onRemoveSpecificHighlight: allowsPassageEdits ? onRemoveSpecificHighlight : nil
         )
     }
     #endif
 }
 
 private struct ReaderTableBlockView: View {
+    // Grid must propose the same width when measuring and drawing wrapped
+    // SwiftUI text. Flexible frame bounds inside a horizontal ScrollView let
+    // the ideal pass measure one line, clipping later rows after layout.
+    @ScaledMetric(relativeTo: .footnote) private var readableColumnWidth: CGFloat = 132
+
+    private var columnWidth: CGFloat { min(max(readableColumnWidth, 100), 248) }
     let tableData: MarkdownTableData?
+    let translation: MarkdownTableData?
+    let mode: ReaderLanguageMode
     let fallbackPlainText: String
     let theme: ReaderTheme
     let systemColorScheme: ColorScheme
 
     @Environment(\.colorSchemeContrast) private var contrast
+
+    private func formatted(_ text: String, _ spans: [RichSpan]) -> AttributedString {
+        var rendered = ReaderInlineAttributedText.make(text, source: text, spans: spans, translated: false)
+        let styles = spans.filter { $0.kind != "link" }
+        let boundaries = Set(styles.flatMap { [$0.start, $0.end] }).sorted()
+        for (start, end) in zip(boundaries, boundaries.dropFirst()) {
+            guard start >= 0, start < end, end <= text.utf16.count,
+                  let range = Range(NSRange(location: start, length: end - start), in: rendered) else { continue }
+            var intent: InlinePresentationIntent = []
+            for span in styles where span.start <= start && span.end >= end {
+                switch span.kind {
+                case "bold": intent.insert(.stronglyEmphasized)
+                case "italic": intent.insert(.emphasized)
+                case "strike": intent.insert(.strikethrough)
+                case "code": intent.insert(.code)
+                default: break
+                }
+            }
+            if !intent.isEmpty { rendered[range].inlinePresentationIntent = intent }
+        }
+        return rendered
+    }
+
+    private func cell(_ text: String, in source: MarkdownTableData, row: Int, column: Int) -> some View {
+        let other: String? = {
+            guard mode != .original, let translation, translation.headers.count == source.headers.count,
+                  translation.rows.count == source.rows.count else { return nil }
+            let cells = row == 0 ? translation.headers : translation.rows[row - 1]
+            return cells.indices.contains(column) ? cells[column] : nil
+        }()
+        let alignment = columnAlignment(at: column, alignments: source.alignments)
+        return VStack(alignment: alignment, spacing: DesignTokens.Spacing.xs) {
+            if mode != .fullTranslation || other == nil {
+                Text(formatted(text, source.spans(row: row, column: column)))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let other, let translation, mode == .fullTranslation || !other.utf8.elementsEqual(text.utf8) {
+                Text(formatted(other, translation.spans(row: row, column: column)))
+                    .foregroundStyle(mode == .bilingual
+                        ? theme.secondaryTextColor(for: systemColorScheme)
+                        : theme.primaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 
     private func columnAlignment(at index: Int, alignments: [String]) -> HorizontalAlignment {
         guard index < alignments.count else { return .leading }
@@ -569,13 +644,13 @@ private struct ReaderTableBlockView: View {
                     GridRow {
                         ForEach(0..<colCount, id: \.self) { colIdx in
                             let headerText = colIdx < tableData.headers.count ? tableData.headers[colIdx] : ""
-                            Text(headerText)
+                            cell(headerText, in: tableData, row: 0, column: colIdx)
+                                .accessibilityAddTraits(.isHeader)
                                 .font(DesignTokens.Typography.footnote.weight(.semibold))
                                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                                 .multilineTextAlignment(textAlignment(at: colIdx, alignments: tableData.alignments))
                                 .frame(
-                                    minWidth: 88,
-                                    maxWidth: 260,
+                                    width: columnWidth,
                                     alignment: Alignment(
                                         horizontal: columnAlignment(at: colIdx, alignments: tableData.alignments),
                                         vertical: .top
@@ -594,13 +669,12 @@ private struct ReaderTableBlockView: View {
                         GridRow {
                             ForEach(0..<colCount, id: \.self) { colIdx in
                                 let cellText = colIdx < row.count ? row[colIdx] : ""
-                                Text(cellText)
+                                cell(cellText, in: tableData, row: rowIndex + 1, column: colIdx)
                                     .font(DesignTokens.Typography.footnote)
                                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                                     .multilineTextAlignment(textAlignment(at: colIdx, alignments: tableData.alignments))
                                     .frame(
-                                        minWidth: 88,
-                                        maxWidth: 260,
+                                        width: columnWidth,
                                         alignment: Alignment(
                                             horizontal: columnAlignment(at: colIdx, alignments: tableData.alignments),
                                             vertical: .top
@@ -618,6 +692,7 @@ private struct ReaderTableBlockView: View {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(fallbackPlainText)
                     .font(.footnote.monospaced())
@@ -630,6 +705,7 @@ private struct ReaderTableBlockView: View {
         .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Data table")
+        .accessibilityIdentifier("reader.table")
     }
 }
 
@@ -691,7 +767,7 @@ enum ReaderAnnotationMatcher {
 
 enum ReaderActiveSheet: Identifiable {
     case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
-    case audioPlayer, notebook, similar, editTags, appearance
+    case audioPlayer, notebook, similar, editTags, appearance, articleIssue
     case annotationEditor(block: ContentBlock, anchor: HighlightAnchor?, selectedQuote: String?)
     case safari(URL)
 
@@ -703,6 +779,7 @@ enum ReaderActiveSheet: Identifiable {
         case .similar: return "similar"
         case .editTags: return "editTags"
         case .appearance: return "appearance"
+        case .articleIssue: return "articleIssue"
         case .annotationEditor(let b, let anchor, _):
             let offsetKey = anchor?.utf16Start.map(String.init) ?? "block"
             return "annotationEditor-\(b.locatorID)-\(offsetKey)"
@@ -762,12 +839,13 @@ final class ReaderScrollMetrics {
     @MainActor
     func hasVisibleUntranslatedProse(
         blocks: [ContentBlock],
+        scope: ReaderTextScope,
         targetLanguage: SupportedLanguage,
         fallbackLocatorID: String?
     ) -> Bool {
         let descriptors = LiveTranslationCache.shared.viewportDescriptors(
             for: blocks,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage, scope: scope
         )
         let anchorIdx = TranslationViewportPlanner.firstVisibleAnchorIndex(
             blocks: descriptors,
@@ -787,6 +865,7 @@ final class ReaderScrollMetrics {
 
 struct ReaderTranslationUnavailableBanner: View {
     let articleID: String
+    let textScope: ReaderTextScope
     let displayBlocks: [ContentBlock]
     let targetLanguage: SupportedLanguage
     let isOfflineMode: Bool
@@ -798,29 +877,33 @@ struct ReaderTranslationUnavailableBanner: View {
     var body: some View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
         let hasCachedTranslations = displayBlocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
+            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage, scope: textScope) != nil
                 || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
         }
-        let isUnavailable = !isTranslating && !hasCachedTranslations
-            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
+        let unconfirmed = LiveTranslationCache.shared.hasUnconfirmedTranslation(scope: textScope, target: targetLanguage)
+        let failed = LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage)
+        let isUnavailable = !isTranslating && (unconfirmed || failed || (!hasCachedTranslations && isOfflineMode))
         if isUnavailable {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
-                Text("Translation unavailable")
+                Text(unconfirmed
+                     ? "Some translations couldn’t be confirmed. Original text is shown."
+                     : hasCachedTranslations ? "Some sections are still in the original language." : "Translation unavailable")
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                 Spacer()
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBlue))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                if !unconfirmed && !isOfflineMode {
+                    Button(action: onRetry) {
+                        Text("Retry")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBlue))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .disabled(isOfflineMode)
             }
             .padding(.horizontal, 14)
             .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))

@@ -282,7 +282,7 @@ final class ArticleAISummaryCache {
         do {
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         } catch {
-            Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .private)")
         }
         try? FileManager.default.removeItem(at: cacheFolder.appendingPathComponent("folio_summaries_v2.json", isDirectory: false))
         cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v3.json", isDirectory: false)
@@ -290,33 +290,21 @@ final class ArticleAISummaryCache {
     }
 
     static func cacheKey(for item: LibraryItemViewModel, language: SupportedLanguage) -> String {
-        cacheKey(
-            canonicalURL: item.canonicalURL,
-            articleID: item.articleID,
-            itemID: item.id,
-            language: language
-        )
-    }
-
-    static func cacheKey(
-        canonicalURL: String,
-        articleID: String,
-        itemID: String,
-        language: SupportedLanguage
-    ) -> String {
         let identity = normalizedArticleIdentity(
-            canonicalURL: canonicalURL,
-            articleID: articleID,
-            itemID: itemID
+            canonicalURL: item.canonicalURL, articleID: item.articleID, itemID: item.id
         )
-        return "\(identity)::\(language.rawValue)"
+        let body = ([item.title] + item.blocks.map(\.plainText))
+            .map { "\($0.utf8.count):\($0)" }.joined()
+        return item.textScope.key(locatorID: identity, source: body, targetLanguage: language)
     }
 
     func get(for item: LibraryItemViewModel, language: SupportedLanguage) -> CachedSummary? {
-        entries[Self.cacheKey(for: item, language: language)]
+        guard item.textScope.isCurrent else { return nil }
+        return entries[Self.cacheKey(for: item, language: language)]
     }
 
     func set(_ value: CachedSummary, for item: LibraryItemViewModel, language: SupportedLanguage) {
+        guard item.textScope.isCurrent else { return }
         let key = Self.cacheKey(for: item, language: language)
         entries[key] = value
         pruneIfNeeded()
@@ -378,7 +366,7 @@ final class ArticleAISummaryCache {
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode([String: CachedSummary].self, from: data)
         } catch {
-            logger.error("Failed to load Folio summary cache: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to load Folio summary cache: \(error.localizedDescription, privacy: .private)")
             return [:]
         }
     }
@@ -393,7 +381,7 @@ final class ArticleAISummaryCache {
                 let data = try encoder.encode(snapshot)
                 try data.write(to: targetURL, options: .atomic)
             } catch {
-                Self.logger.error("Failed to persist Folio summary cache: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to persist Folio summary cache: \(error.localizedDescription, privacy: .private)")
             }
         }
     }

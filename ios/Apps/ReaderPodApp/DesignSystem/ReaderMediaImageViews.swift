@@ -5,13 +5,14 @@ import SwiftUI
 /// and embedded tweet photos (Issue #49).
 ///
 /// Guarantees:
-/// - Passes signal-driven article-origin `refererURL` (fixes CDN hotlink HTTP 403 without publisher whitelists).
+/// - Never retries a host denial or treats an image URL as an article.
 /// - Reserves consistent geometry (`200pt`) across loading and failure states to avoid layout jumps.
 /// - Reports honest failure categories (shows "Image unavailable offline" ONLY when truly offline) with a
 ///   per-image Retry button that reloads ONLY this image without triggering an article refetch.
 public struct NaturalFitRemoteImage: View {
     public let url: URL
     public var refererURL: URL? = nil
+    public var originalArticleURL: URL? = nil
     public var isDeviceOffline: Bool = false
     public var cornerRadius: CGFloat = 10
     public var maxHeight: CGFloat = 440
@@ -20,7 +21,6 @@ public struct NaturalFitRemoteImage: View {
 
     @State private var isShowingFullScreen: Bool = false
     @State private var retryNonce: Int = 0
-    @State private var lastFailureCategory: FeedRefreshErrorCategory = .unknown
     @Namespace private var naturalZoomNamespace
 
     private let reservedPlaceholderHeight: CGFloat = 200
@@ -28,6 +28,7 @@ public struct NaturalFitRemoteImage: View {
     public init(
         url: URL,
         refererURL: URL? = nil,
+        originalArticleURL: URL? = nil,
         isDeviceOffline: Bool = false,
         cornerRadius: CGFloat = 10,
         maxHeight: CGFloat = 440,
@@ -36,25 +37,12 @@ public struct NaturalFitRemoteImage: View {
     ) {
         self.url = url
         self.refererURL = refererURL
+        self.originalArticleURL = originalArticleURL
         self.isDeviceOffline = isDeviceOffline
         self.cornerRadius = cornerRadius
         self.maxHeight = maxHeight
         self.surfaceColor = surfaceColor
         self.onOpenFullScreen = onOpenFullScreen
-    }
-
-    private var failureDisplayMessage: String {
-        if isDeviceOffline && lastFailureCategory == .unknown {
-            return FeedRefreshErrorCategory.offline.imageUserFacingMessage
-        }
-        return lastFailureCategory.imageUserFacingMessage
-    }
-
-    private var failureIconName: String {
-        if lastFailureCategory == .offline || (isDeviceOffline && lastFailureCategory == .unknown) {
-            return "wifi.slash"
-        }
-        return "photo.badge.exclamationmark"
     }
 
     public var body: some View {
@@ -64,12 +52,6 @@ public struct NaturalFitRemoteImage: View {
             retryID: retryNonce,
             maxPixelSize: RemoteImageCache.defaultMaxPixelSize,
             telemetrySurface: .articleInline,
-            onOutcome: { outcome in
-                if outcome.image == nil {
-                    lastFailureCategory = outcome.detailedErrorCategory
-                        ?? (isDeviceOffline ? .offline : .unknown)
-                }
-            },
             content: { image in
                 image
                     .resizable()
@@ -77,6 +59,8 @@ public struct NaturalFitRemoteImage: View {
                     .frame(maxWidth: .infinity, maxHeight: maxHeight)
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .contentShape(Rectangle())
+                    .accessibilityLabel("Article image")
+                    .accessibilityIdentifier("reader.inlineImage.loaded")
                     .onTapGesture {
                         if let onOpenFullScreen {
                             onOpenFullScreen(url)
@@ -94,34 +78,49 @@ public struct NaturalFitRemoteImage: View {
                 .frame(height: reservedPlaceholderHeight)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             },
-            failure: {
+            classifiedFailure: { category in
                 ZStack {
                     surfaceColor
                     VStack(spacing: DesignTokens.Spacing.sm) {
-                        Label(failureDisplayMessage, systemImage: failureIconName)
+                        Label(
+                            category.imageUserFacingMessage,
+                            systemImage: category == .offline ? "wifi.slash" : "photo.badge.exclamationmark"
+                        )
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
 
-                        Button {
-                            retryNonce += 1
-                        } label: {
-                            Label("Retry Image", systemImage: "arrow.clockwise")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 34)
-                                .background(Color(.tertiarySystemFill), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                        if category.canRetryImage {
+                            Button {
+                                retryNonce += 1
+                            } label: {
+                                Label("Retry Image", systemImage: "arrow.clockwise")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("reader.inlineImage.retryButton")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("reader.inlineImage.retryButton")
+                        if let original = FeedRefreshErrorCategory.originalForImageFailure(
+                            article: originalArticleURL, image: url
+                        ) {
+                            Link(destination: original) {
+                                Label("Open Original", systemImage: "safari")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(minHeight: 44)
+                            }
+                            .accessibilityHint("Opens the article at the publisher.")
+                            .accessibilityIdentifier("reader.inlineImage.openOriginal")
+                        }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(16)
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: reservedPlaceholderHeight)
+                .frame(maxWidth: .infinity, minHeight: reservedPlaceholderHeight)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
         )
@@ -169,7 +168,6 @@ public struct FullScreenImageViewer: View {
     @State private var lastOffset: CGSize = .zero
     @State private var dismissDragY: CGFloat = 0
     @State private var retryNonce: Int = 0
-    @State private var lastFailureCategory: FeedRefreshErrorCategory = .unknown
 
     public init(url: URL, refererURL: URL? = nil) {
         self.url = url
@@ -185,11 +183,6 @@ public struct FullScreenImageViewer: View {
                 placeholderDelay: .milliseconds(150),
                 maxPixelSize: 2400,
                 telemetrySurface: .fullScreen,
-                onOutcome: { outcome in
-                    if outcome.image == nil {
-                        lastFailureCategory = outcome.detailedErrorCategory ?? .unknown
-                    }
-                },
                 content: { image in
                     image
                         .resizable()
@@ -258,26 +251,28 @@ public struct FullScreenImageViewer: View {
                     ProgressView()
                         .tint(.white)
                 },
-                failure: {
+                classifiedFailure: { category in
                     VStack(spacing: 12) {
-                        Image(systemName: lastFailureCategory == .offline ? "wifi.slash" : "photo.badge.exclamationmark")
+                        Image(systemName: category == .offline ? "wifi.slash" : "photo.badge.exclamationmark")
                             .font(.largeTitle)
                             .foregroundStyle(.white.opacity(0.65))
-                        Text(lastFailureCategory.imageUserFacingMessage)
+                        Text(category.imageUserFacingMessage)
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.8))
-                        Button {
-                            retryNonce += 1
-                        } label: {
-                            Label("Retry", systemImage: "arrow.clockwise")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: false, interactive: true)
-                                .contentShape(Capsule())
+                        if category.canRetryImage {
+                            Button {
+                                retryNonce += 1
+                            } label: {
+                                Label("Retry", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 44)
+                                    .readerPodGlassCapsule(prominent: false, interactive: true)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             )

@@ -319,12 +319,21 @@ struct StoreKitPricingContractTests {
         #expect(monthly.type == "RecurringSubscription")
         #expect(annual.introductoryOffer?.paymentMode == "free")
 
-        // Verify exact product ID parity with LiveServicesManager.swift
+        // Test the shared catalog and the actual purchase/restore paths, not
+        // stale copies of product IDs in individual view controllers.
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
         let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        let policyURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/ReaderPodProPolicy.swift")
+        let policy = try String(contentsOf: policyURL, encoding: .utf8)
         for pid in productIDs {
-            #expect(liveServicesSrc.contains("\"\(pid)\""), "LiveServicesManager.swift missing product ID \(pid)")
+            #expect(policy.contains("\"\(pid)\""), "ReaderPodProPolicy.swift missing product ID \(pid)")
         }
+        #expect(policy.contains("months == (yearly ? 12 : 1)"))
+        #expect(policy.contains("product.productType == .autoRenewableSubscription"))
+        #expect(policy.contains("product.subscriptionPeriod"))
+        #expect(liveServicesSrc.contains("ReaderPodProPolicy.canOffer(package)"))
+        #expect(liveServicesSrc.contains("ReaderPodProPolicy.validTerm("))
+        #expect(liveServicesSrc.contains("ReaderPodProPolicy.entitlement(in:"))
         #expect(liveServicesSrc.contains("Transaction.currentEntitlements"))
         #expect(liveServicesSrc.contains("transaction.revocationDate == nil"))
         #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
@@ -337,8 +346,16 @@ struct StoreKitPricingContractTests {
 
         // Must bind to live localized StoreKit / RevenueCat price APIs
         #expect(src.contains("package.localizedPriceString"))
-        #expect(src.contains("product.price"))
-        #expect(src.contains("product.currencyCode"))
+        let policyURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/ReaderPodProPolicy.swift")
+        let policy = try String(contentsOf: policyURL, encoding: .utf8)
+        #expect(policy.contains("product.price > 0"))
+        #expect(policy.contains("localizedPrice: product.localizedPriceString"))
+        #expect(policy.contains("details: product.localizedDescription"))
+        #expect(src.contains("ReaderPodProPolicy.canOffer"))
+        #expect(src.contains(#"Subscribe for \(activePlan.headlinePrice)\(activePlan.periodSuffix)"#))
+        #expect(!src.contains("product.currencyCode"))
+        #expect(!src.contains("currencyCode ??"))
+        #expect(!src.contains("USD"))
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 

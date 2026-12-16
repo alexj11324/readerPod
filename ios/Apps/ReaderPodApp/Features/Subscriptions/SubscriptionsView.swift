@@ -30,7 +30,7 @@ public struct SubscriptionsView: View {
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var searchText: String = ""
     @State private var activeFilter: FollowedSourceKind? = nil
-    @State private var didSanitizeSeededFeeds: Bool = false
+
     @State private var toastMessage: String?
     @State private var toastUndoAction: (() -> Void)?
     @State private var toastDismissTask: Task<Void, Never>?
@@ -50,13 +50,7 @@ public struct SubscriptionsView: View {
         ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
-    private var cleanSubscriptions: [FeedSubscriptionItem] {
-        store.subscriptions.filter { sub in
-            let domain = sub.siteDomain.lowercased()
-            let url = sub.feedURL.lowercased()
-            return !domain.contains("example-broken-blog") && !url.contains("example-broken-blog")
-        }
-    }
+    private var cleanSubscriptions: [FeedSubscriptionItem] { store.subscriptions }
 
     private var followedGmailSenders: [String] {
         guard gmailHealth != .disconnected else { return [] }
@@ -90,7 +84,7 @@ public struct SubscriptionsView: View {
         for sub in subscriptions {
             let matches = matchingItems(for: sub)
             let latest = matches.map { $0.publishedAt ?? $0.savedAt }.max()
-            let unread = matches.filter { $0.progressRatio < 0.95 && $0.state != .archive }.count
+            let unread = matches.filter { !$0.isCompleted && $0.state != .archive }.count
             let kind = sub.sourceKind
             let subtitle: String
             if sub.status == .error || sub.consecutiveFailures > 0 {
@@ -157,6 +151,15 @@ public struct SubscriptionsView: View {
             surfaceBackground.ignoresSafeArea()
 
             ScrollView(.vertical) {
+                if let notice = store.followingNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .accessibilityIdentifier("following.accountNotice")
+                }
                 if !hasAnyFollowingSources {
                     ContentUnavailableView {
                         Label("Not Following Anything Yet", systemImage: "dot.radiowaves.up.forward")
@@ -275,9 +278,10 @@ public struct SubscriptionsView: View {
             Button("Unfollow", role: .destructive) {
                 if let sub = pendingUnfollowSubscription {
                     pendingUnfollowSubscription = nil
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
+                    let removed = withAnimation(.easeInOut(duration: 0.2)) {
+                        store.removeFollow(sub.id, clearUnreadInbox: false)
                     }
+                    guard removed else { return }
                     showToast("Unfollowed \(sub.title)") {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             store.restoreSubscription(sub)
@@ -292,6 +296,39 @@ public struct SubscriptionsView: View {
             Text("New issues from this source will stop appearing in your Inbox.")
         }
         .toolbar {
+            if let ticket = store.feedRestoreTicket {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { @MainActor in
+                            guard let result = await store.restoreFollowedSources(ticket),
+                                  store.acceptsFeedResult(ticket.lease),
+                                  store.readingEpoch == ticket.readingEpoch else { return }
+                            switch result {
+                            case .restored(let count):
+                                if count == 0 {
+                                    showToast("No missing sources")
+                                } else {
+                                    showToast(count == 1 ? "Restored 1 source" : "Restored \(count) sources")
+                                }
+                            case .notice(let message):
+                                canRetryFeedRefresh = false
+                                feedErrorAlertTitle = "Restore Followed Sources"
+                                feedErrorAlertMessage = message
+                            }
+                        }
+                    } label: {
+                        if store.feedWorkspace.restoring {
+                            ProgressView()
+                        } else {
+                            Label("Restore Followed Sources", systemImage: "arrow.down.icloud")
+                        }
+                    }
+                    .disabled(store.feedWorkspace.restoring)
+                    .accessibilityLabel(store.feedWorkspace.restoring ? "Restoring Sources" : "Restore Followed Sources")
+                    .accessibilityHint("Restore missing follows from your account without changing saved articles.")
+                    .accessibilityIdentifier("following.toolbar.restoreSourcesButton")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     store.sourceAddCoordinator.presentAddSources(
@@ -328,8 +365,15 @@ public struct SubscriptionsView: View {
         } message: {
             Text(feedErrorAlertMessage ?? "")
         }
+        .onChange(of: store.currentFeedLease) { _, _ in
+            pendingUnfollowSubscription = nil
+            toastDismissTask?.cancel()
+            toastMessage = nil
+            toastUndoAction = nil
+            searchText = ""
+            feedErrorAlertMessage = nil
+        }
         .onAppear {
-            sanitizeSeededFeedsIfNeeded()
             gmailHealth = IntegrationsService.gmailConnectionHealth
             refreshMetricsCacheIfNeeded()
         }
@@ -536,12 +580,14 @@ public struct SubscriptionsView: View {
 
     @MainActor
     private func refreshFollowingFeeds() async {
+        guard let lease = store.currentFeedLease else { return }
         if store.isRefreshingFeeds {
             showToast("Already refreshing feeds…")
             return
         }
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let added = await store.refreshAllRSSFeeds()
+        guard store.acceptsFeedResult(lease) else { return }
         let newlyFailed = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
@@ -583,17 +629,6 @@ public struct SubscriptionsView: View {
         .buttonStyle(.plain)
     }
 
-    private func sanitizeSeededFeedsIfNeeded() {
-        guard !didSanitizeSeededFeeds else { return }
-        didSanitizeSeededFeeds = true
-
-        let brokenIDs = store.subscriptions
-            .filter { $0.siteDomain.lowercased().contains("example-broken-blog") || $0.feedURL.lowercased().contains("example-broken-blog") }
-            .map(\.id)
-        for id in brokenIDs {
-            store.unsubscribeFeed(id, clearUnreadInbox: false)
-        }
-    }
 
     private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
         let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)

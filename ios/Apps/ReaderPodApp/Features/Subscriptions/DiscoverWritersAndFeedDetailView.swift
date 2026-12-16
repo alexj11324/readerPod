@@ -63,7 +63,7 @@ struct DiscoverWritersView: View {
     }
 
     var body: some View {
-        let followedFeedURLs = Set(store.subscriptions.map { FeedURLMatcher.normalize($0.feedURL) })
+        let followedFeedURLs = Set(store.subscriptions.compactMap { FollowActionIdentity.key($0.feedURL) })
         let followedAuthorIDs = Set(store.subscriptions.compactMap { $0.authorID?.lowercased() })
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
@@ -240,17 +240,7 @@ struct DiscoverWritersView: View {
 
     private func urlResultRow(domain: String, feedURL: String) -> some View {
         let effectiveFeedURL = discoveredFeedURLByInput[feedURL] ?? feedURL
-        let normalizedFeed = FeedURLMatcher.normalize(effectiveFeedURL)
-        let normalizedInput = FeedURLMatcher.normalize(feedURL)
-        let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
-        let isMultiAuthorCandidate = FeedURLMatcher.isMultiAuthorSource(domain: domain, feedURL: effectiveFeedURL)
-        let existing = store.subscriptions.first {
-            let subNorm = FeedURLMatcher.normalize($0.feedURL)
-            return subNorm == normalizedFeed || subNorm == normalizedInput
-        } ?? (isMultiAuthorCandidate || cleanDomain.isEmpty ? nil : store.subscriptions.first {
-            !FeedURLMatcher.isMultiAuthorSource(domain: $0.siteDomain, feedURL: $0.feedURL)
-                && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
-        })
+        let existing = FollowActionIdentity.match(store.subscriptions, urls: [effectiveFeedURL, feedURL])
         let isResolving = resolvingCustomURL == feedURL
         return HStack(spacing: 12) {
             NavigationLink {
@@ -267,10 +257,14 @@ struct DiscoverWritersView: View {
 
             Button {
                 if let existing {
-                    store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
+                    guard store.removeFollow(existing.id, clearUnreadInbox: false) else { return }
                     showLocalToast("Unfollowed \(domain)") { store.restoreSubscription(existing) }
                 } else {
-                    Task { @MainActor in await followCustomURL(domain: domain, inputURL: feedURL) }
+                    guard let lease = store.currentFeedLease else { return }
+                    Task { @MainActor in
+                        guard store.acceptsFeedResult(lease) else { return }
+                        await followCustomURL(domain: domain, inputURL: feedURL)
+                    }
                 }
             } label: {
                 SoftBlueFollowPill(isFollowing: existing != nil, isLoading: isResolving)
@@ -282,12 +276,14 @@ struct DiscoverWritersView: View {
 
     @MainActor
     private func followCustomURL(domain: String, inputURL: String) async {
-        guard resolvingCustomURL == nil else { return }
+        guard let lease = store.currentFeedLease, resolvingCustomURL == nil else { return }
         resolvingCustomURL = inputURL
         defer { resolvingCustomURL = nil }
 
         let candidateURL = discoveredFeedURLByInput[inputURL] ?? inputURL
-        switch await store.validateAndSubscribeFeed(urlString: candidateURL, title: domain) {
+        let result = await store.validateAndSubscribeFeed(urlString: candidateURL, title: domain)
+        guard store.acceptsFeedResult(lease) else { return }
+        switch result {
         case .success(let subscription):
             discoveredFeedURLByInput[inputURL] = subscription.feedURL
             showLocalToast("Following \(subscription.title)")
@@ -325,20 +321,17 @@ struct DiscoverWritersView: View {
     }
 
     private func matchingSubscription(for writer: SuggestedWriter) -> FeedSubscriptionItem? {
-        let targetID = writer.canonicalAuthorID.lowercased()
-        let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
-        return store.subscriptions.first { sub in
-            sub.authorID?.lowercased() == targetID || FeedURLMatcher.normalize(sub.feedURL) == normalizedFeed
-        }
+        FollowActionIdentity.match(store.subscriptions, urls: [writer.feedURL], author: writer.canonicalAuthorID)
     }
 
     private func isFollowed(_ writer: SuggestedWriter, followedFeedURLs: Set<String>, followedAuthorIDs: Set<String>) -> Bool {
-        followedAuthorIDs.contains(writer.canonicalAuthorID.lowercased()) || followedFeedURLs.contains(FeedURLMatcher.normalize(writer.feedURL))
+        followedAuthorIDs.contains(writer.canonicalAuthorID.lowercased())
+            || FollowActionIdentity.key(writer.feedURL).map(followedFeedURLs.contains) == true
     }
 
     private func toggleFollow(_ writer: SuggestedWriter) {
         if let existing = matchingSubscription(for: writer) {
-            store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
+            guard store.removeFollow(existing.id, clearUnreadInbox: false) else { return }
             showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
         } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
             showLocalToast("Following \(writer.name)")
@@ -393,11 +386,9 @@ struct WriterCategoryListView: View {
             ScrollView(.vertical) {
                 LazyVStack(spacing: 16) {
                     ForEach(writers) { writer in
-                        let targetID = writer.canonicalAuthorID.lowercased()
-                        let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
-                        let existing = store.subscriptions.first {
-                            $0.authorID?.lowercased() == targetID || FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
-                        }
+                        let existing = FollowActionIdentity.match(
+                            store.subscriptions, urls: [writer.feedURL], author: writer.canonicalAuthorID
+                        )
 
                         HStack(spacing: 12) {
                             NavigationLink {
@@ -417,7 +408,7 @@ struct WriterCategoryListView: View {
 
                             Button {
                                 if let existing {
-                                    store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
+                                    guard store.removeFollow(existing.id, clearUnreadInbox: false) else { return }
                                     showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
                                 } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
                                     showLocalToast("Following \(writer.name)")
@@ -500,6 +491,7 @@ struct FeedDetailView: View {
     let usesSplitDetailSelection: Bool
     let onToast: (String) -> Void
 
+    @Environment(\.dismiss) private var dismissFeed
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
     @State private var localToastMessage: String?
@@ -550,33 +542,15 @@ struct FeedDetailView: View {
     }
 
     private var activeSubscription: FeedSubscriptionItem? {
-        let normalizedEffective = FeedURLMatcher.normalize(effectiveFeedURL)
-        let normalizedTargetURL = FeedURLMatcher.normalize(target.feedURL)
-
-        // 1. Always match strictly by normalized feedURL first so multi-author feeds never collide.
-        if !normalizedEffective.isEmpty || !normalizedTargetURL.isEmpty,
-           let byFeedURL = store.subscriptions.first(where: {
-               let subNorm = FeedURLMatcher.normalize($0.feedURL)
-               return (!normalizedEffective.isEmpty && subNorm == normalizedEffective)
-                   || (!normalizedTargetURL.isEmpty && subNorm == normalizedTargetURL)
-           }) {
-            return byFeedURL
-        }
-
-        // 2. Fallback rules scoped by target kind (never colliding across shared multi-author domains).
         switch target {
-        case .subscription(let sub):
-            return store.subscriptions.first { $0.id == sub.id }
+        case .subscription(let source):
+            return store.subscriptions.first { $0.id == source.id }
         case .suggested(let writer):
-            let targetID = writer.canonicalAuthorID.lowercased()
-            return store.subscriptions.first { $0.authorID?.lowercased() == targetID }
-        case .customURL(let domain, _):
-            let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
-            guard !cleanDomain.isEmpty, !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain) else { return nil }
-            return store.subscriptions.first {
-                !FeedURLMatcher.isMultiAuthorFeedURL($0.feedURL)
-                    && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
-            }
+            return FollowActionIdentity.match(
+                store.subscriptions, urls: [effectiveFeedURL, target.feedURL], author: writer.canonicalAuthorID
+            )
+        case .customURL:
+            return FollowActionIdentity.match(store.subscriptions, urls: [effectiveFeedURL, target.feedURL])
         }
     }
 
@@ -590,7 +564,7 @@ struct FeedDetailView: View {
         for item in store.items {
             ih.combine(item.id)
             ih.combine(item.state.rawValue)
-            ih.combine(item.progressRatio >= 0.95)
+            ih.combine(item.isCompleted)
             ih.combine(item.importStatus)
             ih.combine(item.bodyCompleteness.rawValue)
             ih.combine(item.contentVersion)
@@ -718,10 +692,14 @@ struct FeedDetailView: View {
 
                     Button {
                         if let sub = activeSubscription {
-                            store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
+                            guard store.removeFollow(sub.id, clearUnreadInbox: false) else { return }
                             showLocalToast("Unfollowed \(effectiveTitle)") { store.restoreSubscription(sub) }
                         } else if case .customURL = target {
-                            Task { @MainActor in await followCustomFeedWithDiscovery() }
+                            guard let lease = store.currentFeedLease else { return }
+                            Task { @MainActor in
+                                guard store.acceptsFeedResult(lease) else { return }
+                                await followCustomFeedWithDiscovery()
+                            }
                         } else if store.subscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
                             showLocalToast("Following \(effectiveTitle)")
                         } else {
@@ -753,7 +731,9 @@ struct FeedDetailView: View {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                             Text(feedError).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                             Button {
-                                Task {
+                                guard let lease = store.currentFeedLease else { return }
+                        Task {
+                            guard store.acceptsFeedResult(lease) else { return }
                                     isRetryingFeed = true
                                     defer { isRetryingFeed = false }
                                     await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
@@ -785,7 +765,10 @@ struct FeedDetailView: View {
                                 ForEach(matchedItems) { item in
                                     let highlightCount = store.annotationCount(for: item.id)
                                     Button { openLibraryItem(item) } label: {
-                                        LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: highlightCount)
+                                        LibraryRowView(
+                                            player: store.audioPlayer, item: item, previewStyle: store.previewStyle,
+                                            highlightCount: highlightCount, confirmedLink: store.isConfirmedLibraryLink(item)
+                                        )
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -839,7 +822,7 @@ struct FeedDetailView: View {
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel(isSaved ? "Remove \(entry.title) from Queue" : "Save \(entry.title) to Queue")
+                                        .accessibilityLabel(isSaved ? "Archive \(entry.title)" : "Save \(entry.title) to Queue")
                                     }
                                 }
                             }
@@ -890,14 +873,21 @@ struct FeedDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
-            if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store).toolbarVisibility(.hidden, for: .tabBar)
-            } else {
-                ArticleReaderView(item: item, store: store).toolbarVisibility(.hidden, for: .tabBar)
-            }
+            ReaderContentDestination(item: item, store: store).toolbarVisibility(.hidden, for: .tabBar)
         }
         .onAppear { rebuildDerivedSnapshotIfNeeded() }
         .onChange(of: currentDerivedKey) { _, _ in rebuildDerivedSnapshotIfNeeded() }
+        .onChange(of: store.currentFeedLease) { _, _ in
+            activeReaderItem = nil
+            localToastDismissTask?.cancel()
+            localToastMessage = nil
+            localToastUndoAction = nil
+            resolvedFeedURL = nil
+            resolvedFeedTitle = nil
+            feedState = FeedStaleWhileRevalidateState<RSSFeedEntry>()
+            derivedSnapshot = nil
+            dismissFeed()
+        }
         .task(id: target.feedURL) { await loadLiveFeedPreview(trigger: "initial_open", isRetry: false) }
         .alert(
             "Unable to Follow Feed",
@@ -911,10 +901,12 @@ struct FeedDetailView: View {
 
     @MainActor
     private func followCustomFeedWithDiscovery() async {
-        guard !isResolvingFollow else { return }
+        guard let lease = store.currentFeedLease, !isResolvingFollow else { return }
         isResolvingFollow = true
         defer { isResolvingFollow = false }
-        switch await store.validateAndSubscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
+        let result = await store.validateAndSubscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle)
+        guard store.acceptsFeedResult(lease) else { return }
+        switch result {
         case .success(let subscription):
             resolvedFeedURL = subscription.feedURL
             resolvedFeedTitle = subscription.title
@@ -927,7 +919,10 @@ struct FeedDetailView: View {
     @MainActor
     private func loadLiveFeedPreview(trigger: String = "initial_open", isRetry: Bool = false) async {
         let feedURL = effectiveFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !feedURL.isEmpty, feedState.phase != .loading else { return }
+        guard let lease = store.currentFeedLease, !feedURL.isEmpty, feedState.phase != .loading else { return }
+        let original = activeSubscription.flatMap { candidate in
+            FollowActionIdentity.same(candidate.feedURL, feedURL) ? candidate : nil
+        }
         let timer = ReliabilityOperationTimer()
         feedState.beginRefresh()
         do {
@@ -939,6 +934,7 @@ struct FeedDetailView: View {
                 discover: true,
                 operationID: timer.operationID
             )
+            guard store.currentFeedLease == lease else { return }
             guard !Task.isCancelled else {
                 feedState.applyFailure(category: .cancelled, requestID: result.requestID)
                 return
@@ -949,10 +945,12 @@ struct FeedDetailView: View {
             }
             if result.feed.notModified {
                 feedState.applyNotModified(etag: result.feed.etag, lastModified: result.feed.lastModified, requestID: result.requestID)
-                if let sub = activeSubscription { store.clearSubscriptionFeedError(id: sub.id) }
+                if let sub = store.feedPreviewRecipient(original, lease: lease) {
+                    store.clearSubscriptionFeedError(id: sub.id)
+                }
             } else {
                 feedState.applySuccess(entries: result.feed.entries, etag: result.feed.etag, lastModified: result.feed.lastModified, requestID: result.requestID)
-                if let sub = activeSubscription {
+                if let sub = store.feedPreviewRecipient(original, lease: lease) {
                     _ = store.ingestAlreadyParsedFeed(result.feed, subscriptionID: sub.id, resolvedFeedURL: result.resolvedFeedURL.absoluteString)
                 }
             }
@@ -977,6 +975,7 @@ struct FeedDetailView: View {
                 requestID: result.requestID
             )
         } catch {
+            guard store.currentFeedLease == lease else { return }
             guard !Task.isCancelled else {
                 feedState.applyFailure(category: .cancelled)
                 return
@@ -1076,7 +1075,7 @@ struct FeedDetailView: View {
     private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
         let card = makePreviewCard(for: entry, index: index)
         let saved = store.toggleDiscoverCardInQueue(card)
-        showLocalToast(saved ? "Saved to Queue" : "Removed from Queue")
+        showLocalToast(saved ? "Saved to Queue" : "Archived")
     }
 
     private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {

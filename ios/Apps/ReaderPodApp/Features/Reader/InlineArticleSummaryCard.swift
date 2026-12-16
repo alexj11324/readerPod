@@ -169,6 +169,13 @@ struct InlineArticleSummaryCard: View {
     // MARK: - Pure Summary Fetch & Cache
 
     private func loadSummary(force: Bool) {
+        // Invalidate old callbacks even for a cache hit / offline transition.
+        activeTask?.cancel()
+        activeTask = nil
+        activeRequestID = nil
+        summaryText = nil
+        isLoading = false
+        guard item.textScope.isCurrent else { return }
         if !force, let cached = ArticleAISummaryCache.shared.get(for: item, language: targetLanguage) {
             let pure = Self.normalizedSummaryText(cached.text)
             if !pure.isEmpty {
@@ -186,7 +193,6 @@ struct InlineArticleSummaryCard: View {
             return
         }
 
-        activeTask?.cancel()
         let reqID = UUID()
         activeRequestID = reqID
         summaryText = nil
@@ -194,6 +200,9 @@ struct InlineArticleSummaryCard: View {
         isLoading = true
 
         let targetItem = item
+        let lease = ReaderTextLease(
+            scope: targetItem.textScope, permission: .init(.summarize, item: targetItem), sharing: .shared
+        )
         let lang = targetLanguage
         let chinese = isChineseOutput
 
@@ -210,7 +219,7 @@ struct InlineArticleSummaryCard: View {
                 history: [],
                 mode: "summary",
                 onDelta: { partial in
-                    guard activeRequestID == reqID else { return }
+                    guard activeRequestID == reqID, lease.isAuthorized, !Task.isCancelled else { return }
                     let pure = Self.normalizedSummaryText(partial)
                     guard !pure.isEmpty else { return }
                     if isLoading {
@@ -226,6 +235,10 @@ struct InlineArticleSummaryCard: View {
 
             switch result {
             case .success(let live):
+                guard !Task.isCancelled, lease.isAuthorized else {
+                    summaryText = nil
+                    return
+                }
                 let pure = Self.normalizedSummaryText(live.message.text)
                 if !pure.isEmpty {
                     if summaryText == nil {
@@ -246,7 +259,9 @@ struct InlineArticleSummaryCard: View {
                         : "Could not generate summary right now."
                 }
             case .failure(let error):
-                if error != .cancelled {
+                if error == .cancelled, !Task.isCancelled {
+                    onCollapse()
+                } else if error != .cancelled {
                     summaryText = nil
                     errorMessage = error.userFacingMessage(isChineseUI: chinese)
                 }

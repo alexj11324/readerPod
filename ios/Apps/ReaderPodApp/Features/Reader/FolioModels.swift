@@ -309,17 +309,28 @@ public enum FolioLiveClient {
         mode: String? = nil,
         onDelta: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> Result<LiveResponse, FolioError> {
+        let purpose: ReaderCloudSharing.Purpose = mode == "summary"
+            ? .summarize
+            : (allowExternalContext ? .askWithSources : .ask)
+        let lease = ReaderTextLease(scope: item.textScope, permission: .init(purpose, item: item), sharing: .shared)
+        guard item.textScope.isCurrent, await ReaderCloudSharing.shared.authorize(lease.permission),
+              lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
+
         // Direct Cloudflare Edge -> Vertex AI grounded Folio (works for ANY local or synced article)
         let edgeResult = await sendEdgeAsk(
-            prompt: prompt,
+            lease: lease, prompt: prompt,
             item: item,
             selectedBlock: selectedBlock,
             allowExternalContext: allowExternalContext,
             responseLanguage: responseLanguage,
             history: history,
             mode: mode,
-            onDelta: onDelta
+            onDelta: { partial in
+                guard !Task.isCancelled, lease.isAuthorized else { return }
+                onDelta?(partial)
+            }
         )
+        guard lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
         let edgeError: FolioError
         switch edgeResult {
         case .success(let edgeResponse):
@@ -345,6 +356,7 @@ public enum FolioLiveClient {
             return .failure(edgeError)
         }
 
+        guard lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
         let baseURL = LiveServicesManager.apiBaseURL
         let threadID: String
         if let existingThreadID, !existingThreadID.isEmpty, !existingThreadID.hasPrefix("edge-") {
@@ -361,6 +373,7 @@ public enum FolioLiveClient {
             return .failure(Task.isCancelled ? .cancelled : edgeError)
         }
 
+        guard lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
         let messagesURL = baseURL
             .appendingPathComponent("co-reader")
             .appendingPathComponent("co-reader")
@@ -390,6 +403,7 @@ public enum FolioLiveClient {
 
         do {
             let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            guard lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
             guard let http = response as? HTTPURLResponse else {
                 return .failure(.serverError(0))
             }
@@ -582,7 +596,7 @@ public enum FolioLiveClient {
 
     @MainActor
     private static func sendEdgeAsk(
-        prompt: String,
+        lease: ReaderTextLease, prompt: String,
         item: LibraryItemViewModel,
         selectedBlock: ContentBlock?,
         allowExternalContext: Bool,
@@ -692,6 +706,7 @@ public enum FolioLiveClient {
         request.httpBody = bodyData
 
         do {
+            guard lease.isAuthorized, !Task.isCancelled else { return .failure(.cancelled) }
             let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(.serverError(0))

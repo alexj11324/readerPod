@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Observation
 import OSLog
@@ -11,12 +10,15 @@ import UniformTypeIdentifiers
 
 public enum ShareQueueError: LocalizedError, Sendable {
     case appGroupUnavailable
+    case signedAccountRequired
     case invalidURL
 
     public var errorDescription: String? {
         switch self {
         case .appGroupUnavailable:
-            return "Shared offline storage is unavailable. Tap Read Now & Save to open in ReaderPod."
+            return "Shared storage is unavailable. Open ReaderPod and paste the link."
+        case .signedAccountRequired:
+            return "Not saved. Sign in to ReaderPod, then share again."
         case .invalidURL:
             return "No valid web link was found to save."
         }
@@ -33,6 +35,9 @@ public final class ShareViewController: UIViewController {
     private let model = InstantShareModel()
     private var hostingController: UIHostingController<InstantShareSheetView>?
     private var pendingWriteTask: Task<Void, Never>?
+    private var captureRecipient: String?
+    private var openingAccount: ReaderPodDatabase.ShareAccountOpening?
+    private var checkedRecipient = false
 
     public override func viewDidLoad() {
         super.viewDidLoad()
@@ -54,7 +59,6 @@ public final class ShareViewController: UIViewController {
     private func mountSheet() {
         let rootView = InstantShareSheetView(
             model: model,
-            onReadNow: { [weak self] in self?.openInMainApp() },
             onDelete: { [weak self] in self?.deleteAndDismiss() },
             onUpdateMetadata: { [weak self] in self?.persistMetadataUpdate() },
             onRetry: { [weak self] in self?.beginInstantSave() },
@@ -96,30 +100,53 @@ public final class ShareViewController: UIViewController {
 
     private func beginInstantSave() {
         model.state = .saving
-        model.openError = nil
         enqueueSerializedWrite { [weak self] in
             guard let self else { return }
+            // Pin once, before the first provider callback. A retry may not
+            // silently readdress the share to a newly signed-in account.
+            if !self.checkedRecipient {
+                self.checkedRecipient = true
+                let group = Self.appGroupIdentifier
+                // detached-justification: Open the App Group database off the extension main actor.
+                do {
+                    self.openingAccount = try await Task.detached(priority: .userInitiated) {
+                        try ReaderPodDatabase.appGroup(identifier: group).signedShareOpening()
+                    }.value
+                } catch {
+                    self.model.state = .needsAppHandoff
+                    self.announceVoiceOver("Not saved. Open ReaderPod and paste your link.")
+                    return
+                }
+            }
+            guard self.openingAccount != nil else {
+                self.model.state = .requiresSignIn
+                self.announceVoiceOver("Not saved. Sign in to ReaderPod, then share again.")
+                return
+            }
             let payload = await self.extractSharedPayload()
             guard let url = payload.url else {
                 self.model.state = .noLink
                 self.announceVoiceOver("No web link found in this share.")
                 return
             }
-            self.model.sharedURL = url.absoluteString
-            self.model.displayHost = Self.cleanHost(from: url)
-            self.model.displaySubtitle = Self.cleanPreviewSubtitle(title: payload.title, url: url)
-            self.model.capturedFromSafari = payload.capturedFromSafari
-            await self.writePendingImport(urlString: url.absoluteString, isInitialSave: true)
+            await self.writePendingImport(
+                urlString: url.absoluteString, isInitialSave: true, capturedHTML: payload.capturedHTML,
+                previewTitle: payload.title
+            )
         }
     }
 
-    private func writePendingImport(urlString: String, isInitialSave: Bool) async {
+    private func writePendingImport(
+        urlString: String, isInitialSave: Bool, capturedHTML: String? = nil, previewTitle: String? = nil
+    ) async {
+        guard let openingAccount else { return }
         let key = model.idempotencyKey
         let tags = model.tags
         let note = model.note
         let isFavorite = model.isFavorite
         let isArchived = model.isArchived
         let appGroupID = Self.appGroupIdentifier
+        let expected = self.captureRecipient
         do {
             // detached-justification: Offloads synchronous App Group GRDB queue write off MainActor while awaiting completion.
             let result = try await Task.detached(priority: .userInitiated) {
@@ -130,38 +157,60 @@ public final class ShareViewController: UIViewController {
                     note: note,
                     isFavorite: isFavorite,
                     isArchived: isArchived,
+                    expectedRecipient: expected,
+                    openingAccount: openingAccount,
+                    capturedHTML: capturedHTML,
                     appGroupIdentifier: appGroupID
                 )
             }.value
             if isInitialSave {
-                model.alreadyInLibrary = result.alreadyExists
+                captureRecipient = result.recipient
+                model.sharedURL = urlString
+                model.displayHost = URL(string: urlString).map { Self.cleanHost(from: $0) } ?? ""
+                model.displaySubtitle = URL(string: urlString).map { Self.cleanPreviewSubtitle(title: previewTitle, url: $0) } ?? ""
+                model.capturedFromSafari = capturedHTML != nil
+                model.alreadyInLibrary = result.alreadyExists && !model.capturedFromSafari
                 model.libraryTags = result.existingTags
                 model.state = .saved
                 let announcement: String
-                if result.alreadyExists && model.capturedFromSafari {
-                    announcement = "Updated in ReaderPod from Safari."
+                if model.capturedFromSafari {
+                    announcement = "Queued a Safari copy on this device. Open ReaderPod to finish saving."
                 } else if result.alreadyExists {
                     announcement = "Already in ReaderPod."
                 } else {
-                    announcement = "Saved to ReaderPod."
+                    announcement = "Queued on this device. Open ReaderPod to finish saving."
                 }
                 announceVoiceOver(announcement)
             }
+        } catch ShareQueueError.signedAccountRequired {
+            captureRecipient = nil
+            model.sharedURL = ""
+            model.displayHost = ""
+            model.displaySubtitle = ""
+            model.libraryTags = []
+            model.tags = []
+            model.note = ""
+            model.alreadyInLibrary = false
+            model.capturedFromSafari = false
+            model.isFavorite = false
+            model.isArchived = false
+            model.state = .requiresSignIn
+            announceVoiceOver("Not saved. Sign in to ReaderPod, then share again.")
         } catch ShareQueueError.appGroupUnavailable {
-            Self.logger.info("App Group unavailable; prompting explicit Read Now & Save handoff")
+            Self.logger.info("App Group unavailable; offering manual entry")
             if isInitialSave {
                 model.state = .needsAppHandoff
-                announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
+                announceVoiceOver("Not saved. Open ReaderPod and paste your link.")
             } else {
-                model.statusFeedback = "Couldn't save changes offline — tap Read Now to sync."
+                model.statusFeedback = "Changes weren't saved. Check the copy in ReaderPod."
             }
         } catch {
-            Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Share enqueue failed")
             if isInitialSave {
-                model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
-                announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
+                model.state = .failed("Unable to save offline right now. Retry, or open ReaderPod and paste your link.")
+                announceVoiceOver("Couldn't save offline. Retry, or open ReaderPod and paste your link.")
             } else {
-                model.statusFeedback = "Couldn't save changes — tap Read Now to sync."
+                model.statusFeedback = "Changes weren't saved. Check the copy in ReaderPod."
             }
         }
     }
@@ -181,72 +230,20 @@ public final class ShareViewController: UIViewController {
         Task { @MainActor [weak self] in
             await inFlight?.value
             do {
+                guard let recipient = self?.captureRecipient, let opening = self?.openingAccount
+                else { throw ShareQueueError.signedAccountRequired }
                 // detached-justification: Offloads synchronous App Group GRDB queue delete off MainActor before dismissing extension.
                 try await Task.detached(priority: .userInitiated) {
-                    try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
+                    try Self.deletePendingImport(idempotencyKey: key, recipient: recipient,
+                        openingAccount: opening, appGroupIdentifier: appGroupID)
                 }.value
                 self?.announceVoiceOver(self?.model.alreadyInLibrary == true ? "Update canceled." : "Removed from queue.")
                 self?.extensionContext?.completeRequest(returningItems: nil)
             } catch {
-                Self.logger.error("Share delete failed: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Share removal failed")
                 self?.model.statusFeedback = "Couldn't remove from queue. Try again."
                 self?.announceVoiceOver("Couldn't remove from queue.")
             }
-        }
-    }
-
-    private func openInMainApp() {
-        model.openError = nil
-        var components = URLComponents()
-        components.scheme = "readerpod"
-        components.host = "save"
-        var queryItems: [URLQueryItem] = []
-        if !model.sharedURL.isEmpty {
-            queryItems.append(URLQueryItem(name: "url", value: model.sharedURL))
-        }
-        if !model.idempotencyKey.isEmpty {
-            queryItems.append(URLQueryItem(name: "idempotencyKey", value: model.idempotencyKey))
-        }
-        if !model.tags.isEmpty {
-            queryItems.append(URLQueryItem(name: "tags", value: model.tags.joined(separator: ",")))
-        }
-        if !model.note.isEmpty {
-            queryItems.append(URLQueryItem(name: "note", value: model.note))
-        }
-        if model.isFavorite {
-            queryItems.append(URLQueryItem(name: "favorite", value: "1"))
-        }
-        if model.isArchived {
-            queryItems.append(URLQueryItem(name: "archive", value: "1"))
-        }
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
-        guard let targetURL = components.url else {
-            dismissAfterPendingWrites()
-            return
-        }
-
-        let inFlight = pendingWriteTask
-        Task { @MainActor [weak self] in
-            await inFlight?.value
-            guard let self else { return }
-            if let windowScene = self.view.window?.windowScene {
-                let opened = await windowScene.open(targetURL, options: nil)
-                if opened {
-                    self.extensionContext?.completeRequest(returningItems: nil)
-                    return
-                }
-            }
-            if let context = self.extensionContext {
-                let opened = await context.open(targetURL)
-                if opened {
-                    context.completeRequest(returningItems: nil)
-                    return
-                }
-            }
-            self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-            self.announceVoiceOver("Couldn't open ReaderPod automatically.")
         }
     }
 
@@ -259,6 +256,7 @@ public final class ShareViewController: UIViewController {
     public struct EnqueueResult: Sendable {
         public let alreadyExists: Bool
         public let existingTags: [String]
+        public let recipient: String
     }
 
     @discardableResult
@@ -269,15 +267,13 @@ public final class ShareViewController: UIViewController {
         note: String,
         isFavorite: Bool = false,
         isArchived: Bool = false,
+        expectedRecipient: String? = nil,
+        openingAccount: ReaderPodDatabase.ShareAccountOpening,
+        capturedHTML: String? = nil,
         appGroupIdentifier: String = ShareViewController.appGroupIdentifier
     ) throws -> EnqueueResult {
         let trimmed = submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host, !host.isEmpty else {
-            throw ShareQueueError.invalidURL
-        }
+        guard ShareHandoff.webURL(trimmed) != nil else { throw ShareQueueError.invalidURL }
         guard FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupIdentifier
         ) != nil else {
@@ -285,8 +281,6 @@ public final class ShareViewController: UIViewController {
         }
 
         let database = try ReaderPodDatabase.appGroup(identifier: appGroupIdentifier)
-        let alreadyExists = (try? database.containsLibraryURL(trimmed)) ?? false
-        let existingTags = (try? database.fetchAllDistinctTags()) ?? []
         let record = PendingImportRecord(
             idempotencyKey: idempotencyKey,
             submittedURL: trimmed,
@@ -300,19 +294,26 @@ public final class ShareViewController: UIViewController {
             retryCount: 0,
             lastError: nil
         )
-        try database.enqueuePendingImport(record)
-        return EnqueueResult(alreadyExists: alreadyExists, existingTags: existingTags)
+        guard let scoped = try database.captureSharedImport(
+            record, expected: expectedRecipient, openingFor: openingAccount.ownerKey, capturedHTML: capturedHTML,
+            signedOpening: openingAccount
+        ) else {
+            throw ShareQueueError.signedAccountRequired
+        }
+        return EnqueueResult(alreadyExists: scoped.exists, existingTags: scoped.tags, recipient: scoped.recipient)
     }
 
     nonisolated private static func deletePendingImport(
         idempotencyKey: String,
+        recipient: String,
+        openingAccount: ReaderPodDatabase.ShareAccountOpening,
         appGroupIdentifier: String
     ) throws {
         guard FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: appGroupIdentifier
         ) != nil else { return }
         let database = try ReaderPodDatabase.appGroup(identifier: appGroupIdentifier)
-        try database.deletePendingImport(idempotencyKey: idempotencyKey)
+        try database.removeSharedImport(idempotencyKey, recipient: recipient, signedOpening: openingAccount)
     }
 
     // MARK: - Multi-Provider URL & Title Extraction
@@ -320,12 +321,12 @@ public final class ShareViewController: UIViewController {
     private struct SharedPayload: Sendable {
         let url: URL?
         let title: String?
-        let capturedFromSafari: Bool
+        let capturedHTML: String?
     }
 
     private func extractSharedPayload() async -> SharedPayload {
         guard let items = extensionContext?.inputItems as? [NSExtensionItem] else {
-            return SharedPayload(url: nil, title: nil, capturedFromSafari: false)
+            return SharedPayload(url: nil, title: nil, capturedHTML: nil)
         }
         let rawTitle = items
             .compactMap { $0.attributedTitle?.string ?? $0.attributedContentText?.string }
@@ -337,32 +338,27 @@ public final class ShareViewController: UIViewController {
         // 1. Check Safari JavaScript Preprocessing payload first (provides rendered DOM + exact URL & title)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier) {
             if let captured = await Self.loadSafariPreprocessPayload(from: provider) {
-                var didCaptureHTML = false
-                if let html = captured.html, !html.isEmpty {
-                    Self.persistCapturedSafariHTML(html, for: captured.url)
-                    didCaptureHTML = true
-                }
                 return SharedPayload(
                     url: captured.url,
                     title: captured.title ?? rawTitle,
-                    capturedFromSafari: didCaptureHTML
+                    capturedHTML: captured.html?.isEmpty == false ? captured.html : nil
                 )
             }
         }
 
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.url.identifier) {
-                return SharedPayload(url: url, title: rawTitle, capturedFromSafari: false)
+                return SharedPayload(url: url, title: rawTitle, capturedHTML: nil)
             }
         }
 
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.plainText.identifier) {
-                return SharedPayload(url: url, title: rawTitle, capturedFromSafari: false)
+                return SharedPayload(url: url, title: rawTitle, capturedHTML: nil)
             }
         }
 
-        return SharedPayload(url: nil, title: rawTitle, capturedFromSafari: false)
+        return SharedPayload(url: nil, title: rawTitle, capturedHTML: nil)
     }
 
     private struct SafariPreprocessResult: Sendable {
@@ -389,29 +385,6 @@ public final class ShareViewController: UIViewController {
         )
     }
 
-    nonisolated private static func persistCapturedSafariHTML(_ html: String, for url: URL) {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) else { return }
-        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
-        var keys: Set<String> = [
-            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.query = nil
-            comps.fragment = nil
-            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-                keys.insert(canonical)
-            }
-        }
-        for key in keys {
-            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            let fileURL = capturesDir.appending(path: "\(digest).html")
-            try? html.write(to: fileURL, atomically: true, encoding: .utf8)
-        }
-    }
-
     private static func loadHTTPURL(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
         guard let item = try? await provider.loadItem(forTypeIdentifier: typeIdentifier) else {
             return nil
@@ -425,12 +398,7 @@ public final class ShareViewController: UIViewController {
     }
 
     nonisolated private static func validHTTPURL(_ url: URL) -> URL? {
-        guard let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else {
-            return nil
-        }
-        return url
+        ShareHandoff.webURL(url.absoluteString)
     }
 
     nonisolated private static func firstHTTPURL(in text: String) -> URL? {
@@ -477,6 +445,7 @@ final class InstantShareModel {
         case saving
         case saved
         case needsAppHandoff
+        case requiresSignIn
         case noLink
         case failed(String)
     }
@@ -494,7 +463,6 @@ final class InstantShareModel {
     var isFavorite: Bool = false
     var isArchived: Bool = false
     var statusFeedback: String? = nil
-    var openError: String? = nil
 }
 
 private enum ShareSubSheet: String, Identifiable {
@@ -505,7 +473,6 @@ private enum ShareSubSheet: String, Identifiable {
 
 private struct InstantShareSheetView: View {
     @Bindable var model: InstantShareModel
-    let onReadNow: () -> Void
     let onDelete: () -> Void
     let onUpdateMetadata: () -> Void
     let onRetry: () -> Void
@@ -520,7 +487,7 @@ private struct InstantShareSheetView: View {
         switch model.state {
         case .saved, .noLink:
             return true
-        case .saving, .needsAppHandoff, .failed:
+        case .saving, .needsAppHandoff, .requiresSignIn, .failed:
             return false
         }
     }
@@ -599,12 +566,7 @@ private struct InstantShareSheetView: View {
                 VStack(spacing: 8) {
                     Button {
                         hasUserInteracted = true
-                        switch model.state {
-                        case .noLink:
-                            onDismiss()
-                        default:
-                            onReadNow()
-                        }
+                        onDismiss()
                     } label: {
                         Text(primaryButtonTitle)
                             .font(.headline.weight(.semibold))
@@ -644,7 +606,7 @@ private struct InstantShareSheetView: View {
                     .allowsHitTesting(false)
 
                 // Bottom 5 quick action circles
-                if model.state != .noLink {
+                if model.state == .saved {
                     HStack(spacing: 12) {
                         if model.state == .saved {
                             actionCircle(
@@ -691,7 +653,7 @@ private struct InstantShareSheetView: View {
                             isConfirmingDelete = false
                             model.isFavorite.toggle()
                             model.statusFeedback = model.isFavorite
-                                ? (model.state == .saved ? "Added to Favorites" : "Will favorite on Read Now")
+                                ? "Added to Favorites"
                                 : "Removed from Favorites"
                             onUpdateMetadata()
                         }
@@ -738,7 +700,7 @@ private struct InstantShareSheetView: View {
                     onCommit: {
                         model.statusFeedback = model.note.isEmpty
                             ? "Note cleared"
-                            : (model.state == .saved ? "Note saved" : "Will save note on Read Now")
+                            : "Note saved"
                         onUpdateMetadata()
                     }
                 )
@@ -763,24 +725,10 @@ private struct InstantShareSheetView: View {
                   model.state == .saved,
                   !hasUserInteracted,
                   activeSubSheet == nil,
-                  !isConfirmingDelete,
-                  model.openError == nil else {
+                  !isConfirmingDelete else {
                 return
             }
             onDismiss()
-        }
-        .alert(
-            "Couldn't Open ReaderPod",
-            isPresented: Binding(
-                get: { model.openError != nil },
-                set: { if !$0 { model.openError = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                model.openError = nil
-            }
-        } message: {
-            Text(model.openError ?? "")
         }
     }
 
@@ -799,11 +747,12 @@ private struct InstantShareSheetView: View {
                     .foregroundStyle(.primary)
             }
         case .saved:
-            Text(
-                model.alreadyInLibrary
-                    ? (model.capturedFromSafari ? "Updated from Safari" : "Already in ReaderPod")
-                    : "Saved to ReaderPod"
-            )
+            Text(model.capturedFromSafari ? "Safari Copy Queued"
+                : (model.alreadyInLibrary ? "Already in ReaderPod" : "Queued on This Device"))
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.primary)
+        case .requiresSignIn:
+            Text("Sign in to Save")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.primary)
         case .needsAppHandoff:
@@ -929,17 +878,14 @@ private struct InstantShareSheetView: View {
     }
 
     private var isPrimaryProminent: Bool {
-        model.state == .needsAppHandoff || {
-            if case .failed = model.state { return true }
-            return false
-        }()
+        model.state == .saved
     }
 
     private var primaryButtonTitle: String {
         switch model.state {
-        case .noLink: return "Dismiss"
-        case .needsAppHandoff, .failed: return "Read Now & Save"
-        default: return "Read Now"
+        case .saving: return "Saving…"
+        case .saved: return "Done"
+        case .noLink, .needsAppHandoff, .requiresSignIn, .failed: return "Close"
         }
     }
 
@@ -948,13 +894,15 @@ private struct InstantShareSheetView: View {
         case .saving:
             return "Saving…"
         case .needsAppHandoff:
-            return "Dismissing won't save — tap Read Now & Save to open in ReaderPod"
+            return "Not saved. Paste your link in ReaderPod."
+        case .requiresSignIn:
+            return "Not saved. Sign in to ReaderPod, then share again."
         case .noLink:
             return "Tap anywhere to close"
         case .failed:
-            return "Tap Read Now & Save to open directly in ReaderPod"
+            return "Retry, or open ReaderPod and paste your link."
         case .saved:
-            return "Tap anywhere to dismiss"
+            return model.alreadyInLibrary ? "Open ReaderPod to apply changes." : "Open ReaderPod to finish saving."
         }
     }
 

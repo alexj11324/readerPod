@@ -130,6 +130,9 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_ALLOWED: YES
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Apps/ReaderPodApp/ReaderPodAppRelease.entitlements
 
   ShareExtension:
     type: app-extension

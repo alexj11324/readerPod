@@ -69,7 +69,7 @@ private struct UnifiedNewsletterSetupSheet: View {
     @State private var activeTab: NewsletterSetupTab
     @State private var oauthCoordinator = GmailOAuthSessionCoordinator()
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
-    @State private var accountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
+    @State private var accountEmail: String? = IntegrationsService.gmailProductAvailable ? IntegrationCredentialStore.load(.gmailAccountEmail) : nil
     @State private var isConnecting: Bool = false
     @State private var isPushingManageGmail: Bool = false
     @State private var copiedAddress: Bool = false
@@ -116,11 +116,17 @@ private struct UnifiedNewsletterSetupSheet: View {
                         // Bottom Elevated Action Half
                         VStack(spacing: DesignTokens.Spacing.xl) {
                             if activeTab == .gmail {
-                                gmailPanelContent
-                                    .transition(.opacity)
+                                if IntegrationsService.gmailProductAvailable {
+                                    gmailPanelContent.transition(.opacity)
+                                } else {
+                                    GmailUnavailableNotice()
+                                }
                             } else {
-                                forwardingPanelContent
-                                    .transition(.opacity)
+                                if IntegrationsService.forwardingProductAvailable && !forwardingAddress.isEmpty {
+                                    forwardingPanelContent.transition(.opacity)
+                                } else {
+                                    ForwardingUnavailableNotice()
+                                }
                             }
                         }
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
@@ -493,45 +499,44 @@ private struct UnifiedNewsletterSetupSheet: View {
         Task { @MainActor in
             defer { isConnecting = false }
             do {
+                guard let store, let attempt = GmailSignInAttempt(store) else {
+                    throw IntegrationsError.invalidResponse
+                }
                 guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
                     alertAction = .switchToForwarding
                     alertTitle = "Gmail Sync Unavailable"
                     alertMessage = "Gmail sync isn't available right now. Switch to the Forwarding tab to use your ReaderPod email address instead."
                     return
                 }
+                guard attempt.current(store) else { return }
+                guard attempt.prepare(connectURL, store: store) else { throw IntegrationsError.invalidResponse }
                 do {
                     let callbackURL = try await oauthCoordinator.startOAuth(url: connectURL)
-                    switch GmailOAuthCallbackParser.parse(callbackURL) {
-                    case .token(let token):
-                        if let payload = GmailOAuthCallbackParser.parseTokenPayload(callbackURL) {
-                            IntegrationsService.storeGmailTokens(payload)
-                            accountEmail = payload.accountEmail
-                        } else {
-                            IntegrationCredentialStore.save(token, for: .gmailAccessToken)
-                            IntegrationsService.setGmailSessionExpired(false)
-                        }
+                    guard attempt.current(store) else { return }
+                    switch attempt.receive(callbackURL, store: store) {
+                    case .connected(let payload):
+                        IntegrationsService.storeGmailTokens(payload)
+                        accountEmail = payload.accountEmail
                         gmailHealth = .connected
                         if accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-                           let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: token) {
+                           let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: payload.accessToken) {
+                            guard attempt.current(store),
+                                  IntegrationCredentialStore.load(.gmailAccessToken) == payload.accessToken else { return }
                             IntegrationCredentialStore.save(fetched, for: .gmailAccountEmail)
                             accountEmail = fetched
                         }
-                        if store != nil {
-                            isPushingManageGmail = true
-                        }
-                    case .error:
+                        guard attempt.current(store) else { return }
+                        isPushingManageGmail = true
+                    case .denied, nil:
                         alertAction = .retryConnectGmail
                         alertTitle = "Couldn't Connect Gmail"
                         alertMessage = "Gmail authorization didn't complete. Please try again."
-                    case .missingToken:
-                        alertAction = .retryConnectGmail
-                        alertTitle = "Couldn't Finish Sign-In"
-                        alertMessage = "Google sign-in didn't finish connecting your account. Please try again."
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+                    attempt.cancel()
                     return
                 } catch {
-                    openURL(connectURL)
+                    if attempt.useBrowser(store) { openURL(connectURL) }
                 }
             } catch {
                 alertAction = .retryConnectGmail
@@ -721,6 +726,34 @@ private struct ForwardingInstructionsSheet: View {
                 checkErrorMessage = "We couldn't reach your forwarding inbox right now. Please try again in a moment."
             }
         }
+    }
+}
+
+struct ForwardingUnavailableNotice: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            Label("Email Forwarding Unavailable", systemImage: "envelope.badge")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text("ReaderPod can’t set up a forwarding address for this account right now.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("forwarding.unavailable")
+    }
+}
+
+struct GmailUnavailableNotice: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            Label("Gmail Sync Unavailable", systemImage: "envelope")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text("ReaderPod can’t connect to Gmail right now.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("gmail.unavailable")
     }
 }
 
