@@ -10,7 +10,10 @@ from pydantic import ValidationError
 
 from apps.discovery.models import DiscoverDailyRunLedger
 from apps.discovery.registry import is_valid_publisher_domain, normalize_domain
-from apps.discovery.source_capture_review import capture_settlement_digest, current_source_review_evidence
+from apps.discovery.source_capture_review import (
+    capture_settlement_digest,
+    current_source_review_evidence,
+)
 
 
 class Command(BaseCommand):
