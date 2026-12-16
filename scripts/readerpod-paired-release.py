@@ -232,8 +232,12 @@ def upload(infra, config, gate):
          gate.gate.VERSION.fullmatch(selected[0].get("version_id", "")), "missing exact uploaded Worker version")
     return selected[0]["version_id"]
 
-def activate(infra, worker):
-    command(infra, ["versions", "deploy", worker+"@100%", "--yes"])
+def activate(infra, worker, *, immediate_do_update=False):
+    args = ["versions", "deploy", worker+"@100%", "--yes"]
+    if immediate_do_update:
+        # This reviewed full cut must run the new RPC on the new DO, not a deferred W0.
+        args += ["--durable-objects-code-update-mode", "immediate"]
+    command(infra, args)
 
 DIRECT_PROOF_TRANSIENT = frozenset({
     Reason.TIMEOUT, Reason.NETWORK, Reason.PROBE_429, Reason.PROBE_EDGE_TRANSIENT,
@@ -537,7 +541,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                     owned_revision = current_rollout(old)
                     stage = Stage.ACTIVATE
                     custody.require_current_main(reader, plan["source"])
-                    activate(w1_infra,w1)
+                    activate(w1_infra,w1,immediate_do_update=True)
                     stage = Stage.ACTIVE
                     check_position(gate,plan,w1,d1)
                     stage = Stage.DJANGO_HTTP
@@ -569,7 +573,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         if state["worker_version"]==w1:
                             rstage = Stage.RESTORE_WORKER
                             current_rollout(w1)
-                            activate(incumbent_infra,old)
+                            activate(incumbent_infra,old,immediate_do_update=True)
                         rstage = Stage.CHECK_WORKER
                         check_position(gate,plan,old,d1)
                         current_rollout(old)

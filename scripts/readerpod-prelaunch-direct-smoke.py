@@ -35,7 +35,7 @@ STARTUP_FAILURES = {
 }
 
 def trial(fault=None,override=None,*,race=False,cold=False):
-    state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
+    state=dict(worker=old,do_worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
     receipt_reads, startup_reads, fleet_reads = [], [], []
     class Signer:
         def __init__(self,*a,**kw):pass
@@ -116,10 +116,12 @@ def trial(fault=None,override=None,*,race=False,cold=False):
         assert config["triggers"]["crons"] == [current.QUARTER_HOUR]
         calls.append("upload-W1")
         return w1
-    def activate(p,worker):
+    def activate(p,worker,*,immediate_do_update=False):
         if worker == w1 and cold:
             assert not startup_reads and not fleet_reads
         state["worker"]=worker
+        if immediate_do_update:
+            state["do_worker"]=worker
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
         if worker == old and fault == "competing_revision_after_worker_restore":
             state["app_version"] += 1
@@ -137,7 +139,7 @@ def trial(fault=None,override=None,*,race=False,cold=False):
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ,{k:v for k,v in env.items() if k!="READERPOD_PRELAUNCH_DIRECT" or fault!="no_opt_in"},clear=True))
         def restored(g,p,w,d):
-            assert (state["worker"],state["image"],w,d)==(old,d0,old,d0)
+            assert (state["worker"],state["do_worker"],state["image"],w,d)==(old,old,d0,old,d0)
             calls.append("restored-health")
             if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
             if fault=="after_deep_competing_revision":state["app_version"] += 1
@@ -164,6 +166,9 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                     assert receipt_reads == [old, w1] and not fleet_reads and arrivals == [w1]
                     assert ticket and not startup_reads and not signed
                     startup_reads.append(timeout)
+                    # 49871123225: W1 serves HTTPS but its RPC still executes W0.
+                    if state["do_worker"] != w1:
+                        raise m.urllib.error.HTTPError(req.full_url, 503, "stale DO code", {}, None)
                     if fault == "startup_timeout":
                         elapsed[0] += timeout
                         raise TimeoutError()
@@ -321,12 +326,12 @@ def django_startup(fault):
     state, calls = trial(fault, race=True, cold=True)
     expected = ["upload-W1", "django-first", "activate-W1"]
     if not fault:
-        assert state["worker"] == w1 and state["image"] == d1
+        assert (state["worker"], state["do_worker"], state["image"]) == (w1,w1,d1)
         expected += ["recheck-main"]
     elif fault in ("startup_ownership", "startup_fleet_ownership"):
         assert (state["worker"], state["image"], state["app_version"]) == (w1, d1, 139)
     else:
-        assert state["worker"] == old and state["image"] == d0
+        assert (state["worker"], state["do_worker"], state["image"]) == (old,old,d0)
         expected += ["restore-incumbent", "rollback-django", "restored-health"]
     assert calls == expected
 
@@ -386,17 +391,22 @@ def versions_only_commands():
     simulation_gate = SimpleNamespace(WORKER="fixture-worker",gate=SimpleNamespace(VERSION=m.re.compile(r"[a-f0-9-]{36}")))
     config = {"triggers":{"crons":[current.QUARTER_HOUR]}}
     def command(_infra,args,*,output=None):
-        observed.append(args[:2])
+        observed.append(args)
         if output is not None:
             assert args[:3] == ["versions","upload","--config"]
             assert m.json.loads(Path(args[-1]).read_text()) == config
             output.write_text(m.json.dumps({"type":"version-upload","worker_name":"fixture-worker","version_id":w1}))
-        else:
-            assert args == ["versions","deploy",w1+"@100%","--yes"]
     with tempfile.TemporaryDirectory() as path, patch.object(m,"command",side_effect=command):
         assert m.upload(Path(path),config,simulation_gate)==w1
         m.activate(Path(path),w1)
-    assert observed == [["versions","upload"],["versions","deploy"]]
+        m.activate(Path(path),w1,immediate_do_update=True)
+        m.activate(Path(path),old,immediate_do_update=True)
+    assert observed[0][:2] == ["versions","upload"]
+    assert observed[1:] == [
+        ["versions","deploy",w1+"@100%","--yes"],
+        ["versions","deploy",w1+"@100%","--yes","--durable-objects-code-update-mode","immediate"],
+        ["versions","deploy",old+"@100%","--yes","--durable-objects-code-update-mode","immediate"],
+    ]
 
 
 versions_only_commands()
