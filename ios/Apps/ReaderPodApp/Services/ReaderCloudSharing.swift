@@ -25,6 +25,7 @@ final class ReaderCloudSharing {
             switch self {
             case .translate:
                 "ReaderPod sends the title and text through Cloudflare to Google Gemini for translation."
+                    + " Saved translations can still be available in your private library after this permission ends."
             case .summarize:
                 "ReaderPod sends the title and article text through Cloudflare to Google Gemini for a summary."
             case .ask, .askWithSources:
