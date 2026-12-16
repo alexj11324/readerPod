@@ -167,16 +167,32 @@ export async function nativeReleaseContainerFetch(
     const tcp = container.getTcpPort(8000);
     const headers = readiness ? undefined : { "X-Worker-Secret": workerServiceSecret };
     const internal = new Request(url, { headers, signal, redirect: "manual" });
+    if (!readiness && !signal.aborted) {
+      const started = performance.now();
+      try {
+        const result = await tcp.fetch(internal);
+        console.info("readerpod_release_native_tcp", {
+          stage: "wire_response", status: result.status, aborted: signal.aborted,
+          elapsed_ms: Math.round(performance.now() - started),
+        });
+        return signal.aborted ? unavailable() : result;
+      } catch {
+        console.info("readerpod_release_native_tcp", {
+          stage: signal.aborted ? "local_timeout" : "transport_error",
+          elapsed_ms: Math.round(performance.now() - started),
+        });
+        return unavailable();
+      }
+    }
     while (!signal.aborted) {
       try {
         const result = await tcp.fetch(internal);
-        if (!readiness) return signal.aborted ? unavailable() : result;
         if (result.status !== 200) return unavailable();
         const body: unknown = await result.json();
         return !signal.aborted && isDjangoHttpReady(body) ? Response.json(body) : unavailable();
       } catch (error) {
         // An otherwise running instance may not yet be listening. Never retry a real HTTP response.
-        if (!readiness || signal.aborted || !container.running ||
+        if (signal.aborted || !container.running ||
             !(error instanceof Error) || !/not listening|connection refused/i.test(error.message)) return unavailable();
         await new Promise(resolve => setTimeout(resolve, 200));
       }

@@ -219,3 +219,58 @@ test("release-only native startup waits for actual HTTP; warm tickets cannot aut
   assert.equal((await invoke("ready")).status, 503);
   assert.equal(probes, before + 1); // Never retry a real HTTP status.
 });
+
+test("native proof distinguishes wire HTTP 503, local timeout, and transport error without payload", async t => {
+  const events = [];
+  t.mock.method(console, "info", (label, info) => {
+    if (label === "readerpod_release_native_tcp") events.push(info);
+  });
+  let controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", ms => {
+    assert.equal(ms, 31_000);
+    return controller.signal;
+  });
+  const probe = async operation => {
+    controller = new AbortController();
+    const before = events.length;
+    const container = { running: true, getTcpPort: port => {
+      assert.equal(port, 8000);
+      return { fetch: operation };
+    } };
+    const result = await nativeReleaseContainerFetch(container, "ops.example.test", false,
+      "c".repeat(32), "fixture-private-marker", () => assert.fail("must not start for full proof"), () => {});
+    assert.equal(events.length, before + 1);
+    const [event] = events.slice(before);
+    assert(Number.isSafeInteger(event.elapsed_ms) && event.elapsed_ms >= 0);
+    assert(!JSON.stringify(event).includes("fixture-private-marker"));
+    const { elapsed_ms, ...coarse } = event;
+    return [result.status, coarse];
+  };
+  assert.deepEqual(await probe(async () => new Response(null, { status: 200 })),
+    [200, { stage: "wire_response", status: 200, aborted: false }]);
+  assert.deepEqual(await probe(async () => new Response(null, { status: 503 })),
+    [503, { stage: "wire_response", status: 503, aborted: false }]);
+  assert.deepEqual(await probe(async () => {
+    controller.abort();
+    throw new Error("fixture-private-marker");
+  }), [503, { stage: "local_timeout" }]);
+  assert.deepEqual(await probe(async () => { throw new Error("fixture-private-marker"); }),
+    [503, { stage: "transport_error" }]);
+});
+
+test("a full native proof canceled before TCP does not attempt a fetch or log a wire result", async t => {
+  const controller = new AbortController();
+  const log = t.mock.method(console, "info", () => {});
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  let fetches = 0;
+  const container = { running: true, getTcpPort: () => ({ fetch: async () => {
+    ++fetches;
+    return new Response(null, { status: 200 });
+  } }) };
+  const result = await nativeReleaseContainerFetch(container, "ops.example.test", false,
+    "c".repeat(32), "fixture-private-marker", () => assert.fail("must not start for full proof"),
+    () => controller.abort());
+  assert.equal(result.status, 503);
+  assert.equal(fetches, 0);
+  assert.equal(log.mock.callCount(), 0);
+});

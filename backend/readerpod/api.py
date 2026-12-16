@@ -1,3 +1,4 @@
+import logging
 from typing import Literal
 
 from django.http import StreamingHttpResponse
@@ -44,6 +45,8 @@ api.add_router("/sync", sync_router, tags=["sync-portability"])
 
 @api.get("/internal/release-ready", auth=worker_secret_auth, include_in_schema=False)
 def release_ready(request):
+    logging.getLogger("readerpod.release_readiness").warning("readerpod_release_proof stage=django_auth_ok")
+
     from readerpod.release_readiness import private_readiness
 
     return private_readiness(request)
