@@ -35,6 +35,7 @@ DerivedData*/
 .derivedData/
 *.xcuserdata
 xcuserdata/
+/ios/Config/LocalWorktreeCache.xcconfig
 *.xcscmblueprint
 *.xccheckout
 *.moved-aside

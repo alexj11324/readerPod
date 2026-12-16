@@ -20,7 +20,7 @@ always passes the exact DerivedData location. For direct Xcode GUI builds, run
 `scripts/readerpod-xcodebuild.sh --configure-xcode` once in each checkout before
 opening `ios/ReaderPod.xcodeproj`. Xcode can ignore shared DerivedData preferences
 when resolving local locations, so the command applies only the two relative
-location keys to this checkout's ignored user-workspace settings. Xcode may
+location keys to this checkout's ignored user-workspace settings and enables its optional local cache config. Hosted CI or a bare checkout does not opt in. Xcode may
 append a workspace-name folder beneath that DerivedData directory. No other
 worktree or global Xcode preferences are changed.
 Do not build from a symlink spelling of the checkout.
