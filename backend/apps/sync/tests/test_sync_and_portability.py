@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from django.utils import timezone
 
+from apps.accounts.erasure_boundary import freeze_admitted_erasure_owner
 from apps.accounts.models import UserProfile
 from apps.extraction.models import TranscriptDocument
 from apps.ingestion.models import FeedSource, FeedSubscription
@@ -1044,7 +1045,7 @@ def test_public_erasure_stays_non_destructive_and_hides_unverified_receipts(sync
 def pending_erasure_fixture(sync_users, settings, monkeypatch):
     settings.WORKER_SHARED_SECRET = "synthetic-sync-fixture"
     monkeypatch.setattr("apps.sync.api.mounted_artifact_id", lambda: "d" * 64)
-    active, terminal, legacy, unknown = [uuid4() for _ in range(4)]
+    active, terminal, legacy, unfrozen, unknown = [uuid4() for _ in range(5)]
     token, other = "Z" * 43, "Y" * 43
 
     def digest(job):
@@ -1054,8 +1055,13 @@ def pending_erasure_fixture(sync_users, settings, monkeypatch):
         (sync_users["alice"].id, active, ErasureRequest.Status.PENDING, digest(active)),
         (sync_users["bob"].id, terminal, ErasureRequest.Status.COMPLETED, digest(terminal)),
         (uuid4(), legacy, ErasureRequest.Status.PENDING, hashlib.sha256(token.encode()).hexdigest()),
+        (uuid4(), unfrozen, ErasureRequest.Status.PENDING, digest(unfrozen)),
     ):
         ErasureRequest.objects.create(pk=job, user_id=user, status=status, receipt_token_hash=token_hash)
+    assert freeze_admitted_erasure_owner(
+        job_id=active, owner_id=sync_users["alice"].id,
+        verified_subject=sync_users["alice"].clerk_user_id,
+    )
     ErasureAuditReceipt.objects.create(
         erasure_request_id=terminal, user_id_sha256="f" * 64, clerk_deleted=True, r2_verified_empty=True,
     )
@@ -1064,8 +1070,10 @@ def pending_erasure_fixture(sync_users, settings, monkeypatch):
         "jobs": list(ErasureRequest.objects.order_by("pk").values()),
         "receipts": list(ErasureAuditReceipt.objects.order_by("pk").values()),
     }
-    yield { "active": str(active), "terminal": str(terminal), "legacy": str(legacy),
-            "unknown": str(unknown), "token": token, "other": other }
+    yield {
+        "active": str(active), "terminal": str(terminal), "legacy": str(legacy),
+        "unfrozen": str(unfrozen), "unknown": str(unknown), "token": token, "other": other,
+    }
     assert list(UserProfile.objects.order_by("pk").values()) == before["profiles"]
     assert list(ErasureRequest.objects.order_by("pk").values()) == before["jobs"]
     assert list(ErasureAuditReceipt.objects.order_by("pk").values()) == before["receipts"]
@@ -1091,7 +1099,7 @@ def test_pending_receipt_never_provisions_or_reads_legacy_completion(client, pen
         assert active["Vary"] == "X-ReaderPod-Erasure-Receipt, Authorization"
     errors = []
     for job, token in (("active", ""), ("active", f["other"]), ("unknown", f["token"]),
-            ("legacy", f["token"]), ("terminal", f["token"])):
+            ("legacy", f["token"]), ("unfrozen", f["token"]), ("terminal", f["token"])):
         missed = client.get(prefix + f[job], headers={**pair, header: token})
         assert missed.status_code == 404
         errors.append(missed.json())

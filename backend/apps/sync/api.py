@@ -468,7 +468,7 @@ def get_account_erasure_status(request: Any, job_id: UUID, response: HttpRespons
         return missing()
     # This read never resolves a user, provisions a profile, or visits a legacy audit row.
     stored = ErasureRequest.objects.filter(
-        pk=job_id, status=ErasureRequest.Status.PENDING,
+        pk=job_id, status=ErasureRequest.Status.PENDING, frozen_subject_sha256__isnull=False,
     ).values_list("receipt_token_hash", flat=True).first()
     expected = hashlib.sha256(f"readerpod-erasure-v1:{job_id}:{token}".encode("ascii")).hexdigest()
     if not secrets.compare_digest((stored or "0" * 64).encode(), expected.encode("ascii")) or not stored:

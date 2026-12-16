@@ -20,6 +20,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.erasure_boundary import FrozenOwner, owner_grant
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -382,9 +383,13 @@ def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
     )
     if token_obj is None:
         return None
-    token_obj.last_used_at = timezone.now()
-    token_obj.save(update_fields=["last_used_at"])
-    return token_obj.user
+    try:
+        with owner_grant(token_obj.user.clerk_user_id):
+            token_obj.last_used_at = timezone.now()
+            token_obj.save(update_fields=["last_used_at"])
+            return token_obj.user
+    except FrozenOwner:
+        return None
 
 
 def import_from_browser_extension(
@@ -725,37 +730,39 @@ def create_document_upload(
             f"{asset_kind.upper()} exceeds maximum size limit ({max_bytes // (1024 * 1024)} MB)."
         )
 
-    existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
-    if existing is not None:
+    # Serialize minting (including refresh) against an admitted erasure.
+    with owner_grant(user.clerk_user_id):
+        existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
+        if existing is not None:
+            return {
+                "document_id": existing.id,
+                "upload_url": document_binary_store.build_signed_url(
+                    existing.r2_binary_key, method="put_object"
+                ),
+                "expires_at": timezone.now() + timedelta(minutes=15),
+            }
+
+        doc_id = uuid4()
+        folder = "pdfs" if asset_kind == "pdf" else "epubs"
+        r2_key = f"private/{user.id}/{folder}/{doc_id}.{asset_kind}"
+        doc = ExtendedDocument.objects.create(
+            id=doc_id,
+            user=user,
+            asset_kind=asset_kind,
+            original_filename=os.path.basename(filename)[:255],
+            r2_binary_key=r2_key,
+            file_size_bytes=file_size_bytes,
+            sha256=sha256.lower(),
+            status=ExtendedDocument.Status.UPLOADING,
+            drm_status=ExtendedDocument.DrmStatus.PENDING,
+            tags=_normalize_tags(tags or []),
+            idempotency_key=idempotency_key,
+        )
         return {
-            "document_id": existing.id,
-            "upload_url": document_binary_store.build_signed_url(
-                existing.r2_binary_key, method="put_object"
-            ),
+            "document_id": doc.id,
+            "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
             "expires_at": timezone.now() + timedelta(minutes=15),
         }
-
-    doc_id = uuid4()
-    folder = "pdfs" if asset_kind == "pdf" else "epubs"
-    r2_key = f"private/{user.id}/{folder}/{doc_id}.{asset_kind}"
-    doc = ExtendedDocument.objects.create(
-        id=doc_id,
-        user=user,
-        asset_kind=asset_kind,
-        original_filename=os.path.basename(filename)[:255],
-        r2_binary_key=r2_key,
-        file_size_bytes=file_size_bytes,
-        sha256=sha256.lower(),
-        status=ExtendedDocument.Status.UPLOADING,
-        drm_status=ExtendedDocument.DrmStatus.PENDING,
-        tags=_normalize_tags(tags or []),
-        idempotency_key=idempotency_key,
-    )
-    return {
-        "document_id": doc.id,
-        "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
-        "expires_at": timezone.now() + timedelta(minutes=15),
-    }
 
 
 def complete_document_upload(

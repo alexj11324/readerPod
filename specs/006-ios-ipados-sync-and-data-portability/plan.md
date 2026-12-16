@@ -29,6 +29,8 @@ Deliver deterministic, offline-first bidirectional delta sync between iPhone and
 
 **Scale/Scope**: P0 MVP supporting single-user to early-cohort scale (100 -> 10,000 active users) with 30-day tombstone retention window and automatic snapshot fallback for stale cursors.
 
+Account erasure keeps one trusted freeze marker on the existing erasure job. Account provisioning and the non-destructive marker write serialize on the same verified PostgreSQL subject. Use the same predicate for credentials that directly authorize writes and lock the generation of new private upload grants. This is additive; an older binary that ignores these markers must not be chosen as rollback once real admission is enabled. Do not activate any user-facing erasure or certify R2 until pre-existing grants are fenced/drained and actual app, issuer and processor proof exists.
+
 ## Constitution Check
 
 *GATE: Verified against Constitution v1.1.0.*

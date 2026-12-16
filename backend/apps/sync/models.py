@@ -304,6 +304,7 @@ class ErasureRequest(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user_id = models.UUIDField(unique=True)
     clerk_user_id = models.CharField(max_length=128, blank=True, default="")
+    frozen_subject_sha256 = models.CharField(max_length=64, null=True, editable=False, unique=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
     receipt_token_hash = models.CharField(max_length=64, blank=True, default="")
     workflow_instance_id = models.CharField(max_length=128, blank=True, default="")

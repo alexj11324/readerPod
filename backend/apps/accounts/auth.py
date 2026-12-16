@@ -7,6 +7,7 @@ import jwt
 from django.conf import settings
 from ninja.security import HttpBearer
 
+from apps.accounts.erasure_boundary import profile_for_verified_subject
 from apps.accounts.models import UserProfile
 
 
@@ -43,7 +44,7 @@ def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
 class ClerkBearerAuth(HttpBearer):
     """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
 
-    def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
+    def _verified_worker_subject(self, request: Any) -> str | None:
         expected_secret = _get_worker_shared_secret()
         if not expected_secret:
             return None
@@ -58,22 +59,20 @@ class ClerkBearerAuth(HttpBearer):
         if not api_user_id or len(api_user_id) > 128:
             return None
 
-        user, _ = UserProfile.objects.get_or_create(
-            clerk_user_id=api_user_id,
-            defaults={"email": ""},
-        )
-        return user
+        return api_user_id
 
     def __call__(self, request: Any) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            return profile_for_verified_subject(worker_subject)
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            # A verified but fenced Worker subject must never fall back to
+            # a different bearer credential on the same request.
+            return profile_for_verified_subject(worker_subject)
 
         jwks_url = settings.CLERK_JWKS_URL
         if not jwks_url:
@@ -94,10 +93,6 @@ class ClerkBearerAuth(HttpBearer):
                 return None
 
             email = payload.get("email") or ""
-            user, _ = UserProfile.objects.get_or_create(
-                clerk_user_id=clerk_user_id,
-                defaults={"email": email},
-            )
-            return user
+            return profile_for_verified_subject(clerk_user_id, email=email)
         except Exception:
             return None
