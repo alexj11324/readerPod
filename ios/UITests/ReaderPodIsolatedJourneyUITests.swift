@@ -1696,6 +1696,89 @@ extension ReaderPodIsolatedJourneyUITests {
     }
 
 
+    @MainActor func testReaderAppearanceRelayoutKeepsReadingSection() throws {
+        let app = launch("queue", "--reader-performance-copy-qa")
+        let row = firstWithLabel("Reader Copy & Scroll Fixture", app)
+        try require(row, "Missing the offline mixed Reader fixture")
+        row.tap()
+        let more = app.buttons["More reading options"].firstMatch
+        try require(more, "Expected the ordinary Reader toolbar")
+
+        // Use live accessibility rectangles rather than the product's synthetic
+        // visibility metrics. No corrective gesture is performed after dismissal.
+        func visibleAnchors() -> [String: CGFloat] {
+            let window = app.frame
+            guard !window.isEmpty && !window.isInfinite else { return [:] }
+            let viewport = window.insetBy(dx: 8, dy: 140)
+            let paragraphs = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label BEGINSWITH %@", "Reader fixture anchor "))
+            var positions: [String: CGFloat] = [:]
+            for paragraph in paragraphs.allElementsBoundByIndex {
+                guard paragraph.exists else { continue }
+                let text = paragraph.label
+                let key = String(text.dropFirst("Reader fixture anchor ".count).prefix(3))
+                guard key.count == 3, let ordinal = Int(key), ordinal >= 4 else { continue }
+                let frame = paragraph.frame
+                guard !frame.isEmpty && !frame.isInfinite, viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
+                positions[key] = frame.midY
+            }
+            return positions
+        }
+
+        func dismissAppearance(increaseSize: Bool) throws {
+            try require(more, "Reader toolbar must remain reachable without scrolling")
+            more.tap()
+            let action = app.buttons["Appearance"].firstMatch
+            try require(action, "Missing the ordinary Appearance menu action")
+            action.tap()
+            let bar = app.navigationBars["Appearance"].firstMatch
+            let increase = app.buttons["Increase text size"].firstMatch
+            try require(increase, "Expected the native Reader size stepper")
+            if increaseSize {
+                let size = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]{2}pt")).firstMatch
+                guard size.exists, let points = Int(size.label.dropLast(2)), points < 28 else {
+                    return XCTFail("Current font size must be observable and below the maximum")
+                }
+                increase.tap()
+                let updatedSize = app.staticTexts["\(points + 1)pt"].firstMatch
+                XCTAssertTrue(updatedSize.waitForExistence(timeout: 4), "Appearance must show the next one-point size")
+            }
+            let done = bar.buttons["Done"].firstMatch
+            try require(done, "No Done button in the Appearance sheet")
+            done.tap()
+            XCTAssertTrue(bar.waitForNonExistence(timeout: 6), "Appearance sheet must dismiss")
+        }
+
+        func assertSectionRetained(
+            previous: [String: CGFloat], current: [String: CGFloat], label: String
+        ) {
+            XCTAssertFalse(previous.isEmpty, "Must measure a real body section below the code fences")
+            let shared = Set(previous.keys).intersection(current.keys).sorted()
+            XCTAssertFalse(shared.isEmpty, "The same prose section must remain visible after " + label)
+            let annotated = shared.compactMap { key -> String? in
+                guard let before = previous[key], let after = current[key] else { return nil }
+                return key + ": " + String(format: "%+.1fpt", Double(after - before))
+            }
+            let attachment = XCTAttachment(string: annotated.joined(separator: "\n"))
+            attachment.name = label + " / shared anchor vertical displacement"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            evidence(app, label + " / visible prose")
+        }
+
+        var beforeControl = visibleAnchors()
+        for _ in 0..<7 where beforeControl.isEmpty {
+            app.swipeUp()
+            beforeControl = visibleAnchors()
+        }
+        XCTAssertFalse(beforeControl.isEmpty, "Ordinary scroll must reach a visible prose section past the fences")
+        try dismissAppearance(increaseSize: false)
+        let afterControl = visibleAnchors()
+        assertSectionRetained(previous: beforeControl, current: afterControl, label: "Dismiss Appearance unchanged")
+        try dismissAppearance(increaseSize: true)
+        assertSectionRetained(previous: afterControl, current: visibleAnchors(), label: "Increase Reader text size")
+    }
+
     @MainActor func testReaderMixedFixtureTraversesCodeBoundaryAndReturnsToAnchor() throws {
         try verifyReaderFixtureTraversal(control: false)
     }
