@@ -8,12 +8,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from readerpod_release_coordinator import (
-    BASE, BUILD, DEPLOY, GATES, OWNER, REPO, GitHub, Hold, Journal, Serving, Target,
+    BASE, BUILD, DEPLOY, DIGEST, GATES, OWNER, REPO, GitHub, Hold, Journal, Serving, Target,
     green_exact, poll,
 )
 
 W0 = Serving("a" * 40, "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002",
-             "00000000-0000-0000-0000-000000000003", 7, "sha256:" + "d" * 64, "0" * 64)
+             "00000000-0000-0000-0000-000000000003", 7, "sha256:" + "d" * 64, "sha256:" + "0" * 64)
 MAIN = "b" * 40
 PYTHON = "docker.io/library/python@sha256:" + "c" * 64
 NEXT = "sha256:" + "1" * 64
@@ -126,6 +126,13 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.wake()["reason"], "scope_review")
         self.github.paths = ("infra/wrangler.jsonc",)
         self.assertEqual(self.wake()["reason"], "scope_review")
+        self.assertEqual(self.github.sent, [])
+
+    def test_real_migration_digest_shape_matches_custody(self):
+        self.assertTrue(DIGEST.fullmatch(W0.schema))
+        self.serving = lambda: replace(W0, schema="0" * 64)
+        with self.assertRaisesRegex(Hold, "serving_custody_missing"):
+            self.wake()
         self.assertEqual(self.github.sent, [])
 
     def test_exact_ci_and_current_controls_required(self):

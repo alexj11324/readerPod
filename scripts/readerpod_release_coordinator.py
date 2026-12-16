@@ -70,7 +70,7 @@ class Serving:
         require(
             valid(SHA, self.source) and all(valid(UUID, x) for x in (self.worker, self.deployment, self.rollout))
             and identity(self.revision) and valid(DIGEST, self.digest)
-            and valid(re.compile(r"[0-9a-f]{64}"), self.schema),
+            and valid(DIGEST, self.schema),
             "serving_custody_missing",
         )
 
