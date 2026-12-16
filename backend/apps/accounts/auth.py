@@ -44,6 +44,13 @@ def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
 class ClerkBearerAuth(HttpBearer):
     """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
 
+    def __init__(self, *, provision_profile: bool = True) -> None:
+        super().__init__()
+        self._provision_profile = provision_profile
+
+    def _resolve_profile(self, subject: str, *, email: str = "") -> UserProfile | None:
+        return profile_for_verified_subject(subject, email=email, provision_profile=self._provision_profile)
+
     def _verified_worker_subject(self, request: Any) -> str | None:
         expected_secret = _get_worker_shared_secret()
         if not expected_secret:
@@ -64,7 +71,7 @@ class ClerkBearerAuth(HttpBearer):
     def __call__(self, request: Any) -> UserProfile | None:
         worker_subject = self._verified_worker_subject(request)
         if worker_subject is not None:
-            return profile_for_verified_subject(worker_subject)
+            return self._resolve_profile(worker_subject)
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
@@ -72,7 +79,7 @@ class ClerkBearerAuth(HttpBearer):
         if worker_subject is not None:
             # A verified but fenced Worker subject must never fall back to
             # a different bearer credential on the same request.
-            return profile_for_verified_subject(worker_subject)
+            return self._resolve_profile(worker_subject)
 
         jwks_url = settings.CLERK_JWKS_URL
         if not jwks_url:
@@ -93,6 +100,6 @@ class ClerkBearerAuth(HttpBearer):
                 return None
 
             email = payload.get("email") or ""
-            return profile_for_verified_subject(clerk_user_id, email=email)
+            return self._resolve_profile(clerk_user_id, email=email)
         except Exception:
             return None

@@ -44,11 +44,15 @@ def owner_grant(subject: str) -> Iterator[None]:
         yield
 
 
-def profile_for_verified_subject(subject: str, *, email: str = "") -> UserProfile | None:
+def profile_for_verified_subject(
+    subject: str, *, email: str = "", provision_profile: bool = True,
+) -> UserProfile | None:
     if not isinstance(subject, str) or not 1 <= len(subject) <= 128:
         return None
     try:
         with owner_grant(subject):
+            if not provision_profile:
+                return UserProfile.objects.filter(clerk_user_id=subject).first()
             profile, _ = UserProfile.objects.get_or_create(
                 clerk_user_id=subject, defaults={"email": email},
             )

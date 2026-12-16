@@ -45,14 +45,7 @@ def _upload(owner, digest="a" * 64):
     )
 
 
-@pytest.mark.django_db
-def test_fenced_subject_cannot_recreate_local_profile_from_either_verified_route(
-    client, monkeypatch, settings,
-):
-    owner = UserProfile.objects.create(clerk_user_id="fixture_erasure_owner")
-    peer = UserProfile.objects.create(clerk_user_id="fixture_erasure_peer")
-    job = _job(owner)
-    settings.WORKER_SHARED_SECRET = WORKER_KEY
+def _session_signer(settings, monkeypatch):
     settings.CLERK_JWKS_URL = "https://synthetic.invalid/jwks"
     settings.CLERK_ISSUER = "https://synthetic.invalid"
     settings.CLERK_AUDIENCE = "readerpod-test"
@@ -66,6 +59,18 @@ def test_fenced_subject_cannot_recreate_local_profile_from_either_verified_route
              "exp": int(timezone.now().timestamp()) + 300}, key, algorithm="RS256",
         )
         return {"Authorization": f"Bearer {token}"}
+    return bearer
+
+
+@pytest.mark.django_db
+def test_fenced_subject_cannot_recreate_local_profile_from_either_verified_route(
+    client, monkeypatch, settings,
+):
+    owner = UserProfile.objects.create(clerk_user_id="fixture_erasure_owner")
+    peer = UserProfile.objects.create(clerk_user_id="fixture_erasure_peer")
+    job = _job(owner)
+    settings.WORKER_SHARED_SECRET = WORKER_KEY
+    bearer = _session_signer(settings, monkeypatch)
 
     forwarded, signed = _forwarded(owner.clerk_user_id), bearer(owner.clerk_user_id)
     assert client.get(LIBRARY, headers=forwarded).status_code == 200
@@ -91,6 +96,39 @@ def test_fenced_subject_cannot_recreate_local_profile_from_either_verified_route
     assert client.get(LIBRARY, headers=signed).status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id=owner.clerk_user_id).exists()
     assert UserProfile.objects.filter(pk=peer.id).exists()
+
+
+@pytest.mark.django_db
+def test_held_django_erasure_never_provisions_a_verified_subject(client, settings, monkeypatch):
+    settings.WORKER_SHARED_SECRET = WORKER_KEY
+    bearer = _session_signer(settings, monkeypatch)
+    active = UserProfile.objects.create(clerk_user_id="fixture_existing_for_erasure")
+    frozen = UserProfile.objects.create(clerk_user_id="fixture_frozen_for_erasure")
+    job = _job(frozen)
+    assert _freeze(job, frozen)
+    path = "/v1/sync/account/erasure-requests"
+    payload = {"confirmation_phrase": "DELETE MY ACCOUNT"}
+
+    def post(headers):
+        return client.post(path, payload, content_type="application/json", headers=headers)
+
+    for authorizer in (_forwarded, bearer):
+        missing = "fixture_unknown_for_erasure"
+        response = post(authorizer(missing))
+        assert not UserProfile.objects.filter(clerk_user_id=missing).exists()
+        assert response.status_code == 401
+        hold = post(authorizer(active.clerk_user_id))
+        assert hold.status_code == 503
+        assert hold["Cache-Control"] == "private, no-store"
+        assert hold.json()["error_code"] == "account_erasure_unavailable"
+        assert post(authorizer(frozen.clerk_user_id)).status_code == 401
+    assert set(UserProfile.objects.values_list("clerk_user_id", flat=True)) == {active.clerk_user_id, frozen.clerk_user_id}
+    assert list(ErasureRequest.objects.values_list("id", flat=True)) == [job.id]
+    assert not ErasureAuditReceipt.objects.exists()
+    # Ordinary authenticated product access keeps its established provisioner.
+    ordinary_subject = "fixture_ordinary_library_access"
+    assert client.get(LIBRARY, headers=bearer(ordinary_subject)).status_code == 200
+    assert UserProfile.objects.filter(clerk_user_id=ordinary_subject).exists()
 
 
 @pytest.mark.django_db

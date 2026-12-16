@@ -11,7 +11,7 @@ from django.http import HttpResponse
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.accounts.auth import _get_worker_shared_secret
+from apps.accounts.auth import ClerkBearerAuth, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
 from apps.sync.models import ErasureRequest, ExportJob
 from apps.sync.service import (
@@ -420,6 +420,7 @@ def _account_erasure_unavailable(response: HttpResponse):
 
 @router.post(
     "/account/erasure-requests",
+    auth=ClerkBearerAuth(provision_profile=False),
     response={400: ErrorResponseSchema, 503: ErrorResponseSchema},
     operation_id="requestPermanentAccountErasure",
 )
