@@ -62,6 +62,21 @@ public final class RemoteImageCache: @unchecked Sendable {
         }
     }
 
+    // unchecked-sendable-justification: Stateless URLSession delegate; callback has no shared mutable state.
+    private final class NoManagedArtworkRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            // The paired R2 handler returns bytes directly. Do not forward
+            // the signed account header to a redirected media destination.
+            completionHandler(nil)
+        }
+    }
+
     private struct InFlightEntry {
         let task: Task<ImageLoadOutcome, Never>
         var waiterCount: Int
@@ -348,8 +363,9 @@ public final class RemoteImageCache: @unchecked Sendable {
             return url
         }()
 
-        var activeReferer = refererURL
-        var usedArticleReferer = (refererURL != nil)
+        let isManagedArtwork = ProductAPIOrigin.isManagedEditorialArtwork(url, base: LiveServicesManager.apiBaseURL)
+        var activeReferer = isManagedArtwork ? nil : refererURL
+        var usedArticleReferer = (activeReferer != nil)
         var retriedWithReferer = false
 
         for attempt in 0...1 {
@@ -371,7 +387,12 @@ public final class RemoteImageCache: @unchecked Sendable {
             let data: Data
             let response: URLResponse
             do {
-                (data, response) = try await session.data(for: request)
+                if isManagedArtwork {
+                    let signed = try await LiveServicesManager.authorizedProductRequest(request)
+                    (data, response) = try await session.data(for: signed, delegate: NoManagedArtworkRedirect())
+                } else {
+                    (data, response) = try await session.data(for: request)
+                }
             } catch {
                 let relCat = ReliabilityErrorCategory.classify(error)
                 let detCat = FeedRefreshErrorCategory.classify(error)
@@ -398,7 +419,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 
             if !(200...299).contains(http.statusCode) {
                 // Signal-driven hotlink recovery (e.g. cdnfile.sspai.com 403 -> retry once with origin Referer).
-                if attempt == 0,
+                if attempt == 0, !isManagedArtwork,
                    let retryRef = ImageRefererPolicy.retryRefererCandidate(
                        httpStatus: http.statusCode,
                        imageURL: fetchURL,
