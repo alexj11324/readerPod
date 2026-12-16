@@ -155,22 +155,29 @@ export async function prepareReadingFilter(
   let ready = false;
   const keys = new Set<string>();
   const relatedUploads = new Map<string, Date>();
+  let relatedEpisodeEdition: Date | undefined;
   const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
   let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
   if (bucket) {
     try {
+      if (relatedWindow && relatedWindow.size > 20) throw new Error("related_proof_window_too_large");
       const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);
       if (current) {
-        approved = new Set(current.items.filter(isAcceptedReading).map(i => i.canonical_url));
+        // A matched Related response can narrow published membership, never
+        // grant it. Do not evaluate the entire pool or expand chart scope.
+        const candidates = relatedWindow
+          ? current.items.filter(item => relatedWindow.has(item.canonical_url))
+          : current.items;
+        approved = new Set(candidates.filter(isAcceptedReading).map(i => i.canonical_url));
         if (episodes && currentEdition(current)) {
-          for (const item of current.items) {
+          if (relatedWindow) relatedEpisodeEdition = new Date(current.run_completed_at || "");
+          for (const item of candidates) {
             if (chartEpisode(item) && !approved.has(item.canonical_url)) episodes.add(item.canonical_url);
           }
         }
       }
       if (relatedWindow) {
-        if (relatedWindow.size > 20) throw new Error("related_proof_window_too_large");
         const exact = [...relatedWindow].filter(url => approved?.has(url) && publicArticleUrl(url));
         for (let i = 0; i < exact.length; i += 6) {
           await Promise.all(exact.slice(i, i + 6).map(async url => {
@@ -226,7 +233,7 @@ export async function prepareReadingFilter(
   };
   if (!relatedWindow) return { ready, eligible };
   const freshAt = (card: Parameters<ReadingFilter>[0], at: number) => {
-    if (card.content_kind === "podcast_episode") return true;
+    if (card.content_kind === "podcast_episode") return !!relatedEpisodeEdition && isFreshProof(relatedEpisodeEdition, at);
     const url = card.canonical_url || card.url;
     const uploaded = typeof url === "string" ? relatedUploads.get(readingKey(url)) : undefined;
     return !!uploaded && isFreshProof(uploaded, at);
