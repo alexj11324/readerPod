@@ -256,6 +256,10 @@ assert trial("before_activate_schedule_drift")[1] == ["upload-W1","django-first"
 s,c=trial("after_activate_schedule_drift")
 assert s["worker"] == w1 and c == ["upload-W1","django-first","activate-W1","typed-proof"]
 
+def fixture_arrival(_gate, _worker, _budget):
+    m.time.sleep(8)
+
+
 def pair_trial(failures, competing=False, initial_drift=False):
     calls=[]
     def verify(expected,probe,get):
@@ -266,7 +270,8 @@ def pair_trial(failures, competing=False, initial_drift=False):
     def position(*args,**kwargs):
         calls.append("recheck")
         if initial_drift or (competing and len(calls)>1): raise m.ReleaseStepError(m.Reason.POSITION)
-    with patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
+    with patch.object(m, "await_worker_arrival", side_effect=fixture_arrival), \
+         patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
         try:
             assert m.pair(SimpleNamespace(verify=verify),plan,object(),"W-D",w1,direct=True)=={"worker":w1}
             return calls,wait.call_count,None
@@ -309,7 +314,8 @@ def retry_actual_transport(wrap):
         return {"worker":expected["worker_version"]}
     signer=SimpleNamespace(next_request=lambda *args,nonce:("https://synthetic.invalid/v1/ops/release-ready",nonce,nonce))
     gate=SimpleNamespace(verify=verify,NoRedirect=m.urllib.request.HTTPRedirectHandler)
-    with patch.object(m,"check_position") as position,patch.object(m.time,"sleep") as wait, \
+    with patch.object(m, "await_worker_arrival", side_effect=fixture_arrival), \
+         patch.object(m,"check_position") as position,patch.object(m.time,"sleep") as wait, \
          patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)):
         assert m.pair(gate,plan,signer,"W-D",w1,direct=True)=={"worker":w1}
         assert (position.call_count,wait.call_count,len(requests))==(2,2,2)
@@ -318,36 +324,152 @@ def retry_actual_transport(wrap):
 retry_actual_transport(False)
 retry_actual_transport(True)
 
-def observed_edge_race(permanent=False):
+def observed_edge_race(outcome):
     from contextlib import contextmanager
-    elapsed=[0.0]
-    events=[]
-    @contextmanager
-    def opener(req,timeout):
-        events.append(("signed HTTP",elapsed[0]))
-        if elapsed[0]<=3.11 or permanent:
-            raise m.urllib.error.HTTPError(req.full_url,404,"masked",{},None)
-        yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
-            read=lambda n:m.json.dumps({"nonce":"a"*32}).encode())
-    def verify(expected,probe,get):
-        assert probe("a"*32)=={"nonce":"a"*32}
-        return {"worker":expected["worker_version"]}
-    def sleep(seconds):
-        events.append(("wait",seconds))
-        elapsed[0]+=seconds
-    signer=SimpleNamespace(next_request=lambda *args,nonce:("https://synthetic.invalid/v1/ops/release-ready",nonce,nonce))
-    gate=SimpleNamespace(verify=verify,NoRedirect=m.urllib.request.HTTPRedirectHandler)
-    with patch.object(m,"check_position",side_effect=lambda *a,**k:events.append(("position",elapsed[0]))), \
-         patch.object(m.time,"monotonic",side_effect=lambda:elapsed[0]),patch.object(m.time,"sleep",side_effect=sleep), \
-         patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)):
-        try:
-            assert m.pair(gate,plan,signer,"W-D",w1,direct=True)=={"worker":w1} and not permanent
-        except m.ReleaseStepError as error:
-            assert permanent and error.reason==error.latest==m.Reason.PROBE_404
-    assert events==[("wait",8),("position",8),("signed HTTP",8)]
+    from email.message import Message
 
-observed_edge_race()
-observed_edge_race(permanent=True)
+    elapsed = [0.0]
+    events = []
+    def request_ticket(phase, worker, *, nonce):
+        assert phase == "W-D" and worker == w1
+        events.append(("ticket", round(elapsed[0], 3)))
+        return ("https://synthetic.invalid/v1/ops/release-ready", nonce, "synthetic-ticket")
+
+    @contextmanager
+    def opener(req, timeout):
+        if req.full_url == "https://synthetic.invalid/health":
+            assert req.get_header("X-readerpod-observe-version") == "1"
+            assert req.get_header("Cache-control") == "no-cache" and 0 < timeout <= 2
+            assert req.get_header("X-readerpod-release-ticket") is None
+            assert not req.has_header("Cloudflare-workers-version-overrides")
+            if outcome == "late_candidate":
+                if elapsed[0] == 0:
+                    elapsed[0] += 0.7
+                elif round(elapsed[0], 3) == 12.7:
+                    elapsed[0] += 1.999
+            events.append(("arrival HTTP", round(elapsed[0], 3)))
+            if outcome in {"redirect", "unauthorized", "throttle"}:
+                code = {"redirect": 302, "unauthorized": 401, "throttle": 429}[outcome]
+                raise m.urllib.error.HTTPError(req.full_url, code, "invalid arrival transport", {}, None)
+            headers = Message()
+            if outcome != "absent" and (elapsed[0] >= 2 or outcome in {"cached", "duplicate"}):
+                headers.add_header("Cache-Control", "public, max-age=60" if outcome == "cached" else "private, no-store")
+                before_candidate = outcome == "old" or (outcome == "late_candidate" and elapsed[0] < 16)
+                headers.add_header("X-ReaderPod-Worker-Version", old if before_candidate else w1)
+                if outcome == "duplicate":
+                    headers.add_header("X-ReaderPod-Worker-Version", w1)
+                if outcome == "positive_age":
+                    headers.add_header("Age", "1")
+                if outcome == "proxy_hit":
+                    headers.add_header("CF-Cache-Status", "HIT")
+            yield SimpleNamespace(status=200, headers=headers)
+            return
+        assert req.full_url == "https://synthetic.invalid/v1/ops/release-ready"
+        assert req.get_header("X-readerpod-release-ticket") == "synthetic-ticket"
+        events.append(("signed HTTP", round(elapsed[0], 3)))
+        if outcome == "signed_404":
+            raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
+        yield SimpleNamespace(status=200, headers={"Cache-Control":"private, no-store"},
+            read=lambda n:m.json.dumps({"nonce": "a"*32}).encode())
+
+    def verify(expected, probe, get):
+        if outcome == "proof_reserve_exhausted":
+            elapsed[0] = 69
+        assert probe("a"*32) == {"nonce": "a"*32}
+        return {"worker": expected["worker_version"]}
+
+    def position(*args, **kwargs):
+        events.append(("position", round(elapsed[0], 3)))
+        if outcome == "drift":
+            raise m.ReleaseStepError(m.Reason.POSITION)
+
+    signer = SimpleNamespace(next_request=request_ticket)
+    gate = SimpleNamespace(verify=verify, NoRedirect=m.urllib.request.HTTPRedirectHandler, OPERATOR_HOST="synthetic.invalid")
+    with patch.object(m, "check_position", side_effect=position), \
+         patch.object(m.time, "monotonic", side_effect=lambda: elapsed[0]), \
+         patch.object(m.time, "sleep", side_effect=lambda s: elapsed.__setitem__(0, elapsed[0]+s)), \
+         patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=opener)):
+        try:
+            assert m.pair(gate, plan, signer, "W-D", w1, direct=True) == {"worker": w1}
+            assert outcome in {"candidate", "late_candidate"}
+        except m.ReleaseStepError as error:
+            reason = {
+                "signed_404": m.Reason.PROBE_404, "drift": m.Reason.POSITION,
+                "proof_reserve_exhausted": m.Reason.DEADLINE,
+            }.get(outcome, m.Reason.EDGE_ARRIVAL)
+            assert outcome not in {"candidate", "late_candidate"} and error.reason == reason
+            if outcome == "signed_404":
+                assert error.latest == reason
+    if outcome in {"candidate", "signed_404"}:
+        assert events == [("arrival HTTP", 0), ("arrival HTTP", 3),
+                          ("position", 3), ("ticket", 3), ("signed HTTP", 3)]
+    elif outcome == "late_candidate":
+        assert ("arrival HTTP", 14.699) in events
+        assert events[-4:] == [("arrival HTTP", 17.699), ("position", 17.699),
+                               ("ticket", 17.699), ("signed HTTP", 17.699)]
+    else:
+        assert not any(kind in {"ticket", "signed HTTP"} for kind, _ in events)
+        assert elapsed[0] == {"drift": 3, "redirect": 0, "unauthorized": 0, "throttle": 0,
+                              "proof_reserve_exhausted": 69}.get(
+            outcome, m.DIRECT_EDGE_ARRIVAL_SECONDS,
+        )
+
+
+for outcome in ("candidate", "late_candidate", "signed_404", "old", "absent", "cached",
+                "duplicate", "positive_age", "proxy_hit", "drift", "redirect", "unauthorized",
+                "throttle", "proof_reserve_exhausted"):
+    observed_edge_race(outcome)
+
+def real_arrival_wall_alarm(blocked):
+    from contextlib import contextmanager
+    from email.message import Message
+
+    events = []
+    started = m.time.monotonic()
+    original = m.signal.getsignal(m.signal.SIGALRM)
+
+    @contextmanager
+    def opener(_request, timeout):
+        events.append("arrival")
+        # A resolver/header path need not heed the socket timeout.
+        m.time.sleep(0.18 if blocked else 0.02)
+        events.append("headers")
+        headers = Message()
+        headers["Cache-Control"] = "private, no-store"
+        headers["X-ReaderPod-Worker-Version"] = w1
+        yield SimpleNamespace(status=200, headers=headers)
+
+    def verify(*_args, **_kwargs):
+        assert not blocked
+        events.append("signed-gate")
+        remaining, interval = m.signal.getitimer(m.signal.ITIMER_REAL)
+        # Verify that finishing the inner observation did not grant a fresh
+        # 120ms outer timer or accidentally leave the 45ms alarm running.
+        expected = 0.12 - (m.time.monotonic() - started)
+        assert interval == 0 and abs(remaining - expected) < 0.015
+        m.time.sleep(0.18)
+        raise AssertionError("outer wall deadline was not restored")
+
+    def no_ticket(*_args, **_kwargs):
+        raise AssertionError("wall-deadline fixture must not mint a ticket")
+
+    gate = SimpleNamespace(OPERATOR_HOST="synthetic.invalid", verify=verify, NoRedirect=m.urllib.request.HTTPRedirectHandler)
+    with patch.object(m, "DIRECT_PROOF_SECONDS", 0.12), patch.object(m, "DIRECT_EDGE_ARRIVAL_SECONDS", 0.045), \
+         patch.object(m, "DIRECT_ATTEMPT_HTTP_SECONDS", 0.03), patch.object(m, "check_position"), \
+         patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=opener)):
+        try:
+            m.pair(gate, plan, SimpleNamespace(next_request=no_ticket), "W-D", w1, direct=True)
+            raise AssertionError("expected bounded interruption")
+        except m.ReleaseStepError as error:
+            assert error.reason == (m.Reason.EDGE_ARRIVAL if blocked else m.Reason.DEADLINE)
+    assert events == (["arrival"] if blocked else ["arrival", "headers", "signed-gate"])
+    assert m.signal.getitimer(m.signal.ITIMER_REAL) == (0, 0)
+    assert m.signal.getsignal(m.signal.SIGALRM) == original
+
+
+real_arrival_wall_alarm(blocked=True)
+real_arrival_wall_alarm(blocked=False)
+
 
 def slow_direct_receipt(legacy=False):
     from contextlib import contextmanager
@@ -381,7 +503,8 @@ def slow_direct_receipt(legacy=False):
         "https://synthetic.invalid/v1/ops/release-ready", nonce, "isolated-fixture-ticket"
     ))
     gate = SimpleNamespace(verify=verify, NoRedirect=m.urllib.request.HTTPRedirectHandler)
-    with patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)), \
+    with patch.object(m, "await_worker_arrival", side_effect=fixture_arrival), \
+         patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)), \
          patch.object(m.time,"monotonic",side_effect=lambda: elapsed[0]), \
          patch.object(m.time,"sleep",side_effect=lambda s:elapsed.__setitem__(0,elapsed[0]+s)), \
          patch.object(m,"check_position"):
@@ -412,7 +535,8 @@ def deadline_trial():
             get("GET","/synthetic")
         raise AssertionError("late success must not be considered")
     gate=SimpleNamespace(verify=verify,cf=control)
-    with patch.object(m.time,"monotonic",side_effect=lambda:clock[0]), \
+    with patch.object(m, "await_worker_arrival", side_effect=fixture_arrival), \
+         patch.object(m.time,"monotonic",side_effect=lambda:clock[0]), \
          patch.object(m,"check_position"),patch.object(m.time,"sleep",side_effect=lambda t:clock.__setitem__(0,clock[0]+t)) as wait:
         try:m.pair(gate,plan,object(),"W-D",w1,direct=True);assert False
         except m.ReleaseStepError as error:
@@ -422,7 +546,8 @@ def deadline_trial():
 deadline_trial()
 
 # Actual interruption, not only simulated per-call budget.
-with patch.object(m,"DIRECT_PROOF_SECONDS",0.02),patch.object(m,"DIRECT_EDGE_GRACE_SECONDS",0),patch.object(m,"check_position"):
+with patch.object(m,"DIRECT_PROOF_SECONDS",0.02), \
+     patch.object(m,"await_worker_arrival",side_effect=fixture_arrival),patch.object(m,"check_position"):
     try:
         m.pair(SimpleNamespace(verify=lambda *args,**kwargs:m.time.sleep(2)),plan,object(),"W-D",w1,direct=True)
         assert False

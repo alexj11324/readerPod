@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { privateReleaseProbe } from "../release-readiness.ts";
+import { privateReleaseProbe, releaseArrivalHeaders } from "../release-readiness.ts";
 
 test("protected artifact readiness requires a matching, expiring Ed25519 ticket", async t => {
   const events=[];t.mock.method(console,"info",(...args)=>events.push(args));
@@ -105,4 +105,29 @@ test("protected artifact readiness requires a matching, expiring Ed25519 ticket"
   }
   assert.deepEqual(events.slice(startEvents).map(e=>e[1].stage),["forward_begin","request_aborted","forward_begin","request_aborted"]);
   assert(!JSON.stringify(events).includes("offline-private-abort-message"));
+});
+
+test("opt-in credentialless health marker uses only the observed Worker version", () => {
+  const old = "99999999-9999-4999-8999-999999999999";
+  const candidate = "11111111-1111-4111-8111-111111111111";
+  const host = "ops.example.test";
+  const url = `https://${host}/health`;
+  const headers = { "X-ReaderPod-Observe-Version": "1" };
+  const env = { RELEASE_VERIFY_HOST: host, RELEASE_PAIR_MODE: "artifact-v1", RELEASE_VERSION: { id: candidate },
+    RELEASE_VERIFY_DJANGO_SOURCE: "synthetic-should-not-leak" };
+  const request = new Request(url, { headers });
+  assert.deepEqual(releaseArrivalHeaders(request, env), {
+    "Cache-Control": "private, no-store", Vary: "X-ReaderPod-Observe-Version",
+    "X-ReaderPod-Worker-Version": candidate,
+  });
+  assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_VERSION: { id: old } })["X-ReaderPod-Worker-Version"], old);
+  for (const request of [new Request(url), new Request(url, { method: "HEAD", headers }),
+    new Request(url + "?probe=fixture", { headers }), new Request(url + "/", { headers }),
+    new Request("https://other.example.test/health", { headers }),
+    new Request(url, { headers: { "X-ReaderPod-Observe-Version": "1, 1" } })]) {
+    assert.equal(releaseArrivalHeaders(request, env), undefined);
+  }
+  assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_VERSION: undefined }), undefined);
+  assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_VERSION: { id: "untrusted" } }), undefined);
+  assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_PAIR_MODE: undefined }), undefined);
 });

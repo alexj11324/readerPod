@@ -12,7 +12,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import {
   READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
 } from "./reading-verify-observation";
-import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe } from "./release-readiness";
+import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
@@ -3197,7 +3197,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           folio_summary: FOLIO_SUMMARY_PROMPT_VERSION,
           folio_qa: FOLIO_QA_AI_PROMPT_VERSION,
         },
-      });
+      }, { headers: releaseArrivalHeaders(request, env) });
     }
     if (url.pathname === "/v1/ops/canary") {
       return handleOpsCanary(request, env, ctx);
