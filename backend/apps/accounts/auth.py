@@ -40,6 +40,40 @@ def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
     return ""
 
 
+def _clerk_identity(token: str, *, enrollment: bool = False) -> tuple[str, str] | None:
+    jwks_url = settings.CLERK_JWKS_URL
+    issuer = settings.CLERK_ISSUER
+    if not jwks_url or (enrollment and not issuer):
+        return None
+    try:
+        signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
+        options: dict[str, Any] = {"verify_aud": bool(settings.CLERK_AUDIENCE)}
+        if enrollment:
+            options["require"] = ["sub", "exp"]
+        args: dict[str, Any] = {"algorithms": ["RS256"], "options": options}
+        if issuer:
+            args["issuer"] = issuer
+        if settings.CLERK_AUDIENCE:
+            args["audience"] = settings.CLERK_AUDIENCE
+        payload = jwt.decode(token, signing_key.key, **args)
+        subject = payload.get("sub")
+        email = payload.get("email")
+        if not isinstance(subject, str) or not 1 <= len(subject) <= 128:
+            return None
+        return subject, (email[:254] if isinstance(email, str) else "")
+    except Exception:
+        return None
+
+
+class ClerkEnrollmentIdentityAuth(HttpBearer):
+    """Verify a Clerk session for setup without creating or selecting a local profile."""
+
+    def authenticate(self, request: Any, token: str) -> tuple[str, str] | None:
+        if request.headers.get("X-Worker-Secret") or request.headers.get("X-ReaderPod-Api-User-Id"):
+            return None
+        return _clerk_identity(token, enrollment=True)
+
+
 class ClerkBearerAuth(HttpBearer):
     """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
 
@@ -78,25 +112,11 @@ class ClerkBearerAuth(HttpBearer):
         if worker_user is not None:
             return worker_user
 
-        jwks_url = settings.CLERK_JWKS_URL
-        if not jwks_url:
+        identity = _clerk_identity(token)
+        if identity is None:
             return None
         try:
-            signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
-            decode_kwargs: dict[str, Any] = {"algorithms": ["RS256"]}
-            if settings.CLERK_ISSUER:
-                decode_kwargs["issuer"] = settings.CLERK_ISSUER
-            if settings.CLERK_AUDIENCE:
-                decode_kwargs["audience"] = settings.CLERK_AUDIENCE
-            else:
-                decode_kwargs["options"] = {"verify_aud": False}
-
-            payload = jwt.decode(token, signing_key.key, **decode_kwargs)
-            clerk_user_id = payload.get("sub")
-            if not clerk_user_id:
-                return None
-
-            return self._resolve_profile(clerk_user_id, payload.get("email") or "")
+            return self._resolve_profile(*identity)
         except Exception:
             return None
 

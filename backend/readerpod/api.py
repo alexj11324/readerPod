@@ -1,11 +1,13 @@
 import logging
 from typing import Literal
 
+from django.db import transaction
 from django.http import StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.auth import ClerkBearerAuth, ClerkEnrollmentIdentityAuth
+from apps.accounts.models import UserProfile
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -18,6 +20,8 @@ from apps.ingestion.api import router as ingestion_router
 from apps.ingestion.internal_api import router as ingestion_internal_router
 from apps.library.api import router as library_router
 from apps.sync.api import router as sync_router
+from apps.sync.models import ErasureRequest
+from readerpod.release_readiness import mounted_artifact_id
 from apps.translation.api import router as translation_router
 from apps.translation.api import user_preferences_router as translation_prefs_router
 
@@ -28,6 +32,44 @@ api = NinjaAPI(
     version="0.7.0",
     auth=clerk_auth,
 )
+
+@api.post("/users/session/initialize", auth=ClerkEnrollmentIdentityAuth(), include_in_schema=False)
+def initialize_native_product_account(request):
+    """A no-data, same-artifact receipt for a genuine first or returning Clerk session."""
+    mounted = mounted_artifact_id()
+
+    def reply(status, payload):
+        result = api.create_response(request, payload, status=status)
+        result["Cache-Control"] = "private, no-store"
+        result["Vary"] = "Authorization"
+        if status == 200:
+            result["X-ReaderPod-Django-Artifact"] = mounted
+        if status == 401:
+            result["WWW-Authenticate"] = "Bearer"
+        return result
+
+    unavailable = {"code": "account_initialization_unavailable"}
+    if not mounted or mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact"):
+        return reply(503, unavailable)
+    if (request.GET or request.content_type != "application/json" or
+            request.headers.get("Content-Length") != "2" or request.body != b"{}"):
+        return reply(400, {"code": "invalid_account_initialization"})
+
+    subject, email = request.auth
+    with transaction.atomic():
+        # Serialize with deletion of the existing profile when there is one.
+        existing = UserProfile.objects.select_for_update().filter(clerk_user_id=subject).first()
+        if ErasureRequest.objects.filter(clerk_user_id=subject).exists():
+            return reply(401, {"code": "sign_in_required"})
+        if existing is None:
+            # The historical implementation blanked completed subjects and
+            # asserted Clerk deletion without issuer evidence. Never guess
+            # that a missing identity is new when those receipts are present.
+            if ErasureRequest.objects.filter(clerk_user_id="", status=ErasureRequest.Status.COMPLETED).exists():
+                return reply(503, unavailable)
+            UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={"email": email})
+    return reply(200, {"policy": "readerpod-account-v1", "ready": True})
+
 
 api.add_router("/library", library_router, tags=["library"])
 api.add_router("/feeds", ingestion_router, tags=["feeds"])

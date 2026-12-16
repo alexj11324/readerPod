@@ -366,6 +366,55 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
 }
 
+const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
+
+async function initializeNativeProductAccount(request: Request, env: Env, url: URL): Promise<Response> {
+  const headers = {"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+  const denied = () => Response.json({code:"sign_in_required"},{status:401,headers:{...headers,"WWW-Authenticate":"Bearer"}});
+  const invalid = () => Response.json({code:"invalid_account_initialization"},{status:400,headers});
+  const unavailable = () => Response.json({code:"account_initialization_unavailable"},{status:503,headers});
+  const authorization = request.headers.get("Authorization") || "";
+  const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization);
+  // This one explicit product setup endpoint accepts no delegated/admin or personal API credential.
+  if (!match || authorization.length > 16392 || request.headers.has("X-Worker-Secret") ||
+      request.headers.has("X-ReaderPod-Api-User-Id")) return denied();
+  const identity = await verifyClerkJWT(match[1], env);
+  if (!identity.ok || !identity.sub) return denied();
+  if (request.method !== "POST") {
+    return Response.json({code:"method_not_allowed"},{status:405,headers:{...headers,Allow:"POST"}});
+  }
+  if (url.pathname !== PRODUCT_ACCOUNT_INITIALIZATION || url.search ||
+      request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return invalid();
+  try {
+    const body = await readBoundedBytes(new Response(request.body),65,8000);
+    if (!body.length || body.length > 64 ||
+        !/^\s*\{\s*\}\s*$/.test(new TextDecoder("utf-8",{fatal:true}).decode(body))) return invalid();
+  } catch {
+    return invalid();
+  }
+  if (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT)) return unavailable();
+
+  const reply = await fetchPairedDiscoverBackend(env,new Request(new URL(PRODUCT_ACCOUNT_INITIALIZATION,url),{
+    method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2"},
+    body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+  })).catch(()=>null);
+  if (reply?.status === 401) return denied();
+  if (reply?.status !== 200 || !reply.headers.get("Cache-Control")?.split(",").some(v=>v.trim()==="no-store")) {
+    return unavailable();
+  }
+  try {
+    const bytes = await readBoundedBytes(reply,129,8000);
+    if (bytes.length > 128) return unavailable();
+    const receipt = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if (receipt?.policy !== "readerpod-account-v1" || receipt.ready !== true ||
+        Object.keys(receipt).length !== 2) return unavailable();
+    return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+  } catch {
+    return unavailable();
+  }
+}
+
 function hasValidWorkerSecret(request: Request, env: Env): boolean {
   return hasValidInternalWorkerSecret(request, env);
 }
@@ -3265,6 +3314,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (!isBackendReservedPath(url.pathname)) {
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
+    }
+
+    if (endpointPath === PRODUCT_ACCOUNT_INITIALIZATION) {
+      return initializeNativeProductAccount(request,env,url);
     }
 
     let verifiedApiUserId: string | undefined;
