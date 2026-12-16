@@ -24,7 +24,7 @@ plan={"original_worker":old,"w0_source":base_source,"from_digest":d0,"to_digest"
       "migration_leaf_digest":base_schema,"app_path":base_app,"account_id":"fixture-account","worker_name":"fixture-worker"}
 env={"GITHUB_ACTIONS":"true","GITHUB_REF":"refs/heads/main","READERPOD_PROTECTED_RELEASE":"production-approved",
      "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"], "GITHUB_REPOSITORY":m.custody.REPOSITORY,"REVIEWED_TARGET":"exact-fixture","GITHUB_RUN_ID":"1234"}
-def trial(fault=None,override=None):
+def trial(fault=None,override=None,*,race=False):
     state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
     receipt_reads = []
     class Signer:
@@ -36,13 +36,20 @@ def trial(fault=None,override=None):
         VERSION=m.re.compile(r"[a-f0-9-]{36}"),
         normalize=lambda *_: {"container":{"rollout_complete": True, "active_image_digests": [state["image"]],
                                           "running_instance_count": 1}}))
+    if race:
+        # Exercise the real signer, ordered verifier and exact pair evaluator.
+        gate = m.load_gate()
+        gate.OPERATOR_HOST = "fixture.invalid"
+        gate.A = gate.gate.ACCOUNT = plan["account_id"]
+        gate.WORKER = gate.gate.WORKER = plan["worker_name"]
+        gate.IMAGE_PREFIX = f"registry.cloudflare.com/{gate.A}/{gate.APP}@"
     def snapshot(_):
         return dict(app_path=plan["app_path"],worker_version=state["worker"],active_rollout_id=state["rollout"],
            container_image=gate.IMAGE_PREFIX+state["image"],app_version=state["app_version"])
-    def cf(method, route):
+    def cf(method, route, *, timeout=None):
         assert method == "GET"
         if route == plan["app_path"] + "/instances-v2":
-            return []
+            return [{"status":{"state":"running"}, "image":gate.IMAGE_PREFIX+state["image"]}] if race else []
         if route == plan["app_path"] + "/rollouts/" + rollback:
             return {"id": rollback, "target_version": 139, "status": "completed",
                     "description": "ReaderPod protected rollback-django " + plan["change_id"] + " run:1234",
@@ -61,8 +68,9 @@ def trial(fault=None,override=None):
             "target_configuration": {"image": gate.IMAGE_PREFIX + d1},
         }
     def authority(get):
-        assert get is cf
+        assert race or get is cf
         return plan["app_path"], {
+            "name":gate.APP if race else "fixture", "scheduling_policy":"default",
             "version": state["app_version"], "active_rollout_id": state["rollout"],
             "configuration": {"image": gate.IMAGE_PREFIX + state["image"]},
         }, {"id":"12121212-1212-4121-8121-121212121212",
@@ -95,7 +103,7 @@ def trial(fault=None,override=None):
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
         if worker == old and fault == "competing_revision_after_worker_restore":
             state["app_version"] += 1
-    def prove(g,p,signer,phase,worker,*,direct):
+    def prove(g,p,signer,phase,worker,*,direct,recheck_owner=None):
         assert direct
         assert (state["worker"],state["image"],phase)==(w1,d1,"W-D")
         calls.append("typed-proof")
@@ -113,7 +121,49 @@ def trial(fault=None,override=None):
             calls.append("restored-health")
             if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
             if fault=="after_deep_competing_revision":state["app_version"] += 1
-        for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,ReleaseSigner=Signer,rendered=render,upload=upload,activate=activate,pair=prove).items():
+        if race:
+            from contextlib import contextmanager
+            from email.message import Message
+            elapsed, signed, arrivals = [0.0], [], []
+            @contextmanager
+            def opener(req, timeout):
+                if req.full_url == "https://fixture.invalid/health":
+                    actual = old if len(arrivals) < 2 else w1
+                    arrivals.append(actual)
+                    headers = Message()
+                    headers.add_header("Cache-Control", "private, no-store")
+                    headers.add_header("X-ReaderPod-Worker-Version", actual)
+                    yield SimpleNamespace(status=200, headers=headers)
+                    return
+                assert req.full_url.startswith("https://fixture.invalid/v1/ops/release-ready?nonce=")
+                nonce = req.full_url.split("=")[1]
+                signed.append((nonce, req.get_header("X-readerpod-release-ticket")))
+                if len(signed) == 1:
+                    # 49831556478: two old, then new health, then a signed GET to old.
+                    assert arrivals == [old, old, w1]
+                    elapsed[0] += 4.794
+                    if fault == "revision_drift":
+                        state["app_version"] += 1
+                    raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
+                assert len(signed) == 2 and len(arrivals) == 4
+                assert receipt_reads == [old, w1] and calls[-1] == "recheck-main"
+                assert signed[0][0] != nonce and signed[0][1] != signed[1][1]
+                if fault == "second_404":
+                    raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
+                if fault == "second_timeout":
+                    raise TimeoutError()
+                proof = dict(nonce=nonce, workerVersion=w1, djangoSource=plan["source"],
+                             djangoArtifact=plan["artifact_id"], migrationLeafDigest=base_schema,
+                             pendingMigrations=0, dbVendor="postgresql")
+                yield SimpleNamespace(status=200, headers={"Cache-Control":"private, no-store"},
+                                      read=lambda n: json.dumps(proof).encode())
+            stack.enter_context(patch.object(m.time, "monotonic", side_effect=lambda: elapsed[0]))
+            stack.enter_context(patch.object(m.time, "sleep", side_effect=lambda t: elapsed.__setitem__(0, elapsed[0]+t)))
+            stack.enter_context(patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=opener)))
+        else:
+            stack.enter_context(patch.object(m, "ReleaseSigner", Signer))
+            stack.enter_context(patch.object(m, "pair", prove))
+        for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,rendered=render,upload=upload,activate=activate).items():
             stack.enter_context(patch.object(m,name,val))
         def incumbent(_gate, _baseline, _capability):
             assert (state["worker"], state["image"]) == (old, d0)
@@ -146,6 +196,10 @@ def trial(fault=None,override=None):
                 raise RuntimeError("prior signer remains active")
             return baseline
         def main_position(*_):
+            if race and signed:
+                calls.append("recheck-main")
+                if fault == "reserve_exhausted":
+                    elapsed[0] = 69
             if (fault == "canonical_changed" and calls == ["upload-W1"]) or (
                 fault == "canonical_changed_before_worker" and calls == ["upload-W1","django-first"]
             ):
@@ -164,6 +218,10 @@ def trial(fault=None,override=None):
             assert isinstance(error,m.DirectReleaseHold)
             assert "private-artifact" not in str(error)
             assert "synthetic readiness" not in str(error)
+            if race:
+                expected_reason = {"second_404":"proof_http_404", "second_timeout":"timeout",
+                                   "revision_drift":"competing_rollout", "reserve_exhausted":"proof_deadline_exhausted"}
+                assert f"reason=proof_http_404 latest_reason={expected_reason[fault]}" in str(error)
             if fault=="proof_fail":
                 assert "stage=verify_signed_pair reason=operation_failed rollback=exact_incumbent_deep_ready" in str(error)
             if fault=="rollback_failure":
@@ -177,7 +235,10 @@ def trial(fault=None,override=None):
             if fault == "competing_revision_after_worker_restore":
                 assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
         result = [json.loads(line) for line in emitted.getvalue().splitlines() if line.startswith("{")]
-        if fault in ("proof_fail","canonical_changed_before_worker"):
+        if race:
+            assert calls.count("recheck-main") == 1
+            assert len(signed) == (1 if fault in ("revision_drift", "reserve_exhausted") else 2)
+        if fault in ("proof_fail","canonical_changed_before_worker","second_404","second_timeout","reserve_exhausted"):
             assert len(result) == 1
             assert result[0]["restored"] == {
                 "worker":old,"deployment":"12121212-1212-4121-8121-121212121212", "rollout":rollback,
@@ -191,6 +252,16 @@ def trial(fault=None,override=None):
         else:
             assert result == []
     return state,calls
+def signed_race(fault):
+    _, calls = trial(fault, race=True)
+    expected = ["upload-W1", "django-first", "activate-W1", "recheck-main"]
+    if fault and fault != "revision_drift":
+        expected += ["restore-incumbent", "rollback-django", "restored-health"]
+    assert calls == expected
+
+for scenario in (None, "second_404", "second_timeout", "revision_drift", "reserve_exhausted"):
+    signed_race(scenario)
+
 assert trial()[1]==["upload-W1","django-first","activate-W1","typed-proof"]
 s,c=trial("proof_fail");assert (s["worker"],s["image"])==(old,d0) and c[-3:]==["restore-incumbent","rollback-django","restored-health"]
 s,c=trial("before_receipt"); assert s["image"]==d1 and c==["upload-W1","django-first"]
@@ -273,7 +344,8 @@ def pair_trial(failures, competing=False, initial_drift=False):
     with patch.object(m, "await_worker_arrival", side_effect=fixture_arrival), \
          patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
         try:
-            assert m.pair(SimpleNamespace(verify=verify),plan,object(),"W-D",w1,direct=True)=={"worker":w1}
+            assert m.pair(SimpleNamespace(verify=verify),plan,object(),"W-D",w1,direct=True,
+                          recheck_owner=lambda: calls.append("unexpected confirmation")) == {"worker":w1}
             return calls,wait.call_count,None
         except m.ReleaseStepError as error:
             return calls,wait.call_count,(error.reason,error.latest)
