@@ -2,25 +2,21 @@
 
 This is the current-capability backend cut, not the later signed-only or
 publisher-quota cut. Keep one direct 100% application activation in the
-existing protected production environment. The reviewed repository config
-removes only the obsolete 05:00 declaration. The rendered upload preserves
-both existing schedules, including the quarter-hour trigger, and neither
-workflow writes provider schedules. Routes, permissions, secrets, provider
-behavior and the PostgreSQL schema are unchanged. Schedule reconciliation
-requires separate approval and remains outside this application cut.
+existing protected production environment. This later acquisition cut preserves
+the already-running quarter-hour schedule. Neither workflow writes provider
+schedules or changes routes, permissions, secrets, or the PostgreSQL schema.
 
 ## Acceptance
 
-- The incumbent Worker must match the exact successful protected Worker-only
-  activation and its typed final tuple. Independently verify the untouched
-  deployed Django producer manifest, scheduler-owned completed rollout, and
-  running image. A failed prior run, a shared repository name, a source-only
-  check, or an old signer ticket cannot establish the current pair.
-- The reviewed application pins are the #314 and #289 main runtime trees and
-  unchanged migration leaves. The only structural Worker config difference
-  allowed is removing the legacy 05:00 cron declaration. Preserve both actual
-  provider schedules when uploading and activating the application version.
-  A changed binding, runtime target or schedule state holds.
+- Bind the incumbent to the exact completed prior protected Django/Worker
+  pair and its signed typed result. Verify the immutable producer manifest,
+  original completed scheduler operation, current app revision, running image
+  and sole current Worker. A failed run or expired signer is never new authority.
+- Require the reviewed #320/#315 merge to be ancestral to the exact target with
+  its matching runtime trees and unchanged migration leaves. Require identical
+  stock Worker config and exactly the
+  existing quarter-hour schedule, before and after the application activation.
+
 - Keep the existing protected owner/environment, exact canonical CI/artifact,
   fresh signed Worker/Django confirmation, and same-scope rollback checks.
   The protected workflows require successful main push runs of Backend CI and
@@ -36,7 +32,6 @@ requires separate approval and remains outside this application cut.
   Do not use this procedure to roll back a later signed-only or quota release
   to an incompatible incumbent.
 - After authorized deployment, verify the exact Worker/Django pair and ordinary
-  current-capability smoke. Before separately reconciling schedules, verify
-  the actual handler ignores obsolete invocations and the retained quarter-hour
-  trigger still supplies the normal jobs. Check the provider schedules again
-  without a second application cut or forcing a paid replay.
+  current-capability smoke, with the same sole schedule. Do not force a paid
+  replay or perform a second application cut. Coordinate application activation
+  outside the normal 05:00 UTC collection or any active collection lease.

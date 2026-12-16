@@ -22,7 +22,7 @@ def denied(call):
 
 config = c.unique_json((Path(__file__).parent.parent / "infra/wrangler.jsonc").read_bytes())
 stock = deepcopy(config)
-stock["triggers"]["crons"] = [c.QUARTER_HOUR, c.LEGACY]
+stock["triggers"]["crons"] = [c.QUARTER_HOUR]
 render = deepcopy(config)
 c.check_config(stock, render)
 assert render == stock
@@ -30,38 +30,38 @@ denied(lambda: c.check_config(stock, {**config, "compatibility_flags": []}))
 denied(lambda: c.check_config(stock, {**config, "triggers": {"crons": []}}))
 denied(lambda: c.unique_json('{"cron":false,"cron":true}'))
 
-workflow = ".github/workflows/resume-readerpod-worker.yml"
+workflow = ".github/workflows/deploy-readerpod-paired-protected.yml"
 repo = {"full_name": c.REPOSITORY}
-run = {"id": c.W_RUN, "workflow_id": 454612785, "run_attempt": 1, "event": "workflow_dispatch", "head_branch": "main",
+run = {"id": c.W_RUN, "workflow_id": 454588242, "run_attempt": 1, "event": "workflow_dispatch", "head_branch": "main",
            "head_sha": c.WORKER_SOURCE, "path": workflow, "status": "completed", "conclusion": "success",
            "repository": repo, "head_repository": repo}
 
 
 def verify_run(data):
-    c.check_run(data, run=c.W_RUN, source=c.WORKER_SOURCE, workflow=454612785, path=workflow)
+    c.check_run(data, run=c.W_RUN, source=c.WORKER_SOURCE, workflow=454588242, path=workflow)
 
 
 verify_run(run)
 for change in ({"id": 49692092013, "conclusion": "failure"}, {"run_attempt": 2},
-               {"head_repository": {"full_name": "unreviewed/fork"}}, {"head_sha": c.DJANGO_SOURCE}):
+               {"head_repository": {"full_name": "unreviewed/fork"}}, {"head_sha": "c" * 40}):
     denied(lambda change=change: verify_run({**run, **change}))
 receipt = {"worker": c.WORKER, "source": c.DJANGO_SOURCE, "container_digest": c.DJANGO_IMAGE, "db": "postgresql"}
 step = {"name": c.RUN_STEP, "number": c.RUN_STEP_NUMBER, "status": "completed", "conclusion": "success",
-        "started_at": "2026-12-16T01:37:02Z", "completed_at": "2026-12-16T01:37:46Z"}
+        "started_at": "2026-12-16T03:54:08Z", "completed_at": "2026-12-16T03:56:15Z"}
 line = c.SIGNED_AT + " " + json.dumps(receipt)
 c.check_receipt("2026-12-16T01:37:02.001Z \x1b[36;1mstep annotation\x1b[0m\n" + line + "\n", step)
 c.check_receipt(line + "\r\n", step)
 denied(lambda: c.check_receipt(c.SIGNED_AT + " " + json.dumps({**receipt, "db": "sqlite"}), step))
 denied(lambda: c.check_receipt("\n".join([line]*2), step))
 denied(lambda: c.check_receipt(c.SIGNED_AT + ' {"worker":"a","worker":"b"}', step))
-denied(lambda: c.check_receipt("ft-owned-forward\t" + c.RUN_STEP + "\t" + line, step))
-denied(lambda: c.check_receipt(line.replace(c.SIGNED_AT, "2026-12-16T01:37:45.7622582Z"), step))
-for override in ({"number": 8}, {"name": c.CHECK_STEP}, {"conclusion": "failure"},
-                 {"completed_at": "2026-12-16T01:37:45Z"},
-                 {"started_at": "2026-12-16T01:37:47Z"}, {"started_at": "2026-12-16T01:37:02"}):
+denied(lambda: c.check_receipt("paired\t" + c.RUN_STEP + "\t" + line, step))
+denied(lambda: c.check_receipt(line.replace(c.SIGNED_AT, "2026-12-16T03:56:14.7622582Z"), step))
+for override in ({"number": 7}, {"name": c.CHECK_STEP}, {"conclusion": "failure"},
+                 {"completed_at": "2026-12-16T03:56:14Z"},
+                 {"started_at": "2026-12-16T03:56:16Z"}, {"started_at": "2026-12-16T01:37:02"}):
     denied(lambda override=override: c.check_receipt(line, {**step, **override}))
 
-previous = {"source": c.DJANGO_SOURCE, "change_id": "readerpod-ft-302-20261216", "artifact_id": c.DJANGO_ARTIFACT,
+previous = {"source": c.DJANGO_SOURCE, "change_id": c.PREVIOUS_CHANGE, "artifact_id": c.DJANGO_ARTIFACT,
                 "from_digest": c.DJANGO_PRIOR_IMAGE, "to_digest": c.DJANGO_IMAGE, "migration_leaf_digest": c.LEAF,
                 "app_path": c.APP_PATH, "account_id": "synthetic", "worker_name": "synthetic"}
 candidate = {"account_id": "synthetic", "app_path": c.APP_PATH, "worker_name": "synthetic",
@@ -88,9 +88,9 @@ denied(lambda: verify_zip({**previous, "migration_leaf_digest": "fixture"}, cand
 denied(lambda: verify_zip(previous,candidate,extra=True))
 denied(lambda: c.check_prior_manifest(b"not the exact archive", candidate))
 
-application = {"version": 137, "configuration": {"image": "fixture@" + c.DJANGO_IMAGE}}
-receipt = {"id": c.ROLLOUT, "target_version": 137, "status": "completed",
-    "description": "ReaderPod protected django-first readerpod-ft-302-20261216",
+application = {"version": c.DJANGO_APP_REVISION, "configuration": {"image": "fixture@" + c.DJANGO_IMAGE}}
+receipt = {"id": c.ROLLOUT, "target_version": c.DJANGO_APP_REVISION, "status": "completed",
+    "description": "ReaderPod protected django-first " + c.PREVIOUS_CHANGE,
     "current_configuration": {"image": "fixture@" + c.DJANGO_PRIOR_IMAGE},
     "target_configuration": {"image": "fixture@" + c.DJANGO_IMAGE}}
 running = {"configuration": {"image": "fixture@" + c.DJANGO_IMAGE}, "rollout_complete": True,
@@ -102,7 +102,7 @@ def cf(method, path):
     assert method == "GET", "current-capability scope cannot write provider triggers"
     reads.append(path)
     if path.endswith("/schedules"):
-        return [{"cron": c.QUARTER_HOUR}, {"cron": c.LEGACY}]
+        return [{"cron": c.QUARTER_HOUR}]
     if path.endswith("/instances-v2"):
         return []
     assert path == f"{c.APP_PATH}/rollouts/{c.ROLLOUT}"
@@ -116,21 +116,21 @@ def fleet(_account, _worker, _deployed, _app, _instances):
 gate = SimpleNamespace(cf=cf, A="fixture", WORKER="fixture-worker", IMAGE_PREFIX="fixture@",
     authority=lambda _get: (c.APP_PATH, application, {"versions": [{"version_id": c.WORKER, "percentage": 100}]}),
     gate=SimpleNamespace(normalize=fleet, VERSION=c.re.compile(r"[a-f0-9-]{36}")))
-assert c.actual_incumbent(gate) == 137
+assert c.actual_incumbent(gate) == c.DJANGO_APP_REVISION
 assert reads == [f"{c.APP_PATH}/rollouts/{c.ROLLOUT}", f"{c.APP_PATH}/instances-v2",
                  "/workers/scripts/fixture-worker/schedules"]
 for key, invalid in (("rollout_complete", False), ("running_instance_count", 0), ("active_image_digests", [])):
     with patch.dict(running,{key:invalid}):
         denied(lambda: c.actual_incumbent(gate))
-with patch.dict(receipt, {"target_version": 138}):
+with patch.dict(receipt, {"target_version": c.DJANGO_APP_REVISION + 1}):
     denied(lambda: c.actual_incumbent(gate))
-with patch.dict(application, {"version": 138}):
+with patch.dict(application, {"version": c.DJANGO_APP_REVISION + 1}):
     denied(lambda: c.actual_incumbent(gate))
 with patch.dict(application, {"active_rollout_id": "11111111-1111-4111-8111-111111111111"}):
     denied(lambda: c.actual_incumbent(gate))
 with patch.dict(receipt, {"status": "running"}):
     denied(lambda: c.actual_incumbent(gate))
-with patch.object(gate, "cf", return_value=[{"cron": c.QUARTER_HOUR}]):
+with patch.object(gate, "cf", return_value=[{"cron": c.QUARTER_HOUR}, {"cron": "0 5 * * *"}]):
     denied(lambda: c.schedules_unchanged(gate))
 with patch.object(gate, "cf", return_value=[{"cron": c.QUARTER_HOUR}, {"cron": c.QUARTER_HOUR}]):
     denied(lambda: c.schedules_unchanged(gate))

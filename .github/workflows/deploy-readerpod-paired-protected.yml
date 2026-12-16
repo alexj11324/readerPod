@@ -80,7 +80,7 @@ jobs:
           test -n "$(git show "$W0:infra/workers/release-ticket.ts")"
           test "$(git rev-parse "$W0:infra/workers/release-ticket.ts")" = "$(git rev-parse "$GITHUB_SHA:infra/workers/release-ticket.ts")"
           if [[ "$PRELAUNCH_DIRECT" == true ]]; then
-            # Independently bound Worker-only activation plus exact Django custody.
+            # Independently bound previous protected pair and exact producer custody.
             [[ "$REVIEWED_TARGET" =~ ^[a-f0-9]{40}:[a-f0-9]{40}:[a-f0-9]{40}$ ]]
             test "$REVIEWED_TARGET" = "$GITHUB_SHA:$(git rev-parse "$GITHUB_SHA:backend"):$(git rev-parse "$GITHUB_SHA:infra")"
             python3 -B scripts/readerpod_current_capability.py \
@@ -90,7 +90,7 @@ jobs:
                   -f scripts/readerpod-exact-main-ci.jq >/dev/null
           else
             # The reviewed current-capability application cut cannot take the bridge or migration path.
-            test "$(git rev-parse "$GITHUB_SHA:infra")" != f13e1ce9a78045dc70fb119cf3380195348fe67f
+            test "$(git rev-parse "$GITHUB_SHA:infra")" != 41355c1aae2977c65a22bb835ba6fd0ac80ec65c
             # Any other stock behavior, schedule, asset or provider delta before W0 needs a new release plan.
             predecessor=d31cf609a5273b1789d700fee15028797f599842
             git diff --name-only "$predecessor" "$W0" | while IFS= read -r path; do
