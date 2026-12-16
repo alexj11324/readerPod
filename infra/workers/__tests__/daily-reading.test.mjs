@@ -4150,9 +4150,19 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     const [edge,first]=await checked("sections/top_picks?limit=50");
     assert.equal(lastPath,"/v1/discover/sections/top_picks");
     assert.ok(first.length>=20 && edge.next_cursor);
-    const [edgeRest,second]=await checked("sections/top_picks?limit=50&cursor="+encodeURIComponent(edge.next_cursor));
-    assert.equal(edgeRest.next_cursor,null);
-    assert.equal(new Set([...first,...second]).size,first.length+second.length);
+    let edgeNext=edge.next_cursor;
+    const cursors=new Set(), edgeSeen=new Set(first);
+    while(edgeNext) {
+      assert.ok(!cursors.has(edgeNext) && cursors.size <= release.recommendations.keys.length);
+      cursors.add(edgeNext);
+      const [page,keys]=await checked("sections/top_picks?limit=50&cursor="+encodeURIComponent(edgeNext));
+      for(const key of keys) {
+        assert.ok(!edgeSeen.has(key),"opaque continuation must not repeat an article");
+        edgeSeen.add(key);
+      }
+      assert.equal(page.continuation_state,page.next_cursor?"scan":"end");
+      edgeNext=page.next_cursor;
+    }
     const [pg,pgIds]=await checked("sections/for_you?limit=50");
     assert.equal(lastPath,"/v1/discover/sections/for_you");
     assert.equal(pg.next_cursor,olderCursor);

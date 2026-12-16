@@ -6353,7 +6353,9 @@ export async function handleDiscoverFeed(
   // Ranking-only omission must not become an affirmative availability count.
   // Keep the established bounded proof where the whole inventory fits; for
   // a larger inventory retain the existing per-window authority budget.
-  const authorityItems = recommendationKeys && canCheckTogether(readableItems) ? readableItems : homeItems;
+  const fullInventoryFits = canCheckTogether(readableItems) &&
+    (!loadProjection || readableItems.length <= MAX_REFRESH_WINDOW);
+  const authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
   const checkWholeWindow = canCheckTogether(authorityItems);
   const unresolved = new Set<string>();
   const authority = checkWholeWindow ? await servingAuthority(env, snapshot, authorityItems, unresolved) : undefined;
