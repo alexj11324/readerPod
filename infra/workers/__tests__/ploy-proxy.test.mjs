@@ -81,4 +81,7 @@ test("handlePloySiteProxy falls back to built-in legal page when Ploy upstream r
   assert.equal(res.status, 200);
   const body = await res.text();
   assert.match(body, /Privacy Policy/);
+  assert.match(body, /Clerk.*authenticate your account/);
+  assert.match(body, /Google account identifier, email address, and any basic profile information Google provides/);
+  assert.match(body, /Signing in with Google does not grant ReaderPod access to your Gmail messages/);
 });
