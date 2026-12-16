@@ -33,7 +33,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|\.github/workflows/readerpod-release-eligibility\.yml|scripts/readerpod-release-eligibility\.mjs|scripts/readerpod-release-eligibility\.test\.mjs|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
+          if grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|scripts/readerpod_release_coordinator\.py|scripts/readerpod-release-coordinator-smoke\.py|\.github/workflows/build-readerpod-release\.yml|\.github/workflows/readerpod-release-eligibility\.yml|scripts/readerpod-release-eligibility\.mjs|scripts/readerpod-release-eligibility\.test\.mjs|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -148,6 +148,7 @@ jobs:
           python -B scripts/readerpod-prelaunch-direct-smoke.py
           python -B scripts/readerpod-current-capability-smoke.py
           python -B scripts/readerpod-release-custody-smoke.py
+          python -B scripts/readerpod-release-coordinator-smoke.py
       - name: Protected ReaderPod Worker inventory offline gate
         working-directory: .
         run: python -B scripts/readerpod-ordered-cloudflare-rollout.py self-test
