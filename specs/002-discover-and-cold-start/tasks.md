@@ -199,3 +199,8 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [x] Add read-only command, shared settlement digest, and PostgreSQL-backed test cases.
 - [ ] Run matched Linux PostgreSQL acceptance and verify a naturally completed receipt after normal protected release. Do not replay intake.
+
+## #299: final publisher exposure
+
+- [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
+- [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.
