@@ -810,7 +810,12 @@ public final class ReaderPodAppStore {
 
     private func synchronizeDiscoverOrdering(to lease: LiveServicesManager.ClerkSessionLease?) {
         guard discoverOrderingLease != lease else { return }
+        resetDiscoverSessionCache()
         discoverOrderingLease = lease
+    }
+
+    internal func resetDiscoverSessionCache() {
+        discoverOrderingLease = nil
         discoverRequests = DiscoverRequestOrdering()
         isLoadingDiscover = false
         clearVisibleDiscoverFeed()

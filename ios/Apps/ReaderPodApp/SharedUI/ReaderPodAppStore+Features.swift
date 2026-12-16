@@ -1129,6 +1129,7 @@ public extension ReaderPodAppStore {
     }
 
     internal func clearLocalCachesAndNotifications() {
+        resetDiscoverSessionCache()
         LiveTranslationCache.shared.clearAll()
         ArticleDocumentProjectionCache.shared.clearAll()
         ArticleAISummaryCache.shared.clearAll()
@@ -1136,12 +1137,8 @@ public extension ReaderPodAppStore {
         AuthorAvatarCache.clearMemoryCache()
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
 
-        // Clear local disk & memory caches (Discover feed, LiveTranslationCache disk store,
-        // folio summaries, author directory, remote image cache, and URLCache).
+        // Preserve the existing explicit disk cleanup for legacy ReaderPod caches.
         let fileManager = FileManager.default
-        if let discoverCacheURL = LiveDiscoverService.cacheFileURL {
-            try? fileManager.removeItem(at: discoverCacheURL)
-        }
         if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let readerPodCacheDir = cachesBase.appendingPathComponent("ReaderPod", isDirectory: true)
             let translationCacheURL = readerPodCacheDir.appendingPathComponent("translations_v1.json", isDirectory: false)
