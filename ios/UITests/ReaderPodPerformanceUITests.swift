@@ -90,27 +90,45 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         let prose = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", bodyMarker, bodyMarker)
         let staticMarker = reader.staticTexts.matching(prose).firstMatch
         let textMarker = reader.textViews.matching(prose).firstMatch
+        let window = app.frame
+        let viewport = reader.frame.intersection(window.insetBy(dx: 4, dy: 88))
+        guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty else {
+            XCTFail("Expected a finite Reader viewport.")
+            return
+        }
+        func visibleFrame(_ marker: XCUIElement) -> CGRect? {
+            guard marker.exists else { return nil }
+            let frame = marker.frame
+            guard !frame.isNull, !frame.isInfinite, !frame.isEmpty else { return nil }
+            let visible = viewport.intersection(frame)
+            guard !visible.isNull, visible.width >= min(frame.width, 64),
+                  visible.height >= min(frame.height, 24) else { return nil }
+            return frame
+        }
         let marker: XCUIElement
-        if staticMarker.waitForExistence(timeout: 4), staticMarker.isHittable {
+        if staticMarker.waitForExistence(timeout: 4), visibleFrame(staticMarker) != nil {
             marker = staticMarker
-        } else if textMarker.waitForExistence(timeout: 4), textMarker.isHittable {
+        } else if textMarker.waitForExistence(timeout: 4), visibleFrame(textMarker) != nil {
             marker = textMarker
         } else {
             XCTFail("Expected the rendered synthetic article text before measuring.")
             return
         }
+        guard let initial = visibleFrame(marker) else {
+            XCTFail("Synthetic prose disappeared before measuring.")
+            return
+        }
 
-        // Run the motion control outside the metric recording. A short or
-        // immobile surface must not produce a misleading hitch measurement.
-        let initialY = marker.frame.midY
+        // Selectable prose need not have a native tap target. Establish its
+        // actual movement before recording hitch metrics, not inside them.
         reader.swipeUp(velocity: .fast)
-        let moved = !marker.exists || !marker.isHittable || initialY - marker.frame.midY > 24
+        let moved = visibleFrame(marker).map { initial.midY - $0.midY > 24 } ?? true
         guard moved else {
             XCTFail("The rendered article did not move enough to benchmark scrolling.")
             return
         }
         reader.swipeDown(velocity: .fast)
-        guard marker.waitForExistence(timeout: 8), marker.isHittable else {
+        guard marker.waitForExistence(timeout: 8), visibleFrame(marker) != nil else {
             XCTFail("The synthetic fixture could not return to the measurement start.")
             return
         }
