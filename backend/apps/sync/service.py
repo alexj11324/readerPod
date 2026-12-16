@@ -2,8 +2,8 @@ import hashlib
 import io
 import json
 import re
-import secrets
 import zipfile
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -30,8 +30,6 @@ from apps.library.storage import (
 )
 from apps.sync.models import (
     EntitlementEvent,
-    ErasureAuditReceipt,
-    ErasureRequest,
     ExportJob,
     Highlight,
     ListeningProgress,
@@ -44,7 +42,6 @@ from apps.sync.models import (
 
 TOMBSTONE_RETENTION_DAYS = 30
 EXPORT_TTL_HOURS = 24
-REQUIRED_CONFIRMATION_PHRASE = "DELETE MY ACCOUNT"
 
 
 class ExportArchiveStore:
@@ -1696,33 +1693,22 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
     return deleted
 
 
-def initiate_and_execute_erasure(
-    *,
-    user: UserProfile,
-    confirmation_phrase: str,
-    recent_auth_token: str,
-) -> tuple[ErasureRequest, ErasureAuditReceipt, str]:
-    """Execute verifiable permanent erasure of Zone B rows, Zone C private assets, and R2 prefixes."""
-    if confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
-        raise ValueError("Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.")
-    if not recent_auth_token or len(recent_auth_token.strip()) < 8 or "expired" in recent_auth_token.lower():
-        raise ValueError("Recent step-up authentication token is missing or stale.")
+@dataclass(frozen=True)
+class OwnerStoragePurgeResult:
+    pg_rows_deleted: dict[str, int]
+    deleted_r2_prefixes: list[str]
+    r2_objects_deleted: int
+    r2_verified_empty: bool
 
+
+def _purge_owner_application_storage(*, user: UserProfile) -> OwnerStoragePurgeResult:
+    """Delete owner-owned application data; never certify identity or processor erasure.
+
+    The public account API stays disconnected until an authorized workflow can freeze
+    user access and verify every required deletion action.
+    """
     user_id = user.id
-    clerk_user_id = user.clerk_user_id
-    receipt_token = secrets.token_urlsafe(32)
-    receipt_token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
-    user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
-
     with transaction.atomic():
-        erasure_req = ErasureRequest.objects.create(
-            user_id=user_id,
-            clerk_user_id=clerk_user_id,
-            status=ErasureRequest.Status.PURGING_PG,
-            receipt_token_hash=receipt_token_hash,
-            workflow_instance_id=f"wf-erasure-{uuid4().hex[:12]}",
-        )
-
         pg_deleted: dict[str, int] = {}
         for label, qs in (
             ("notes", Note.objects.filter(user_id=user_id)),
@@ -1765,38 +1751,7 @@ def initiate_and_execute_erasure(
         user_count, _ = UserProfile.objects.filter(id=user_id).delete()
         pg_deleted["user_profile"] = user_count
 
-        erasure_req.status = ErasureRequest.Status.PURGING_R2
-        erasure_req.save(update_fields=["status", "updated_at"])
-
-        deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
-            user_id
-        )
-
-        erasure_req.status = ErasureRequest.Status.COMPLETED
-        erasure_req.clerk_user_id = ""  # Strip PII on completion
-        erasure_req.save(update_fields=["status", "clerk_user_id", "updated_at"])
-
-        receipt = ErasureAuditReceipt.objects.create(
-            erasure_request_id=erasure_req.id,
-            user_id_sha256=user_id_sha256,
-            pg_rows_deleted_json=pg_deleted,
-            r2_deleted_prefixes_json=deleted_prefixes,
-            r2_objects_deleted=r2_deleted_count,
-            r2_verified_empty=r2_verified_empty,
-            clerk_deleted=True,
-        )
-
-    return erasure_req, receipt, receipt_token
-
-
-def get_erasure_status_by_token(
-    *, job_id: UUID, receipt_token: str
-) -> tuple[ErasureRequest, ErasureAuditReceipt | None] | None:
-    erasure_req = ErasureRequest.objects.filter(id=job_id).first()
-    if erasure_req is None or not receipt_token:
-        return None
-    token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
-    if not secrets.compare_digest(token_hash, erasure_req.receipt_token_hash):
-        return None
-    receipt = ErasureAuditReceipt.objects.filter(erasure_request_id=erasure_req.id).first()
-    return erasure_req, receipt
+        prefixes, objects_deleted, verified_empty = _purge_r2_prefixes_for_user(user_id)
+        if not verified_empty:
+            raise RuntimeError("Owner storage could not be verified empty.")
+    return OwnerStoragePurgeResult(pg_deleted, prefixes, objects_deleted, verified_empty)

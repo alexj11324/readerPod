@@ -158,19 +158,24 @@ class OpenAIGatewayTranslationClient:
         *,
         system_prompt: str,
         user_prompt: str,
+        omit_log_payload: bool = False,
     ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
         gateway = self._gateway_client()
         translation_metadata = cloudflare_ai_gateway_metadata(
-            action="translation:card_metadata",
+            action="translation:full_text" if omit_log_payload else "translation:card_metadata",
             trigger="user_tap_translate",
         )
+        headers = {"cf-aig-metadata": translation_metadata}
+        if omit_log_payload:
+            # Cache bypass is independent of logging and says nothing about processor retention.
+            headers.update({"cf-aig-skip-cache": "true", "cf-aig-collect-log-payload": "false"})
         if gateway.is_vertex_configured() and self._can_call_gateway(
             "google_vertex_ai:gemini-3.8-flash"
         ):
             vertex_result = gateway.vertex_generate_json(
                 prompt=user_prompt,
                 system_instruction=system_prompt,
-                extra_headers={"cf-aig-metadata": translation_metadata},
+                extra_headers=headers,
             )
             if vertex_result is not None:
                 return vertex_result
@@ -183,7 +188,7 @@ class OpenAIGatewayTranslationClient:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                extra_headers={"cf-aig-metadata": translation_metadata},
+                extra_headers=headers,
             )
         return None
 
@@ -245,6 +250,7 @@ class OpenAIGatewayTranslationClient:
         result = self._request_json_translation(
             system_prompt="You are a precise long-form translator. Output valid JSON only.",
             user_prompt=prompt,
+            omit_log_payload=True,
         )
         if result is not None:
             data, resp = result

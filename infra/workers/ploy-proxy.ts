@@ -50,6 +50,17 @@ export async function handlePloySiteProxy(
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
+  // App Review and the signed app must read the same versioned privacy notice.
+  // Keep the rest of the marketing site on its existing origin.
+  const privacyPage = incomingUrl.pathname === "/privacy" || incomingUrl.pathname === "/privacy/";
+  if (privacyPage && (request.method === "GET" || request.method === "HEAD")) {
+    const page = handlePublicSiteRoute("/privacy");
+    if (page) {
+      return request.method === "HEAD"
+        ? new Response(null, { status: page.status, headers: page.headers })
+        : page;
+    }
+  }
   const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
   const publicOrigin =
     incomingUrl.hostname === "getreaderpod.app" || incomingUrl.hostname === "www.getreaderpod.app"
