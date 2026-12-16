@@ -194,3 +194,8 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [x] Define the joined acceptance contract and add deterministic offline regression cases.
 - [ ] Validate durable eligibility, observed refresh latency, matched deployment/rollback, PostgreSQL and native interoperability; do not publish from shadow.
+
+## Exact daily source intake readback (#298)
+
+- [x] Add read-only command, shared settlement digest, and PostgreSQL-backed test cases.
+- [ ] Run matched Linux PostgreSQL acceptance and verify a naturally completed receipt after normal protected release. Do not replay intake.

@@ -128,6 +128,10 @@ class SourceCaptureEvidence(Schema):
         return self
 
 
+def capture_settlement_digest(day: str, capture: dict) -> str:
+    return sha256(json.dumps([day, capture], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
 def preserve_source_reviews(incoming, current):
     if REVIEW_METRICS_KEY in current:
         return {**incoming, REVIEW_METRICS_KEY: current[REVIEW_METRICS_KEY]}
