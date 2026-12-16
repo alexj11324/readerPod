@@ -254,6 +254,12 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
 
     const captured = [];
     setContainerFetchForTests(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/v1/library/imports/existing-readable") {
+        assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
+        return new Response(null, { status: 404 });
+      }
+      assert.equal(path, "/v1/library/imports");
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
