@@ -133,7 +133,7 @@ def retry_actual_transport(wrap):
     @contextmanager
     def opener(req,timeout):
         requests.append(req)
-        assert timeout==18
+        assert timeout==m.DIRECT_ATTEMPT_HTTP_SECONDS
         if len(requests)==1:
             raise m.urllib.error.URLError(TimeoutError("private")) if wrap else TimeoutError("private")
         yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
@@ -184,6 +184,56 @@ def observed_edge_race(permanent=False):
 
 observed_edge_race()
 observed_edge_race(permanent=True)
+
+def slow_direct_receipt(legacy=False):
+    from contextlib import contextmanager
+    elapsed = [0.0]
+    attempts = []
+    nonce = "b" * 32
+    proof = {
+        "nonce": nonce, "workerVersion": w1, "djangoSource": plan["source"],
+        "migrationLeafDigest": plan["migration_leaf_digest"], "pendingMigrations": 0,
+        "dbVendor": "postgresql", "djangoArtifact": plan["artifact_id"],
+    }
+
+    @contextmanager
+    def opener(req, timeout):
+        attempts.append(timeout)
+        assert req.get_header("X-readerpod-release-ticket") == "isolated-fixture-ticket"
+        elapsed[0] += min(timeout, 23)
+        if timeout < 23:
+            raise TimeoutError("isolated cold deadline")
+        yield SimpleNamespace(status=200, headers={"Cache-Control":"private, no-store"},
+                              read=lambda count: m.json.dumps(proof).encode())
+
+    def verify(expected, probe, get):
+        result = probe(nonce)
+        assert result == proof
+        assert result["workerVersion"] == expected["worker_version"]
+        assert result["djangoArtifact"] == expected["artifact_id"]
+        return result
+
+    signer = SimpleNamespace(next_request=lambda *args, nonce: (
+        "https://synthetic.invalid/v1/ops/release-ready", nonce, "isolated-fixture-ticket"
+    ))
+    gate = SimpleNamespace(verify=verify, NoRedirect=m.urllib.request.HTTPRedirectHandler)
+    with patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)), \
+         patch.object(m.time,"monotonic",side_effect=lambda: elapsed[0]), \
+         patch.object(m.time,"sleep",side_effect=lambda s:elapsed.__setitem__(0,elapsed[0]+s)), \
+         patch.object(m,"check_position"):
+        if legacy:
+            try:
+                m.signed_proof(signer, "W-D", w1, nonce, gate)
+                assert False
+            except TimeoutError:
+                assert elapsed[0] == 18 and attempts == [18]
+        else:
+            assert m.pair(gate, plan, signer, "W-D", w1, direct=True) == proof
+            assert attempts == [32] and elapsed[0] == 31
+            assert m.DIRECT_PROOF_SECONDS == 100
+
+slow_direct_receipt(legacy=True)
+slow_direct_receipt()
 
 def deadline_trial():
     clock=[0]

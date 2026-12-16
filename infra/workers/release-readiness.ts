@@ -56,24 +56,46 @@ export async function privateReleaseProbe(
       url.searchParams.getAll("nonce").length !== 1 || !workerServiceSecret) return unready();
   const internal = new URL("/v1/internal/release-ready", url);
   internal.searchParams.set("nonce", nonce);
+  // Log fixed milestones only after the protected gate and nonce shape pass.
+  const started = performance.now();
+  const observe = (stage: "forward_begin" | "forward_http" | "response_rejected" | "proof_ok" | "forward_error" | "request_aborted") =>
+    console.info("readerpod_release_proof", { stage, elapsed_ms: Math.round(performance.now() - started) });
+  const stopIfAborted = () => {
+    if (!request.signal.aborted) return false;
+    observe("request_aborted");
+    return true;
+  };
   try {
+    if (stopIfAborted()) return unready();
     // Fresh request: discard every incoming credential, cookie and header.
-    const result = await forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret } }));
-    if (result.status !== 200 || result.headers.get("cache-control") !== "private, no-store") return unready();
+    observe("forward_begin");
+    const result = await forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret }, signal: request.signal }));
+    if (stopIfAborted()) return unready();
+    observe("forward_http");
+    if (result.status !== 200 || result.headers.get("cache-control") !== "private, no-store") {
+      observe("response_rejected");
+      return unready();
+    }
     const proof: {
       nonce?: string; djangoSource?: string; migrationLeafDigest?: string; djangoArtifact?: string;
       pendingMigrations?: number; dbVendor?: string;
     } = await result.json();
+    if (stopIfAborted()) return unready();
     if (proof.nonce !== nonce || !/^[0-9a-f]{40}$/.test(proof.djangoSource ?? "") ||
         (artifactMode && proof.djangoSource !== env.RELEASE_VERIFY_DJANGO_SOURCE) ||
         !/^sha256:[0-9a-f]{64}$/.test(proof.migrationLeafDigest ?? "") ||
         proof.pendingMigrations !== 0 || proof.dbVendor !== "postgresql" ||
-        !matchesPairedDjango(env, proof.djangoArtifact)) return unready();
+        !matchesPairedDjango(env, proof.djangoArtifact)) {
+      observe("response_rejected");
+      return unready();
+    }
+    observe("proof_ok");
     return Response.json({ nonce, workerVersion, djangoSource: proof.djangoSource,
       migrationLeafDigest: proof.migrationLeafDigest, pendingMigrations: 0, dbVendor: "postgresql",
       ...(env.RELEASE_PAIR_MODE ? { djangoArtifact: proof.djangoArtifact } : {}),
     }, { headers });
   } catch {
+    if (!stopIfAborted()) observe("forward_error");
     return unready();
   }
 }
