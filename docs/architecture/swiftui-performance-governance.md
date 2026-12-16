@@ -97,6 +97,8 @@ xcodebuild -project ios/ReaderPod.xcodeproj \
 : "${READERPOD_PERF_BODY:?synthetic visible prose marker required}"
 : "${READERPOD_PERF_DERIVED_DATA:?managed worktree-local DerivedData required}"
 : "${READERPOD_PERF_XCRESULT:?unique retained result path required}"
+# Use the installed repository-standard XcodeGen in this dedicated worktree.
+(cd ios && xcodegen generate) || exit $?
 TEST_RUNNER_READERPOD_PERF_QUEUE_TITLE="$READERPOD_PERF_QUEUE_TITLE" \
 TEST_RUNNER_READERPOD_PERF_BODY="$READERPOD_PERF_BODY" \
 xcodebuild -project ios/ReaderPod.xcodeproj \
