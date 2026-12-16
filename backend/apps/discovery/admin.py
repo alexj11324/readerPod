@@ -103,6 +103,8 @@ class ArticlePairRelationAdmin(admin.ModelAdmin):
 
 @admin.register(DiscoverDailyRunLedger)
 class DiscoverDailyRunLedgerAdmin(admin.ModelAdmin):
+    readonly_fields = ("per_source_metrics",)
+
     list_display = (
         "run_date",
         "status",

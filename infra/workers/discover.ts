@@ -23,7 +23,8 @@ import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnly
 import type { PublisherObserver } from "./publisher-observations";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
-import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
+import { publisherCaptureReceipt, sourceSettlementReceipt, type SourceSettlement } from "./discover-source-settlement";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
@@ -252,6 +253,7 @@ export interface DiscoverCatalogArticle {
 export interface DiscoverCatalogSnapshot {
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
+  collection_verified_empty?: true;
   version: 1;
   automated?: boolean;
   collection_only?: boolean;
@@ -3363,11 +3365,12 @@ export function observePublisherFeed(xml: string, source: DiscoverSourceDef, now
   return { sample: feedArticles(observation.preview, source, nowIso), metadata: observation.metadata };
 }
 
-function readSourceFeed(xml: string, source: DiscoverSourceDef) {
+function readSourceFeed(xml: string, source: DiscoverSourceDef, onRawEntryCount?: (count: number) => void) {
   if (!xml || xml.length < 40) return null;
   return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
     maxEntries: resolveDiscoverSourceItemBudget(source) * 2,
     includeGenerator: true,
+    onRawEntryCount,
   });
 }
 
@@ -3640,12 +3643,17 @@ function dailyRunMarkerKey(runDateUtc: string): string {
   return `discover/daily-run/v1/${runDateUtc}.json`;
 }
 
+export async function dailyDiscoverCollectionState(env: DiscoverEnv, day: string) {
+  const marker = await env.CONTENT_BUCKET?.get(dailyRunMarkerKey(day));
+  if (!marker) return "due";
+  return marker.customMetadata?.source_capture === "verified_empty" ? "verified_empty" : "collected";
+}
+
 export async function isDailyDiscoverRunDue(
   env: DiscoverEnv,
   runDateUtc: string = new Date().toISOString().slice(0, 10)
 ): Promise<boolean> {
-  if (!env.CONTENT_BUCKET) return true;
-  return (await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc))) === null;
+  return (await dailyDiscoverCollectionState(env, runDateUtc)) === "due";
 }
 
 interface HnStoryLike {
@@ -3809,6 +3817,8 @@ async function fetchSingleFeed(
   publisherOwned?: true;
   publisherBinding?: string;
   notModified?: boolean;
+  settlement?: SourceSettlement["disposition"];
+  rawEntries?: number;
   etag?: string;
   lastModified?: string;
 }> {
@@ -3922,18 +3932,24 @@ async function fetchSingleFeed(
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
-    const envelope = completeRss ? await readFeedEnvelope(resp, { timeoutMs }) : null;
-    if (envelope?.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
-    const xml = envelope?.text ?? await readFeedText(resp, { timeoutMs });
+    const envelope = await readFeedEnvelope(resp, { timeoutMs });
+    if (completeRss && envelope.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
+    let rawCount: number | null = null;
     const channel = completeRss
-      ? parseCompleteCanonicalFeed(xml, source.feedUrl)
-      : readSourceFeed(xml, source);
+      ? parseCompleteCanonicalFeed(envelope.text, source.feedUrl)
+      : readSourceFeed(envelope.text, source, count => { rawCount = count; });
+    // Only a successful complete parse with neither raw entries nor a
+    // continuation proves this feed returned zero. Bounded parses still
+    // contribute a measured sample, never a complete publisher supply count.
+    const settlement = !channel ? "invalid_feed" : envelope.clipped || !!channel.next_page_url
+      ? "sampled" : rawCount === 0 ? "verified_empty_feed" : "parsed";
     const items = feedArticles(channel, source, nowIso, completeRss);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
     const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
       ? [source.domain, publisherHost(finalUrl)] : [];
-    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins,
+    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins, settlement,
+      rawEntries: rawCount ?? undefined,
       failure: items.length ? undefined : "no_eligible_items" };
   } catch {
     return { source, items: [], ok: false, ...(checkCustody ? { publisherOwned: true as const } : {}),
@@ -4655,12 +4671,52 @@ export async function refreshDiscoverCatalog(
     };
 
     if (options?.isolated) return snapshot;
-    if (items.length > 0) {
+    const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
+    const verifiedEmpty = scheduled && !items.length && activeSources.length > 0 &&
+      activeSources.every(source => settledBySource.get(sourceStateDigest(source))?.settlement === "verified_empty_feed");
+    if (verifiedEmpty) snapshot.collection_verified_empty = true;
+    if (items.length || (verifiedEmpty && isDiscoverCatalogPgSyncConfigured(env))) {
       if (env.CONTENT_BUCKET) {
+        const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
+          const reference = sourceStateDigest(source);
+          const result = settledBySource.get(reference);
+          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
+          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
+            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
+            : requiresDirectoryAuthority && !lifecycle ? "unverified"
+            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+            : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
+          return {
+            source: reference, feedRef: readingDigest(source.feedUrl), publisher: publisherHost(source.domain),
+            disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
+              : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
+            observed: result?.items.map(item => item.canonical_url) ?? [],
+            rawEntries: result?.rawEntries,
+            notAttempted,
+          };
+        }), isDiscoverCatalogPgSyncConfigured(env) ? items.filter(item => item.daily_feed_key)
+          .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
+        const publisherCapture = sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined;
+        const settlementByPublisher = new Map<string, NonNullable<typeof sourceSettlement>>();
+        for (const row of sourceSettlement ?? []) {
+          const entries = settlementByPublisher.get(row.publisher) ?? [];
+          entries.push(row);
+          settlementByPublisher.set(row.publisher, entries);
+        }
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
-          run: discoverCatalogRunPayload(snapshot),
+          run: { ...discoverCatalogRunPayload(snapshot), ...(publisherCapture ? {
+            source_capture: { completion: verifiedEmpty ? "verified_empty" : "items", publishers: publisherCapture.map(row => ({
+              publisher: row.publisher, sources: row.sources, status: row.status,
+              durable_captured_distinct: row.durableCapturedDistinct,
+              incomplete_source_observations: row.incompleteSourceObservations, dispositions: row.dispositions,
+              receipts: settlementByPublisher.get(row.publisher)?.map(source => ({
+                feed_ref: source.feedRef, disposition: source.disposition, raw_entries: source.rawEntries ?? null,
+                observed_distinct: source.observedDistinct, durable_captured_distinct: source.durableCapturedDistinct,
+              })),
+            })) },
+          } : {}) },
         };
         // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
@@ -4675,26 +4731,33 @@ export async function refreshDiscoverCatalog(
         // Publication order is deliberate. A source validator must never point
         // to an unpublished catalog. The completion marker is the last commit.
         const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
-        await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
+        if (!verifiedEmpty) await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
         await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), metadata);
         if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
         if (preparedMetadataTasks) await preparedMetadataTasks.send();
-        if (preparedPgSyncPayload) {
-          // The independent outbox reconciler republishes on a queue failure.
-          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
-        }
         const { items: _items, ...stats } = snapshot;
         await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
-          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at,
+          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at, sourceSettlement,
+          publisherCapture,
+          captureIntake: sourceSettlement && preparedPgSyncPayload?.items_fingerprint ? {
+            runDate: preparedPgSyncPayload.run_date, syncKey: preparedPgSyncPayload.sync_key,
+            outboxFingerprint: preparedPgSyncPayload.items_fingerprint,
+            settlementDigest: preparedPgSyncPayload.run?.source_capture_digest,
+          } : undefined,
           zero_background_ai: {
             translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
             embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,
           },
-        }), metadata);
+        }), verifiedEmpty ? { ...metadata, customMetadata: { source_capture: "verified_empty" } } : metadata);
+        if (preparedPgSyncPayload) {
+          // The marker and outbox must both be durable before the PG consumer
+          // can use a completed source settlement. Existing outbox retry stays.
+          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
       }
-      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
+      if (!verifiedEmpty) inMemoryCatalog = { snapshot, loadedAt: Date.now() };
     }
 
     capturePostHogEvent(

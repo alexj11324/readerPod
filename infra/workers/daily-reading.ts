@@ -7,7 +7,7 @@ import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-
 // A completed day requires per-article receipts and an approved serving projection.
 import { isEdgeCostKillSwitchActive } from "./cost-budget-guard";
 import {
-  assessCatalogBatch, isDailyDiscoverRunDue, isRecentAssessment, refreshDiscoverCatalog,
+  assessCatalogBatch, dailyDiscoverCollectionState, isRecentAssessment, refreshDiscoverCatalog,
   type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { inspectRecoveryOrigin } from "./discover-reading";
@@ -169,7 +169,13 @@ export async function scheduleDailyReading(
     return;
   }
   phase?.("marker");
-  const due = await isDailyDiscoverRunDue(env, day);
+  const collection = await dailyDiscoverCollectionState(env, day);
+  if (collection === "verified_empty") {
+    phase?.("retraction");
+    if (at.getUTCMinutes() === 0) await retractInactive(env);
+    return;
+  }
+  const due = collection === "due";
   phase?.("catalog");
   const current = due ? null : await readDailyCatalog(env, day).catch((error: Error) => {
     if (error.message !== "reading_catalog_not_current") throw error;
@@ -192,6 +198,10 @@ export async function scheduleDailyReading(
     }
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
+    if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
+      if (at.getUTCMinutes() === 0) await retractInactive(env);
+      return;
+    }
     if (!catalog.items.length) throw new Error("empty_daily_catalog");
     if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
   }

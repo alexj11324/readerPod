@@ -1847,3 +1847,71 @@ def test_only_explicit_revocations_for_exact_ids_not_paused_or_transient(catalog
         rows[case] for case in ("withdrawn", "preview", "real_hold")
     }
     assert catalog_sync_client.post(endpoint, headers=_AUTH, json={**request, "lane":"archive"}).status_code == 422
+
+
+@pytest.mark.parametrize("case", ["empty_dispositions", "bound_304", "failed", "unattempted", "truncated_parse", "mixed_old"])
+def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_sync_client, case):
+    receipt = {"feed_ref": "b" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+               "observed_distinct": 0, "durable_captured_distinct": 0}
+    row = {"publisher": "fixture.example.org", "sources": 1, "status": "zero_captured",
+           "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+           "dispositions": {"verified_empty_feed": 1}, "receipts": [receipt]}
+    if case == "empty_dispositions":
+        row["dispositions"] = {}
+    elif case == "mixed_old":
+        del row["receipts"]
+    else:
+        kind = {"bound_304": "conditional_unchanged", "failed": "unavailable", "unattempted": "not_attempted",
+                "truncated_parse": "parsed"}[case]
+        row["dispositions"] = {kind: 1}
+        receipt.update(disposition=kind, raw_entries=2 if case == "truncated_parse" else None,
+                       observed_distinct=1 if case == "truncated_parse" else None)
+    data = {"sync_key": "full:2026-12-16:run", "run_date": "2026-12-16", "run": {
+        "generated_at": "2026-12-16T05:02:00Z", "completion_time_source": "daily_run_marker",
+        "source_capture": {"completion": "items", "outbox_fingerprint": "a" * 64, "publishers": [row]},
+    }}
+    denied = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+    assert denied.status_code == 422
+    assert not DiscoverDailyRunLedger.objects.filter(run_date="2026-12-16").exists()
+
+
+def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client):
+    row = {
+        "publisher": "proof.example.org", "sources": 1, "status": "zero_captured",
+        "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+        "dispositions": {"verified_empty_feed": 1},
+        "receipts": [{"feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+                      "observed_distinct": 0, "durable_captured_distinct": 0}],
+    }
+    def report(char, minute, scope="run", rank="daily_run_marker", day="2026-12-16"):
+        import hashlib
+        import json
+
+        evidence = {"completion": "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
+        digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {
+            "sync_key": f"full:{day}:{scope}", "run_date": day,
+            "run": {"generated_at": f"2026-12-16T05:{minute:02d}:00Z", "completion_time_source": rank,
+                    "item_count": 0, "item_identity_fingerprint": "d" * 64,
+                    "source_capture": evidence, "source_capture_digest": digest},
+        }
+    endpoint = "/discover/catalog/upsert-batch"
+    for invalid in [report("a", 2, "chunk:0"), report("a", 2, day="2026-12-15")]:
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=invalid)
+        assert response.status_code == 400 and "X-ReaderPod-Source-Capture-Final" not in response.headers
+    assert not DiscoverDailyRunLedger.objects.exists()
+
+    newest = report("b", 3)
+    for _ in range(2):
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=newest)
+        assert response.status_code == 200
+        assert response.headers["X-ReaderPod-Source-Capture-Final"] == ("b" * 64 + ":" + newest["run"]["source_capture_digest"])
+    for stale in [report("a", 2), report("a", 4, rank="legacy_snapshot_generated_at"), report("a", 3)]:
+        response = catalog_sync_client.post(endpoint, headers=_AUTH, json=stale)
+        assert response.status_code == 409 and response.json()["code"] == "source_capture_superseded"
+        assert "X-ReaderPod-Source-Capture-Final" not in response.headers
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert response.headers["X-ReaderPod-Source-Capture-Superseded"] == (
+            stale["run"]["source_capture"]["outbox_fingerprint"] + ":" + stale["run"]["source_capture_digest"]
+        )
+    assert DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]["outbox_fingerprint"] == "b" * 64
