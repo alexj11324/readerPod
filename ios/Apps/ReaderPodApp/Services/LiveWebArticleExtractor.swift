@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import OSLog
 import ReaderPodCore
@@ -295,9 +294,6 @@ public enum LiveWebArticleExtractor {
             }) {
                 try await fetchAndExtractForAdmittedSession(url: url, lease: lease)
             }
-            if case .success = result, await LiveServicesManager.hasProductAdmission(lease) {
-                deleteCapturedSafariHTML(for: url)
-            }
             return result
         } catch let error as URLError where error.code == .userAuthenticationRequired {
             return .failure(.httpStatus(401))
@@ -336,23 +332,9 @@ public enum LiveWebArticleExtractor {
             return .success(xArticle)
         }
 
-        // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared it from Safari, preserve the original if authorization or retrieval fails.
-        guard await LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
-        if let capturedHTML = readCapturedSafariHTML(for: url) {
-            if let edgeFromCapture = try await extractViaEdgeWorker(url: url, html: capturedHTML, lease: lease) {
-                return .success(edgeFromCapture)
-            }
-            guard await LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
-            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-               fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
-                return .success(fromCapture)
-            }
-        }
-
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
         // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
-        if let edgeExtracted = try await extractViaEdgeWorker(url: url, html: nil, lease: lease) {
+        if let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease) {
             return .success(edgeExtracted)
         }
 
@@ -439,13 +421,12 @@ public enum LiveWebArticleExtractor {
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
     /// Returns `nil` on network error, non-HTML content (e.g. RSS/audio 422), or empty blocks so callers fall back locally.
     private static func extractViaEdgeWorker(
-        url: URL, html: String?, lease: LiveServicesManager.ProductReadLease
+        url: URL, lease: LiveServicesManager.ProductReadLease
     ) async throws -> ExtractedWebArticle? {
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extract")
 
         struct EdgeExtractRequest: Encodable {
             let url: String
-            let html: String?
         }
 
         struct EdgeExtractBlock: Decodable {
@@ -503,7 +484,7 @@ public enum LiveWebArticleExtractor {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.httpBody = try JSONEncoder().encode(
-                EdgeExtractRequest(url: url.absoluteString, html: html)
+                EdgeExtractRequest(url: url.absoluteString)
             )
 
             let (data, response) = try await LiveServicesManager.dataForProductRead(
@@ -2650,58 +2631,6 @@ public enum LiveWebArticleExtractor {
     }
 
     // MARK: - HTML Extraction
-
-    private static func safariCaptureFileURLs(for url: URL) -> [URL] {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.app.readerpod.shared"
-        ) else { return [] }
-        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        var keys: [String] = [
-            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.query = nil
-            comps.fragment = nil
-            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !keys.contains(canonical) {
-                keys.append(canonical)
-            }
-        }
-        return keys.map { key in
-            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            return capturesDir.appending(path: "\(digest).html")
-        }
-    }
-
-    public static func hasCapturedSafariHTML(for url: URL) -> Bool {
-        safariCaptureFileURLs(for: url).contains { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func readCapturedSafariHTML(for url: URL) -> String? {
-        for fileURL in safariCaptureFileURLs(for: url) {
-            if let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty {
-                return html
-            }
-        }
-        return nil
-    }
-
-    private static func deleteCapturedSafariHTML(for url: URL) {
-        for fileURL in safariCaptureFileURLs(for: url) where FileManager.default.fileExists(atPath: fileURL.path) {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-    }
-
-    /// Extracts a Safari Share Extension DOM capture for the given URL if present, deleting it only on success.
-    public static func consumeAndExtractCapturedSafariHTML(for url: URL) -> ExtractedWebArticle? {
-        guard let html = readCapturedSafariHTML(for: url),
-              let extracted = extractHTML(html: html, baseURL: url),
-              extracted.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 else {
-            return nil
-        }
-        deleteCapturedSafariHTML(for: url)
-        return extracted
-    }
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
     public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {

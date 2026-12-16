@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Observation
 import OSLog
@@ -108,7 +107,6 @@ public final class ShareViewController: UIViewController {
             self.model.sharedURL = url.absoluteString
             self.model.displayHost = Self.cleanHost(from: url)
             self.model.displaySubtitle = Self.cleanPreviewSubtitle(title: payload.title, url: url)
-            self.model.capturedFromSafari = payload.capturedFromSafari
             await self.writePendingImport(urlString: url.absoluteString, isInitialSave: true)
         }
     }
@@ -138,9 +136,7 @@ public final class ShareViewController: UIViewController {
                 model.libraryTags = result.existingTags
                 model.state = .saved
                 let announcement: String
-                if result.alreadyExists && model.capturedFromSafari {
-                    announcement = "Updated in ReaderPod from Safari."
-                } else if result.alreadyExists {
+                if result.alreadyExists {
                     announcement = "Already in ReaderPod."
                 } else {
                     announcement = "Saved to ReaderPod."
@@ -320,12 +316,11 @@ public final class ShareViewController: UIViewController {
     private struct SharedPayload: Sendable {
         let url: URL?
         let title: String?
-        let capturedFromSafari: Bool
     }
 
     private func extractSharedPayload() async -> SharedPayload {
         guard let items = extensionContext?.inputItems as? [NSExtensionItem] else {
-            return SharedPayload(url: nil, title: nil, capturedFromSafari: false)
+            return SharedPayload(url: nil, title: nil)
         }
         let rawTitle = items
             .compactMap { $0.attributedTitle?.string ?? $0.attributedContentText?.string }
@@ -334,41 +329,31 @@ public final class ShareViewController: UIViewController {
 
         let providers = items.flatMap { $0.attachments ?? [] }
 
-        // 1. Check Safari JavaScript Preprocessing payload first (provides rendered DOM + exact URL & title)
+        // Safari shares URL and title only until its matching signed capture scope is present.
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier) {
             if let captured = await Self.loadSafariPreprocessPayload(from: provider) {
-                var didCaptureHTML = false
-                if let html = captured.html, !html.isEmpty {
-                    Self.persistCapturedSafariHTML(html, for: captured.url)
-                    didCaptureHTML = true
-                }
-                return SharedPayload(
-                    url: captured.url,
-                    title: captured.title ?? rawTitle,
-                    capturedFromSafari: didCaptureHTML
-                )
+                return SharedPayload(url: captured.url, title: captured.title ?? rawTitle)
             }
         }
 
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.url.identifier) {
-                return SharedPayload(url: url, title: rawTitle, capturedFromSafari: false)
+                return SharedPayload(url: url, title: rawTitle)
             }
         }
 
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.plainText.identifier) {
-                return SharedPayload(url: url, title: rawTitle, capturedFromSafari: false)
+                return SharedPayload(url: url, title: rawTitle)
             }
         }
 
-        return SharedPayload(url: nil, title: rawTitle, capturedFromSafari: false)
+        return SharedPayload(url: nil, title: rawTitle)
     }
 
     private struct SafariPreprocessResult: Sendable {
         let url: URL
         let title: String?
-        let html: String?
     }
 
     private static func loadSafariPreprocessPayload(from provider: NSItemProvider) async -> SafariPreprocessResult? {
@@ -381,35 +366,10 @@ public final class ShareViewController: UIViewController {
             return nil
         }
         let title = (results["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let html = results["html"] as? String
         return SafariPreprocessResult(
             url: validURL,
-            title: (title?.isEmpty == false) ? title : nil,
-            html: html
+            title: (title?.isEmpty == false) ? title : nil
         )
-    }
-
-    nonisolated private static func persistCapturedSafariHTML(_ html: String, for url: URL) {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) else { return }
-        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
-        var keys: Set<String> = [
-            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.query = nil
-            comps.fragment = nil
-            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-                keys.insert(canonical)
-            }
-        }
-        for key in keys {
-            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            let fileURL = capturesDir.appending(path: "\(digest).html")
-            try? html.write(to: fileURL, atomically: true, encoding: .utf8)
-        }
     }
 
     private static func loadHTTPURL(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
@@ -486,7 +446,6 @@ final class InstantShareModel {
     var displayHost: String = ""
     var displaySubtitle: String = ""
     var alreadyInLibrary: Bool = false
-    var capturedFromSafari: Bool = false
     var idempotencyKey: String = UUID().uuidString.lowercased()
     var tags: [String] = []
     var libraryTags: [String] = []
@@ -801,7 +760,7 @@ private struct InstantShareSheetView: View {
         case .saved:
             Text(
                 model.alreadyInLibrary
-                    ? (model.capturedFromSafari ? "Updated from Safari" : "Already in ReaderPod")
+                    ? "Already in ReaderPod"
                     : "Saved to ReaderPod"
             )
                 .font(.title3.weight(.bold))
