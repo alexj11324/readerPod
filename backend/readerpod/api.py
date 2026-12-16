@@ -5,7 +5,7 @@ from django.http import StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.auth import ClerkBearerAuth, existing_product_auth
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -111,7 +111,7 @@ def deep_health(request):
     return api.create_response(request, payload, status=200 if ready else 503)
 
 
-@api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices", auth=existing_product_auth, tags=["reader-audio"])
 def list_official_tts_voices(request):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""
     from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
@@ -136,7 +136,7 @@ class SynthesizeSpeechRequest(Schema):
     voice_id: str = "en-US-AriaNeural"
 
 
-@api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
+@api.post("/reader-audio/audio/synthesize", auth=existing_product_auth, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     from apps.audio.tts_providers import UnifiedTTSService

@@ -4,7 +4,7 @@
 - **Date**: 2026-12-15
 - **Related Issue**: `#307`
 - **Decision record branch**: `docs/readerpod-dec15-decisions`
-- **Implementation references**: Implementation PR is not linked yet; follow the related issue for the exact branch and release evidence.
+- **Implementation references**: `work/307-verified-product-access` tracks the paired implementation. Follow #307 for exact tests and release evidence; the work branch is not a production receipt.
 - **Updates**: [ADR 0003](0003-ios-local-storage-auth-and-observability.md), [ADR-0014](ADR-0014-zone-a-discover-r2-prewarm-tts-and-video-cdn.md) (anonymous access only)
 
 ## Context

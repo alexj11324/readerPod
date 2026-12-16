@@ -106,3 +106,6 @@ class ExistingClerkBearerAuth(ClerkBearerAuth):
 
     def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
         return UserProfile.objects.filter(clerk_user_id=clerk_user_id).first()
+
+
+existing_product_auth = ExistingClerkBearerAuth()

@@ -14,9 +14,13 @@ from ninja import Query, Router, Schema, Status
 from ninja.security.base import AuthBase
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_shared_secret
+from apps.accounts.auth import (
+    ClerkBearerAuth,
+    _extract_header,
+    _get_worker_shared_secret,
+    existing_product_auth,
+)
 from apps.accounts.models import UserProfile
-from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
 from apps.discovery.author_provenance import screen_author_snapshot
 from apps.discovery.models import (
@@ -592,7 +596,7 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
 
 @router.get(
     "/resolve",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={200: AuthorRegistryResponseSchema, 400: ErrorResponseSchema},
     operation_id="resolveAuthorProfile",
 )
@@ -928,7 +932,7 @@ def trigger_author_enrichment(request: Any, payload: AuthorEnrichRequestSchema):
 
 @router.get(
     "/{author_id}/articles",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={
         200: AuthorArticlesPageResponseSchema,
         400: ErrorResponseSchema,
@@ -987,7 +991,7 @@ def get_author_articles(
 
 @router.get(
     "/{author_id}",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={200: AuthorRegistryResponseSchema, 404: ErrorResponseSchema},
     operation_id="getAuthorById",
 )
