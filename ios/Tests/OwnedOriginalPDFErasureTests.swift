@@ -44,6 +44,32 @@ final class OwnedOriginalPDFErasureTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: aURL.path))
         XCTAssertTrue(files.fileExists(atPath: bURL.path))
 
+        // A denied rename must not recursively delete any active originals.
+        let parent = aURL.deletingLastPathComponent().deletingLastPathComponent()
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+        XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
+            try LocalPDFOriginal.erase(owner: a, root: root)
+        })
+        XCTAssertEqual(try Data(contentsOf: aURL), contents)
+        XCTAssertEqual(try Data(contentsOf: bURL), contents)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+
+        // A failure after the rename is still a failed erasure. Only A's exact
+        // pending directory is retried; the active DB scope hasn't been cleared.
+        let ownerDirectory = aURL.deletingLastPathComponent()
+        let pending = parent.appendingPathComponent(".erasing-" + a, isDirectory: true)
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ownerDirectory.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pending.path) }
+        XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
+            try LocalPDFOriginal.erase(owner: a, root: root)
+        })
+        XCTAssertTrue(files.fileExists(atPath: pending.path))
+        XCTAssertFalse(files.fileExists(atPath: aURL.path))
+        XCTAssertEqual(try Data(contentsOf: bURL), contents)
+        XCTAssertNoThrow(try db.scopedLibrary(.account(a)))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pending.path)
+
         // Synthetic terminal receipt only; this test never contacts a real issuer.
         let receipt = try ErasureResponse.validated(response, statusCode: 200, expectedJob: job)
         XCTAssertEqual(receipt.status, .completed)

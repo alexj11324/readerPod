@@ -48,11 +48,28 @@ final class LocalPDFOriginal: Sendable, Equatable {
 
     static func erase(owner: String, root: URL) throws {
         let folder = try directory(owner: owner, root: root)
+        let pending = folder.deletingLastPathComponent().appendingPathComponent(".erasing-" + owner, isDirectory: true)
+        try removeIfPresent(pending)
         do {
-            try FileManager.default.removeItem(at: folder)
-        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
-            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
-            // Idempotent retry. Permission, I/O, and other errors are not success.
+            // A denied rename cannot partially remove the active original. If
+            // later removal fails, the existing receipt can retry this exact path.
+            try FileManager.default.moveItem(at: folder, to: pending)
+        } catch let error as NSError where missing(error) {
+            return
         }
+        try removeIfPresent(pending)
+    }
+
+    private static func removeIfPresent(_ url: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch let error as NSError where missing(error) {
+            // Idempotent retry; never treat permission or I/O failures as success.
+        }
+    }
+
+    private static func missing(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
     }
 }
