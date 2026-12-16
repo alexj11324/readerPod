@@ -6,12 +6,8 @@ on:
         description: Unique reviewed artifact ID
         required: true
         type: string
-      original_worker:
-        description: Exact original, unmodified Worker carrying all traffic
-        required: true
-        type: string
-      w0_source:
-        description: Reviewed exact source of the current Worker incumbent
+      reviewed_target:
+        description: Reviewed immutable source, backend and infra trees (source:backend:infra)
         required: true
         type: string
       change_id:
@@ -39,8 +35,7 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       ARTIFACT: ${{ inputs.artifact_id }}
-      ORIGINAL_WORKER: ${{ inputs.original_worker }}
-      W0_SOURCE: ${{ inputs.w0_source }}
+      REVIEWED_TARGET: ${{ inputs.reviewed_target }}
       CHANGE_ID: ${{ inputs.change_id }}
       BASE_IMAGE: ${{ inputs.python_base }}
     steps:
@@ -56,9 +51,7 @@ jobs:
       - name: Require exact CI, target and protected original Worker baseline
         run: |
           set -euo pipefail
-          [[ "$W0_SOURCE" =~ ^[a-f0-9]{40}$ ]]
           [[ "$ARTIFACT" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$ORIGINAL_WORKER" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
           [[ "$CHANGE_ID" =~ ^[A-Za-z0-9._-]{8,56}$ ]]
           [[ "$BASE_IMAGE" =~ ^docker\.io/library/python@sha256:[0-9a-f]{64}$ ]]
           mkdir -m 700 .readerpod-release
@@ -68,23 +61,7 @@ jobs:
               | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/$workflow" \
                   -f scripts/readerpod-exact-main-ci.jq >/dev/null
           done
-          python3 -B scripts/readerpod_current_capability.py --repository "$GITHUB_REPOSITORY" --source "$GITHUB_SHA"
-          python3 scripts/readerpod-ordered-cloudflare-rollout.py snapshot > .readerpod-release/previous.json
-          PYTHONPATH=scripts python3 -B - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import readerpod_current_capability as current
-
-          snapshot = json.loads(Path(".readerpod-release/previous.json").read_text())
-          current.require(os.environ["ORIGINAL_WORKER"] == snapshot["worker_version"] == current.WORKER
-                          and os.environ["W0_SOURCE"] == current.WORKER_SOURCE
-                          and snapshot["app_path"] == current.APP_PATH
-                          and snapshot["active_rollout_id"] is None
-                          and snapshot["app_version"] == current.DJANGO_APP_REVISION
-                          and snapshot["container_image"].endswith("@" + current.DJANGO_IMAGE),
-                          "unexpected current-capability build incumbent")
-          PY
+          python3 -B scripts/readerpod_release_custody.py --reviewed-target "$REVIEWED_TARGET" > .readerpod-release/previous.json
       - name: Calculate deployed source's normalized migration graph
         run: |
           set -euo pipefail
@@ -104,11 +81,14 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          PREV=$(jq -r '.container_image' .readerpod-release/previous.json | awk -F@ '{print $2}')
+          PREV=$(jq -er '.base_image' .readerpod-release/previous.json)
+          ORIGINAL_WORKER=$(jq -er '.worker_version' .readerpod-release/previous.json)
+          W0_SOURCE=$(jq -er '.source' .readerpod-release/previous.json)
           APP=$(jq -r '.app_path' .readerpod-release/previous.json)
           SCHEMA=$(cat .readerpod-release/schema.txt)
           [[ "$PREV" =~ ^sha256:[a-f0-9]{64}$ && "$SCHEMA" =~ ^sha256:[a-f0-9]{64}$ ]]
-          test "$SCHEMA" = "$(PYTHONPATH=scripts python3 -Bc 'import readerpod_current_capability as current; print(current.LEAF)')"
+          test "$SCHEMA" = "$(jq -er '.migration_leaf_digest' .readerpod-release/previous.json)"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           UNIT=readerpod-edge-gateway-djangobackendcontainer
           REG="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/$UNIT"
           TAG="paired-${ARTIFACT}"
@@ -135,6 +115,7 @@ jobs:
             test "$(cat /app/.readerpod-source-revision)" = "$1"
             test "$(cat /app/.readerpod-artifact-id)" = "$2"
           ' sh "$GITHUB_SHA" "$ARTIFACT"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           docker push "$REG:$TAG" > .readerpod-release/push.log
           DIGEST=$(sed -nE 's/^.*digest: (sha256:[a-f0-9]{64}) size: [0-9]+$/\1/p' .readerpod-release/push.log)
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
@@ -148,4 +129,3 @@ jobs:
           name: readerpod-paired-release-manifest
           path: .readerpod-release/manifest.json
           if-no-files-found: error
-          retention-days: 2
