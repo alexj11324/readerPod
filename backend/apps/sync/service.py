@@ -17,6 +17,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from apps.accounts.erasure_boundary import lock_active_change_owner
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
@@ -755,9 +756,7 @@ def _apply_history_event_mutation(
 def lock_change_stream(user: UserProfile) -> None:
     # Sequences are assigned before commit. Serialize writers of the same
     # private stream before any item locks, so cursor N+1 cannot overtake N.
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError("Sync writers require an atomic transaction")
-    UserProfile.objects.select_for_update(no_key=True).only("pk").get(pk=user.pk)
+    lock_active_change_owner(user)
 
 
 def reading_projection(item: LibraryItem) -> dict[str, Any]:
@@ -963,11 +962,13 @@ def pull_sync_deltas(
     page = rows[:limit]
     next_cursor = page[-1].seq if page else cursor
 
-    SyncCursor.objects.update_or_create(
-        user=user,
-        device_id=device_id,
-        defaults={"last_synced_cursor": next_cursor},
-    )
+    with transaction.atomic():
+        lock_change_stream(user)
+        SyncCursor.objects.update_or_create(
+            user=user,
+            device_id=device_id,
+            defaults={"last_synced_cursor": next_cursor},
+        )
 
     changes = [
         {

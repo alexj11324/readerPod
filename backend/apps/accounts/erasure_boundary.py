@@ -61,6 +61,22 @@ def profile_for_verified_subject(
         return None
 
 
+def _lock_existing_profile(owner_id: UUID, subject: str) -> bool:
+    return UserProfile.objects.select_for_update(no_key=True).filter(
+        pk=owner_id, clerk_user_id=subject,
+    ).values_list("pk", flat=True).first() is not None
+
+
+def lock_active_change_owner(user: UserProfile) -> None:
+    """Recheck a previously authenticated subject at the ordinary stream write lock."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Sync writers require an atomic transaction")
+    if not _lock_existing_profile(user.id, user.clerk_user_id) or _is_frozen(
+        _subject_fingerprint(user.clerk_user_id),
+    ):
+        raise FrozenOwner
+
+
 def freeze_admitted_erasure_owner(*, job_id: UUID, owner_id: UUID, verified_subject: str) -> bool:
     """Record an internal, already-authorized job's fence on its exact owner.
 
@@ -74,8 +90,11 @@ def freeze_admitted_erasure_owner(*, job_id: UUID, owner_id: UUID, verified_subj
         if job.frozen_subject_sha256 == fingerprint:
             return True  # Replay after the original profile has been removed.
         if (job.frozen_subject_sha256 is not None or job.status != ErasureRequest.Status.PENDING
-                or not UserProfile.objects.filter(id=owner_id, clerk_user_id=verified_subject).exists()
                 or _is_frozen(fingerprint)):
+            return False
+        # Join the existing per-owner database change stream: earlier database
+        # writers commit first, and later writers recheck the committed fence.
+        if not _lock_existing_profile(owner_id, verified_subject):
             return False
         job.frozen_subject_sha256 = fingerprint
         job.save(update_fields=["frozen_subject_sha256", "updated_at"])

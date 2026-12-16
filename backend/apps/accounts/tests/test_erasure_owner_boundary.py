@@ -3,11 +3,12 @@ from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from django.db import close_old_connections, connection
+from django.db import close_old_connections, connection, transaction
 from django.utils import timezone
 
 from apps.accounts.erasure_boundary import FrozenOwner, freeze_admitted_erasure_owner
@@ -18,7 +19,8 @@ from apps.extended.service import (
     create_document_upload,
     issue_browser_extension_token,
 )
-from apps.sync.models import ErasureAuditReceipt, ErasureRequest
+from apps.sync.models import ErasureAuditReceipt, ErasureRequest, SyncCursor
+from apps.sync.service import lock_change_stream, pull_sync_deltas, push_sync_mutations
 
 WORKER_KEY = "tests-erasure-fence-only"
 LIBRARY = "/v1/library/items"
@@ -237,3 +239,110 @@ def test_postgres_serializes_private_grant_minting_with_durable_freeze(monkeypat
         assert freezing.result(timeout=10)
     with pytest.raises(FrozenOwner):
         _upload(owner)
+
+
+
+@pytest.mark.django_db(transaction=True)
+def test_owner_fence_orders_real_existing_stream_transactions():
+    if connection.vendor != "postgresql":
+        pytest.skip("The existing stream row lock is proven on PostgreSQL.")
+    owner = UserProfile.objects.create(clerk_user_id="fixture_erasure_sync_writer")
+    peer = UserProfile.objects.create(clerk_user_id="fixture_erasure_sync_peer")
+    job = _job(owner)
+    has_stream_lock, release, freeze_connects = Event(), Event(), Event()
+    freezer_pids = []
+
+    def before_fence():
+        close_old_connections()
+        try:
+            with transaction.atomic():
+                lock_change_stream(owner)
+                has_stream_lock.set()
+                if not release.wait(10):
+                    pytest.fail("The synthetic stream write was not unblocked.")
+                SyncCursor.objects.create(user=owner, device_id="synthetic-prior", platform="ios")
+        finally:
+            connection.close()
+
+    def freeze():
+        close_old_connections()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                freezer_pids.append(cursor.fetchone()[0])
+            freeze_connects.set()
+            return _freeze(job, owner)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        writing = pool.submit(before_fence)
+        try:
+            assert has_stream_lock.wait(5)
+            freezing = pool.submit(freeze)
+            assert freeze_connects.wait(5)
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_blocking_pids(%s)", [freezer_pids[0]])
+                    if cursor.fetchone()[0]:
+                        break
+                assert not freezing.done(), "The owner fence must wait for this stream transaction."
+                release.wait(0.01)
+            else:
+                pytest.fail("PostgreSQL did not observe the freeze waiting for the existing stream lock.")
+            with transaction.atomic():
+                lock_change_stream(peer)
+        finally:
+            release.set()
+        writing.result(timeout=10)
+        assert freezing.result(timeout=10)
+    assert SyncCursor.objects.filter(user=owner, device_id="synthetic-prior").exists()
+    with pytest.raises(FrozenOwner), transaction.atomic():
+        lock_change_stream(owner)
+    with pytest.raises(FrozenOwner):
+        pull_sync_deltas(user=owner, cursor=0, device_id="synthetic-deferred")
+    assert not SyncCursor.objects.filter(user=owner, device_id="synthetic-deferred").exists()
+    with transaction.atomic():
+        lock_change_stream(peer)
+    assert not ErasureAuditReceipt.objects.exists()
+
+
+@pytest.mark.django_db
+def test_mounted_stream_rechecks_owner_after_authentication(client, monkeypatch, settings):
+    settings.WORKER_SHARED_SECRET = WORKER_KEY
+    owner = UserProfile.objects.create(clerk_user_id="fixture_erasure_authenticated_stream")
+    peer = UserProfile.objects.create(clerk_user_id="fixture_erasure_authenticated_peer")
+    job = _job(owner)
+
+    def sync_after_identity_resolution(**kwargs):
+        if kwargs["user"].id == owner.id:
+            assert _freeze(job, owner)
+        return push_sync_mutations(**kwargs)
+
+    monkeypatch.setattr("apps.sync.api.push_sync_mutations", sync_after_identity_resolution)
+
+    def post(subject):
+        return client.post(
+            "/v1/sync/push",
+            {
+                "device_id": "synthetic-deferred",
+                "platform": "ios",
+                "app_version": "1.0",
+                "mutations": [{
+                    "mutation_id": str(uuid4()), "entity_type": "library_item",
+                    "entity_id": str(uuid4()), "operation": "upsert",
+                    "client_ts": timezone.now().isoformat(), "payload": {},
+                }],
+            },
+            content_type="application/json",
+            headers=_forwarded(subject),
+        )
+
+    denied = post(owner.clerk_user_id)
+    assert denied.status_code == 401
+    assert denied["Cache-Control"] == "private, no-store"
+    assert not SyncCursor.objects.filter(user=owner).exists()
+    assert post(peer.clerk_user_id).status_code == 200
+    assert SyncCursor.objects.filter(user=peer).exists()
+    assert not ErasureAuditReceipt.objects.exists()

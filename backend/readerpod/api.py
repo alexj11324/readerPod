@@ -6,6 +6,7 @@ from ninja import NinjaAPI, Schema
 from pydantic import Field
 
 from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.erasure_boundary import FrozenOwner
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -28,6 +29,16 @@ api = NinjaAPI(
     version="0.7.0",
     auth=clerk_auth,
 )
+
+@api.exception_handler(FrozenOwner)
+def reject_fenced_owner(_request, _exc):
+    response = api.create_response(
+        _request, {"detail": "Unauthorized"}, status=401,
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    return response
+
 
 api.add_router("/library", library_router, tags=["library"])
 api.add_router("/feeds", ingestion_router, tags=["feeds"])
