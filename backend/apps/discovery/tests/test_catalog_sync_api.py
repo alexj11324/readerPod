@@ -519,6 +519,7 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
 
 
 def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client, record_property):
+    import json
     from time import perf_counter
 
     from django.db import connection
@@ -579,6 +580,20 @@ def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_v
     for mode, ms in samples.items():
         record_property(f"{mode}_warm_serial_ms", sorted(ms))
     record_property("legacy_and_acquisition_query_counts", [len(legacy_queries), len(scoped_queries)])
+    # Compare the existing platform index with the full OR query on actual
+    # fixture data; retain planner choices without forcing an index or timing.
+    from django.db.models import Q
+
+    aliases = {
+        "legacy_aliases": AuthorIdentity.objects.filter(~Q(feed_url="") | Q(platform="substack")),
+        "acquisition_aliases": AuthorIdentity.objects.filter(platform="substack"),
+    }
+    for mode, query in aliases.items():
+        plan = json.loads(query.values_list("domain", "feed_url").explain(format="json", analyze=True))[0]
+        record_property(mode + "_existing_index", {
+            "node": plan["Plan"]["Node Type"], "index": plan["Plan"].get("Index Name"),
+            "rows": plan["Plan"]["Actual Rows"], "milliseconds": plan["Execution Time"],
+        })
 
 
 def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client, record_property):
