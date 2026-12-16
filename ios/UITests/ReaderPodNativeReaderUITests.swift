@@ -143,6 +143,15 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         undo.tap()
         XCTAssertTrue(notePin.waitForExistence(timeout: 6), "Undo must restore that same note pin")
         XCTAssertTrue(message.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(notePin.isHittable)
+        notePin.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 6))
+        let restoredBody = app.textViews.matching(
+            NSPredicate(format: "value == %@", "Core metaphor worth revisiting")
+        )
+        XCTAssertTrue(restoredBody.firstMatch.waitForExistence(timeout: 6))
+        XCTAssertEqual(restoredBody.count, 1, "Undo must restore the exact synthetic note text")
+        app.buttons["Cancel"].tap()
     }
 
 }
