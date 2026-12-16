@@ -4035,7 +4035,8 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     ["reuters.com", 12, "traditional_media"],
     ["regular-publisher.example.org", 13, "traditional_media"],
     ["independent-writer.example.org", 8, "independent_blog"],
-    ...Array.from({length:45},(_,i)=>["magazine-"+i+".example.org",1,"traditional_media"]),
+    // A genuine third ordinary story needs a final list of at least 60.
+    ...Array.from({length:55},(_,i)=>["magazine-"+i+".example.org",1,"traditional_media"]),
   ];
   const byHost = new Map();
   f.directoryRows = sites.map(([domain, size, source_category], i) => {
@@ -4103,7 +4104,8 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     return counts;
   };
   const dailyCounts=concentration(release.recommendations.keys);
-  assert.ok(dailyCounts.get("regular-publisher.example.org")>2);
+  assert.equal(dailyCounts.get("regular-publisher.example.org"),3);
+  assert.equal(dailyCounts.get("reuters.com"),6);
   assert.equal(dailyCounts.get("independent-writer.example.org"),2);
 
   const readPolicy={"X-ReaderPod-Discover-Policy":"completed-v3"};
@@ -4157,6 +4159,7 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     const [pgRest,pgOther]=await checked("sections/for_you?limit=50&cursor="+encodeURIComponent(pg.next_cursor));
     assert.equal(pgRest.next_cursor,null);
     assert.equal(new Set([...pgIds,...pgOther]).size,pgIds.length+pgOther.length);
+    assert.ok(pgOther.includes(historic.canonical_url));
     const excludedEligible = release.items.find(row=>!membership.has(row.canonical_url));
     assert.ok(excludedEligible && (await readingFilter(f.env))(excludedEligible));
   } finally {
