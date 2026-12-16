@@ -22,6 +22,24 @@ struct ReaderScopedTextTests {
         )
     }
 
+    @Test func codeCopyRequiresTheSameCurrentlyVisibleUTF8() {
+        let rendered = ContentBlock(locatorID: "copy-fence", position: 0, blockType: "code",
+                                    plainText: "\te\u{0301}  \n")
+        var article = work("copy")
+        article.blocks = [rendered]
+        let unavailable = article.withoutPublishedBody()
+        let resolve = ArticleReaderView.currentCodeCopyText
+        #expect(unavailable.id == article.id && unavailable.contentVersion == article.contentVersion)
+        #expect(resolve(rendered, article.blocks).map { Array($0.utf8) } == Array(rendered.plainText.utf8))
+        #expect(resolve(rendered, unavailable.blocks) == nil)
+        #expect(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
+                       blockType: "code", plainText: "\t\u{00E9}  \n")]) == nil)
+        #expect(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
+                       blockType: "paragraph", plainText: rendered.plainText)]) == nil)
+        #expect(resolve(rendered, [ContentBlock(locatorID: "different-fence", position: 0,
+                       blockType: "code", plainText: rendered.plainText)]) == nil)
+    }
+
     @Test func translationTargetUsesCurrentThenDistinctRecentThenSupportedLocale() throws {
         let suite = "offline-reader-target-" + UUID().uuidString
         let settings = try #require(UserDefaults(suiteName: suite))

@@ -37,6 +37,7 @@ struct ReaderContentBlockView: View {
     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
     let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
+    var onCopyCode: (() -> Void)? = nil
     let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
@@ -347,12 +348,30 @@ struct ReaderContentBlockView: View {
 
         case "code":
             VStack(alignment: .leading, spacing: 0) {
-                if let codeLanguage, !codeLanguage.isEmpty {
-                    Text(codeLanguage)
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.top, DesignTokens.Spacing.sm)
+                if codeLanguage?.isEmpty == false || onCopyCode != nil {
+                    HStack {
+                        if let codeLanguage, !codeLanguage.isEmpty {
+                            Text(codeLanguage)
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        }
+                        Spacer(minLength: DesignTokens.Spacing.sm)
+                        #if canImport(UIKit)
+                        if let onCopyCode {
+                            Button(action: onCopyCode) {
+                                Label("Copy code", systemImage: "doc.on.doc")
+                                    .labelStyle(.titleAndIcon)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .accessibilityIdentifier("reader.code.copy")
+                        }
+                        #endif
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.top, onCopyCode == nil ? DesignTokens.Spacing.sm : 0)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(highlightedAttributedString(block.plainText, track: .original))

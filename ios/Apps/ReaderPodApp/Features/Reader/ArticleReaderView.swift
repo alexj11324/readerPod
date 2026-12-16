@@ -287,6 +287,15 @@ public struct ArticleReaderView: View {
             if isCurrent() { clearGuardedBody(from: .retry) }
         }
     }
+    // A current saved edition can temporarily lose its body without
+    // changing identity. Only the exact still-renderable UTF-8 may copy.
+    static func currentCodeCopyText(for rendered: ContentBlock, in blocks: [ContentBlock]) -> String? {
+        guard rendered.blockType == "code",
+              let current = blocks.first(where: { $0.blockType == "code" && $0.locatorID == rendered.locatorID }),
+              current.plainText.utf8.elementsEqual(rendered.plainText.utf8) else { return nil }
+        return current.plainText
+    }
+
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private func refreshFindSnapshot() {
         findController.updateArticleSnapshot(signature: findSnapshotKey, scope: liveItem.textScope, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
@@ -298,6 +307,11 @@ public struct ArticleReaderView: View {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
                 let currentItem = liveItem
+                let renderedCopyScope = currentItem.textScope
+                let renderedCopyEpoch = store.readingEpoch
+                let renderedCopyOwner = currentItem.readOwnerKey
+                let canOfferCodeCopy = store.canUseCurrentProductAccount && renderedCopyEpoch != nil
+                    && renderedCopyOwner != nil && renderedCopyOwner == store.signedReadingOwner
                 let blocks = displayBlocks
                 let lastProse = blocks.last(where: { $0.representsReadingText })?.locatorID
                 let previewTextBlocks = blocks.filter {
@@ -474,6 +488,21 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
+                                    onCopyCode: block.blockType == "code" && canOfferCodeCopy ? {
+                                        #if canImport(UIKit)
+                                        let current = liveItem
+                                        guard readerOnScreen, store.canUseCurrentProductAccount,
+                                              let owner = renderedCopyOwner, owner == store.signedReadingOwner,
+                                              let epoch = renderedCopyEpoch, epoch == store.readingEpoch,
+                                              current.id == currentItem.id, current.readOwnerKey == owner,
+                                              store.isVisibleLibraryItem(current),
+                                              renderedCopyScope.isCurrent, current.textScope == renderedCopyScope,
+                                              let text = Self.currentCodeCopyText(for: block, in: displayBlocks) else { return }
+                                        UIPasteboard.general.string = text
+                                        showToast(icon: "doc.on.doc", message: "Code copied")
+                                        UIAccessibility.post(notification: .announcement, argument: "Code copied")
+                                        #endif
+                                    } : nil,
                                     onAskFolio: { selectedQuote in
                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
                                     },
@@ -669,7 +698,10 @@ public struct ArticleReaderView: View {
                     clearGuardedBody(from: .retry)
                 }
             }
-            .onChange(of: store.readingEpoch) { _, _ in clearGuardedBody() }
+            .onChange(of: store.readingEpoch) { _, _ in
+                clearGuardedBody()
+                if toastState?.message == "Code copied" { toastState = nil }
+            }
             .onChange(of: readingWork, initial: true) { _, work in switchReadingWork(work) }
             .task(id: visit?.id) {
                 guard let current = visit else { return }
