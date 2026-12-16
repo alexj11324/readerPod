@@ -50,13 +50,15 @@ export const PUBLISHER_FEEDS: readonly DiscoverSourceDef[] = [
   publisher("wsj-markets", "The Wall Street Journal Markets", "wsj.com", "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", ["economics", "business"]),
 ];
 
-export function acceptPublisherEntry(url: string, domain: string, published: string | null, now: string): boolean {
+export function acceptPublisherEntry(
+  url: string, domain: string, published: string | null, now: string, retainHistory = false,
+): boolean {
   const host = new URL(url).hostname;
   if (host !== domain && !host.endsWith("." + domain)) return false;
   // Nikkei's RDF carries links and titles without dates. Keep those dates unknown.
   if (!published) return domain === "asia.nikkei.com";
   const age = Date.parse(now) - Date.parse(published);
-  return age >= -3600_000 && age <= 30 * 86400_000;
+  return age >= -3600_000 && (retainHistory || age <= 30 * 86400_000);
 }
 
 // Discovery can reuse cached bylines and branding. Never start optional paid
