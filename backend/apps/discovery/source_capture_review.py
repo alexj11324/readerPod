@@ -17,7 +17,7 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
-from apps.discovery.public_metadata import feed_identity_key
+from apps.discovery.public_metadata import directory_feed_key, feed_identity_key
 from apps.discovery.registry import is_valid_publisher_domain, normalize_domain
 
 REVIEW_METRICS_KEY = "publisher_source_reviews_v1"
@@ -133,6 +133,33 @@ def preserve_source_reviews(incoming, current):
     return incoming
 
 
+def discover_polling_source_rows():
+    """Same candidate rows as the protected Worker polling states endpoint."""
+    return DiscoverySource.objects.exclude(source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED).exclude(
+        discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    )
+
+
+def _negative_directory_alias(keys: set[str], *, lock_enrollment: bool) -> bool:
+    # Only needed before certifying a complete true zero. Publisher labels
+    # are attribution, not a second lifecycle authority for the same feed.
+    from django.db.models import Q
+
+    negative = discover_polling_source_rows().filter(Q(is_active=False) | Q(is_withdrawn=True)).order_by("pk")
+    matches = [
+        pk for pk, feed_url in negative.values_list("pk", "feed_url").iterator()
+        if directory_feed_key(feed_url) in keys
+    ]
+    if not matches:
+        return False
+    if not lock_enrollment:
+        return True
+    return any(
+        directory_feed_key(feed_url) in keys
+        for feed_url in negative.filter(pk__in=matches).select_for_update().values_list("feed_url", flat=True)
+    )
+
+
 def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: str, *, lock_enrollment=False):
     snapshot = (ledger.per_source_metrics or {}).get("edge_snapshot") or {}
     evidence = snapshot.get("source_capture")
@@ -140,16 +167,13 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
         return None
     parsed = SourceCaptureEvidence.model_validate(evidence)
     row = next((row for row in parsed.publishers if row.publisher == publisher), None)
-    sources = DiscoverySource.objects.filter(site_domain__in=(publisher, "www." + publisher)).exclude(
-        source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
-    ).exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).order_by("pk")
+    sources = discover_polling_source_rows().filter(site_domain__in=(publisher, "www." + publisher)).order_by("pk")
     if lock_enrollment:
         sources = sources.select_for_update()
+    source_rows = list(sources.values_list("feed_url", "is_active", "is_withdrawn", "feed_verified_at"))
     enrolled = {
         sha256(feed_url.encode()).hexdigest(): active and not withdrawn and verified_at is not None
-        for feed_url, active, withdrawn, verified_at in sources.values_list(
-            "feed_url", "is_active", "is_withdrawn", "feed_verified_at",
-        )
+        for feed_url, active, withdrawn, verified_at in source_rows
         if feed_identity_key(feed_url)
     }
     if row is None:
@@ -163,7 +187,12 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
         reported = {receipt.feed_ref for receipt in row.receipts}
         status = (
             "no_exact_enrollment" if not enrolled else "enrollment_mismatch" if reported != set(enrolled)
-            else "observation_incomplete" if row.status == "zero_captured" and not all(enrolled.values())
+            else "observation_incomplete" if row.status == "zero_captured" and (
+                not all(enrolled.values()) or _negative_directory_alias(
+                    {key for feed_url, *_ in source_rows if (key := directory_feed_key(feed_url))},
+                    lock_enrollment=lock_enrollment,
+                )
+            )
             else row.status
         )
         coverage.update(status=status, exact_feed_refs=sorted(reported))

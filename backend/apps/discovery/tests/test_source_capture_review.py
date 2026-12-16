@@ -179,3 +179,82 @@ def test_bounded_index_counts_cannot_certify_publisher_zero(disposition, observe
     model = SourceCaptureSettlement.model_validate(data)
     assert not model.observation_complete
     assert model.model_dump(mode="json", exclude_unset=True)["index_evidence"] == index
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["legacy-pause", "explicit-withdrawal"])
+def test_zero_does_not_ignore_cross_labeled_negative_feed_alias(withdrawn):
+    from apps.discovery.public_metadata import directory_feed_key
+
+    _replicate()
+    primary = DiscoverySource.objects.get(site_domain=ZERO)
+    alias_url = f"https://{ZERO.upper()}:443/feed/"
+    assert alias_url != primary.feed_url
+    assert directory_feed_key(alias_url) == directory_feed_key(primary.feed_url)
+    assert _evidence()["status"] == "zero_captured"
+    alias = DiscoverySource.objects.create(
+        site_domain="historical-label.example.org", name="Synthetic historic alias",
+        feed_url=alias_url, is_active=withdrawn, is_withdrawn=withdrawn,
+        feed_verified_at=datetime(2026, 12, 16, 4, tzinfo=UTC),
+    )
+    # Must fail closed even though the sealed source report contains only the
+    # original publisher row and both raw URLs are legal unique strings.
+    assert _evidence()["status"] in {"observation_incomplete", "enrollment_mismatch"}
+    assert _evidence()["durable_captured_distinct"] is None
+    with pytest.raises(ValueError, match="reason"):
+        record_source_review(**_action())
+    alias.refresh_from_db()
+    assert alias.is_active is withdrawn and alias.is_withdrawn is withdrawn
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["pause", "withdrawal"])
+def test_committed_concurrent_alias_prevents_review_from_prior_zero(monkeypatch, withdrawn):
+    from threading import Event
+    from apps.discovery import source_capture_review as review
+
+    _replicate()
+    prior = _evidence()
+    assert prior["status"] == "zero_captured"
+    decision = _action(expected_evidence=prior["digest"])
+    before_alias_read = Event()
+    writer_committed = Event()
+    real_negative_alias = review._negative_directory_alias
+
+    def at_alias_read(keys, *, lock_enrollment):
+        # The review owns its ledger and publisher rows here. Synchronize only
+        # the exact alias observation, not wall time or a DB polling loop.
+        if lock_enrollment:
+            before_alias_read.set()
+            assert writer_committed.wait(5), "isolated writer did not commit"
+        return real_negative_alias(keys, lock_enrollment=lock_enrollment)
+
+    def create_alias():
+        try:
+            assert before_alias_read.wait(5), "isolated reviewer did not reach its alias observation"
+            record = DiscoverySource.objects.create(
+                site_domain="historical-label.example.org", name="Synthetic concurrent alias",
+                feed_url=f"https://{ZERO.upper()}:443/feed/",
+                is_active=withdrawn, is_withdrawn=withdrawn,
+                feed_verified_at=datetime(2026, 12, 16, 4, tzinfo=UTC),
+            )
+            # Django thread uses its own autocommit connection on PG.
+            writer_committed.set()
+            return record.pk
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(review, "_negative_directory_alias", at_alias_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(create_alias)
+        with pytest.raises(ValueError, match="exact current evidence"):
+            record_source_review(**decision)
+        alias_id = pending.result(timeout=5)
+
+    current = _evidence()
+    assert current["status"] == "observation_incomplete"
+    assert current["digest"] != prior["digest"]
+    assert current["durable_captured_distinct"] is None
+    assert not DiscoverDailyRunLedger.objects.get(run_date=DAY).per_source_metrics.get(REVIEW_METRICS_KEY)
+    alias = DiscoverySource.objects.get(pk=alias_id)
+    assert (alias.is_active, alias.is_withdrawn) == (withdrawn, withdrawn)
