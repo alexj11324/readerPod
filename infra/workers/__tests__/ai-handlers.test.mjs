@@ -668,10 +668,14 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         })
       );
 
-      const validApiTokenReq = new Request("https://getreaderpod.app/v1/extract", {
-        method: "POST",
+      const validApiTokenReq = new Request("https://getreaderpod.app/v1/library/items", {
         headers: { Authorization: `Bearer ${validSecret}` },
       });
+      const indexWithoutOwner = await verifyOptionalEdgeAuth(validApiTokenReq, strictEnv);
+      assert.equal(indexWithoutOwner.ok, false, "a retained index is not active ownership");
+      await bucket.put("integrations/tokens/user_pat_42.json", JSON.stringify({
+        tokens: [{id:"tok_pat_1", token_hash:hash, scopes:["read"], revoked_at:null}],
+      }));
       const validPatRes = await verifyOptionalEdgeAuth(validApiTokenReq, strictEnv);
       assert.equal(validPatRes.ok, true);
       if (validPatRes.ok) {
