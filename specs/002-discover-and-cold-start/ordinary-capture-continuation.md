@@ -20,7 +20,11 @@ rows from the same exact source. Bytes lost to the wire limit, malformed
 structure, a blocked continuation and an interrupted fetch are incomplete, not
 proof of source totals. Reuse only the proven complete prefix, never a cut-off
 entry. No additional subscription, crawler, or recommendation pool is added. The approved publication index captures all
-safe direct results from the existing bounded query or fallback response.
+safe direct results from the existing bounded query or fallback response,
+including complete entries already present in its bounded RSS bytes. This is
+not exhaustive index or publisher coverage: the adapter still takes the first
+usable approved sample and does not page the upstream indexes. A shortlink
+deadline stops new HEAD requests without discarding the response already read.
 Unexpanded shortlinks are private continuation work, not captured articles
 or evidence of no matches; bounded HEAD processing and exact source-only
 redirect checks stay in force. Exact already resolved results can be reused

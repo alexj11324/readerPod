@@ -116,3 +116,61 @@ test("a bounded index with an advertised continuation keeps its link but reports
   assert.deepEqual(result.indexEvidence, {parsed: 0, partial: 1, malformed: 0, unavailable: 0});
   assert.deepEqual(upstream, [caixin.feedUrl]);
 });
+
+test("durable Reuters capture reads all valid entries in its existing bounded Bing response",async t=>{
+  const urls=Array.from({length:52},(_,i)=>"https://reuters.com/world/fictional-wire-"+i);
+  const calls=[];
+  t.mock.method(globalThis,"fetch",async value=>{
+    const page=new URL(String(value));
+    calls.push(page.hostname);
+    if(page.hostname==="public.api.bsky.app")return new Response(null,{status:503});
+    assert.equal(page.hostname,"www.bing.com");
+    return new Response('<rss version="2.0"><channel><title>Fictional Index</title>'+
+      urls.map((url,i)=>"<item><title>Synthetic Index Article "+i+"</title><link>"+url+
+         "</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>");
+  });
+  const captured=await readPublicationLinks(reuters,now,1,"test",{pending:[],resume:false});
+  assert.deepEqual(captured.links.map(item=>item.url),urls);
+  assert.deepEqual(calls,["public.api.bsky.app","www.bing.com"]);
+  assert.equal(captured.indexEvidence.parsed,1);
+  calls.length=0;
+  const preview=await readPublicationLinks(reuters,now,100,"test");
+  assert.equal(preview.links.length,40,"the pre-existing bounded preview is not an ingestion limit");
+  assert.deepEqual(calls,["public.api.bsky.app","www.bing.com"]);
+});
+
+test("a bounded shortlink timeout never drops the rest of a fully received Reuters sample",async t=>{
+  const urls=Array.from({length:14},(_,i)=>"https://reuters.com/world/fictional-direct-"+i);
+  const shorts=["https://reut.rs/stagedone","https://reut.rs/stagedtwo"];
+  const destinations=shorts.map((_url,i)=>"https://reuters.com/world/fictional-resolved-"+i);
+  const fetches=[];
+  const schedule=globalThis.setTimeout;
+  let expire,first=true;
+  t.mock.method(globalThis,"setTimeout",(callback,ms,...args)=>{
+    if(ms===12000)expire=callback;
+    return schedule(callback,ms,...args);
+  });
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const url=String(value);
+    fetches.push([url,init.method||"GET"]);
+    if(url===reuters.feedUrl)return Response.json({feed:[card(shorts[0]),...urls.map(u=>card(u)),card(shorts[1])]});
+    if(shorts.includes(url)){
+      assert.equal(init.method,"HEAD");
+      if(first){
+        expire();
+        assert.equal(init.signal.aborted,true);
+        throw new DOMException("fixture read deadline","AbortError");
+      }
+      return new Response(null,{status:302,headers:{location:destinations[shorts.indexOf(url)]}});
+    }
+    return new Response(null,{status:503});
+  });
+  const captured=await readPublicationLinks(reuters,now,1,"test",{pending:[],resume:false});
+  assert.deepEqual(captured.links.map(item=>item.url),urls);
+  assert.deepEqual(new Set(captured.continuation.pending.map(item=>item.url)),new Set(shorts));
+  assert.deepEqual(fetches,[[reuters.feedUrl,"GET"],[shorts[0],"HEAD"]]);
+  first=false;
+  const resumed=await readPublicationLinks(reuters,now,1,"test",captured.continuation);
+  assert.deepEqual(new Set(resumed.links.map(item=>item.url)),new Set(destinations));
+  assert.deepEqual(fetches,[[reuters.feedUrl,"GET"],[shorts[0],"HEAD"],[shorts[1],"HEAD"],[shorts[0],"HEAD"]]);
+});
