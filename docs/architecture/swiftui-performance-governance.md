@@ -89,13 +89,34 @@ xcodebuild -project ios/ReaderPod.xcodeproj \
   CODE_SIGNING_ALLOWED=NO \
   build-for-testing
 
-# 4. Run hitch & navigation transition performance suite on a booted iPhone simulator
+# 4. Measure the Reader on an approved physical iPhone, when assigned.
+# Use a dedicated QA account with the synthetic Queue item already visible,
+# signed in, and the intended language mode selected before launch.
+: "${READERPOD_PERF_DEVICE_ID:?approved physical destination required}"
+: "${READERPOD_PERF_QUEUE_TITLE:?synthetic Queue title required}"
+: "${READERPOD_PERF_BODY:?synthetic visible prose marker required}"
+: "${READERPOD_PERF_DERIVED_DATA:?managed worktree-local DerivedData required}"
+: "${READERPOD_PERF_XCRESULT:?unique retained result path required}"
+TEST_RUNNER_READERPOD_PERF_QUEUE_TITLE="$READERPOD_PERF_QUEUE_TITLE" \
+TEST_RUNNER_READERPOD_PERF_BODY="$READERPOD_PERF_BODY" \
 xcodebuild -project ios/ReaderPod.xcodeproj \
-  -scheme ReaderPodApp \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
-  -only-testing:ReaderPodUITests/ReaderPodPerformanceUITests \
+  -scheme ReaderPodReleasePerformance -testPlan ReleasePerformance \
+  -configuration Release -destination "platform=iOS,id=$READERPOD_PERF_DEVICE_ID" \
+  -derivedDataPath "$READERPOD_PERF_DERIVED_DATA" -resultBundlePath "$READERPOD_PERF_XCRESULT" \
+  -parallel-testing-enabled NO \
+  -only-testing:ReaderPodUITests/ReaderPodPerformanceUITests/testReaderScrollAndDecelerationPerformance \
   test
 ```
+
+The hitch selector opens the matching synthetic item from the regular Queue.
+It must reach the article's own scroll surface and see expected rendered prose
+before measuring; the DEBUG acceptance route is not active in Release. For paired
+Original and prepared Bilingual results, use distinct expected prose markers and
+record the actual build, hardware, content, reading mode, hitch metrics and result
+bundle. Keep hardware and fixture fixed across the comparison. Record functional
+anchor restoration separately (for example, the same section after an Appearance
+relayout). A section match is not evidence of smooth scrolling. Do not use
+someone's normal library or treat a Simulator result as physical performance.
 
 Covered automated tests in `ios/UITests/ReaderPodPerformanceUITests.swift`:
 1. `testApplicationColdLaunchPerformance` (`XCTApplicationLaunchMetric`)

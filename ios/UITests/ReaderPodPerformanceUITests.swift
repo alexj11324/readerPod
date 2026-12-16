@@ -52,20 +52,76 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testReaderScrollAndDecelerationPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
-        app.launch()
+        // The Release app ignores DEBUG acceptance routes.
+        let environment = ProcessInfo.processInfo.environment
+        guard let title = environment["READERPOD_PERF_QUEUE_TITLE"], !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let bodyMarker = environment["READERPOD_PERF_BODY"], !bodyMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            XCTFail("Provision the synthetic Release Reader fixture before launch.")
+            return
+        }
 
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(scrollContainer.waitForExistence(timeout: 8), "Reader scroll container must exist before measuring scroll hitches.")
+        let app = XCUIApplication()
+        app.launch()
+        let queuePicker = app.segmentedControls["queue.segment.picker"].firstMatch
+        if !queuePicker.exists {
+            let queue = app.tabBars.buttons["Queue"].firstMatch
+            guard queue.waitForExistence(timeout: 8), queue.isHittable else {
+                XCTFail("Expected the regular signed-in Queue.")
+                return
+            }
+            queue.tap()
+        }
+        XCTAssertTrue(queuePicker.waitForExistence(timeout: 8), "Expected the regular signed-in Queue.")
+        let rows = app.descendants(matching: .any).matching(identifier: "queue.article.row").matching(
+            NSPredicate(format: "label CONTAINS %@", title)
+        )
+        guard rows.firstMatch.waitForExistence(timeout: 8), rows.count == 1, rows.firstMatch.isHittable else {
+            XCTFail("Expected one hittable synthetic article in Queue.")
+            return
+        }
+        rows.firstMatch.tap()
+
+        let readers = app.scrollViews.matching(identifier: "reader.article.scroll")
+        let reader = readers.firstMatch
+        guard reader.waitForExistence(timeout: 8), readers.count == 1, reader.isHittable else {
+            XCTFail("Expected the actual Reader article scroll surface.")
+            return
+        }
+        let prose = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", bodyMarker, bodyMarker)
+        let staticMarker = reader.staticTexts.matching(prose).firstMatch
+        let textMarker = reader.textViews.matching(prose).firstMatch
+        let marker: XCUIElement
+        if staticMarker.waitForExistence(timeout: 4), staticMarker.isHittable {
+            marker = staticMarker
+        } else if textMarker.waitForExistence(timeout: 4), textMarker.isHittable {
+            marker = textMarker
+        } else {
+            XCTFail("Expected the rendered synthetic article text before measuring.")
+            return
+        }
+
+        // Run the motion control outside the metric recording. A short or
+        // immobile surface must not produce a misleading hitch measurement.
+        let initialY = marker.frame.midY
+        reader.swipeUp(velocity: .fast)
+        let moved = !marker.exists || !marker.isHittable || initialY - marker.frame.midY > 24
+        guard moved else {
+            XCTFail("The rendered article did not move enough to benchmark scrolling.")
+            return
+        }
+        reader.swipeDown(velocity: .fast)
+        guard marker.waitForExistence(timeout: 8), marker.isHittable else {
+            XCTFail("The synthetic fixture could not return to the measurement start.")
+            return
+        }
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                reader.swipeUp(velocity: .fast)
+                reader.swipeDown(velocity: .fast)
             }
         }
     }
