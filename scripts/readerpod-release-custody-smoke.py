@@ -46,6 +46,7 @@ def scenario(n, age=33, fault=None, restored=False):
     deploy = {"versions": [{"version_id": worker, "percentage": 100}],
               "id": str(UUID(int=100+n)), "created_on": (start + timedelta(seconds=40)).isoformat()}
     owned = {"target_version": n, "status": "completed", "id": str(UUID(int=200+n)),
+             "created_at": (start + timedelta(seconds=10)).isoformat(),
              "description": f"ReaderPod protected django-first synthetic-cut-{n}",
              "current_configuration": {"image": PREFIX + previous},
              "target_configuration": {"image": PREFIX + image}}
@@ -121,6 +122,8 @@ def scenario(n, age=33, fault=None, restored=False):
         f"actions/artifacts/{n+900}": metadata,
         f"actions/artifacts/{n+900}/zip": packaged if fault != "tampered" else packaged + b"tampered",
     }
+    if fault == "current_replaced":
+        owned["status"] = "replaced"
     if fault == "mixed":
         deploy["versions"][0]["percentage"] = 50
     if fault == "revision":
@@ -146,6 +149,7 @@ def scenario(n, age=33, fault=None, restored=False):
         reverse = {**owned, "id": restore_id, "target_version": n + 2,
                    "description": f"ReaderPod protected rollback-django rollback-case-{n} run:{restore_run}",
                    "current_configuration": {"image": PREFIX + digest(n + 1)}}
+        owned["status"] = "replaced"
         rollouts.append(reverse)
         downstream = run(restore_run, 454588242, c.PAIRED_PATH)
         downstream.update(head_sha=oid(n + 1), conclusion="failure",
@@ -201,7 +205,7 @@ def test():
     _, read = scenario(138)
     assert c.read_candidate_manifest(read, oid(138), "148", "synthetic-cut-138") == b.manifest
     assert b.live.previous_image == a.live.image and b.live.revision == a.live.revision + 1
-    for fault in ("active_signer", "expired", "tampered", "mixed", "revision", "receipt_mismatch",
+    for fault in ("active_signer", "expired", "tampered", "mixed", "current_replaced", "revision", "receipt_mismatch",
                   "duplicate", "reordered_duplicate", "not_owner", "unreadable_old_log"):
         try:
             c.resolve(*scenario(138, age=91 if fault in ("expired", "unreadable_old_log") else 10, fault=fault), NOW)
@@ -228,7 +232,7 @@ def test():
         except RuntimeError:
             continue
         raise AssertionError(f"accepted {fault}")
-    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 22 fail-closed cases")
+    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 23 fail-closed cases")
 
 
 if __name__ == "__main__":

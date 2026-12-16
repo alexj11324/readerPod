@@ -107,12 +107,13 @@ def serving_authority(app, deployment, version, rollouts, image_prefix):
                    image.removeprefix(image_prefix), prior, revision, rollout["id"], change, rollback_run)
 
 
-def rollout_operation(rollout, image, image_prefix):
+def rollout_operation(rollout, image, image_prefix, *, historical=False):
     description = rollout.get("description")
     shape = re.fullmatch(r"ReaderPod protected (django-first|rollback-django) ([A-Za-z0-9._-]{8,56})"
                          r"(?: run:([1-9][0-9]{0,19}))?", description or "")
     old_image = rollout.get("current_configuration", {}).get("image")
-    require(rollout.get("status") == "completed" and exact(UUID, rollout.get("id")) and shape is not None
+    statuses = {"completed", "replaced"} if historical else {"completed"}
+    require(rollout.get("status") in statuses and exact(UUID, rollout.get("id")) and shape is not None
             and (shape[1] == "rollback-django") == (shape[3] is not None)
             and type(rollout.get("target_version")) is int
             and rollout.get("target_configuration", {}).get("image") == image
@@ -313,9 +314,13 @@ def read_rollback_anchor(read, gate, live, app_path, now):
             and exact(UUID, origin.get("rollout")) and origin["rollout"] != live.rollout
             and original_time < start, "unverified original publication anchor")
     r = gate.cf("GET", f"{app_path}/rollouts/{origin['rollout']}")
-    require(r.get("id") == origin["rollout"] and 0 < r.get("target_version", 0) < live.revision,
-            "original protected rollout not retained")
-    change, rollback_run, prior = rollout_operation(r, gate.IMAGE_PREFIX + live.image, gate.IMAGE_PREFIX)
+    require(r.get("id") == origin["rollout"] and 0 < r.get("target_version", 0) < live.revision
+            and instant(r.get("created_at")) <= original_time, "original protected rollout not retained")
+    # Cloudflare marks a previous completed rollout "replaced" after the next
+    # revision. It identifies history only; the original signed serving
+    # receipt is still required. Current placement never accepts replaced.
+    change, rollback_run, prior = rollout_operation(r, gate.IMAGE_PREFIX + live.image, gate.IMAGE_PREFIX,
+                                                    historical=True)
     require(rollback_run is None, "rollback must anchor an original signed deployment")
     return replace(live, deployed_at=original_time, previous_image=prior, change=change,
                    rollout=origin["rollout"], rollback_run=None), origin["run"]
