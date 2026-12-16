@@ -254,6 +254,28 @@ def native_identity(target):
     return source, f"readerpod-main-{source}", artifact, f"readerpod-main-manifest-{runtime_key}"
 
 
+def native_job(read, source, run_id, status):
+    from readerpod_release_event import WORKFLOW, WORKFLOW_NAME, valid_run
+
+    workflow = unique_json(read(f"actions/workflows/{WORKFLOW_NAME}"))
+    run = unique_json(read(f"actions/runs/{run_id}"))
+    workflow_id = workflow.get("id")
+    require(workflow.get("path") == WORKFLOW and (status == "completed" or workflow.get("state") == "active")
+            and valid_run(run, source, workflow_id, run_id, status=status), "unverified native workflow")
+    job = workflow_job(read, run, NATIVE_JOB)
+    require(job.get("head_sha") == source and job.get("run_id") == run_id and job.get("status") == status,
+            "unverified native release job")
+    return workflow_id, run, job
+
+
+def native_upload_steps(job, now):
+    build, uploaded = (successful_step(job, step) for step in (PRODUCER, NATIVE_UPLOAD))
+    start, end = instant(uploaded.get("started_at")), instant(uploaded.get("completed_at"))
+    require(build["number"] < uploaded["number"]
+            and instant(build.get("completed_at")) <= start <= end <= now, "native upload was not after its producer")
+    return uploaded, start, end
+
+
 def require_retained_native_intents_clear(read, source, name, workflow_id, run_id, archive_id=None):
     """Veto prior retained intents; an empty index is not proof of historical emptiness.
 
@@ -294,7 +316,7 @@ def read_native_manifest(read, target, run_id, archive_id, upload_sha, producer_
     This does not obtain incumbent custody, authorize a workflow or perform a
     deployment. A future protected caller must resolve the real incumbent first.
     """
-    from readerpod_release_event import REPOSITORY_ID, WORKFLOW, WORKFLOW_NAME, unique_attempt, valid_run
+    from readerpod_release_event import REPOSITORY_ID, unique_attempt
 
     source, change, artifact, name = native_identity(target)
     require(isinstance(witness, Custody) and witness.live.source != source
@@ -302,21 +324,10 @@ def read_native_manifest(read, target, run_id, archive_id, upload_sha, producer_
             and exact(SHA, upload_sha) and exact(DIGEST, producer_image),
             "missing native producer or incumbent authority")
     require_current_main(read, source)
-    workflow = unique_json(read(f"actions/workflows/{WORKFLOW_NAME}"))
-    run = unique_json(read(f"actions/runs/{run_id}"))
-    workflow_id = workflow.get("id")
-    require(workflow.get("path") == WORKFLOW and workflow.get("state") == "active"
-            and valid_run(run, source, workflow_id, run_id, status="in_progress"),
-            "unverified current native workflow")
+    workflow_id, run, job = native_job(read, source, run_id, "in_progress")
     index = unique_json(read(f"actions/workflows/{workflow_id}/runs?head_sha={source}&per_page=100"))
     require(unique_attempt(index, source, workflow_id, run_id), "duplicate or ambiguous native release run")
-    job = workflow_job(read, run, NATIVE_JOB)
-    require(job.get("head_sha") == source and job.get("run_id") == run_id and job.get("status") == "in_progress",
-            "unverified current native release job")
-    build, uploaded = (successful_step(job, step) for step in (PRODUCER, NATIVE_UPLOAD))
-    start, end = instant(uploaded.get("started_at")), instant(uploaded.get("completed_at"))
-    require(build["number"] < uploaded["number"]
-            and instant(build.get("completed_at")) <= start <= end <= now, "native upload was not after its producer")
+    _, start, end = native_upload_steps(job, now)
     listed = unique_json(read(f"actions/runs/{run_id}/artifacts?name={name}&per_page=100"))
     row = one(complete_list(listed, "artifacts"), "missing or ambiguous native archive")
     meta = unique_json(read(f"actions/artifacts/{archive_id}"))
@@ -337,14 +348,76 @@ def read_native_manifest(read, target, run_id, archive_id, upload_sha, producer_
     return manifest
 
 
-def producer_manifest(manifest, run, job, live, app_path, account, worker_name):
-    verify_producer_job(run, job, live.source)
+def native_terminal_step(read, source, run_id, now, *, outcome="success"):
+    """Authenticate the same-run direct step without changing receipt semantics."""
+    require(exact(SOURCE, source) and type(run_id) is int and run_id > 0
+            and outcome in ("success", "failure"), "invalid native terminal target")
+    _, run, job = native_job(read, source, run_id, "completed")
+    require(run.get("conclusion") == job.get("conclusion") == outcome, "native release outcome mismatch")
+    uploaded, _, upload_end = native_upload_steps(job, now)
+    direct = successful_step(job, DIRECT, outcome=outcome)
+    require(uploaded["number"] < direct["number"]
+            and upload_end <= instant(direct.get("started_at")) <= instant(direct.get("completed_at")) <= now,
+            "native protected cut was not preceded by immutable upload")
+    return run, job, uploaded, direct
+
+
+def verify_native_incumbent_manifest(read, target, run_id, live, app_path, account, worker_name, now):
+    """Validate future native history with the existing signed pair claim.
+
+    The current resolver is not rewired by this held seam. This does not prove
+    a successful ordinary user read or make a new rollback receipt.
+    """
+    from readerpod_release_event import REPOSITORY_ID
+
+    source, change, artifact, name = native_identity(target)
+    require(live.source == source and live.change == change and live.artifact == artifact,
+            "live pair is not the exact native target")
+    run, job, uploaded, direct = native_terminal_step(read, source, run_id, now)
+    logs = f"actions/jobs/{job['id']}/steps"
+    signed_receipt(read(f"{logs}/{direct['number']}/logs", raw=True).decode(), direct, live, now)
+
+    # actions/upload-artifact@v6 logs the assigned artifact ID inside the
+    # authoritative producer upload step; no cross-job/current-name fallback.
+    upload_log = re.compile(rf"Artifact {re.escape(name)} has been successfully uploaded! "
+                            r"Final size is ([1-9][0-9]*) bytes\. Artifact ID is ([1-9][0-9]*)")
+    ids = []
+    for line in read(f"{logs}/{uploaded['number']}/logs", raw=True).decode().splitlines():
+        stamp, sep, message = line.partition(" ")
+        match = upload_log.fullmatch(message) if sep else None
+        if match:
+            size, artifact_id = (int(value) for value in match.groups())
+            require(instant(uploaded["started_at"]) <= instant(stamp).replace(microsecond=0)
+                    <= instant(uploaded["completed_at"]) and size <= 16_384,
+                    "native artifact claim outside its producer upload")
+            ids.append((artifact_id, size))
+    archive_id, expected_size = one(ids, "missing or ambiguous native artifact ID from producer step")
+    meta = unique_json(read(f"actions/artifacts/{archive_id}"))
+    ownership = meta.get("workflow_run", {})
+    require(meta.get("id") == archive_id and meta.get("size_in_bytes") == expected_size
+            and ownership.get("repository_id") == ownership.get("head_repository_id") == REPOSITORY_ID
+            and instant(uploaded["started_at"]) <= instant(meta.get("created_at")) <= instant(uploaded["completed_at"]),
+            "native artifact archive does not bind producer job")
+    raw = read(f"actions/artifacts/{archive_id}/zip", raw=True)
+    manifest = decode_archive(raw, meta, run, source, name=name)
+    require(len(raw) == expected_size and manifest.get("reviewed_target") == target,
+            "native artifact does not match committed trees")
+    check_producer_pair(manifest, live, app_path, account, worker_name)
+    return manifest
+
+
+def check_producer_pair(manifest, live, app_path, account, worker_name):
     expected = {"source": live.source, "artifact_id": live.artifact, "change_id": live.change,
                 "from_digest": live.previous_image, "to_digest": live.image,
                 "app_path": app_path, "account_id": account, "worker_name": worker_name}
     require(all(manifest.get(key) == value for key, value in expected.items())
             and exact(DIGEST, manifest.get("migration_leaf_digest")), "prior artifact does not bind live pair")
     return manifest
+
+
+def producer_manifest(manifest, run, job, live, app_path, account, worker_name):
+    verify_producer_job(run, job, live.source)
+    return check_producer_pair(manifest, live, app_path, account, worker_name)
 
 
 @dataclass(frozen=True)

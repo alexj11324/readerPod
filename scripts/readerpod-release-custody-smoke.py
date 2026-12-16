@@ -1,6 +1,7 @@
 """Two successive protected custody resolutions using synthetic provider envelopes only."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -237,7 +238,7 @@ def test():
     print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 26 fail-closed cases")
 
 
-def native_attempt(witness, fault=None):
+def native_attempt(witness, fault=None, *, terminal=False):
     from readerpod_release_event import MERGIFY_ACTOR, REPOSITORY_ID, WORKFLOW, WORKFLOW_NAME
 
     target = ":".join((oid(139), oid(880), oid(881)))
@@ -350,6 +351,50 @@ def native_attempt(witness, fault=None):
             return json.dumps(refs.pop(0)).encode()
         return values[path] if raw else json.dumps(values[path]).encode()
 
+    if terminal:
+        outcome = "failure" if fault == "native_cut_failed" else "success"
+        run.update(status="completed", conclusion=outcome)
+        job.update(status="completed", conclusion=outcome)
+        direct = {"name": c.DIRECT, "number": 7, "status": "completed", "conclusion": outcome,
+                  "started_at": at(-6), "completed_at": at(-3)}
+        job["steps"].append(direct)
+        meta["size_in_bytes"] = len(blob)
+        live = replace(witness.live, source=source, artifact=artifact, change=change, image=digest(139),
+                       previous_image=witness.live.image, deployed_at=NOW-timedelta(seconds=5),
+                       signer_expiry=int((NOW+timedelta(seconds=10)).timestamp()))
+        typed = {"source": source, "worker": live.worker, "container_digest": live.image, "db": "postgresql"}
+        logs = f"actions/jobs/{job['id']}/steps"
+        typed_line = (at(-4) + " " + json.dumps(typed) + "\n").encode()
+        upload_line = (at(-8) + f" Artifact {name} has been successfully uploaded! Final size is "
+                       f"{len(blob)} bytes. Artifact ID is {archive_id}\n").encode()
+        values[f"{logs}/{direct['number']}/logs"] = typed_line
+        values[f"{logs}/{upload['number']}/logs"] = upload_line
+        check_at = NOW + timedelta(seconds=60)
+        if fault == "native_cut_failed":
+            assert c.native_terminal_step(read, source, run_id, check_at, outcome="failure")[-1] == direct
+        if fault == "native_duplicate_proof":
+            values[f"{logs}/{direct['number']}/logs"] += typed_line
+        if fault == "native_missing_upload_claim":
+            values[f"{logs}/{upload['number']}/logs"] = b"unrelated output\n"
+        if fault == "native_duplicate_upload_claim":
+            values[f"{logs}/{upload['number']}/logs"] += upload_line
+        if fault == "native_late_upload_claim":
+            values[f"{logs}/{upload['number']}/logs"] = upload_line.replace(at(-8).encode(), at(-2).encode())
+        if fault == "native_archive_size_mismatch":
+            meta["size_in_bytes"] += 1
+        if fault == "native_wrong_live_image":
+            live = replace(live, image=digest(133))
+        if fault == "native_active_signer":
+            check_at = NOW
+        if fault == "native_no_signed_proof":
+            values[f"{logs}/{direct['number']}/logs"] = b"unverified result\n"
+        if fault == "native_early_direct":
+            direct["started_at"] = at(-11)
+        if fault == "native_wrong_actor":
+            run["actor"] = {"id": 12, "type": "User"}
+        return c.verify_native_incumbent_manifest(read, target, run_id, live, APP, "fixture-account",
+                                                  "fixture-worker", check_at)
+
     actual_image = digest(1 if fault == "wrong_producer_image" else 139)
     return c.read_native_manifest(read, target, run_id, archive_id, output_sha, actual_image,
                                   None if fault == "unverified_incumbent" else witness, NOW)
@@ -372,6 +417,17 @@ def test_native():
             continue
         raise AssertionError(f"accepted native fault: {fault}")
     print("Same-run native immutable artifact: accepted exact upload; 28 fail-closed cases; superseded bytes never count as a deployment")
+    assert native_attempt(witness, terminal=True)["source"] == oid(139)
+    for fault in ("replayed", "wrong_job", "wrong_job_head", "tampered", "native_cut_failed",
+                  "native_duplicate_proof", "native_missing_upload_claim", "native_duplicate_upload_claim",
+                  "native_late_upload_claim", "native_archive_size_mismatch", "native_wrong_live_image",
+                  "native_active_signer", "native_no_signed_proof", "native_early_direct", "native_wrong_actor"):
+        try:
+            native_attempt(witness, fault, terminal=True)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted terminal native fault: {fault}")
+    print("Native terminal history: legacy signed format retained, exact prior archive, 15 fail-closed cases")
 
 
 if __name__ == "__main__":
