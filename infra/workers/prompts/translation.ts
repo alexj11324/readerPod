@@ -25,7 +25,7 @@ export function buildBlockTranslationSystemInstruction(params: TranslationPrompt
       : "";
 
   const markdownRule = isMarkdown
-    ? `\n5. Preserve ALL inline Markdown formatting verbatim: keep **bold**, *italic*, \`inline code\`, ~~strikethrough~~, [link text](exact_unchanged_url), and $math$/$$math$$ delimiters balanced and intact (translate link labels only; NEVER alter URLs or code spans).`
+    ? `\n5. Preserve ALL inline Markdown formatting verbatim: keep **bold**, *italic*, \`inline code\`, ~~strikethrough~~, [link text](exact_unchanged_url), and $math$/$$math$$ delimiters balanced and intact (translate link labels only; NEVER alter URLs or code spans). For GFM Markdown tables (\`| ... |\`), preserve the exact header/separator rows (\`| --- | --- |\`), column count, row count, escaped \`\\|\`, and any \`[label](exact_unchanged_url)\` links inside cells.`
     : "";
 
   const sentinelRuleIndex = isMarkdown ? 6 : 5;
@@ -41,17 +41,24 @@ export function buildBlockTranslationSystemInstruction(params: TranslationPrompt
     markdownRule +
     `\n${sentinelRuleIndex}. If a block is already written completely in ${params.targetLang} (or is pure symbols/numbers requiring no translation), you may return "${NO_TRANSLATION_NEEDED_SENTINEL}".` +
     (params.strictSingleRetry
-      ? `\n${retryRuleIndex}. CRITICAL: Previous attempt failed quality validation (too short, wrong language, broken Markdown markers, or missing). Produce a complete, faithful translation in ${params.targetLang}.`
+      ? `\n${retryRuleIndex}. CRITICAL: Previous attempt failed quality validation (too short, wrong language, broken Markdown markers or table structure, or missing). Produce a complete, faithful translation in ${params.targetLang}.`
       : "")
   );
 }
+
+const BLOCK_TEXT_CHAR_LIMIT = 8000;
 
 export function buildBlockTranslationUserPrompt(
   blocks: Array<{ locator_id: string; text: string }>
 ): string {
   return (
     `<source_blocks>\n` +
-    JSON.stringify(blocks.map((b) => ({ locator_id: b.locator_id, text: b.text.slice(0, 2400) }))) +
+    JSON.stringify(
+      blocks.map((b) => ({
+        locator_id: b.locator_id,
+        text: b.text.slice(0, BLOCK_TEXT_CHAR_LIMIT),
+      }))
+    ) +
     `\n</source_blocks>`
   );
 }
