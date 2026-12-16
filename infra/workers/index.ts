@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
@@ -580,10 +581,13 @@ export async function verifyOptionalEdgeAuth(
   return { ok: true, trustedWorker: false, authType: "anonymous" };
 }
 
+const activeRequestIdStore = new AsyncLocalStorage<string>();
+
 export function buildContainerForwardRequest(
   request: Request,
   options: {
     pathname?: string;
+    requestId?: string;
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
@@ -624,7 +628,7 @@ export function buildContainerForwardRequest(
     headers.set("X-ReaderPod-Discover-Projection-Version", "3");
     if (options.discoverWindow) headers.set("X-ReaderPod-Discover-Window", options.discoverWindow);
   }
-  headers.set("X-Request-Id", resolveSafeRequestId(request));
+  headers.set("X-Request-Id", options.requestId || activeRequestIdStore.getStore() || resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
@@ -3149,6 +3153,7 @@ export class DjangoBackendContainer extends Container<Env> {
   private readonly releaseContainer: Parameters<typeof nativeReleaseContainerFetch>[0];
   private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
+  pingEndpoint = "localhost/v1/health";
   sleepAfter = "10m";
 
   override fetch(request: Request) {
@@ -3250,7 +3255,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await this.handleFetch(request, env, ctx, observation);
+      const response = await activeRequestIdStore.run(requestId, () =>
+        this.handleFetch(request, env, ctx, observation)
+      );
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
