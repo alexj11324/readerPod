@@ -1,3 +1,4 @@
+import { productFixtureRequest, useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 
@@ -1457,7 +1458,8 @@ ${normalizeCacheText(sourceText)}`);
     ]);
   });
 
-  it("POST /v1/translations/blocks/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async () => {
+  it("POST /v1/translations/blocks/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async t => {
+    useProductFixture(t);
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
@@ -1508,14 +1510,14 @@ ${normalizeCacheText(sourceText)}`);
       });
 
       const resp = await worker.fetch(
-        req,
+        productFixtureRequest(req),
         { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
         {}
       );
 
       assert.equal(resp.status, 200);
       assert.match(resp.headers.get("Content-Type") || "", /^text\/event-stream\b/);
-      assert.equal(resp.headers.get("Cache-Control"), "no-cache, no-transform");
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store, no-cache, no-transform");
       assert.equal(resp.headers.get("X-Accel-Buffering"), "no");
 
       const events = await parseSseEvents(resp);

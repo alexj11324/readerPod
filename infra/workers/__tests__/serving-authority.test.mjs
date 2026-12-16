@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { DjangoBackendContainer, buildContainerForwardRequest, setClerkJwtVerifierForTests,
@@ -65,6 +66,8 @@ function mounted(t, count = 5) {
   setClerkJwtVerifierForTests(async token => token === "clerk-local-fixture"
     ? {ok:true,sub:"reader-fixture"} : {ok:false,reason:"invalid"});
   setContainerFetchForTests(async req => {
+    const proof=existingOwnerReceipt(req,bearer.Authorization);
+    if (proof) return proof;
     const path = new URL(req.url).pathname;
     if (path === "/v1/library/imports") {
       f.copies.push(await req.json());
@@ -92,7 +95,7 @@ function mounted(t, count = 5) {
     setClerkJwtVerifierForTests(null);
     assert.equal(f.unexpected,0,"checking a cached body never starts a new origin/provider call");
   });
-  f.request = async (path,headers = {},body) => {
+  f.request = async (path,headers = bearer,body) => {
     const req = new Request("https://api.readerpod.app/v1/" + path, body
       ? {method:"POST",headers:{"Content-Type":"application/json",...headers},body:JSON.stringify(body)}
       : {headers});
@@ -108,14 +111,16 @@ test("current authority gates guest, signed and overlaid cards and reserve, not 
   const f = mounted(t);
   const ok = f.items.at(-1).canonical_url;
   const bad = f.items.slice(0,-1).map(i => i.canonical_url);
-  assert.equal((await f.request(home)).data.item_count,5);
+  const guest=await f.request(home,{});
+  assert.equal(guest.status,401);
+  assert.equal(guest.data.item_count,undefined);
   assert.equal((await f.request(home,bearer)).data.item_count,5);
   // Withdrawal, same-host source replacement, changed content, partial access.
   f.grant.rows.shift();
   f.grant.rows[0].source_id = f.grant.rows[1].source_id;
   f.grant.rows[1].title += " (changed)";
   f.grant.rows.splice(2,1);
-  for (const headers of [{},bearer]) {
+  for (const headers of [bearer]) {
     for (const path of [home, "discover/sections/top_picks?limit=8","discover/sections/for_you?limit=8",
       "discover/related?topics=science"]) {
       const r = await f.request(path,headers);
@@ -139,14 +144,14 @@ test("trusted public prose is never copied, re-fetched or admitted as a new visi
   assert.equal(f.copies[0].preextracted_content.blocks.length,3);
   assert.equal((await f.event(url)).status,202);
   for (const context of ["discover","reader","import",undefined]) {
-    const active = await f.request("extract",{},{url,context});
+    const active = await f.request("extract",bearer,{url,context});
     assert.equal(active.status,200);
     assert.equal(active.headers.get("X-Discover-Reading"),"verified");
     assert.equal(active.data.blocks.length,3);
   }
   f.grant.rows.shift();
   for (const context of ["discover","reader","import",undefined]) {
-    const denied = await f.request("extract",{},{url,context});
+    const denied = await f.request("extract",bearer,{url,context});
     assert.equal(denied.status,404);
     assert.equal(denied.headers.get("X-Discover-Reading"),"withheld");
     assert.equal(denied.data.code,"NO_PUBLIC_BODY");
@@ -172,7 +177,7 @@ test("offline, stale, malformed and unrelated authority answers cannot renew an 
   ]) {
     f.check = failure;
     for (const context of ["discover",undefined]) {
-      const r = await f.request("extract",{},{url,context});
+      const r = await f.request("extract",bearer,{url,context});
       assert.equal(r.status,503);
       assert.equal(r.headers.get("X-Discover-Reading"),"withheld");
       assert.equal(r.data.blocks,undefined);
@@ -181,12 +186,13 @@ test("offline, stale, malformed and unrelated authority answers cannot renew an 
     assert.equal((await f.event(url)).status,503);
   }
   f.check = () => new Response(null,{status:503});
-  for (const headers of [{},bearer]) assert.equal((await f.request(home,headers)).status,503);
+  assert.equal((await f.request(home,{})).status,401);
+  assert.equal((await f.request(home,bearer)).status,503);
   f.check = f.grant.verify;
-  assert.equal((await f.request("extract",{},{url})).status,200);
+  assert.equal((await f.request("extract",bearer,{url})).status,200);
   delete f.items[0].catalog_source_id;
   const before = f.grant.calls.length;
-  assert.equal((await f.request("extract",{},{url})).status,404);
+  assert.equal((await f.request("extract",bearer,{url})).status,404);
   assert.equal(f.grant.calls.length,before,"no lookup by host for a legacy unbound body");
   assert.equal(f.copies.length,0);
   assert.equal(f.writes.length,0);
@@ -239,7 +245,7 @@ test("foreground verification traces one primary RPC without accepting a caller 
   const header = { [READING_VERIFY_TRACE]: forged, [READING_VERIFY_TRACE.replaceAll("-", "_")]: forged };
   const forwarded = buildContainerForwardRequest(new Request("https://reader.invalid/health", {headers:header}));
   for (const name of Object.keys(header)) assert.equal(forwarded.headers.get(name),null);
-  assert.equal((await f.request(home,header)).data.item_count, 2);
+  assert.equal((await f.request(home,{...bearer,...header})).data.item_count, 2);
   assert.equal(observed.length,1);
   assert.notEqual(observed[0].marker,forged);
   assert.match(observed[0].marker,/^[0-9a-f]{32}$/);

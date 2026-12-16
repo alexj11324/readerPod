@@ -1,3 +1,4 @@
+import { existingOwnerReceipt, useProductFixture } from "./authenticated-product-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,6 +17,16 @@ const plans = "ops/firecrawl-recovery/v1/" + day + "/";
 const marker = "discover/daily-run/v1/" + day + ".json";
 const clock = (time="05:00") => new Date(day+"T"+time+":00Z");
 const context = {waitUntil(){}};
+const dailyReader = {Authorization:"Bearer fixture-read"};
+function existingDailyReader(t) {
+  useProductFixture(t,{token:"fixture-read",subject:"owner_fixture",backend:async request=>{
+    const path=new URL(request.url).pathname;
+    const headers={"X-ReaderPod-Discover-Policy":"completed-v3","X-ReaderPod-Discover-Completed-V3":"-"};
+    if(path==="/v1/discover/feed") return Response.json({sections:[]},{headers});
+    assert.equal(path,"/v1/discover/sections/top_picks");
+    return new Response(null,{status:204,headers});
+  }});
+}
 const site = "research-journal.example.org";
 const article = (key, fields={}) => ({
   canonical_url:"https://"+site+"/articles/"+key,
@@ -2191,8 +2202,9 @@ test("the hourly revoke after an approved acquisition reaches feed, Top Picks an
   await f.start();await f.drain();
   await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
+  existingDailyReader(t);
   async function result(){
-    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
+    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path,{headers:dailyReader}),f.env,context);
     const home=await req("feed"), top=await req("sections/top_picks?limit=4");
     const link=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",body:JSON.stringify({
       context:"discover",url:f.items[0].canonical_url})}),f.env);
@@ -2773,10 +2785,11 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const open=async item=>(await handleWebExtract(new Request("https://api.example/v1/extract",{
     method:"POST",body:JSON.stringify({url:item.canonical_url,context:"discover"}),
   }),f.env)).status;
+  existingDailyReader(t);
   const display=async(expected,sectionExpected=expected)=>{
     for(const path of ["feed","sections/top_picks?limit=8"]){
       const expectedRows=path==="feed"?expected:sectionExpected;
-      const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path),f.env,context);
+      const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path,{headers:dailyReader}),f.env,context);
       if(!expectedRows){
         assert.equal(response.status,503);
         continue;
@@ -2872,6 +2885,8 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
   try {
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
     setContainerFetchForTests(async req=>{
+      const proof=existingOwnerReceipt(req,dailyReader.Authorization);
+      if (proof) return proof;
       const endpoint=new URL(req.url);
       if(scope==="signed Edge"){
         assert.equal(endpoint.pathname,"/v1/discover/sections/top_picks");
@@ -2888,6 +2903,11 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
     const visit=cursor=>worker.fetch(new Request("https://api.example/v1/discover/sections/"+slug+"?limit=2"+
       (cursor?"&cursor="+encodeURIComponent(cursor):""),{headers:auth}),f.env,context);
     const first=await visit();
+    if(scope==="guest Edge") {
+      assert.equal(first.status,401);
+      assert.equal(first.headers.get("Cache-Control"),"private, no-store");
+      return;
+    }
     assert.equal(first.status,200);
     const prefix=await first.json();
     assert.equal(prefix.cards.length,2);
@@ -2940,9 +2960,17 @@ test("Related never reports a partial authority check as complete: signed=" + si
   try {
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
     setContainerFetchForTests(async req=>{
+      const proof=existingOwnerReceipt(req,dailyReader.Authorization);
+      if (proof) return proof;
       assert.equal(new URL(req.url).pathname,"/v1/discover/related");
       return Response.json({cards:release.items},{headers:{"X-ReaderPod-Discover-Policy":"completed-v3"}});
     });
+    if(!signed) {
+      const denied=await visit();
+      assert.equal(denied.status,401);
+      assert.equal(denied.headers.get("Cache-Control"),"private, no-store");
+      return;
+    }
     await choose([f.items[0].canonical_url,pg.canonical_url]);
     f.verifyTimeout=true;
     const interrupted=await visit();
@@ -2966,8 +2994,9 @@ test("temporary source pause passing the hourly sweep restores exact prior editi
   await f.start();await f.drain();
   await legacyAuthorityFixture(f);
   assert.ok(measured.metadata>0);
+  existingDailyReader(t);
   async function result(){
-    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
+    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path,{headers:dailyReader}),f.env,context);
     const home=await req("feed"), top=await req("sections/top_picks?limit=4");
     const link=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",body:JSON.stringify({
       context:"discover",url:f.items[0].canonical_url})}),f.env);
@@ -4136,6 +4165,8 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   try {
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-diversity",sub:"diversity-owner-fixture"}));
     setContainerFetchForTests(async req=>{
+      const proof=existingOwnerReceipt(req,"Bearer fixture-diversity");
+      if(proof) return proof;
       const endpoint=new URL(req.url);
       lastPath=endpoint.pathname;
       const filter=req.headers.get("X-ReaderPod-Discover-Window");

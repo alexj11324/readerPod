@@ -1,7 +1,8 @@
+import { productFixtureRequest, useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, it, test } from "node:test";
+import { beforeEach, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -47,6 +48,9 @@ import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArt
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
+
+const signedAuthorFetch = (request,env,ctx) => worker.fetch(productFixtureRequest(request),env,ctx);
+beforeEach(t => useProductFixture(t));
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKERS_DIR = path.resolve(__dirname, "..");
@@ -1355,7 +1359,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
 
       // Old complete hit via GET /v1/authors/resolve
-      const freshResp = await worker.fetch(
+      const freshResp = await signedAuthorFetch(
         new Request(
           "https://api.readerpod.app/v1/authors/resolve?domain=writer-cache.example&author=Ada%20Lovelace"
         ),
@@ -1366,7 +1370,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(queue.sent.length, 0);
       assert.equal(freshResp.status, 200);
       assert.equal(freshResp.headers.get("X-ReaderPod-Author-Cache"), "STALE");
-      assert.equal(freshResp.headers.get("Cache-Control"), "public, max-age=60, stale-while-revalidate=300");
+      assert.equal(freshResp.headers.get("Cache-Control"), "private, no-store");
       const freshData = await freshResp.json();
       for (const key of SHARED_WIRE_CONTRACT_KEYS) {
         assert.ok(Object.prototype.hasOwnProperty.call(freshData, key), `Missing contract key ${key}`);
@@ -1376,13 +1380,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(freshData.author_id, freshId);
       assert.equal(queue.sent.length, 0);
 
-      const byId = await worker.fetch(
+      const byId = await signedAuthorFetch(
         new Request(`https://api.readerpod.app/v1/authors/${freshId}`), env, ctx
       );
       await ctx.flush();
       assert.equal(byId.status, 200);
       assert.equal(byId.headers.get("X-ReaderPod-Author-Cache"), "STALE");
-      assert.equal(byId.headers.get("Cache-Control"), "public, max-age=60, stale-while-revalidate=300");
+      assert.equal(byId.headers.get("Cache-Control"), "private, no-store");
       assert.equal((await byId.json()).enrichment_status, "completed");
       assert.equal(queue.sent.length, 0);
 
@@ -1391,7 +1395,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         "/v1/authors/resolve?domain=writer-cache.example&author=Grace%20Hopper",
         `/v1/authors/${staleId}`,
       ]) {
-        const response = await worker.fetch(new Request("https://api.readerpod.app" + route), env, ctx);
+        const response = await signedAuthorFetch(new Request("https://api.readerpod.app" + route), env, ctx);
         await ctx.flush();
         assert.equal(response.status, 200);
         const payload = await response.json();
@@ -1431,7 +1435,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       bibliography_exhausted: false,
     };
     const poll = async () => {
-      const response = await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
+      const response = await signedAuthorFetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
       await ctx.flush();
       assert.equal(response.status, 200);
       assert.equal((await response.json()).enrichment_status, "failed");
@@ -1470,7 +1474,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.ok(key);
     const receipt = await (await bucket.get(key)).json();
     await bucket.put(key, JSON.stringify({ ...receipt, status: "completed", enqueued_at: Date.now() - 8 * 60 * 60 * 1000 }));
-    await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/resolve?domain=${domain}&author=Synthetic%20Writer&url=https%3A%2F%2F${domain}%2F2026%2Fanother`), env, ctx);
+    await signedAuthorFetch(new Request(`https://api.readerpod.app/v1/authors/resolve?domain=${domain}&author=Synthetic%20Writer&url=https%3A%2F%2F${domain}%2F2026%2Fanother`), env, ctx);
     await ctx.flush();
     assert.equal(queue.sent.length, 1, "a no-result receipt holds the full window even across different viewed URLs");
   });
@@ -1531,7 +1535,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
       const url = "https://api.readerpod.app/v1/authors/resolve?domain=partial-outlet.example&author=Sparse%20Writer";
 
-      const firstResp = await worker.fetch(new Request(url), env, ctx);
+      const firstResp = await signedAuthorFetch(new Request(url), env, ctx);
       await ctx.flush();
       assert.equal(firstResp.status, 200);
       assert.equal(firstResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
@@ -1543,7 +1547,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(queue.sent[0].forceRefresh, undefined);
       assert.equal(queue.sent[0].authorId, authorId);
 
-      const secondResp = await worker.fetch(new Request(url), env, ctx);
+      const secondResp = await signedAuthorFetch(new Request(url), env, ctx);
       await ctx.flush();
       assert.equal(secondResp.status, 200);
       assert.equal(queue.sent.length, 1, "R2 negative-cache dedup cooldown must prevent repeated paid re-enrichment");
@@ -1555,7 +1559,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         { ...baseRecord, bibliography_exhausted: true }
       );
-      const legacyExhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      const legacyExhaustedResp = await signedAuthorFetch(new Request(url), env, ctx);
       await ctx.flush();
       const legacyExhaustedData = await legacyExhaustedResp.json();
       assert.equal(legacyExhaustedData.bibliography_exhausted, true);
@@ -1564,7 +1568,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         2,
         "legacy exhausted sparse bibliographies written before targeted bibliographic discovery must revalidate once"
       );
-      const repeatedLegacyResp = await worker.fetch(new Request(url), env, ctx);
+      const repeatedLegacyResp = await signedAuthorFetch(new Request(url), env, ctx);
       await ctx.flush();
       assert.equal(repeatedLegacyResp.status, 200);
       assert.equal(
@@ -1584,11 +1588,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
           bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
         }
       );
-      const exhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      const exhaustedResp = await signedAuthorFetch(new Request(url), env, ctx);
       await ctx.flush();
       const exhaustedData = await exhaustedResp.json();
       assert.equal(exhaustedData.bibliography_exhausted, true);
-      const byId = await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
+      const byId = await signedAuthorFetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
       await ctx.flush();
       assert.equal((await byId.json()).bibliography_exhausted, true);
       assert.equal(queue.sent.length, 2, "current-version legitimately exhausted sparse bibliographies must terminate without requeueing");
@@ -1681,7 +1685,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
 
     const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
     const url = "https://api.readerpod.app/v1/authors/resolve?domain=metadata-inflated.example&author=Inflated%20Writer";
-    const firstResp = await worker.fetch(new Request(url), env, ctx);
+    const firstResp = await signedAuthorFetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
     assert.equal(queue.sent.length, 1, "an exhausted v5 registry written before validated author-archive recovery must revalidate once under v6");
@@ -1695,7 +1699,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
       }
     );
-    const currentResp = await worker.fetch(new Request(url), env, ctx);
+    const currentResp = await signedAuthorFetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
     assert.equal(queue.sent.length, 1, "a current-v6 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
@@ -1749,7 +1753,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
 
     const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
     const url = "https://api.readerpod.app/v1/authors/resolve?domain=precision-outlet.example&author=Inflated%20Writer";
-    const firstResp = await worker.fetch(new Request(url), env, ctx);
+    const firstResp = await signedAuthorFetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
     assert.equal(queue.sent.length, 1, "legacy v3 precision version must force one mixed-evidence attribution-heal revalidation even at count=20");
@@ -1760,7 +1764,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       { ...record, bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION }
     );
-    const secondResp = await worker.fetch(new Request(url), env, ctx);
+    const secondResp = await signedAuthorFetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(secondResp.status, 200);
     assert.equal(queue.sent.length, 1, "current precision version must not revalidate merely because the record was once inflated");
@@ -1829,7 +1833,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       }
     );
 
-    const resp = await worker.fetch(
+    const resp = await signedAuthorFetch(
       new Request("https://api.readerpod.app/v1/authors/resolve?domain=aeon.example&author=Sparse%20Essayist"),
       { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
       ctx
@@ -3868,14 +3872,14 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(tooBig.reason, "exceeds_max_bytes");
 
       // Serve via GET /v1/authors/avatar/:key through worker.fetch
-      const serveResp = await worker.fetch(
+      const serveResp = await signedAuthorFetch(
         new Request(`https://api.readerpod.app/v1/authors/avatar/${okMirror.avatarKey}`),
         { CONTENT_BUCKET: bucket },
         createWaitUntilCtx()
       );
       assert.equal(serveResp.status, 200);
       assert.equal(serveResp.headers.get("Content-Type"), "image/png");
-      assert.equal(serveResp.headers.get("Cache-Control"), AUTHOR_AVATAR_CACHE_CONTROL);
+      assert.equal(serveResp.headers.get("Cache-Control"), AUTHOR_AVATAR_CACHE_CONTROL.replace("public","private"));
       assert.equal(serveResp.headers.get("X-Content-Type-Options"), "nosniff");
       const servedBytes = new Uint8Array(await serveResp.arrayBuffer());
       assert.deepEqual(servedBytes, VALID_PNG_BYTES);
@@ -4997,7 +5001,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       };
 
       // 1. Async enqueue via POST /v1/authors/enrich
-      const enrichResp = await worker.fetch(
+      const enrichResp = await signedAuthorFetch(
         new Request("https://api.readerpod.app/v1/authors/enrich", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -5014,7 +5018,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(enrichResp.status, 202);
       assert.equal(queue.sent.length, 1);
       assert.equal(queue.sent[0].kind, "author_enrich");
-      const manualRepeatResp = await worker.fetch(
+      const manualRepeatResp = await signedAuthorFetch(
         new Request("https://api.readerpod.app/v1/authors/enrich", {
           method: "POST",
           headers: { "Content-Type": "application/json" },

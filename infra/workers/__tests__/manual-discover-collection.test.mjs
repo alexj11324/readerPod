@@ -1,3 +1,4 @@
+import { useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -314,9 +315,11 @@ for (const crossing of [false,true]) test(
       headers:{"content-type":"application/rss+xml"}});
   });
   const beforeRefresh=bucket.records.size;
-  const refresh=await worker.fetch(new Request("https://api.example/v1/discover/feed?refresh=1"),{
-    ...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",
-  }, {waitUntil(){}});
+  const headers=useProductFixture(t,{backend:async () => new Response(null,{status:503})});
+  const refreshUrl="https://api.example/v1/discover/feed?refresh=1";
+  const refreshEnv={...env,DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"};
+  assert.equal((await worker.fetch(new Request(refreshUrl),refreshEnv,{waitUntil(){}})).status,401);
+  const refresh=await worker.fetch(new Request(refreshUrl,{headers}),refreshEnv,{waitUntil(){}});
   assert.ok([200,503].includes(refresh.status));
   assert.equal(bucket.records.size,beforeRefresh);
   assert.equal(origins,0);

@@ -765,7 +765,9 @@ def test_cursor_scope_survives_identical_order_without_crossing_user_or_filter(d
     statuses = [item.status_code for item in changed]
     assert statuses == [400, 401, 400, 400, 400], statuses
     for stale in changed:
-        assert stale.json()["code"] == "invalid_cursor"
+        assert "cards" not in stale.json()
+        if stale.status_code == 400:
+            assert stale.json()["code"] == "invalid_cursor"
         assert "X-ReaderPod-Discover-Policy" not in stale.headers
 
 
