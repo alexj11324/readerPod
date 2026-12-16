@@ -820,3 +820,686 @@ def test_bounded_o1_reservation_and_audit_ring_buffer_never_leaks_memory() -> No
     assert len(ctl.get_audit_trail()) == 50
     assert len(ctl._settled_user_day) <= 32
 
+
+def test_concurrency_cap_enforced_atomically_and_released_on_success_cancel_and_error() -> None:
+    """12 threads race on a SKU with max_concurrency=3: exactly 3 admit, 9 fail closed with 429, and all 3 slots release cleanly."""
+    ctl = BudgetAdmissionController(
+        default_limits=BudgetLimits(
+            per_action_microusd=100_000,
+            per_user_daily_microusd=10_000_000,
+            per_user_monthly_microusd=10_000_000,
+            global_daily_microusd=10_000_000,
+            global_monthly_microusd=10_000_000,
+            per_provider_monthly_microusd=10_000_000,
+            max_concurrency=3,
+        )
+    )
+    barrier = threading.Barrier(12)
+    admitted: list[str] = []
+    rejected: list[tuple[BudgetRejectionReason, int]] = []
+    lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        barrier.wait()
+        try:
+            res = ctl.reserve_budget(
+                sku_id="firecrawl:cloud",
+                action="extract:conc_test",
+                user_id=f"user-{idx}",
+                estimated_units=1,
+                allow_paid_fallback=True,
+                now=PRE_PROMO,
+            )
+            with lock:
+                admitted.append(res.reservation_id)
+        except BudgetAdmissionError as exc:
+            with lock:
+                rejected.append((exc.reason, exc.http_status))
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for fut in [pool.submit(worker, i) for i in range(12)]:
+            fut.result()
+
+    assert len(admitted) == 3
+    assert len(rejected) == 9
+    assert all(r == BudgetRejectionReason.CONCURRENCY_LIMIT_EXCEEDED and s == 429 for r, s in rejected)
+    assert ctl.get_active_concurrency("firecrawl:cloud") == 3
+    assert ctl.get_spend_summary().gross_reserved_inflight_microusd == 3_000
+
+    # Release via all 3 terminal outcomes: success, cancelled refund, failed refund
+    ctl.reconcile_reservation(admitted[0], actual_units=1, succeeded=True, now=PRE_PROMO)
+    ctl.reconcile_reservation(admitted[1], succeeded=False, cancelled=True, now=PRE_PROMO)
+    ctl.reconcile_reservation(admitted[2], succeeded=False, now=PRE_PROMO)
+
+    assert ctl.get_active_concurrency("firecrawl:cloud") == 0
+    assert ctl.get_active_concurrency() == 0
+    summary = ctl.get_spend_summary()
+    assert summary.gross_settled_microusd == 1_000
+    assert summary.gross_reserved_inflight_microusd == 0
+
+    # Slots are fully freed -> next call succeeds immediately
+    followup = ctl.reserve_budget(
+        sku_id="firecrawl:cloud",
+        action="extract:conc_followup",
+        user_id="user-next",
+        estimated_units=1,
+        allow_paid_fallback=True,
+        now=PRE_PROMO,
+    )
+    ctl.reconcile_reservation(followup.reservation_id, actual_units=1, succeeded=True, now=PRE_PROMO)
+    assert ctl.get_spend_summary().gross_settled_microusd == 2_000
+
+
+def test_retry_after_refund_remeters_cleanly_while_replay_after_success_never_double_bills() -> None:
+    """Proves idempotency_key re-admits after refund (no free retry bypass), deduplicates after success, and survives LRU eviction."""
+    ctl = BudgetAdmissionController(max_settled_cache=3)
+
+    # 1. Attempt 1 reserves -> upstream 429/error -> refunded (0 microUSD)
+    r1 = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:retry_test",
+        user_id="user-retry",
+        estimated_units=10_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        idempotency_key="idem-retry-1",
+        now=PRE_PROMO,
+    )
+    # Concurrent in-flight duplicate with same idempotency_key reuses active reservation (no double-reserve)
+    r1_dup = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:retry_test",
+        user_id="user-retry",
+        estimated_units=10_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        idempotency_key="idem-retry-1",
+        now=PRE_PROMO,
+    )
+    assert r1_dup.reservation_id == r1.reservation_id
+    assert ctl.get_active_concurrency("google_vertex_ai:gemini-3.8-flash") == 1
+
+    rec1 = ctl.reconcile_reservation(r1.reservation_id, succeeded=False, cancelled=True, now=PRE_PROMO)
+    assert rec1.outcome == "refunded"
+    assert ctl.get_spend_summary().gross_settled_microusd == 0
+
+    # 2. Attempt 2 retries with SAME idempotency_key -> MUST get a fresh reservation (respects kill-switch & budget!)
+    ctl.set_kill_switch("global", active=True)
+    with pytest.raises(BudgetAdmissionError) as exc_ks:
+        ctl.reserve_budget(
+            sku_id="google_vertex_ai:gemini-3.8-flash",
+            action="translate:retry_test",
+            user_id="user-retry",
+            estimated_units=10_000,
+            allow_paid_fallback=True,
+            trigger="user_tap_translate",
+            retry_count=1,
+            idempotency_key="idem-retry-1",
+            now=PRE_PROMO,
+        )
+    assert exc_ks.value.reason == BudgetRejectionReason.KILL_SWITCH_ACTIVE
+    ctl.set_kill_switch("global", active=False)
+
+    r2 = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:retry_test",
+        user_id="user-retry",
+        estimated_units=10_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        retry_count=1,
+        idempotency_key="idem-retry-1",
+        now=PRE_PROMO,
+    )
+    assert r2.reservation_id != r1.reservation_id
+    rec2 = ctl.reconcile_reservation(r2.reservation_id, actual_units=8_000, succeeded=True, now=PRE_PROMO)
+    assert rec2.outcome == "reconciled"
+    assert rec2.gross_microusd == 1_200
+    assert ctl.get_spend_summary().gross_settled_microusd == 1_200
+
+    # 3. Attempt 3 replays SAME idempotency_key AFTER success -> idempotent replay, ZERO double-charge!
+    r3 = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:retry_test",
+        user_id="user-retry",
+        estimated_units=10_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        idempotency_key="idem-retry-1",
+        now=PRE_PROMO,
+    )
+    assert r3.reservation_id == r2.reservation_id
+    rec3 = ctl.reconcile_reservation(r3.reservation_id, actual_units=8_000, succeeded=True, now=PRE_PROMO)
+    assert rec3.audit_id == rec2.audit_id
+    assert ctl.get_spend_summary().gross_settled_microusd == 1_200
+
+    # 4. Evict r2 from settled LRU via non-idempotent traffic; re-using idem-retry-1 never crashes reconcile with KeyError
+    for i in range(5):
+        other = ctl.reserve_budget(
+            sku_id="firecrawl:cloud",
+            action=f"extract:evict-{i}",
+            user_id="other",
+            estimated_units=1,
+            allow_paid_fallback=True,
+            now=PRE_PROMO,
+        )
+        ctl.reconcile_reservation(other.reservation_id, actual_units=1, succeeded=True, now=PRE_PROMO)
+
+    r4 = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:after_evict",
+        user_id="user-retry",
+        estimated_units=1_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        idempotency_key="idem-retry-1",
+        now=PRE_PROMO,
+    )
+    assert r4.reservation_id != r2.reservation_id
+    rec4 = ctl.reconcile_reservation(r4.reservation_id, actual_units=1_000, succeeded=True, now=PRE_PROMO)
+    assert rec4.outcome == "reconciled"
+
+
+def test_reconcile_validation_error_does_not_destroy_active_reservation() -> None:
+    """Invalid reconcile inputs raise ValueError WITHOUT leaking or popping the active reservation."""
+    ctl = BudgetAdmissionController()
+    res = ctl.reserve_budget(
+        sku_id="firecrawl:cloud",
+        action="extract:validate",
+        user_id="user-1",
+        estimated_units=1,
+        allow_paid_fallback=True,
+        now=PRE_PROMO,
+    )
+    with pytest.raises(ValueError, match="actual_gross_microusd"):
+        ctl.reconcile_reservation(res.reservation_id, actual_gross_microusd=-5, succeeded=True)
+    with pytest.raises(ValueError, match="actual_units"):
+        ctl.reconcile_reservation(res.reservation_id, actual_units=-1, succeeded=True)
+
+    # Reservation is still intact and settles cleanly on corrected call
+    assert ctl.get_active_concurrency("firecrawl:cloud") == 1
+    assert ctl.get_spend_summary().active_reservation_count == 1
+    rec = ctl.reconcile_reservation(res.reservation_id, actual_units=1, succeeded=True)
+    assert rec.outcome == "reconciled"
+    assert rec.gross_microusd == 1_000
+    assert ctl.get_active_concurrency("firecrawl:cloud") == 0
+
+
+def test_cache_hit_allowed_under_kill_switch_and_zero_cost_free_tier_exempt_from_paid_overshoot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctl = BudgetAdmissionController(
+        default_limits=BudgetLimits(
+            per_action_microusd=10_000,
+            per_user_daily_microusd=1_000,
+        )
+    )
+    # Paid call reserves 800 microUSD, actual settles at 1,500 (> 1,000 daily cap)
+    r_paid = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:overshoot",
+        user_id="user-free-fallback",
+        estimated_units=5_000,
+        allow_paid_fallback=True,
+        trigger="user_tap_translate",
+        now=PRE_PROMO,
+    )
+    ctl.reconcile_reservation(r_paid.reservation_id, actual_gross_microusd=1_500, succeeded=True, now=PRE_PROMO)
+
+    # Next paid call is blocked by USER_DAILY_BUDGET_EXCEEDED
+    with pytest.raises(BudgetAdmissionError) as exc_paid:
+        ctl.reserve_budget(
+            sku_id="google_vertex_ai:gemini-3.8-flash",
+            action="translate:blocked",
+            user_id="user-free-fallback",
+            estimated_units=1_000,
+            allow_paid_fallback=True,
+            trigger="user_tap_translate",
+            now=PRE_PROMO,
+        )
+    assert exc_paid.value.reason == BudgetRejectionReason.USER_DAILY_BUDGET_EXCEEDED
+
+    # $0 free-first SKU (edge_tts:neural) still succeeds without false rejection
+    r_free = ctl.reserve_budget(
+        sku_id="edge_tts:neural",
+        action="tts:free_fallback",
+        user_id="user-free-fallback",
+        estimated_units=2_000,
+        trigger="user_tap_tts",
+        now=PRE_PROMO,
+    )
+    assert r_free.reserved_gross_microusd == 0
+    ctl.reconcile_reservation(r_free.reservation_id, actual_units=2_000, succeeded=True, now=PRE_PROMO)
+
+    # Under kill-switch, outbound call rejects (503), while authorized $0 cache_hit=True succeeds with 0 cost
+    monkeypatch.setenv("READERPOD_COST_KILL_SWITCH", "true")
+    with pytest.raises(BudgetAdmissionError) as exc_ks:
+        ctl.reserve_budget(
+            sku_id="google_vertex_ai:gemini-3.8-flash",
+            action="translate:miss",
+            user_id="user-free-fallback",
+            estimated_units=1_000,
+            allow_paid_fallback=True,
+            trigger="user_tap_translate",
+            cache_hit=False,
+            now=PRE_PROMO,
+        )
+    assert exc_ks.value.reason == BudgetRejectionReason.KILL_SWITCH_ACTIVE
+
+    r_hit = ctl.reserve_budget(
+        sku_id="google_vertex_ai:gemini-3.8-flash",
+        action="translate:hit",
+        user_id="user-free-fallback",
+        estimated_units=1_000,
+        allow_paid_fallback=False,
+        trigger="user_tap_translate",
+        cache_hit=True,
+        now=PRE_PROMO,
+    )
+    assert r_hit.cache_hit is True
+    assert r_hit.reserved_gross_microusd == 0
+
+
+@pytest.mark.django_db
+def test_folio_api_budget_429_zero_orphans_retry_after_timeout_and_parse_error_reconcile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves Folio API returns valid HTTP 429 (not 500) on budget reject, leaves 0 orphans, retries after timeout, and never leaks reservations."""
+    import uuid
+
+    from ninja import NinjaAPI
+    from ninja.testing import TestClient
+
+    from apps.accounts.auth import ClerkBearerAuth
+    from apps.accounts.models import UserProfile
+    from apps.ai_companion.api import router as co_reader_router
+    from apps.ai_companion.models import CoReaderMessage, CoReaderUsageLedger
+    from apps.ai_companion.service import LLMGenerationResult, set_llm_provider
+    from apps.extraction.locators import build_content_blocks
+    from apps.library.models import CanonicalArticle, LibraryItem
+    from apps.library.storage import build_r2_content_key, content_store
+
+    alice = UserProfile.objects.create(clerk_user_id=f"gd_alice_{uuid.uuid4().hex[:6]}", email="gd@example.com")
+    blocks = build_content_blocks([{"block_type": "paragraph", "plain_text": "Cost metering prevents double spend."}])
+    article = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url=f"https://example.com/gd-{uuid.uuid4().hex[:8]}",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.com",
+        title="Metering Article",
+        detected_language="en",
+        content_version=1,
+    )
+    r2_key = build_r2_content_key(article_id=article.id, content_version=1, visibility_zone="public")
+    content_store.put_json(
+        r2_key,
+        {"schema_version": 1, "article_id": str(article.id), "content_version": 1, "blocks": [b.to_dict() for b in blocks]},
+    )
+    article.r2_content_key = r2_key
+    article.save(update_fields=["r2_content_key"])
+    item = LibraryItem.objects.create(user=alice, article=article)
+
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda self, req, tok: alice if tok == "tok-gd" else None)
+    test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace=f"gd_folio_{uuid.uuid4().hex[:8]}")
+    test_api.add_router("", co_reader_router)
+    client = TestClient(test_api)
+
+    thread_id = client.post(
+        "/co-reader/threads",
+        json={"library_item_id": str(item.id), "allow_external_context": False},
+        headers={"Authorization": "Bearer tok-gd", "Idempotency-Key": "gd-thread-0001"},
+    ).json()["thread"]["id"]
+
+    # 1. Tight budget cap -> HTTP 429 code="budget_exceeded" (NOT 500 Pydantic ValidationError), 0 orphaned messages, 0 ledger rows
+    tight_ctl = BudgetAdmissionController(default_limits=BudgetLimits(per_user_daily_microusd=1))
+    spy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: (_ for _ in ()).throw(AssertionError("must not call LLM")))))
+    try:
+        set_llm_provider(CloudflareAIGatewayLLMProvider(client=spy_client, allow_paid_fallback=True, budget_admission=tight_ctl))
+        resp_429 = client.post(
+            f"/co-reader/threads/{thread_id}/messages",
+            json={"action_kind": "qa", "prompt": "What does it say?", "response_language": "en"},
+            headers={"Authorization": "Bearer tok-gd", "Idempotency-Key": "gd-msg-budget-429"},
+        )
+        assert resp_429.status_code == 429
+        assert resp_429.json()["code"] == "budget_exceeded"
+        assert CoReaderMessage.objects.filter(thread_id=thread_id).count() == 0
+        assert CoReaderUsageLedger.objects.filter(user=alice).count() == 0
+
+        # 2. Post-response malformed completion (empty choices -> IndexError) MUST reconcile reservation (0 active leaks)
+        parse_err_ctl = BudgetAdmissionController()
+        bad_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(choices=[], usage=None))
+            )
+        )
+        bad_provider = CloudflareAIGatewayLLMProvider(
+            client=bad_client, allow_paid_fallback=True, budget_admission=parse_err_ctl
+        )
+        with pytest.raises(IndexError):
+            bad_provider.generate(
+                LLMRequestContext(
+                    article_title="Metering Article",
+                    action_kind="qa",
+                    prompt="Explain",
+                    response_language="en",
+                    allow_external_context=False,
+                    is_private_article=False,
+                    selected_locator_ids=[],
+                    selected_quote="",
+                    context_blocks=[(blocks[0].locator_id, blocks[0].plain_text)],
+                    user_id=str(alice.id),
+                )
+            )
+        assert parse_err_ctl.get_spend_summary().active_reservation_count == 0
+        assert parse_err_ctl.get_active_concurrency() == 0
+
+        # 3. Retry after timeout with SAME idempotency_key succeeds without duplicating user message
+        attempt_counter = {"n": 0}
+
+        class FlakyTimeoutThenOkProvider:
+            def generate(self, ctx: LLMRequestContext) -> LLMGenerationResult:
+                attempt_counter["n"] += 1
+                if attempt_counter["n"] == 1:
+                    raise CoReaderGatewayTimeoutError("transient timeout")
+                return LLMGenerationResult(
+                    answer_sections=[
+                        {
+                            "evidence_kind": "in_article",
+                            "body_markdown": "Cost metering prevents double spend [1].",
+                            "citation_indices": [1],
+                            "external_ref_indices": [],
+                        }
+                    ],
+                    citations=[
+                        {
+                            "citation_index": 1,
+                            "locator_id": blocks[0].locator_id,
+                            "quoted_snippet": "Cost metering prevents double spend",
+                        }
+                    ],
+                    external_sources=[],
+                    prompt_tokens=100,
+                    completion_tokens=40,
+                )
+
+        set_llm_provider(FlakyTimeoutThenOkProvider())
+        r_fail = client.post(
+            f"/co-reader/threads/{thread_id}/messages",
+            json={"action_kind": "qa", "prompt": "Retry me", "response_language": "en"},
+            headers={"Authorization": "Bearer tok-gd", "Idempotency-Key": "gd-retry-same-key"},
+        )
+        assert r_fail.status_code == 504
+        assert CoReaderUsageLedger.objects.filter(user=alice).count() == 0
+
+        r_ok = client.post(
+            f"/co-reader/threads/{thread_id}/messages",
+            json={"action_kind": "qa", "prompt": "Retry me", "response_language": "en"},
+            headers={"Authorization": "Bearer tok-gd", "Idempotency-Key": "gd-retry-same-key"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["assistant_message"]["status"] == "completed"
+        # Replaying after completion returns cached completed pair with 0 extra LLM calls & 0 extra quota rows
+        r_replay = client.post(
+            f"/co-reader/threads/{thread_id}/messages",
+            json={"action_kind": "qa", "prompt": "Retry me", "response_language": "en"},
+            headers={"Authorization": "Bearer tok-gd", "Idempotency-Key": "gd-retry-same-key"},
+        )
+        assert r_replay.status_code == 200
+        assert attempt_counter["n"] == 2
+        assert CoReaderMessage.objects.filter(thread_id=thread_id, role=CoReaderMessage.Role.USER).count() == 1
+        assert CoReaderUsageLedger.objects.filter(user=alice).count() == 1
+    finally:
+        set_llm_provider(CloudflareAIGatewayLLMProvider())
+
+
+def test_jev_client_concurrent_monthly_cap_prevents_oversell_and_honors_kill_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """8 threads race against a tight Jev monthly budget permitting only 2 calls: exactly 2 execute, 6 fail closed."""
+    from apps.discovery.jev.client import JevDecisionClient
+    from apps.discovery.models import ProviderCallLedger
+
+    created_ledgers: list[float] = []
+    ledger_lock = threading.Lock()
+    upstream_calls = 0
+
+    class SlowFakeSdk:
+        def system_one(self, *, state, questions, model):
+            nonlocal upstream_calls
+            with ledger_lock:
+                upstream_calls += 1
+            return SimpleNamespace(
+                model=model,
+                usage=SimpleNamespace(input_tokens=0, output_tokens=0),  # Tests conservative floor too!
+                answers={},
+            )
+
+    def fake_ledger_create(**kwargs):
+        with ledger_lock:
+            created_ledgers.append(float(kwargs.get("estimated_cost_usd", 0.0)))
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(ProviderCallLedger.objects, "create", fake_ledger_create)
+
+    # Each call projects 100,000 tokens = $0.0042; budget cap $0.0085 allows at most 2 calls!
+    client = JevDecisionClient(
+        api_key="ts_conc_key",
+        shared_monthly_budget_usd=0.0085,
+        max_concurrency=8,
+        sdk_client=SlowFakeSdk(),
+    )
+    monkeypatch.setattr(client, "get_monthly_spend_usd", lambda **kw: sum(created_ledgers))
+
+    barrier = threading.Barrier(8)
+    outcomes: list[tuple[bool, str | None]] = []
+
+    def worker(_idx: int) -> None:
+        barrier.wait()
+        res = client.evaluate_state(
+            state={"title": "Concurrent Jev test"},
+            questions={},
+            task_kind="article_intelligence",
+            projected_input_tokens=100_000,
+        )
+        with ledger_lock:
+            outcomes.append((res.ok, res.unavailable_reason))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for fut in [pool.submit(worker, i) for i in range(8)]:
+            fut.result()
+
+    assert upstream_calls == 2
+    assert sum(1 for ok, _ in outcomes if ok) == 2
+    assert sum(1 for ok, reason in outcomes if not ok and reason == "budget_exceeded") == 6
+    assert client._inflight_spend_usd == {}  # All inflight reservations cleanly released
+    assert all(cost > 0 for cost in created_ledgers)  # Conservative floor applied when usage=0
+
+    # Kill-switch blocks with 0 upstream calls
+    monkeypatch.setenv("READERPOD_COST_KILL_SWITCH", "true")
+    ks_res = client.evaluate_state(
+        state={"title": "Kill switch test"},
+        questions={},
+        task_kind="article_intelligence",
+        projected_input_tokens=1_000,
+    )
+    assert ks_res.ok is False
+    assert ks_res.unavailable_reason == "kill_switch_active"
+    assert upstream_calls == 2
+
+
+@pytest.mark.django_db
+def test_translation_cache_hit_succeeds_under_exhausted_quota_and_gateway_honors_kill_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted translation quota still serves cached Discover cards (0 quota deducted) while rejecting misses."""
+    import uuid
+
+    from apps.accounts.models import UserProfile
+    from apps.discovery.models import CatalogItem
+    from apps.library.models import CanonicalArticle
+    from apps.translation.models import DiscoverCardTranslation, TranslationQuotaLedger
+    from apps.translation.service import (
+        DEFAULT_MONTHLY_TOKEN_QUOTA,
+        OpenAIGatewayTranslationClient,
+        QuotaExceededError,
+        _current_period_key,
+        translate_discover_cards,
+    )
+
+    user = UserProfile.objects.create(clerk_user_id=f"tr_gd_{uuid.uuid4().hex[:6]}", email="tr@example.com")
+    TranslationQuotaLedger.objects.create(
+        user=user,
+        period_key=_current_period_key(),
+        input_tokens=DEFAULT_MONTHLY_TOKEN_QUOTA,
+        output_tokens=100,
+    )
+
+    cached_article = CanonicalArticle.objects.create(
+        url_hash=uuid.uuid4().hex,
+        canonical_url=f"https://example.com/tr-cached-{uuid.uuid4().hex[:6]}",
+        source_domain="example.com",
+        title="Cached Essay",
+        detected_language="en",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    cached_card = CatalogItem.objects.create(
+        article=cached_article,
+        url_hash=cached_article.url_hash,
+        canonical_url=cached_article.canonical_url,
+        title="Cached Essay",
+        summary="Summary text",
+        source_name="Example",
+        source_domain="example.com",
+        detected_language="en",
+    )
+    DiscoverCardTranslation.objects.create(
+        catalog_item=cached_card,
+        content_version=1,
+        target_lang="zh-Hans",
+        source_lang="en",
+        translated_title="已缓存文章",
+        translated_summary="已缓存摘要",
+        disclosure_label="Translated from English",
+    )
+
+    uncached_article = CanonicalArticle.objects.create(
+        url_hash=uuid.uuid4().hex,
+        canonical_url=f"https://example.com/tr-miss-{uuid.uuid4().hex[:6]}",
+        source_domain="example.com",
+        title="Uncached Essay",
+        detected_language="en",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    uncached_card = CatalogItem.objects.create(
+        article=uncached_article,
+        url_hash=uncached_article.url_hash,
+        canonical_url=uncached_article.canonical_url,
+        title="Uncached Essay",
+        summary="Fresh summary",
+        source_name="Example",
+        source_domain="example.com",
+        detected_language="en",
+    )
+
+    provider_calls = 0
+
+    class SpyTranslationClient:
+        def translate_card(self, **kwargs):
+            nonlocal provider_calls
+            provider_calls += 1
+            raise AssertionError("Provider must not be called on cache hit or exhausted quota")
+
+    # 1. Cached card succeeds with cache_hit=True even though quota is 100% exhausted!
+    hit_resp = translate_discover_cards(
+        user=user,
+        catalog_item_ids=[cached_card.id],
+        target_lang="zh-Hans",
+        client=SpyTranslationClient(),
+    )
+    assert hit_resp["items"][0]["cache_hit"] is True
+    assert hit_resp["items"][0]["translated_title"] == "已缓存文章"
+    assert provider_calls == 0
+
+    # 2. Uncached card fails cleanly with QuotaExceededError BEFORE calling provider
+    with pytest.raises(QuotaExceededError):
+        translate_discover_cards(
+            user=user,
+            catalog_item_ids=[uncached_card.id],
+            target_lang="zh-Hans",
+            client=SpyTranslationClient(),
+        )
+    assert provider_calls == 0
+
+    # 3. OpenAIGatewayTranslationClient under READERPOD_COST_KILL_SWITCH makes 0 gateway calls
+    monkeypatch.setenv("READERPOD_COST_KILL_SWITCH", "true")
+    gw_called = 0
+
+    class SpyGateway:
+        def is_vertex_configured(self) -> bool:
+            return True
+
+        def is_configured(self) -> bool:
+            return True
+
+        def vertex_generate_json(self, **kwargs):
+            nonlocal gw_called
+            gw_called += 1
+            return None
+
+        def chat_json(self, **kwargs):
+            nonlocal gw_called
+            gw_called += 1
+            return None
+
+    tr_client = OpenAIGatewayTranslationClient(gateway_client=SpyGateway(), allow_paid_fallback=True)
+    assert tr_client._request_json_translation(system_prompt="sys", user_prompt="hi") is None
+    assert gw_called == 0
+
+
+def test_tts_4xx_does_not_retry_storm_and_stt_enforces_budget_cap_usd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves UnifiedTTSService does not retry non-retryable 400 errors and FishAudioSTTService enforces budget_cap_usd."""
+    import httpx
+
+    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
+
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CF_AIG_GATEWAY_ID", "gw-test")
+    monkeypatch.setenv("CF_AIG_TOKEN", "tok-test")
+
+    attempts = 0
+
+    def fake_400_post(url: str, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        req = httpx.Request("POST", url)
+        return httpx.Response(400, request=req, text="bad request")
+
+    monkeypatch.setattr(httpx, "post", fake_400_post)
+
+    tts = UnifiedTTSService()
+    with pytest.raises(httpx.HTTPStatusError):
+        tts._post_with_bounded_backoff(
+            "https://gateway.ai.cloudflare.com/v1/acc-test/gw-test/custom-fish-audio/v1/tts",
+            headers={},
+            json_payload={"text": "hello"},
+            max_retries=2,
+        )
+    assert attempts == 1  # Zero retry amplification on 400!
+
+    # FishAudioSTTService direct paid fallback enforces budget_cap_usd using audio byte-length cost estimate
+    stt = FishAudioSTTService()
+    big_audio = b"\x00" * (16_000 * 1800)  # ~1800s (~30 min) -> ~$0.03 at $0.06/hr promo rate
+    attempts = 0
+    with pytest.raises(PaidFallbackNotApprovedError):
+        stt.transcribe_bytes(
+            big_audio,
+            allow_paid_fallback=True,
+            budget_cap_usd=0.005,
+            use_direct_fish_fallback=True,
+        )
+    assert attempts == 0

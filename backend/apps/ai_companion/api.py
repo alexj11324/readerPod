@@ -141,7 +141,7 @@ class CoReaderQuotaSnapshotSchema(Schema):
 
 
 class CoReaderQuotaExceededErrorSchema(Schema):
-    code: Literal["quota_exceeded"] = "quota_exceeded"
+    code: Literal["quota_exceeded", "budget_exceeded"] = "quota_exceeded"
     message: str
     quota: CoReaderQuotaSnapshotSchema
     request_id: str | None = None
