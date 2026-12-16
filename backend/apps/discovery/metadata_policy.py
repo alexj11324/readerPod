@@ -1,7 +1,7 @@
 """Projected Discover owner paywall policy, independent of extraction.
 
-The prelaunch version is the approved empty reset. After database approval is
-mounted, this build artifact may only be generated from that authority.
+After database approval is mounted, this build artifact may only be
+generated from that authority.
 """
 
 import json
