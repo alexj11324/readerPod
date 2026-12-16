@@ -3059,6 +3059,8 @@ export async function handleCachedTtsSynthesize(
 }
 
 export class DjangoBackendContainer extends Container<Env> {
+  private readonly releaseContainer: Parameters<typeof nativeReleaseContainerFetch>[0];
+  private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
   sleepAfter = "10m";
 
@@ -3070,7 +3072,7 @@ export class DjangoBackendContainer extends Container<Env> {
   }
 
   async nativeReleaseFetch(readiness: boolean, nonce: string, workerServiceSecret: string): Promise<Response> {
-    return nativeReleaseContainerFetch(this.ctx.container, this.env.RELEASE_VERIFY_HOST, readiness, nonce, workerServiceSecret,
+    return nativeReleaseContainerFetch(this.releaseContainer, this.releaseOperatorHost, readiness, nonce, workerServiceSecret,
       signal => this.start(undefined, { signal, portToCheck: this.defaultPort }),
       () => this.renewActivityTimeout());
   }
@@ -3080,8 +3082,11 @@ export class DjangoBackendContainer extends Container<Env> {
     return super.onStart();
   }
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState & { readonly container?: Parameters<typeof nativeReleaseContainerFetch>[0] }, env: Env) {
     super(ctx, env);
+    // The legacy SDK public types do not expose its inherited context/environment.
+    this.releaseContainer = ctx.container;
+    this.releaseOperatorHost = env.RELEASE_VERIFY_HOST;
     const workerSharedSecret = getConfiguredWorkerSecret(env);
     if (env.RELEASE_VERIFY_STAGE === "true") this.sleepAfter = "1m";
     const r2Endpoint =
