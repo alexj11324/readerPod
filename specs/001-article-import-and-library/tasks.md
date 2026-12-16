@@ -120,4 +120,5 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 ## Reuse of an existing readable save (#9)
 
-- [ ] Verify same-owner public body reuse and fail-closed cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites before rollout.
+- [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
+- [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.

@@ -100,4 +100,4 @@ Resolve actual operation receipts before reconciliation. Use the existing accoun
 
 ## Reuse of an existing readable save (#9)
 
-After existing URL and extraction access checks, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss or an older backend without this internal lookup continues the existing extraction/import path. No new cache, public endpoint or migration.
+After existing URL and extraction access checks, and only for inputs outside the existing wrapper adapters, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss, a recognized wrapper, or an older backend without the internal lookup continues the existing resolver/extractor/import path. Reuse the saved canonical copy rather than querying the original site to guess whether it has changed. No new cache, alias table, public endpoint or migration.

@@ -690,6 +690,7 @@ def find_existing_readable_import(request: Any,
         .filter(
             user=user,
             article__url_hash=url_hash,
+            article__canonical_url=canonical_url,
             article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
             article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
             import_status=LibraryItem.ImportStatus.READY,

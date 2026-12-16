@@ -50,6 +50,7 @@ import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-gu
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   isPrivateOrBlockedHost,
+  matchUrlResolverAdapter,
   resolveCanonicalUrl,
   URL_RESOLVER_MAX_HTML_BYTES,
   validateSafePublicHttpUrl,
@@ -4616,7 +4617,11 @@ export async function handleWebExtract(
       if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
     }
 
-    if (existingImport && body.context === "import" && activePolicy.decision === "open") {
+    // Known wrappers still need the ordinary resolver and final-host policy.
+    // This is reuse of an existing canonical copy, not an assertion about
+    // where an origin or a previously unseen redirect serves today.
+    if (existingImport && body.context === "import" && activePolicy.decision === "open" &&
+        !matchUrlResolverAdapter(parsedUrl)) {
       const prior = await existingImport();
       if (prior) return prior;
     }

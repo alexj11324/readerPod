@@ -160,4 +160,4 @@ Acceptance: a same-URL sibling and its annotations survive normal refresh, recon
 
 ## Reuse of an existing readable save (#9)
 
-A repeat of an ordinary authenticated public article import may return the existing same-owner saved item without fetching the origin when the stored body is readable. A pending, unavailable or other-owner item is not a readable replay. Public, private and source-rights behavior is unchanged.
+An authenticated ordinary import must return the existing same-owner public save without contacting the origin when the request’s normalized URL is the exact stored canonical URL, current access checks permit reuse, and the stored body is readable. Pending, unavailable, private, other-owner and nonmatching URLs stay on the existing import path. Known resolver wrappers, including Apple News, still use normal URL resolution and final-publisher policy; this fast path does not infer new aliases or redirect destinations.

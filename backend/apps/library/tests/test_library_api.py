@@ -796,6 +796,14 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
                        HTTP_X_READERPOD_IMPORT_REPLAY=purpose),
         )
 
+    article = CanonicalArticle.objects.get(library_items__id=seed.json()["library_item"]["id"])
+    content_before = CanonicalArticle.objects.filter(pk=article.pk).values().get()
+
+    def forbid_extraction(*args, **kwargs):
+        pytest.fail("existing-save lookup must not invoke extraction")
+
+    monkeypatch.setattr("apps.library.api.mark_import_job_extracted", forbid_extraction)
+
     hit = lookup()
     assert hit.status_code == 200
     assert hit.json()["deduplicated"] is True
@@ -805,8 +813,9 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert lookup(purpose="").status_code == 404
     assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
     assert lookup(payload={**base, "url": "https://readable.example.org/other"}).status_code == 404
+    assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == content_before
     content_store.clear_memory()
-    CanonicalArticle.objects.filter(library_items__id=seed.json()["library_item"]["id"]).update(
+    CanonicalArticle.objects.filter(pk=article.pk).update(
         content_json=None,
     )
     assert lookup().status_code == 404

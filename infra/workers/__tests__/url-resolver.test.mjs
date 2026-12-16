@@ -253,13 +253,11 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     };
 
     const captured = [];
+    const containerPaths = [];
     setContainerFetchForTests(async (req) => {
       const path = new URL(req.url).pathname;
-      if (path === "/v1/library/imports/existing-readable") {
-        assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
-        return new Response(null, { status: 404 });
-      }
-      assert.equal(path, "/v1/library/imports");
+      containerPaths.push(path);
+      assert.equal(path, "/v1/library/imports", "known wrapper must resolve normally without attempting stored replay");
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -286,6 +284,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 201);
+      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
       assert.equal(captured.length, 1);
       const forwarded = captured[0].body;
       assert.equal(forwarded.url, EXPECTED_WSJ_URL);
