@@ -99,4 +99,3 @@ cache hit.
 References: [Apple Xcode build settings](https://developer.apple.com/documentation/xcode/build-settings-reference),
 [Apple Xcode project locations](https://help.apple.com/xcode/mac/current/en.lproj/deva52afe8a4.html),
 [Swift Build's native mapping settings](https://github.com/swiftlang/swift-build/pull/1148).
-
