@@ -237,5 +237,111 @@ def test():
     print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 26 fail-closed cases")
 
 
+def native_attempt(witness, fault=None):
+    from readerpod_release_event import MERGIFY_ACTOR, REPOSITORY_ID, WORKFLOW, WORKFLOW_NAME
+
+    target = ":".join((oid(139), oid(880), oid(881)))
+    source, change, artifact, name = c.native_identity(target)
+    assert c.native_identity(":".join((oid(140), oid(880), oid(881))))[3] == name
+    assert c.native_identity(":".join((oid(140), oid(880), oid(881))))[2] != artifact
+    repo = {"id": REPOSITORY_ID, "full_name": c.REPOSITORY}
+    actor = {"id": MERGIFY_ACTOR, "type": "Bot"}
+    run_id, workflow_id, archive_id = 2_200, 3_100, 4_500
+    run = {"id": run_id, "workflow_id": workflow_id, "run_attempt": 1, "event": "push",
+           "path": WORKFLOW, "head_branch": "main", "head_sha": source, "status": "in_progress",
+           "repository": repo, "head_repository": repo, "actor": actor, "triggering_actor": actor}
+    job = {"id": 321, "run_id": run_id, "name": c.NATIVE_JOB, "status": "in_progress",
+           "head_sha": source}
+    at = lambda n: (NOW + timedelta(seconds=n)).isoformat()
+    producer = {"name": c.PRODUCER, "number": 5, "status": "completed", "conclusion": "success",
+                "started_at": at(-15), "completed_at": at(-10)}
+    upload = {"name": c.NATIVE_UPLOAD, "number": 6, "status": "completed", "conclusion": "success",
+              "started_at": at(-9), "completed_at": at(-7)}
+    job["steps"] = [producer, upload]
+    manifest = {**candidate(witness, 139), "change_id": change, "artifact_id": artifact, "reviewed_target": target}
+    if fault == "wrong_predecessor":
+        manifest["from_digest"] = digest(9)
+    if fault == "wrong_trees":
+        manifest["reviewed_target"] = ":".join((source, oid(889), oid(881)))
+    blob = pack(manifest)
+    output_sha = sha256(blob).hexdigest()
+    row = {"id": archive_id, "name": name, "digest": "sha256:" + output_sha}
+    meta = {**row, "created_at": at(-8), "expired": False,
+            "workflow_run": {"id": run_id, "head_branch": "main", "head_sha": source,
+                             "repository_id": REPOSITORY_ID, "head_repository_id": REPOSITORY_ID}}
+    attempts = payload("workflow_runs", [run])
+    archives = payload("artifacts", [row])
+    reference = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": source}}
+    values = {f"actions/workflows/{WORKFLOW_NAME}": {"path": WORKFLOW, "id": workflow_id, "state": "active"},
+              f"actions/runs/{run_id}": run,
+              f"actions/workflows/{workflow_id}/runs?head_sha={source}&per_page=100": attempts,
+              f"actions/runs/{run_id}/attempts/1/jobs?per_page=100": payload("jobs", [job]),
+              f"actions/runs/{run_id}/artifacts?name={name}&per_page=100": archives,
+              f"actions/artifacts/{archive_id}": meta,
+              f"actions/artifacts/{archive_id}/zip": blob}
+    if fault == "wrong_job":
+        job["name"] = "Shared CI Job"
+    if fault == "replayed":
+        run["run_attempt"] = 2
+    if fault == "terminal":
+        run["status"] = "completed"
+    if fault == "wrong_job_head":
+        job["head_sha"] = oid(140)
+    if fault == "wrong_producer":
+        producer["conclusion"] = "failure"
+    if fault == "upload_before_producer":
+        upload["number"] = 4
+    if fault == "archive_uploaded_by_ci":
+        meta["created_at"] = at(-16)
+    if fault == "archive_wrong_run":
+        meta["workflow_run"]["id"] = run_id + 1
+    if fault == "archive_wrong_repo":
+        meta["workflow_run"]["head_repository_id"] = REPOSITORY_ID + 1
+    if fault == "wrong_archive_id":
+        row["id"] = archive_id + 1
+    if fault == "wrong_archive_sha":
+        output_sha = "e" * 64
+    if fault == "stale_main":
+        reference["object"]["sha"] = oid(140)
+    if fault == "expired":
+        meta["expired"] = True
+    if fault == "tampered":
+        values[f"actions/artifacts/{archive_id}/zip"] += b"tampered"
+    if fault == "duplicate_job_run":
+        attempts["workflow_runs"].append({**run, "id": run_id + 1})
+        attempts["total_count"] += 1
+    if fault == "duplicate_archive":
+        archives["artifacts"].append({**row, "id": archive_id + 1})
+        archives["total_count"] += 1
+    refs = [reference, reference]
+    if fault == "main_changed_after_upload":
+        refs[1] = {**reference, "object": {"type": "commit", "sha": oid(140)}}
+
+    def read(path, *, raw=False):
+        if path == "git/ref/heads/main":
+            return json.dumps(refs.pop(0)).encode()
+        return values[path] if raw else json.dumps(values[path]).encode()
+
+    return c.read_native_manifest(read, target, run_id, archive_id, output_sha,
+                                  None if fault == "unverified_incumbent" else witness, NOW)
+
+
+def test_native():
+    witness = c.resolve(*scenario(138, age=61, restored=True), NOW)
+    assert native_attempt(witness)["source"] == oid(139)
+    for fault in ("wrong_job", "replayed", "terminal", "wrong_job_head", "wrong_producer",
+                  "upload_before_producer", "archive_uploaded_by_ci", "archive_wrong_run", "archive_wrong_repo",
+                  "wrong_archive_id", "wrong_archive_sha", "stale_main", "main_changed_after_upload", "expired",
+                  "tampered", "duplicate_job_run", "duplicate_archive", "wrong_predecessor", "wrong_trees",
+                  "unverified_incumbent"):
+        try:
+            native_attempt(witness, fault)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted native fault: {fault}")
+    print("Same-run native immutable artifact: accepted exact upload; 20 fail-closed cases; no workflow deployed")
+
+
 if __name__ == "__main__":
     test()
+    test_native()

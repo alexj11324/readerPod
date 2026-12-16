@@ -188,9 +188,9 @@ def signed_receipt(raw, step, live, now):
     require(typed == [expected], "missing, mixed or ambiguous prior signed serving receipt")
 
 
-def decode_archive(raw, meta, run, source):
+def decode_archive(raw, meta, run, source, *, name="readerpod-paired-release-manifest"):
     workflow = meta.get("workflow_run", {})
-    require(meta.get("name") == "readerpod-paired-release-manifest" and meta.get("expired") is False
+    require(meta.get("name") == name and meta.get("expired") is False
             and workflow.get("id") == run["id"] and workflow.get("head_branch") == "main"
             and workflow.get("head_sha") == source and len(raw) <= 16_384
             and meta.get("digest") == "sha256:" + sha256(raw).hexdigest(), "missing or altered producer archive")
@@ -237,6 +237,66 @@ def read_candidate_manifest(read, source, run_id, change):
     manifest = read_producer_archive(read, artifact, run, source)
     require(manifest.get("source") == source and manifest.get("change_id") == change
             and exact(SHA, manifest.get("artifact_id")), "unauthorized candidate artifact")
+    return manifest
+
+
+NATIVE_JOB = "Release protected main"
+NATIVE_UPLOAD = "Save immutable native release manifest"
+
+
+def native_identity(target):
+    require(isinstance(target, str), "invalid native target")
+    fields = target.split(":")
+    require(len(fields) == 3 and all(exact(SOURCE, value) for value in fields), "invalid native target")
+    source, backend, infra = fields
+    runtime_key = sha256(f"{backend}:{infra}".encode()).hexdigest()
+    artifact = sha256(f"readerpod-main-release-v1:{source}".encode()).hexdigest()
+    return source, f"readerpod-main-{source}", artifact, f"readerpod-main-manifest-{runtime_key}"
+
+
+def read_native_manifest(read, target, run_id, archive_id, upload_sha, witness, now):
+    """Verify a trusted upload-action output in the current held native job.
+
+    This does not obtain incumbent custody, authorize a workflow or perform a
+    deployment. A future protected caller must resolve the real incumbent first.
+    """
+    from readerpod_release_event import REPOSITORY_ID, WORKFLOW, WORKFLOW_NAME, unique_attempt, valid_run
+
+    source, change, artifact, name = native_identity(target)
+    require(isinstance(witness, Custody) and witness.live.source != source
+            and type(run_id) is int and run_id > 0 and type(archive_id) is int and archive_id > 0
+            and exact(SHA, upload_sha), "missing native producer or incumbent authority")
+    require_current_main(read, source)
+    workflow = unique_json(read(f"actions/workflows/{WORKFLOW_NAME}"))
+    run = unique_json(read(f"actions/runs/{run_id}"))
+    workflow_id = workflow.get("id")
+    require(workflow.get("path") == WORKFLOW and workflow.get("state") == "active"
+            and valid_run(run, source, workflow_id, run_id, status="in_progress"),
+            "unverified current native workflow")
+    index = unique_json(read(f"actions/workflows/{workflow_id}/runs?head_sha={source}&per_page=100"))
+    require(unique_attempt(index, source, workflow_id, run_id), "duplicate or ambiguous native release run")
+    job = workflow_job(read, run, NATIVE_JOB)
+    require(job.get("head_sha") == source and job.get("run_id") == run_id and job.get("status") == "in_progress",
+            "unverified current native release job")
+    build, uploaded = (successful_step(job, step) for step in (PRODUCER, NATIVE_UPLOAD))
+    start, end = instant(uploaded.get("started_at")), instant(uploaded.get("completed_at"))
+    require(build["number"] < uploaded["number"]
+            and instant(build.get("completed_at")) <= start <= end <= now, "native upload was not after its producer")
+    listed = unique_json(read(f"actions/runs/{run_id}/artifacts?name={name}&per_page=100"))
+    row = one(complete_list(listed, "artifacts"), "missing or ambiguous native archive")
+    meta = unique_json(read(f"actions/artifacts/{archive_id}"))
+    ownership = meta.get("workflow_run", {})
+    require(row.get("id") == meta.get("id") == archive_id and row.get("name") == name
+            and row.get("digest") == meta.get("digest") == "sha256:" + upload_sha
+            and start <= instant(meta.get("created_at")) <= end
+            and ownership.get("repository_id") == ownership.get("head_repository_id") == REPOSITORY_ID,
+            "native archive does not bind the immutable producer upload")
+    manifest = decode_archive(read(f"actions/artifacts/{archive_id}/zip", raw=True), meta, run, source, name=name)
+    require(manifest.get("source") == source and manifest.get("change_id") == change
+            and manifest.get("artifact_id") == artifact and manifest.get("reviewed_target") == target,
+            "native manifest source or runtime does not match the reviewed target")
+    require_candidate(manifest, witness)
+    require_current_main(read, source)
     return manifest
 
 
