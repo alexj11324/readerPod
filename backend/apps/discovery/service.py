@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import logging
@@ -6,11 +8,10 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
-import feedparser
 import httpx
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Exists, OuterRef, Q, QuerySet
@@ -18,8 +19,10 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
+
+if TYPE_CHECKING:
+    from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.metadata_policy import exclude_owner_paywall_domains
 from apps.discovery.models import (
     ArticlePairRelation,
@@ -312,6 +315,8 @@ def ingest_rss_source(
         source.last_polled_at = timezone.now()
         source.save(update_fields=["consecutive_failures", "last_polled_at", "updated_at"])
         raise
+
+    import feedparser
 
     parsed = feedparser.parse(raw_xml)
     ingested: list[CatalogItem] = []

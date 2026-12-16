@@ -8,15 +8,8 @@ Architecture follows the official TypeSafe AI Agent Skill (`typesafe-ai`, commit
   backoff, circuit breaker, privacy guard, and PostgreSQL persistence in `client.py`.
 """
 
-from apps.discovery.jev.client import (
-    DEFAULT_JEV_MODEL,
-    DEFAULT_PERSONALIZATION_MONTHLY_BUDGET_USD,
-    DEFAULT_SHARED_MONTHLY_BUDGET_USD,
-    JEV_INPUT_PRICE_PER_MILLION_USD,
-    JevCallResult,
-    JevDecisionClient,
-    estimate_jev_cost_usd,
-)
+from typing import Any
+
 from apps.discovery.jev.questions import (
     ARTICLE_INTEL_QUESTION_SET_VERSION,
     CANONICAL_TOPICS,
@@ -41,6 +34,27 @@ from apps.discovery.jev.scoring import (
     evaluate_pair_relation,
     evaluate_related_pair,
 )
+
+_CLIENT_EXPORTS = frozenset(
+    {
+        "DEFAULT_JEV_MODEL",
+        "DEFAULT_PERSONALIZATION_MONTHLY_BUDGET_USD",
+        "DEFAULT_SHARED_MONTHLY_BUDGET_USD",
+        "JEV_INPUT_PRICE_PER_MILLION_USD",
+        "JevCallResult",
+        "JevDecisionClient",
+        "estimate_jev_cost_usd",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CLIENT_EXPORTS:
+        from apps.discovery.jev import client
+
+        return getattr(client, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ARTICLE_INTEL_QUESTION_SET_VERSION",

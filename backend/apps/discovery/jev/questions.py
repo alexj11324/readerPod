@@ -15,9 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from typesafe_sdk import Choice, Noul, NoulCriteria, Score
+if TYPE_CHECKING:
+    from typesafe_sdk import Choice, Noul, Score
 
 _EDITORIAL = json.loads(Path(__file__).resolve().parents[1].joinpath("editorial_topics.json").read_text(encoding="utf-8"))
 ARTICLE_INTEL_QUESTION_SET_VERSION = _EDITORIAL["version"]
@@ -148,6 +149,8 @@ def build_article_intel_questions(
     include_multi_topic_nouls: bool = False,
 ) -> dict[str, Noul | Choice | Score]:
     """Build the bundled single-state Article Intelligence question set (Issue #11 §4B)."""
+    from typesafe_sdk import Choice, Noul, NoulCriteria, Score
+
     questions: dict[str, Noul | Choice | Score] = {
         "content_format": Choice(
             instructions="Which content format best describes this item?",
@@ -270,6 +273,8 @@ def build_pair_state(
 
 def build_pair_dedup_questions() -> dict[str, Noul | Choice]:
     """Entity Alignment + Companion Nouls for semantic dedup vs same-event grouping (Issue #11 §4D)."""
+    from typesafe_sdk import Choice, Noul, NoulCriteria
+
     return {
         "pair_relationship": Choice(
             instructions="What is the editorial relationship between `article_a` and `article_b`?",
@@ -301,6 +306,8 @@ def build_pair_dedup_questions() -> dict[str, Noul | Choice]:
 
 def build_related_value_questions() -> dict[str, Noul | Score]:
     """Directed related-article evaluation (`article_a` = anchor read, `article_b` = candidate next read)."""
+    from typesafe_sdk import Noul, NoulCriteria, Score
+
     return {
         "topical_relevance": Score(
             instructions="How strongly relevant is `article_b` as a follow-up read for someone who just read `article_a`?",
@@ -330,6 +337,8 @@ def build_related_value_questions() -> dict[str, Noul | Score]:
 
 def build_personalized_rerank_questions() -> dict[str, Noul | Score]:
     """Selective personalized reranking on anonymized topic/depth profile (ZERO PII or user_id)."""
+    from typesafe_sdk import Noul, NoulCriteria, Score
+
     return {
         "matches_reader_interests": Score(
             instructions="How well does `candidate` match the anonymized `reader_profile` topics and preferred reading depth?",
