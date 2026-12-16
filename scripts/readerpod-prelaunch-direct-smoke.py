@@ -348,6 +348,14 @@ def observed_edge_race(outcome):
                 elif round(elapsed[0], 3) == 12.7:
                     elapsed[0] += 1.999
             events.append(("arrival HTTP", round(elapsed[0], 3)))
+            if outcome == "timeout_always" or (outcome == "timeout_then_candidate" and elapsed[0] == 0):
+                raise m.urllib.error.URLError(TimeoutError("synthetic delayed connection"))
+            if outcome == "reset_then_candidate" and elapsed[0] == 0:
+                raise ConnectionResetError("synthetic reset")
+            if outcome == "tls":
+                raise m.urllib.error.URLError(m.ssl.SSLCertVerificationError("synthetic cert"))
+            if outcome == "permission":
+                raise PermissionError("synthetic policy denial")
             if outcome in {"redirect", "unauthorized", "throttle"}:
                 code = {"redirect": 302, "unauthorized": 401, "throttle": 429}[outcome]
                 raise m.urllib.error.HTTPError(req.full_url, code, "invalid arrival transport", {}, None)
@@ -391,16 +399,20 @@ def observed_edge_race(outcome):
          patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=opener)):
         try:
             assert m.pair(gate, plan, signer, "W-D", w1, direct=True) == {"worker": w1}
-            assert outcome in {"candidate", "late_candidate"}
+            assert outcome in {"candidate", "late_candidate", "timeout_then_candidate", "reset_then_candidate"}
         except m.ReleaseStepError as error:
             reason = {
                 "signed_404": m.Reason.PROBE_404, "drift": m.Reason.POSITION,
                 "proof_reserve_exhausted": m.Reason.DEADLINE,
             }.get(outcome, m.Reason.EDGE_ARRIVAL)
-            assert outcome not in {"candidate", "late_candidate"} and error.reason == reason
+            assert outcome not in {"candidate", "late_candidate", "timeout_then_candidate", "reset_then_candidate"}
+            assert error.reason == reason
             if outcome == "signed_404":
                 assert error.latest == reason
-    if outcome in {"candidate", "signed_404"}:
+        except OSError as error:
+            assert outcome in {"tls", "permission"}
+            assert m.safe_reason(error) == (m.Reason.TLS if outcome == "tls" else m.Reason.FAILED)
+    if outcome in {"candidate", "signed_404", "timeout_then_candidate", "reset_then_candidate"}:
         assert events == [("arrival HTTP", 0), ("arrival HTTP", 3),
                           ("position", 3), ("ticket", 3), ("signed HTTP", 3)]
     elif outcome == "late_candidate":
@@ -410,14 +422,15 @@ def observed_edge_race(outcome):
     else:
         assert not any(kind in {"ticket", "signed HTTP"} for kind, _ in events)
         assert elapsed[0] == {"drift": 3, "redirect": 0, "unauthorized": 0, "throttle": 0,
-                              "proof_reserve_exhausted": 69}.get(
+                              "tls": 0, "permission": 0, "proof_reserve_exhausted": 69}.get(
             outcome, m.DIRECT_EDGE_ARRIVAL_SECONDS,
         )
 
 
 for outcome in ("candidate", "late_candidate", "signed_404", "old", "absent", "cached",
                 "duplicate", "positive_age", "proxy_hit", "drift", "redirect", "unauthorized",
-                "throttle", "proof_reserve_exhausted"):
+                "throttle", "proof_reserve_exhausted", "timeout_then_candidate", "reset_then_candidate",
+                "timeout_always", "tls", "permission"):
     observed_edge_race(outcome)
 
 def real_arrival_wall_alarm(blocked):

@@ -322,6 +322,11 @@ def await_worker_arrival(gate, worker, budget):
                         return
             except urllib.error.HTTPError:
                 raise ReleaseStepError(Reason.EDGE_ARRIVAL) from None
+            except OSError as error:
+                # Retry only known network transients on this credential-free
+                # observation; the sub-alarm, custody and signed gate stand.
+                if safe_reason(error) not in {Reason.TIMEOUT, Reason.NETWORK}:
+                    raise
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(3, remaining))

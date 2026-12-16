@@ -124,6 +124,7 @@ test("opt-in credentialless health marker uses only the observed Worker version"
   for (const request of [new Request(url), new Request(url, { method: "HEAD", headers }),
     new Request(url + "?probe=fixture", { headers }), new Request(url + "/", { headers }),
     new Request("https://other.example.test/health", { headers }),
+    new Request(`http://${host}/health`, { headers }), new Request(`https://${host}:8443/health`, { headers }),
     new Request(url, { headers: { "X-ReaderPod-Observe-Version": "1, 1" } })]) {
     assert.equal(releaseArrivalHeaders(request, env), undefined);
   }
