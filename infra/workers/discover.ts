@@ -87,8 +87,8 @@ import {
 } from "./jev";
 import { sha256Hex } from "./r2-cache";
 import {
-  discoverExposureKey, finalDiscoverRecommendations, liveRecommendationKeys, readDiscoverRecommendationGate,
-  type DiscoverRecommendations,
+  discoverExposureKey, discoverExposurePublisher, finalDiscoverRecommendations, liveRecommendationKeys,
+  readDiscoverRecommendationGate, type DiscoverRecommendations,
 } from "./discover-exposure";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
@@ -6730,15 +6730,17 @@ export async function handleDiscoverFeed(
 // Diversity constrains each visible window. Save publisher overflow for later
 // windows so the count and the set reachable by following cursors are identical.
 function discoverWindows<T extends { item: DiscoverCatalogArticle }>(
-  ranked: T[], limit: number, cap: number
+  ranked: T[], limit: number, cap: number, useExposureCeilings = false
 ): T[][] {
   const windows: T[][] = [];
   const last = new Map<string, { index: number; count: number }>();
   let firstOpen = 0;
   for (const row of ranked) {
-    const domain = row.item.source_domain.toLowerCase();
+    const identity = useExposureCeilings && limit >= 20 ? discoverExposurePublisher(row.item) : null;
+    const domain = identity?.publisher ?? row.item.source_domain.toLowerCase();
+    const rowCap = identity ? Math.max(1, Math.floor((limit * identity.ceiling) / 100)) : cap;
     const previous = last.get(domain);
-    const earliest = previous ? previous.index + (previous.count === cap ? 1 : 0) : 0;
+    const earliest = previous ? previous.index + (previous.count >= rowCap ? 1 : 0) : 0;
     let index = Math.max(firstOpen, earliest);
     while (windows[index]?.length === limit) index++;
     (windows[index] ??= []).push(row);
@@ -6864,7 +6866,12 @@ export async function handleDiscoverSectionPage(
   ) : undefined;
   if (checked instanceof Response) return checked;
   const visible = checked?.visible ?? scored;
-  const windows = discoverWindows(visible, limit, slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP);
+  const windows = discoverWindows(
+    visible,
+    limit,
+    slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP,
+    Boolean(recommendationKeys),
+  );
   // Opaque consistency tag, NOT an authorization token. Requalify on every request.
   let prefix = checked?.prefix;
   if (!prefix) {
