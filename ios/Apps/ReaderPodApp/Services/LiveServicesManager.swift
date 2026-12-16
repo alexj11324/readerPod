@@ -94,6 +94,7 @@ public enum LiveServicesManager {
     public enum AccountActionError: LocalizedError {
         case notConfigured
         case notSignedIn
+        case googleSignInIncomplete
 
         public var errorDescription: String? {
             switch self {
@@ -101,6 +102,8 @@ public enum LiveServicesManager {
                 return "Authentication is not configured in this build yet."
             case .notSignedIn:
                 return "You must be signed in to manage this account."
+            case .googleSignInIncomplete:
+                return "Google sign-in didn’t finish. Please try again."
             }
         }
     }
@@ -774,41 +777,75 @@ public enum LiveServicesManager {
         await syncAuthenticatedIdentity()
     }
 
-    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
+    struct GoogleSignInReceipt: Equatable {
+        let subject: String
+        let sessionID: String
+
+        init?(subject: String?, sessionSubject: String?, sessionID: String?,
+              isActive: Bool, expiresAt: Date, now: Date) {
+            guard isActive, expiresAt > now, let subject, !subject.isEmpty, subject == sessionSubject,
+                  let sessionID, !sessionID.isEmpty else { return nil }
+            self.subject = subject
+            self.sessionID = sessionID
+        }
+
+        func confirms(createdSessionID: String?) -> Bool {
+            createdSessionID == sessionID
+        }
+
+        func matches(_ account: ProductAccount?) -> Bool {
+            account?.subject == subject && account?.session == sessionID
+        }
+    }
+
+    private static var activeGoogleSignInReceipt: GoogleSignInReceipt? {
+        guard isClerkConfigured, let session = Clerk.shared.session else { return nil }
+        return .init(subject: Clerk.shared.user?.id, sessionSubject: session.user?.id, sessionID: session.id,
+                     isActive: session.status == .active, expiresAt: session.expireAt, now: Date())
+    }
+
+    /// Resume an already active product login; fresh OAuth must prove its own session.
+    /// Returns false on cancellation without reporting a successful sign-in.
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
         guard isClerkConfigured else { throw AccountActionError.notConfigured }
-        if reauthenticate {
-            if Clerk.shared.user != nil {
-                try? await Clerk.shared.auth.signOut()
-            }
-        } else if Clerk.shared.user != nil {
-            await syncAuthenticatedIdentity()
-            return true
-        }
         do {
-            _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-            await syncAuthenticatedIdentity()
-            return true
-        } catch {
-            if isUserCancelledAuthError(error) {
-                return false
-            }
-            if isAlreadySignedInError(error) {
-                if reauthenticate {
-                    try? await Clerk.shared.auth.signOut()
-                    do {
-                        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-                        await syncAuthenticatedIdentity()
-                        return true
-                    } catch {
-                        if isUserCancelledAuthError(error) { return false }
-                        throw error
-                    }
-                }
+            try Task.checkCancellation()
+            if !reauthenticate, let existing = activeGoogleSignInReceipt {
+                guard let owner = productAccount, existing.matches(owner)
+                else { throw AccountActionError.googleSignInIncomplete }
                 await syncAuthenticatedIdentity()
+                try Task.checkCancellation()
+                guard productAccount == owner, activeGoogleSignInReceipt == existing
+                else { throw AccountActionError.googleSignInIncomplete }
                 return true
             }
+            if reauthenticate, Clerk.shared.session != nil {
+                try await Clerk.shared.auth.signOut()
+                try Task.checkCancellation()
+            }
+            let result = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+            try Task.checkCancellation()
+            let createdSessionID: String?
+            switch result {
+            case .signIn(let signIn):
+                createdSessionID = signIn.status == .complete ? signIn.createdSessionId : nil
+            case .signUp(let signUp):
+                createdSessionID = signUp.status == .complete ? signUp.createdSessionId : nil
+            }
+            guard let receipt = activeGoogleSignInReceipt, receipt.confirms(createdSessionID: createdSessionID)
+            else { throw AccountActionError.googleSignInIncomplete }
+            let owner = ProductAccount(subject: receipt.subject, session: receipt.sessionID, epoch: identityGeneration)
+            guard !isRejectedProductAccount(owner), reauthenticate || productAccount == owner
+            else { throw AccountActionError.googleSignInIncomplete }
+            await syncAuthenticatedIdentity()
+            try Task.checkCancellation()
+            guard activeGoogleSignInReceipt == receipt, identityGeneration == owner.epoch,
+                  !isRejectedProductAccount(owner), reauthenticate || productAccount == owner
+            else { throw AccountActionError.googleSignInIncomplete }
+            return true
+        } catch {
+            if isUserCancelledAuthError(error) { return false }
             throw error
         }
     }
@@ -1024,15 +1061,24 @@ public enum LiveServicesManager {
         let result = try await Clerk.shared.auth.signInWithApple()
         let created: String?
         switch result {
-        case .signIn(let signIn): created = signIn.createdSessionId
-        case .signUp(let signUp): created = signUp.createdSessionId
+        case .signIn(let signIn): created = signIn.status == .complete ? signIn.createdSessionId : nil
+        case .signUp(let signUp): created = signUp.status == .complete ? signUp.createdSessionId : nil
         }
+        try Task.checkCancellation()
         guard let scope = verifiedSession, created == scope.session else { throw AccountActionError.notSignedIn }
         AppleSessionBoundary.shared.recordAppleSignIn(createdSession: created, current: scope)
     }
 
-    static func recoverVerifiedSession() -> Bool {
-        AppleSessionBoundary.shared.recover(afterSignIn: verifiedSession)
+    static func recoverVerifiedSession(appleOrigin: Bool) async -> Bool {
+        let boundary = AppleSessionBoundary.shared
+        guard let scope = verifiedSession, let subject = Clerk.shared.user?.id,
+              let lockedOwner = boundary.lockedOwner, lockedOwner == scope.owner else { return false }
+        let owner = ProductAccount(subject: subject, session: scope.session, epoch: identityGeneration)
+        guard !isRejectedProductAccount(owner) else { return false }
+        let erasure = await ErasureReceiptLookup.current()
+        guard !Task.isCancelled, verifiedSession == scope, identityGeneration == owner.epoch,
+              boundary.lockedOwner == lockedOwner, !isRejectedProductAccount(owner) else { return false }
+        return boundary.recover(afterSignIn: scope, erasure: erasure, appleOrigin: appleOrigin)
     }
 
     static func checkAppleAuthorization(store: ReaderPodAppStore) async {

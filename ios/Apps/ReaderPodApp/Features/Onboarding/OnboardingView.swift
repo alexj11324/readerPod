@@ -383,6 +383,12 @@ enum OnboardingErrorMapper {
                     "Please sign in to continue.",
                     false
                 )
+            case .googleSignInIncomplete:
+                return (
+                    "Google Sign-In Incomplete",
+                    "Google sign-in didn’t finish. Please try again.",
+                    false
+                )
             }
         }
         if let urlError = error as? URLError {

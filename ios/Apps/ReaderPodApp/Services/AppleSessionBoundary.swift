@@ -62,8 +62,8 @@ final class AppleSessionBoundary {
     }
 
     func recordAppleSignIn(createdSession: String?, current: Scope?) {
-        guard let current, !current.session.isEmpty, !current.owner.isEmpty,
-              createdSession == current.session, allowRecovery(current) else { return }
+        guard !locked, let current, !current.session.isEmpty, !current.owner.isEmpty,
+              createdSession == current.session else { return }
         save(Binding(owner: current.owner, fingerprint: current.fingerprint, provider: current.provider))
     }
 
@@ -74,9 +74,13 @@ final class AppleSessionBoundary {
     }
 
     /// Called only from the explicit recovery sign-in completion, never a notification.
-    func recover(afterSignIn current: Scope?) -> Bool {
-        guard let current, allowRecovery(current) else { return false }
-        if locked { save(nil) } // a new OTP/Google lease has no Apple provenance
+    func recover(afterSignIn current: Scope?, erasure: ErasureReceiptLookup, appleOrigin: Bool = false) -> Bool {
+        guard locked, case .absent = erasure, let current, allowRecovery(current) else { return false }
+        if appleOrigin {
+            save(Binding(owner: current.owner, fingerprint: current.fingerprint, provider: current.provider))
+        } else {
+            save(nil) // a new OTP/Google lease has no Apple provenance
+        }
         return true
     }
 

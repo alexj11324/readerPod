@@ -50,7 +50,6 @@ struct LockedErasureStatus {
 private struct AppleSessionRecovery: View {
     let store: ReaderPodAppStore
     @State private var signingIn = false
-    @State private var wrongAccount = false
     @State private var deletion: LockedErasureStatus?
     @State private var loading = true
     @State private var storageNotice: String?
@@ -102,9 +101,6 @@ private struct AppleSessionRecovery: View {
                 } else {
                     Button("Sign In Again") { signingIn = true }
                         .disabled(boundary.endingSession)
-                    if wrongAccount {
-                        Text("This session doesn’t match your library. Try signing in again with the original account.")
-                    }
                 }
             }
             .buttonStyle(.bordered)
@@ -115,13 +111,7 @@ private struct AppleSessionRecovery: View {
         }
         .task { await loadReceipt() }
         .sheet(isPresented: $signingIn) {
-            SignInSheet(store: store, reauthenticate: true) {
-                guard LiveServicesManager.recoverVerifiedSession() else {
-                    wrongAccount = true
-                    return
-                }
-                store.reconcileAuthenticationState()
-            }
+            SignInSheet(store: store, reauthenticate: true, recoversAppleLibrary: true)
         }
     }
 

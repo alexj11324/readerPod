@@ -181,6 +181,7 @@ struct SignInSheet: View {
     private enum AuthAction { case apple, google, sendCode, verifyCode }
     @Bindable var store: ReaderPodAppStore
     var reauthenticate: Bool = false
+    var recoversAppleLibrary: Bool = false
     var onSignedIn: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var emailInput: String = ""
@@ -333,9 +334,11 @@ struct SignInSheet: View {
             do {
                 switch action {
                 case .apple:
-                    if try await LiveServicesManager.signInWithApple(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithApple(reauthenticate: reauthenticate) {
+                        await finishSignIn(appleOrigin: true)
+                    }
                 case .google:
-                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: reauthenticate) { await finishSignIn() }
                 case .sendCode:
                     emailFlow = try await LiveServicesManager.sendEmailCode(to: trimmedEmail, reauthenticate: reauthenticate)
                     otpCode = ""
@@ -343,7 +346,7 @@ struct SignInSheet: View {
                     guard let flow = emailFlow else { return }
                     let cleanCode = otpCode.trimmingCharacters(in: .whitespacesAndNewlines)
                     try await LiveServicesManager.verifyEmailCode(cleanCode, flow: flow)
-                    finishSignIn()
+                    await finishSignIn()
                 }
             } catch {
                 guard !LiveServicesManager.isUserCancelledAuthError(error) else { return }
@@ -352,7 +355,15 @@ struct SignInSheet: View {
         }
     }
 
-    private func finishSignIn() {
+    private func finishSignIn(appleOrigin: Bool = false) async {
+        if recoversAppleLibrary {
+            guard await LiveServicesManager.recoverVerifiedSession(appleOrigin: appleOrigin) else {
+                alertPresentation = .init(title: "Library Still Locked",
+                    message: "ReaderPod couldn’t verify recovery. Use the original account or check your deletion status.",
+                    recovery: .retry)
+                return
+            }
+        }
         store.completeSignIn()
         guard store.hasCurrentProductAccount else {
             alertPresentation = .init(title: "Sign In Not Confirmed",

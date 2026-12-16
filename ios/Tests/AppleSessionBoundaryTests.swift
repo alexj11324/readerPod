@@ -87,7 +87,7 @@ struct AppleSessionBoundaryTests {
             await gate.recheck(current: { original }, confirmedRevoked: { $0 == original.appleID }) { scope in
                 #expect(scope == original)
                 #expect(gate.locked)
-                #expect(!gate.recover(afterSignIn: next))
+                #expect(!gate.recover(afterSignIn: next, erasure: .absent))
                 actions += 1
             }
         }
@@ -100,11 +100,23 @@ struct AppleSessionBoundaryTests {
         restored.forgetActiveOrigin()
         restored.recordAppleSignIn(createdSession: other.session, current: other)
         #expect(restored.lockedOwner == original.owner)
-        #expect(!restored.recover(afterSignIn: nil))
-        #expect(!restored.recover(afterSignIn: other))
-        #expect(!restored.recover(afterSignIn: original))
-        #expect(restored.recover(afterSignIn: next))
+        #expect(!restored.recover(afterSignIn: nil, erasure: .absent))
+        #expect(!restored.recover(afterSignIn: other, erasure: .absent))
+        #expect(!restored.recover(afterSignIn: original, erasure: .absent))
+        restored.recordAppleSignIn(createdSession: next.session, current: next)
+        #expect(restored.locked) // Provider completion alone cannot bypass recovery.
+        let receipt = ErasureTicket(
+            job: UUID(), capability: "fixture", estimatedCompletion: .distantFuture, binding: original.owner,
+            endpoint: try #require(URL(string: "https://readerpod.invalid/v1/erase"))
+        )
+        #expect(!restored.recover(afterSignIn: next, erasure: .pending(receipt), appleOrigin: true))
+        #expect(!restored.recover(afterSignIn: next, erasure: .unavailable))
+        #expect(!restored.recover(afterSignIn: next, erasure: .protectedData))
+        #expect(restored.locked)
+        #expect(restored.recover(afterSignIn: next, erasure: .absent, appleOrigin: true))
         #expect(!Gate(defaults: defaults).locked)
+        await restored.recheck(current: { next }, confirmedRevoked: { _ in true }, invalidate: { _ in })
+        #expect(restored.lockedOwner == original.owner) // Fresh Apple provenance retained.
     }
 
     @Test("A revoked session resolves only its device receipt, never another signed-out owner")
