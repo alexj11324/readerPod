@@ -64,9 +64,13 @@ The coordinator is held: no workflow or timer invokes it by default.
 Enable only after a real signed forward release and independent review
 have both passed, on a genuine unattended wake that can use the existing
 owner GitHub CLI without sign-in prompts and can read fresh protected
-provider custody. Do not copy credentials to the scheduler or Mac.
+provider custody. Do not copy credentials to the scheduler or Mac. Start with
+the explicitly reviewed routine business modules; changes to a shared route,
+source/paywall rules, or any unclassified runtime path stay manual.
 Use the already approved Python base digest and a fixed reviewed control
-commit. Keep one writer and one private journal in the stable Git common
+commit. Fetch the existing canonical origin's main into its remote-tracking
+ref only, and require that the fetched SHA matches the GitHub read. Keep one
+writer and one private journal in the stable Git common
 directory, shared between worktrees. For break-glass, stop the watcher
 and resolve any in-flight attempt before using the existing manual route.
 

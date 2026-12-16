@@ -30,11 +30,14 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 BASE = re.compile(r"docker\.io/library/python@sha256:[0-9a-f]{64}")
-SENSITIVE = re.compile(
-    r"(?:^|[/_.-])(?:migrations?|auth(?:entication|orization)?|accounts?|admin|data|"
-    r"deploy(?:ment)?|release|secrets?|iam|settings|config|permissions?|entitlements?|"
-    r"middleware|schema|backfill|storage|pyproject|dockerfile|lock)(?:[/_.-]|$)", re.I,
-)
+# Start with reviewed, non-authority business leaves. Route/security/shared files
+# and every unclassified runtime path remain manual.
+ROUTINE_PATHS = frozenset({
+    "backend/apps/discovery/editorial_subtopics.json",
+    "backend/apps/discovery/editorial_taxonomy.py",
+    "backend/apps/discovery/slugs.py",
+    "infra/workers/dom-parser-shim.ts",
+})
 
 
 class Hold(RuntimeError):
@@ -99,9 +102,11 @@ class Target:
             require(path and not any(p in ("", ".", "..") for p in path.split("/")), "unverified_diff")
             if path.startswith(("ios/", "docs/", "specs/", ".github/ISSUE_TEMPLATE/")) or path == "README.md":
                 continue
-            if path.startswith(("backend/", "infra/workers/")) and not SENSITIVE.search(path):
-                if not any(part in ("tests", "__tests__") for part in path.split("/")):
-                    runtime = True
+            if (path.startswith(("backend/", "infra/workers/"))
+                    and any(part in ("tests", "__tests__") for part in path.split("/")[:-1])):
+                continue
+            if path in ROUTINE_PATHS:
+                runtime = True
             else:
                 sensitive = True
         return "review" if sensitive else "runtime" if runtime else "noop"
@@ -178,6 +183,18 @@ class GitHub:
                 and valid(SHA, ref["object"]["sha"]), "canonical_main_unverified")
         return ref["object"]["sha"]
 
+    def sync(self, source):
+        def git(*args):
+            return self.command(["git", *args], cwd=self.checkout).decode().strip()
+
+        remote = git("remote", "get-url", "origin").lower().removesuffix(".git")
+        require(remote in (f"https://github.com/{REPO}", f"git@github.com:{REPO}",
+                           f"ssh://git@github.com/{REPO}"), "unexpected_release_origin")
+        git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+            "origin", "refs/heads/main:refs/remotes/origin/main")
+        require(git("rev-parse", "refs/remotes/origin/main") == source, "canonical_main_changed_during_fetch")
+        git("merge-base", "--is-ancestor", self.controls_ref, source)
+
     def target(self, live, source):
         def git(*args):
             return self.command(["git", *args], cwd=self.checkout).decode("utf-8")
@@ -208,11 +225,8 @@ class GitHub:
         require(groups["total_count"] == len(values), "partial_concurrency_inventory")
         return not any(row["group_name"] == GROUP for row in values)
 
-    def untouched(self, source):
-        return all(
-            self.api(f"actions/workflows/{workflow[0]}/runs?head_sha={source}&branch=main&per_page=1")["total_count"] == 0
-            for workflow in (BUILD, DEPLOY)
-        )
+    def untouched(self, source, workflow):
+        return self.api(f"actions/workflows/{workflow[0]}/runs?head_sha={source}&branch=main&per_page=1")["total_count"] == 0
 
     def run(self, run_id, source, workflow):
         row = self.api(f"actions/runs/{run_id}")
@@ -313,6 +327,7 @@ def poll(github, journal, read_serving, verify_forward, python_base, *, apply=Fa
                 continue
             break
 
+        github.sync(source)
         live = read_serving()
         live.check()
         target = github.target(live.source, source)
@@ -344,11 +359,12 @@ def poll(github, journal, read_serving, verify_forward, python_base, *, apply=Fa
             require(all(manifest.get(k) == v for k, v in expected.items())
                     and valid(DIGEST, manifest.get("to_digest")) and manifest["to_digest"] != live.digest,
                     "artifact_custody_mismatch")
+            require(github.untouched(source, DEPLOY), "existing_external_deploy")
             phase, workflow = "deploy", DEPLOY
             inputs = {"reviewed_target": target_tuple, "prelaunch_direct": True,
                       "build_run_id": str(row["build_run"]), "change_id": row["change_id"]}
         else:
-            require(github.untouched(source), "existing_external_attempt")
+            require(all(github.untouched(source, unit) for unit in (BUILD, DEPLOY)), "existing_external_attempt")
             phase, workflow = "build", BUILD
             change = f"readerpod-auto-{source}"
             artifact = hashlib.sha256(json.dumps([target_tuple, baseline, python_base], sort_keys=True).encode()).hexdigest()

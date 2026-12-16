@@ -9,7 +9,7 @@ from pathlib import Path
 
 from readerpod_release_coordinator import (
     BASE, BUILD, DEPLOY, DIGEST, GATES, OWNER, REPO, GitHub, Hold, Journal, Serving, Target,
-    green_exact, poll,
+    green_exact, held_command, poll,
 )
 
 W0 = Serving("a" * 40, "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002",
@@ -22,7 +22,7 @@ NEXT = "sha256:" + "1" * 64
 class Fixture:
     def __init__(self):
         self.current = MAIN
-        self.paths = ("backend/apps/discover/ranking.py", "backend/apps/discover/tests/test_ranking.py")
+        self.paths = ("backend/apps/discovery/editorial_taxonomy.py", "backend/apps/discovery/tests/test_editorial_taxonomy.py")
         self.valid = True
         self.permitted = True
         self.control_unchanged = True
@@ -41,11 +41,15 @@ class Fixture:
     def clear(self):
         return self.lane_clear
 
-    def untouched(self, source):
+    def untouched(self, source, workflow):
         return self.no_previous_attempt
 
     def main(self):
         return self.current
+
+    def sync(self, source):
+        if source != self.current:
+            raise Hold("canonical_main_changed_during_fetch")
 
     def target(self, _live, source):
         return Target(source, "1" * 40, "2" * 40, self.paths)
@@ -122,10 +126,12 @@ class CoordinatorTests(unittest.TestCase):
     def test_non_runtime_and_sensitive_outcomes(self):
         self.github.paths = ()
         self.assertEqual(self.wake()["reason"], "scope_noop")
-        self.github.paths = ("backend/apps/accounts/api.py", "backend/apps/discover/ranking.py")
+        self.github.paths = ("backend/apps/accounts/api.py", "backend/apps/discovery/editorial_taxonomy.py")
         self.assertEqual(self.wake()["reason"], "scope_review")
-        self.github.paths = ("infra/wrangler.jsonc",)
-        self.assertEqual(self.wake()["reason"], "scope_review")
+        for sensitive in ("infra/wrangler.jsonc", "infra/workers/index.ts", "infra/workers/discover-owner-paywall.ts",
+                          "infra/workers/discover-source-registry.ts", "backend/apps/discovery/api.py"):
+            self.github.paths = (sensitive, "backend/apps/discovery/editorial_taxonomy.py")
+            self.assertEqual(self.wake()["reason"], "scope_review", sensitive)
         self.assertEqual(self.github.sent, [])
 
     def test_real_migration_digest_shape_matches_custody(self):
@@ -152,6 +158,14 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(Hold, "existing_external_attempt"):
             self.wake()
         self.assertEqual(self.github.sent, [])
+
+    def test_external_completed_deploy_cannot_be_replayed_after_our_build(self):
+        build = self.wake()
+        self.github.complete(build["run_id"], "success")
+        self.github.no_previous_attempt = False
+        with self.assertRaisesRegex(Hold, "existing_external_deploy"):
+            self.wake()
+        self.assertEqual([w for w, _ in self.github.sent], [BUILD])
 
     def test_ambiguous_build_ack_blocks_later_wakes_and_new_source(self):
         self.github.ack_fail = True
@@ -235,7 +249,9 @@ class AdapterTests(unittest.TestCase):
                 (root / name).mkdir()
                 (root / name / "base.txt").write_text("fixture baseline")
             base = commit("serving")
-            (root / "backend" / "article.py").write_text("version = 2\n")
+            runtime_path = root / "backend/apps/discovery/slugs.py"
+            runtime_path.parent.mkdir(parents=True)
+            runtime_path.write_text("version = 2\n")
             runtime = commit("runtime A")
             (root / "docs" / "page.md").write_text("# B")
             docs = commit("docs B")
@@ -244,6 +260,51 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(git_cli.target(base, docs).scope(), "runtime")
             self.assertEqual(git_cli.target(base, docs).runtime, git_cli.target(base, runtime).runtime)
             self.assertEqual(git_cli.target(runtime, docs).scope(), "noop")
+
+    def test_sync_fetches_new_canonical_object_without_switching_worktree(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            origin, producer, runner = (str(root / name) for name in ("origin", "producer", "runner"))
+
+            def git(directory, *args):
+                return subprocess.check_output(["git", "-C", directory, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+
+            def commit(name):
+                git(producer, "add", "--all")
+                git(producer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", name)
+                return git(producer, "rev-parse", "HEAD")
+
+            git(work, "init", "--bare", "--initial-branch=main", origin)
+            git(work, "clone", "-q", origin, producer)
+            for name in ("backend", "infra"):
+                directory = Path(producer) / name
+                directory.mkdir()
+                (directory / "base.txt").write_text("fixture")
+            first = commit("first live state")
+            git(producer, "push", "origin", "HEAD:main")
+            git(work, "clone", "-q", "--no-local", origin, runner)
+            runtime_path = Path(producer) / "backend/apps/discovery/slugs.py"
+            runtime_path.parent.mkdir(parents=True)
+            runtime_path.write_text("version = 2\n")
+            successor = commit("just merged")
+            git(producer, "push", "origin", "HEAD:main")
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(runner, "cat-file", "-e", f"{successor}^{{commit}}")
+
+            def command(argv, **kwargs):
+                if argv == ["git", "remote", "get-url", "origin"]:
+                    # The authoritative URL check remains active; only the transport is local.
+                    return f"https://github.com/{REPO}.git\n".encode()
+                return held_command(argv, **kwargs)
+
+            cli = GitHub(runner, first, command)
+            cli.sync(successor)
+            self.assertEqual(git(runner, "rev-parse", "HEAD"), first)
+            self.assertEqual(cli.target(first, successor).scope(), "runtime")
+            with self.assertRaisesRegex(Hold, "canonical_main_changed_during_fetch"):
+                cli.sync(first)
 
     def test_exact_push_gate_does_not_accept_other_sha_branch_or_event(self):
         wf, path = GATES[0]
