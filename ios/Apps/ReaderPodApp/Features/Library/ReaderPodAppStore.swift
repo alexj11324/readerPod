@@ -313,11 +313,6 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
-        if let lease = LiveServicesManager.currentClerkLease,
-           let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            discoverOrderingLease = lease
-            applyLiveDiscoverResponse(cachedDiscover, lease: lease)
-        }
         if apiBaseURL != nil {
             if database == nil {
                 Self.current = self
@@ -760,34 +755,26 @@ public final class ReaderPodAppStore {
         guard let lease = activeLease else { return }
 
         let request = discoverRequests.begin()
-        let allowCachedFeed = !discoverRequests.cacheDenied
-        if allowCachedFeed, !forceRefresh, liveDiscoverSections.isEmpty,
-           let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cached, lease: lease)
-        }
-
         isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
-        discoverErrorMessage = allowCachedFeed ? nil : "Sign in again to refresh Discover."
+        discoverErrorMessage = discoverRequests.cacheDenied ? "Sign in again to refresh Discover." : nil
         defer {
             if discoverRequests.isNewest(request) { isLoadingDiscover = false }
         }
 
         let outcome = await LiveDiscoverService.shared.fetchFeed(
             topics: preferredDiscoverTopics(), forceRefresh: forceRefresh,
-            allowCachedFeed: allowCachedFeed, expectedLease: lease
+            cachedFeed: discoverRequests.cachedFeed, expectedLease: lease
         )
         guard LiveServicesManager.currentClerkLease == lease else { return }
         switch outcome {
-        case .live(let response, let preparedCache):
-            guard discoverRequests.accept(.live, for: request) else { return }
-            LiveDiscoverService.persistAcceptedFeedCache(preparedCache, matching: lease)
+        case .live(let response, let cache):
+            guard discoverRequests.accept(.live(cache), for: request) else { return }
             applyLiveDiscoverResponse(response, lease: lease)
         case .cached(let response):
             guard discoverRequests.accept(.cached, for: request) else { return }
             applyLiveDiscoverResponse(response, lease: lease)
         case .authorizationDenied:
             guard discoverRequests.accept(.authorizationDenied, for: request) else { return }
-            LiveDiscoverService.invalidateDeniedFeedCache(matching: lease)
             clearVisibleDiscoverFeed()
             discoverErrorMessage = "Sign in again to refresh Discover."
         case .unavailable:

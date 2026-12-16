@@ -572,19 +572,16 @@ private struct LiveDiscoverSignalPayload: Encodable, Sendable {
     }
 }
 
-struct CachedDiscoverFeedEnvelope: Codable, Sendable {
+/// An accepted feed can bridge an offline period in the same process and lease.
+struct CachedDiscoverFeed: Equatable, Sendable {
     let cachedAt: Date
     let topicsKey: String
     let response: LiveDiscoverFeedResponse
-    // A missing owner marks the existing unowned format; never use it as a
-    // signed response. The legacy cache path is never opened by this format.
-    let ownerKey: String?
+    let lease: LiveServicesManager.ClerkSessionLease
+    let apiBase: URL
 
-    static func decodeOwned(from data: Data, ownerKey: String) throws -> Self? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let envelope = try decoder.decode(Self.self, from: data)
-        return !ownerKey.isEmpty && envelope.ownerKey == ownerKey ? envelope : nil
+    func matches(lease expectedLease: LiveServicesManager.ClerkSessionLease, apiBase expectedAPI: URL) -> Bool {
+        lease == expectedLease && apiBase == expectedAPI
     }
 
     func freshResponse(topicsKey expectedTopics: String, now: Date, ttl: TimeInterval,
@@ -599,7 +596,12 @@ struct CachedDiscoverFeedEnvelope: Codable, Sendable {
 /// Main-actor presentation order for one ephemeral identity lease. A cached
 /// or unavailable result has no authority to supersede a server denial.
 struct DiscoverRequestOrdering {
-    enum ResultKind { case cached, live, unavailable, authorizationDenied }
+    enum ResultKind {
+        case cached
+        case live(CachedDiscoverFeed?)
+        case unavailable
+        case authorizationDenied
+    }
 
     struct Stamp: Equatable {
         fileprivate let epoch: UUID
@@ -610,6 +612,7 @@ struct DiscoverRequestOrdering {
     private var newest: UInt64 = 0
     private var lastAuthoritative: UInt64 = 0
     private(set) var cacheDenied = false
+    private(set) var cachedFeed: CachedDiscoverFeed?
 
     mutating func begin() -> Stamp {
         newest &+= 1
@@ -628,11 +631,13 @@ struct DiscoverRequestOrdering {
             guard stamp.sequence >= lastAuthoritative else { return false }
             lastAuthoritative = stamp.sequence
             cacheDenied = true
+            cachedFeed = nil
             return true
-        case .live:
+        case .live(let feed):
             guard isNewest(stamp), stamp.sequence >= lastAuthoritative else { return false }
             lastAuthoritative = stamp.sequence
             cacheDenied = false
+            cachedFeed = feed
             return true
         case .cached:
             return isNewest(stamp) && !cacheDenied
@@ -642,7 +647,7 @@ struct DiscoverRequestOrdering {
     }
 }
 
-// MARK: - Live Discover Service (ResilientHTTPClient + Bounded Disk Cache)
+// MARK: - Live Discover Service
 
 public actor LiveDiscoverService {
     public static let shared = LiveDiscoverService()
@@ -657,7 +662,7 @@ public actor LiveDiscoverService {
             self.httpClient = httpClient
             return
         }
-        // Signed responses are cached only through the app's owner-bound envelope.
+        // Keep signed responses out of the shared system HTTP cache.
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
@@ -667,30 +672,9 @@ public actor LiveDiscoverService {
         self.httpClient = ResilientHTTPClient(transport: URLSession(configuration: configuration))
     }
 
-    public nonisolated static var cacheFileURL: URL? {
-        guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        return cachesDir
-            .appendingPathComponent("ReaderPod", isDirectory: true)
-            .appendingPathComponent("discover_feed_owner_v2.json")
-    }
-
-    /// An unconfigured or signed-out client must not hydrate the old signed feed.
-    @MainActor
-    public static func loadCachedFeedSnapshot(allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
-        guard let lease = LiveServicesManager.currentClerkLease,
-              let envelope = readCacheEnvelope(ownerKey: Self.cacheOwnerKey(for: lease.owner)) else { return nil }
-        if !allowExpired, Date().timeIntervalSince(envelope.cachedAt) > cacheTTLSeconds {
-            return nil
-        }
-        return envelope.response
-    }
-
-    nonisolated static func cacheOwnerKey(for owner: String, endpoint: URL = LiveServicesManager.apiBaseURL) -> String {
-        LocatorBuilder.sha256Hex("readerpod.discover.cache-owner.v1\n\(endpoint.absoluteString)\n\(owner)")
-    }
-
+    // Do not read or write old on-disk Discover feeds. After a restart only a
+    // successful signed response can authorize presentation; a past denial
+    // cannot become an offline cache hit just because the process was restarted.
     private static func discoverAuthorization(
         matching expected: LiveServicesManager.ClerkSessionLease? = nil
     ) async -> (lease: LiveServicesManager.ClerkSessionLease, token: String)? {
@@ -706,11 +690,11 @@ public actor LiveDiscoverService {
         return !Task.isCancelled && current == lease
     }
 
-    /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_owner_v2.json` with a 30-minute TTL.
-    public enum FeedLoad: Equatable, Sendable {
+    /// Fetches the signed Discover feed. Only the caller's last accepted,
+    /// same-lease in-memory response can stand in during an offline period.
+    enum FeedLoad: Equatable, Sendable {
         case cached(LiveDiscoverFeedResponse)
-        case live(LiveDiscoverFeedResponse, preparedCache: Data?)
+        case live(LiveDiscoverFeedResponse, cache: CachedDiscoverFeed?)
         case unavailable
         case authorizationDenied
     }
@@ -719,14 +703,14 @@ public actor LiveDiscoverService {
         status == 401 || status == 403
     }
 
-    func fetchFeed(topics: [String] = [], forceRefresh: Bool = false, allowCachedFeed: Bool = true,
+    func fetchFeed(topics: [String] = [], forceRefresh: Bool = false, cachedFeed: CachedDiscoverFeed? = nil,
                    expectedLease: LiveServicesManager.ClerkSessionLease? = nil) async -> FeedLoad {
         // An active local lease may use its own cache even if token refresh is offline.
         guard !Task.isCancelled, let lease = await LiveServicesManager.currentClerkLease,
               expectedLease == nil || expectedLease == lease else { return .unavailable }
-        let ownerKey = Self.cacheOwnerKey(for: lease.owner)
+        let apiBase = LiveServicesManager.apiBaseURL
         let topicsKey = Self.normalizeTopics(topics).joined(separator: ",")
-        let cached = allowCachedFeed && !forceRefresh ? Self.readCacheEnvelope(ownerKey: ownerKey) : nil
+        let cached = !forceRefresh && cachedFeed?.matches(lease: lease, apiBase: apiBase) == true ? cachedFeed : nil
         let offlineFallback: FeedLoad = cached.map { .cached($0.response) } ?? .unavailable
 
         if let fresh = cached?.freshResponse(topicsKey: topicsKey, now: Date(),
@@ -738,7 +722,7 @@ public actor LiveDiscoverService {
         guard let authorization = await Self.discoverAuthorization(matching: lease) else {
             return await Self.isCurrentDiscoverLease(lease) ? offlineFallback : .unavailable
         }
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
+        let endpoint = apiBase.appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return offlineFallback
         }
@@ -775,10 +759,10 @@ public actor LiveDiscoverService {
             }
             let decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
             guard !decoded.sections.isEmpty else { return offlineFallback }
-            let preparedCache = Self.encodeCacheEnvelope(
-                CachedDiscoverFeedEnvelope(cachedAt: Date(), topicsKey: topicsKey, response: decoded, ownerKey: ownerKey)
-            )
-            return .live(decoded, preparedCache: preparedCache)
+            let nextCache = data.count <= Self.maxCacheBytes
+                ? CachedDiscoverFeed(cachedAt: Date(), topicsKey: topicsKey, response: decoded, lease: lease, apiBase: apiBase)
+                : nil
+            return .live(decoded, cache: nextCache)
         } catch {
             guard await Self.isCurrentDiscoverLease(lease) else { return .unavailable }
             Self.logger.warning("Live discover feed fetch failed: \(error.localizedDescription, privacy: .public)")
@@ -911,7 +895,7 @@ public actor LiveDiscoverService {
         return (liveSections, catalogSections)
     }
 
-    // MARK: - Private Disk Cache Helpers
+    // MARK: - Topic Normalization
 
     private static func normalizeTopics(_ topics: [String]) -> [String] {
         var seen: Set<String> = []
@@ -919,69 +903,5 @@ public actor LiveDiscoverService {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
             .sorted()
-    }
-
-    private nonisolated static func readCacheEnvelope(ownerKey: String) -> CachedDiscoverFeedEnvelope? {
-        guard let url = cacheFileURL else { return nil }
-        return readCacheEnvelope(ownerKey: ownerKey, from: url)
-    }
-
-    private nonisolated static func readCacheEnvelope(ownerKey: String, from url: URL) -> CachedDiscoverFeedEnvelope? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        do {
-            let data = try Data(contentsOf: url)
-            guard data.count <= maxCacheBytes else { return nil }
-            return try CachedDiscoverFeedEnvelope.decodeOwned(from: data, ownerKey: ownerKey)
-        } catch {
-            logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
-    }
-
-    private nonisolated static func encodeCacheEnvelope(_ envelope: CachedDiscoverFeedEnvelope) -> Data? {
-        do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(envelope)
-            return data.count <= maxCacheBytes ? data : nil
-        } catch {
-            logger.warning("Could not prepare the Discover cache.")
-            return nil
-        }
-    }
-
-    // Apply only accepted live results. This bounded atomic write shares the same
-    // MainActor turn as authorization ordering, with no reentrant await between them.
-    @MainActor
-    static func persistAcceptedFeedCache(_ data: Data?, matching lease: LiveServicesManager.ClerkSessionLease) {
-        guard let data, data.count <= maxCacheBytes, let url = cacheFileURL,
-              LiveServicesManager.currentClerkLease == lease else { return }
-        do {
-            let directory = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            logger.warning("Could not write the Discover cache.")
-        }
-    }
-
-    @MainActor
-    static func invalidateDeniedFeedCache(matching lease: LiveServicesManager.ClerkSessionLease) {
-        guard let url = cacheFileURL, LiveServicesManager.currentClerkLease == lease else { return }
-        do {
-            try removeMatchingFeedCache(ownerKey: cacheOwnerKey(for: lease.owner), at: url)
-        } catch {
-            logger.warning("Could not invalidate the Discover cache.")
-        }
-    }
-
-    // Read only the v2 cache supplied by the caller and preserve another owner's
-    // bytes. Only the ordered presentation commits writes and invalidations.
-    @MainActor
-    @discardableResult
-    static func removeMatchingFeedCache(ownerKey: String, at url: URL) throws -> Bool {
-        guard readCacheEnvelope(ownerKey: ownerKey, from: url) != nil else { return false }
-        try FileManager.default.removeItem(at: url)
-        return true
     }
 }

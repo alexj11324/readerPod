@@ -16,7 +16,7 @@ final class UnconfiguredDiscoverStartupTests: XCTestCase {
         LiveServicesManager.configureIfNeeded()
         let token = try await ClerkAuthTokenProvider().bearerToken()
         XCTAssertNil(token, "An unconfigured host has no Clerk session")
-        XCTAssertNil(LiveDiscoverService.loadCachedFeedSnapshot(), "Signed-out startup must not hydrate a prior feed")
+        XCTAssertNil(DiscoverRequestOrdering().cachedFeed, "A new process must not hydrate a prior Discover feed")
 
         let transport = NoDiscoverHTTPTransport()
         let service = LiveDiscoverService(httpClient: ResilientHTTPClient(transport: transport))
@@ -32,71 +32,68 @@ final class UnconfiguredDiscoverStartupTests: XCTestCase {
         XCTAssertEqual(calls, 0, "No protected Discover operation may fall through to anonymous HTTP")
     }
 
-    func testDiskFeedRequiresExactOwnerScopeAndIgnoresUnownedLegacyBytes() throws {
-        XCTAssertEqual(LiveDiscoverService.cacheFileURL?.lastPathComponent, "discover_feed_owner_v2.json")
+    private func makeFeed() throws -> CachedDiscoverFeed {
         let endpoint = try XCTUnwrap(URL(string: "https://fixture.invalid/v1"))
-        let scopeA = LiveDiscoverService.cacheOwnerKey(for: "owner-a", endpoint: endpoint)
-        let scopeB = LiveDiscoverService.cacheOwnerKey(for: "owner-b", endpoint: endpoint)
-        let otherEndpoint = try XCTUnwrap(URL(string: "https://other-fixture.invalid/v1"))
-        let scopeOtherEndpoint = LiveDiscoverService.cacheOwnerKey(for: "owner-a", endpoint: otherEndpoint)
-        XCTAssertNotEqual(scopeA, scopeB)
-        XCTAssertNotEqual(scopeA, scopeOtherEndpoint)
-
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let clock = Date(timeIntervalSince1970: 1_700_000_000)
-        let cacheTime = clock.addingTimeInterval(-30)
+        let ownerA = LiveServicesManager.ClerkSessionLease(owner: "owner-a", sessionID: "session-a")
         let card = LiveDiscoverCard(catalogItemID: "fixture-owner-a", articleID: "fixture-work",
                                     canonicalURL: "https://fixture.invalid/reader", title: "Owner A offline fixture",
                                     summary: "Synthetic local data", sourceName: "Fixture", sourceDomain: "fixture.invalid")
         let section = LiveDiscoverSection(sectionKey: "top_picks", title: "Owner A offline section", cards: [card])
         let response = LiveDiscoverFeedResponse(personalizationState: "fixture", sections: [section])
-        let old = CachedDiscoverFeedEnvelope(cachedAt: cacheTime, topicsKey: "science", response: response, ownerKey: nil)
-        let legacyBytes = try encoder.encode(old)
-        XCTAssertNil(try CachedDiscoverFeedEnvelope.decodeOwned(from: legacyBytes, ownerKey: scopeA))
-
-        let ownedByA = CachedDiscoverFeedEnvelope(cachedAt: cacheTime, topicsKey: "science", response: response, ownerKey: scopeA)
-        let ownedBytes = try encoder.encode(ownedByA)
-        let restored = try XCTUnwrap(CachedDiscoverFeedEnvelope.decodeOwned(from: ownedBytes, ownerKey: scopeA))
-        let freshHit = restored.freshResponse(topicsKey: "science", now: clock, ttl: 1800, forceRefresh: false)
-        XCTAssertEqual(freshHit?.sections.first?.title, section.title)
-        XCTAssertEqual(freshHit?.sections.first?.cards.first?.title, card.title)
-        XCTAssertNil(restored.freshResponse(topicsKey: "science", now: clock, ttl: 1800, forceRefresh: true))
-        XCTAssertNil(restored.freshResponse(topicsKey: "history", now: clock, ttl: 1800, forceRefresh: false))
-        XCTAssertNil(restored.freshResponse(topicsKey: "science", now: clock.addingTimeInterval(1800), ttl: 1800, forceRefresh: false))
-        XCTAssertNil(try CachedDiscoverFeedEnvelope.decodeOwned(from: ownedBytes, ownerKey: scopeB))
-        XCTAssertNil(try CachedDiscoverFeedEnvelope.decodeOwned(from: ownedBytes, ownerKey: scopeOtherEndpoint))
-
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let ownerCache = root.appendingPathComponent("discover_feed_owner_v2.json")
-        let legacyCache = root.appendingPathComponent("discover_feed_v1.json")
-        try legacyBytes.write(to: legacyCache)
-        try ownedBytes.write(to: ownerCache)
-        XCTAssertFalse(try LiveDiscoverService.removeMatchingFeedCache(ownerKey: scopeB, at: ownerCache))
-        XCTAssertEqual(try Data(contentsOf: ownerCache), ownedBytes)
-        XCTAssertTrue(try LiveDiscoverService.removeMatchingFeedCache(ownerKey: scopeA, at: ownerCache))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: ownerCache.path))
-        XCTAssertEqual(try Data(contentsOf: legacyCache), legacyBytes)
+        let captured = Date(timeIntervalSince1970: 1_700_000_000)
+        return CachedDiscoverFeed(cachedAt: captured, topicsKey: "science", response: response,
+                                  lease: ownerA, apiBase: endpoint)
     }
 
-    func testLateCachedOrLiveResultCannotResurrectANewerDenial() {
+    func testInMemoryFeedRequiresExactLeaseAndBackend() throws {
+        let feed = try makeFeed()
+        let endpoint = feed.apiBase
+        let clock = feed.cachedAt.addingTimeInterval(30)
+        let ownerB = LiveServicesManager.ClerkSessionLease(owner: "owner-b", sessionID: "session-b")
+        let newSessionA = LiveServicesManager.ClerkSessionLease(owner: "owner-a", sessionID: "new-session-a")
+        let otherEndpoint = try XCTUnwrap(URL(string: "https://other-fixture.invalid/v1"))
+
         var order = DiscoverRequestOrdering()
+        XCTAssertNil(order.cachedFeed)
+        let signed = order.begin()
+        XCTAssertTrue(order.accept(.live(feed), for: signed))
+        let accepted = try XCTUnwrap(order.cachedFeed)
+        XCTAssertTrue(accepted.matches(lease: feed.lease, apiBase: endpoint))
+        XCTAssertFalse(accepted.matches(lease: ownerB, apiBase: endpoint))
+        XCTAssertFalse(accepted.matches(lease: newSessionA, apiBase: endpoint))
+        XCTAssertFalse(accepted.matches(lease: feed.lease, apiBase: otherEndpoint))
+
+        let fresh = accepted.freshResponse(topicsKey: "science", now: clock, ttl: 1800, forceRefresh: false)
+        XCTAssertEqual(fresh?.sections.first?.title, "Owner A offline section")
+        XCTAssertEqual(fresh?.sections.first?.cards.first?.title, "Owner A offline fixture")
+        XCTAssertNil(accepted.freshResponse(topicsKey: "science", now: clock, ttl: 1800, forceRefresh: true))
+        XCTAssertNil(accepted.freshResponse(topicsKey: "history", now: clock, ttl: 1800, forceRefresh: false))
+        XCTAssertNil(accepted.freshResponse(topicsKey: "science", now: clock.addingTimeInterval(1800), ttl: 1800, forceRefresh: false))
+        XCTAssertNil(DiscoverRequestOrdering().cachedFeed, "A replacement process or lease cannot rehydrate the feed")
+    }
+
+    func testLateCachedOrLiveResultCannotResurrectANewerDenial() throws {
+        let feed = try makeFeed()
+        var order = DiscoverRequestOrdering()
+        let accepted = order.begin()
+        XCTAssertTrue(order.accept(.live(feed), for: accepted))
+        XCTAssertEqual(order.cachedFeed, feed)
         let earlier = order.begin()
         let denied = order.begin()
 
         XCTAssertTrue(order.accept(.authorizationDenied, for: denied))
         XCTAssertFalse(order.accept(.cached, for: earlier))
-        XCTAssertFalse(order.accept(.live, for: earlier))
+        XCTAssertFalse(order.accept(.live(feed), for: earlier))
         let laterCached = order.begin()
         XCTAssertFalse(order.accept(.cached, for: laterCached))
         XCTAssertTrue(order.cacheDenied)
+        XCTAssertNil(order.cachedFeed)
 
         let laterLive = order.begin()
-        XCTAssertTrue(order.accept(.live, for: laterLive))
+        XCTAssertTrue(order.accept(.live(feed), for: laterLive))
         XCTAssertFalse(order.accept(.authorizationDenied, for: denied))
         XCTAssertFalse(order.cacheDenied)
+        XCTAssertEqual(order.cachedFeed, feed)
     }
 
     func testAnActualDenialAlsoClearsNewerCacheOnlyPresentation() {
@@ -109,8 +106,9 @@ final class UnconfiguredDiscoverStartupTests: XCTestCase {
 
         var replacement = DiscoverRequestOrdering()
         let new = replacement.begin()
-        XCTAssertFalse(replacement.accept(.live, for: actualNetwork))
-        XCTAssertTrue(replacement.accept(.live, for: new))
+        XCTAssertFalse(replacement.accept(.live(nil), for: actualNetwork))
+        XCTAssertTrue(replacement.accept(.live(nil), for: new))
+        XCTAssertNil(replacement.cachedFeed)
     }
 
     func testAuthorizationDenialIsNotAnOfflineOrOrdinaryServerFailure() {
