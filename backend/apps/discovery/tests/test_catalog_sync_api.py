@@ -1813,3 +1813,29 @@ def test_foreground_reading_verify_logs_only_authenticated_bounded_trace(catalog
     ]
     assert events[1].rsplit("=", 1)[-1].isdecimal()
     assert all(candidate_id not in event for event in events)
+
+
+@pytest.mark.parametrize("case", ["empty_dispositions", "bound_304", "failed", "unattempted", "truncated_parse", "mixed_old"])
+def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_sync_client, case):
+    receipt = {"feed_ref": "b" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
+               "observed_distinct": 0, "durable_captured_distinct": 0}
+    row = {"publisher": "fixture.example.org", "sources": 1, "status": "zero_captured",
+           "incomplete_source_observations": 0, "durable_captured_distinct": 0,
+           "dispositions": {"verified_empty_feed": 1}, "receipts": [receipt]}
+    if case == "empty_dispositions":
+        row["dispositions"] = {}
+    elif case == "mixed_old":
+        del row["receipts"]
+    else:
+        kind = {"bound_304": "conditional_unchanged", "failed": "unavailable", "unattempted": "not_attempted",
+                "truncated_parse": "parsed"}[case]
+        row["dispositions"] = {kind: 1}
+        receipt.update(disposition=kind, raw_entries=2 if case == "truncated_parse" else None,
+                       observed_distinct=1 if case == "truncated_parse" else None)
+    data = {"sync_key": "full:2026-12-16:run", "run_date": "2026-12-16", "run": {
+        "generated_at": "2026-12-16T05:02:00Z", "completion_time_source": "daily_run_marker",
+        "source_capture": {"outbox_fingerprint": "a" * 64, "publishers": [row]},
+    }}
+    denied = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+    assert denied.status_code == 422
+    assert not DiscoverDailyRunLedger.objects.filter(run_date="2026-12-16").exists()

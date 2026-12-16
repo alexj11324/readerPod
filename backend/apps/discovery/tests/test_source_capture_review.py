@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from hashlib import sha256
 from threading import Barrier
 from uuid import uuid4
 
@@ -27,6 +28,10 @@ PRIORITY = frozenset({ZERO, NOT_ENROLLED, NOT_OBSERVED, UNCHANGED, FAILED})
 
 
 def _replicate(char="a", minute=0, *, complete=True):
+    for domain in (ZERO, UNCHANGED, FAILED):
+        DiscoverySource.objects.get_or_create(
+            feed_url=f"https://{domain}/feed", defaults={"site_domain": domain, "name": domain, "feed_verified_at": datetime(2026, 12, 16, 4, tzinfo=UTC)},
+        )
     rows = [
         {
             "publisher": domain,
@@ -34,6 +39,10 @@ def _replicate(char="a", minute=0, *, complete=True):
             "status": status,
             "incomplete_source_observations": incomplete,
             "durable_captured_distinct": 0, "dispositions": {disposition: 1},
+            "receipts": [{"feed_ref": sha256(f"https://{domain}/feed".encode()).hexdigest(),
+                          "disposition": disposition, "raw_entries": 0 if disposition == "verified_empty_feed" else None,
+                          "observed_distinct": 0 if disposition == "verified_empty_feed" else None,
+                          "durable_captured_distinct": 0}],
         }
         for domain, status, incomplete, disposition in [
             (ZERO, "zero_captured" if complete else "observation_incomplete", 0 if complete else 1,
@@ -115,3 +124,24 @@ def test_one_confirmed_owner_review_survives_concurrent_attempts_and_corrected_r
     with pytest.raises(ValueError, match="confirmed review"):
         record_source_review(**(winner | {"verified_owner": "synthetic-owner:43"}))
     assert DiscoverDailyRunLedger.objects.get().per_source_metrics[REVIEW_METRICS_KEY][ZERO] == reviewed
+
+
+
+@pytest.mark.django_db
+def test_zero_requires_exact_live_enrollment_not_a_sibling_or_unregistered_fallback():
+    _replicate()
+    first = _evidence()
+    assert first["status"] == "zero_captured"
+    DiscoverySource.objects.filter(site_domain=ZERO).update(feed_url="https://" + ZERO + "/sibling-feed")
+    wrong = _evidence()
+    assert wrong["status"] == "enrollment_mismatch" and wrong["durable_captured_distinct"] is None
+    with pytest.raises(ValueError, match="reason"):
+        record_source_review(**_action())
+    DiscoverySource.objects.filter(site_domain=ZERO).update(
+        feed_url="https://" + ZERO + "/feed", feed_verified_at=None,
+    )
+    assert _evidence()["status"] == "observation_incomplete"
+    DiscoverySource.objects.filter(site_domain=ZERO).delete()
+    assert _evidence()["status"] == "no_exact_enrollment"
+    with pytest.raises(ValueError, match="current evidence"):
+        record_source_review(**_action(expected_evidence=first["digest"]))

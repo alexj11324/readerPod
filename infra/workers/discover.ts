@@ -4675,7 +4675,7 @@ export async function refreshDiscoverCatalog(
             : lifecycle?.is_active === false || source.isActive === false ? "paused"
             : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
           return {
-            source: reference, publisher: publisherHost(source.domain),
+            source: reference, feedRef: readingDigest(source.feedUrl), publisher: publisherHost(source.domain),
             disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
               : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
             observed: result?.items.map(item => item.canonical_url) ?? [],
@@ -4685,6 +4685,12 @@ export async function refreshDiscoverCatalog(
         }), isDiscoverCatalogPgSyncConfigured(env) ? items.filter(item => item.daily_feed_key)
           .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
         const publisherCapture = sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined;
+        const settlementByPublisher = new Map<string, NonNullable<typeof sourceSettlement>>();
+        for (const row of sourceSettlement ?? []) {
+          const entries = settlementByPublisher.get(row.publisher) ?? [];
+          entries.push(row);
+          settlementByPublisher.set(row.publisher, entries);
+        }
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
@@ -4693,6 +4699,10 @@ export async function refreshDiscoverCatalog(
               publisher: row.publisher, sources: row.sources, status: row.status,
               durable_captured_distinct: row.durableCapturedDistinct,
               incomplete_source_observations: row.incompleteSourceObservations, dispositions: row.dispositions,
+              receipts: settlementByPublisher.get(row.publisher)?.map(source => ({
+                feed_ref: source.feedRef, disposition: source.disposition, raw_entries: source.rawEntries ?? null,
+                observed_distinct: source.observedDistinct, durable_captured_distinct: source.durableCapturedDistinct,
+              })),
             })) },
           } : {}) },
         };

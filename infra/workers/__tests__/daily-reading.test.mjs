@@ -3001,7 +3001,7 @@ test("publisher capture denominators do not double count shared canonical metada
   const {publisherCaptureReceipt, sourceSettlementReceipt}=await import("../discover-source-settlement.ts");
   const url="https://same-publisher.example.org/articles/fixture";
   const common={publisher:"same-publisher.example.org",disposition:"parsed",observed:[url],rawEntries:1};
-  const rows=[{...common,source:"official-rss"},{...common,source:"official-index"}];
+  const rows=[{...common,source:"official-rss",feedRef:"exact-rss"},{...common,source:"official-index",feedRef:"exact-index"}];
   const captured=sourceSettlementReceipt(rows,[{source:"official-index",url},{source:"official-index",url}]);
   assert.deepEqual(captured.map(row=>row.durableCapturedDistinct),[0,1]);
   assert.equal(publisherCaptureReceipt(captured)[0].durableCapturedDistinct,1);

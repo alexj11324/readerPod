@@ -4,6 +4,7 @@
 type Capture = { source: string; url: string };
 export type SourceSettlement = {
   source: string;
+  feedRef: string;
   publisher: string;
   disposition: "not_attempted" | "unavailable" | "invalid_feed" | "conditional_unchanged" |
     "verified_empty_feed" | "sampled" | "parsed";
@@ -22,13 +23,13 @@ export function sourceSettlementReceipt(
     set.add(row.url);
     capturedBySource.set(row.source, set);
   }
-  return settlements.map(({source,publisher,disposition,observed,rawEntries,notAttempted}) => {
+  return settlements.map(({source,feedRef,publisher,disposition,observed,rawEntries,notAttempted}) => {
     const keys = new Set(observed);
     const observedDistinct = disposition === "verified_empty_feed" || disposition === "sampled" || disposition === "parsed"
       ? keys.size : null;
     const capturedKeys = capturedBySource.get(source);
     const durableCapturedDistinct = captured === null ? null : [...keys].filter(url => capturedKeys?.has(url)).length;
-    return {source,publisher,disposition,observedDistinct,durableCapturedDistinct,rawEntries,notAttempted};
+    return {source,feedRef,publisher,disposition,observedDistinct,durableCapturedDistinct,rawEntries,notAttempted};
   });
 }
 

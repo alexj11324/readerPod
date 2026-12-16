@@ -1,6 +1,7 @@
 """Daily coverage facts and confirmed owner decisions in the existing run ledger."""
 
 import json
+from collections import Counter
 from datetime import date
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -11,10 +12,51 @@ from django.utils import timezone
 from ninja import Schema
 from pydantic import Field, model_validator
 
-from apps.discovery.models import DiscoverDailyRunLedger, DiscoverySource
+from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    DiscoverDailyRunLedger,
+    DiscoverySource,
+)
+from apps.discovery.public_metadata import feed_identity_key
 from apps.discovery.registry import is_valid_publisher_domain, normalize_domain
 
 REVIEW_METRICS_KEY = "publisher_source_reviews_v1"
+
+
+CaptureDisposition = Literal[
+    "not_attempted", "unavailable", "invalid_feed", "conditional_unchanged",
+    "verified_empty_feed", "sampled", "parsed",
+]
+
+
+class SourceCaptureSettlement(Schema):
+    feed_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+    disposition: CaptureDisposition
+    raw_entries: int | None = Field(ge=0, strict=True)
+    observed_distinct: int | None = Field(ge=0, strict=True)
+    durable_captured_distinct: int | None = Field(ge=0, strict=True)
+
+    @property
+    def observation_complete(self):
+        return self.disposition == "verified_empty_feed" or (
+            self.disposition == "parsed" and self.raw_entries is not None
+            and self.raw_entries == self.observed_distinct
+        )
+
+    @model_validator(mode="after")
+    def check_settlement(self):
+        observed = self.observed_distinct
+        count = self.durable_captured_distinct
+        parsed = self.disposition in {"verified_empty_feed", "sampled", "parsed"}
+        if (
+            (parsed != (observed is not None))
+            or (not parsed and self.raw_entries is not None)
+            or (self.disposition == "verified_empty_feed" and (self.raw_entries != 0 or observed != 0))
+            or (self.raw_entries is not None and (observed or 0) > self.raw_entries)
+            or (count is not None and count > (observed or 0))
+        ):
+            raise ValueError("Invalid source capture settlement.")
+        return self
 
 
 class PublisherCaptureEvidence(Schema):
@@ -23,24 +65,27 @@ class PublisherCaptureEvidence(Schema):
     durable_captured_distinct: int | None = Field(ge=0, strict=True)
     incomplete_source_observations: int = Field(ge=0, strict=True)
     status: Literal["intake_unconfirmed", "captured", "observation_incomplete", "zero_captured"]
-    dispositions: dict[
-        Literal["not_attempted", "unavailable", "invalid_feed", "conditional_unchanged",
-                "verified_empty_feed", "sampled", "parsed"],
-        Annotated[int, Field(ge=1, strict=True)],
-    ] = Field(default_factory=dict)
+    dispositions: dict[CaptureDisposition, Annotated[int, Field(ge=1, strict=True)]] = Field(min_length=1)
+    receipts: list[SourceCaptureSettlement] = Field(min_length=1)
 
     @model_validator(mode="after")
     def check_evidence(self):
         count = self.durable_captured_distinct
+        incomplete = sum(not row.observation_complete for row in self.receipts)
+        captures = [row.durable_captured_distinct for row in self.receipts]
+        capture_total = None if any(value is None for value in captures) else sum(value or 0 for value in captures)
         expected = (
             "intake_unconfirmed" if count is None else "captured" if count > 0
-            else "observation_incomplete" if self.incomplete_source_observations else "zero_captured"
+            else "observation_incomplete" if incomplete else "zero_captured"
         )
         if (
             not is_valid_publisher_domain(self.publisher)
             or normalize_domain(self.publisher) != self.publisher
-            or self.incomplete_source_observations > self.sources
-            or (self.dispositions and sum(self.dispositions.values()) != self.sources)
+            or self.sources != len(self.receipts)
+            or len({row.feed_ref for row in self.receipts}) != self.sources
+            or self.incomplete_source_observations != incomplete
+            or count != capture_total
+            or self.dispositions != dict(Counter(row.disposition for row in self.receipts))
             or self.status != expected
         ):
             raise ValueError("Invalid publisher capture evidence.")
@@ -65,22 +110,42 @@ def preserve_source_reviews(incoming, current):
     return incoming
 
 
-def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: str):
+def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: str, *, lock_enrollment=False):
     snapshot = (ledger.per_source_metrics or {}).get("edge_snapshot") or {}
     evidence = snapshot.get("source_capture")
     if not isinstance(evidence, dict):
         return None
     parsed = SourceCaptureEvidence.model_validate(evidence)
     row = next((row for row in parsed.publishers if row.publisher == publisher), None)
+    sources = DiscoverySource.objects.filter(site_domain__in=(publisher, "www." + publisher)).exclude(
+        source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
+    ).exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).order_by("pk")
+    if lock_enrollment:
+        sources = sources.select_for_update()
+    enrolled = {
+        sha256(feed_url.encode()).hexdigest(): active and not withdrawn and verified_at is not None
+        for feed_url, active, withdrawn, verified_at in sources.values_list(
+            "feed_url", "is_active", "is_withdrawn", "feed_verified_at",
+        )
+        if feed_identity_key(feed_url)
+    }
     if row is None:
-        enrolled = DiscoverySource.objects.filter(site_domain=publisher).exists()
-        # This is evidence about the exact configured identity, never about
-        # inferred aliases, and does not turn missing observation into zero.
         status = "publisher_unobserved" if enrolled else "no_exact_enrollment"
-        coverage = {"publisher": publisher, "sources": None,
-                    "durable_captured_distinct": None, "incomplete_source_observations": None, "status": status}
+        coverage = {
+            "publisher": publisher, "sources": None, "durable_captured_distinct": None,
+            "incomplete_source_observations": None, "status": status,
+        }
     else:
-        coverage = row.model_dump(mode="json")
+        coverage = row.model_dump(mode="json", exclude={"receipts"})
+        reported = {receipt.feed_ref for receipt in row.receipts}
+        status = (
+            "no_exact_enrollment" if not enrolled else "enrollment_mismatch" if reported != set(enrolled)
+            else "observation_incomplete" if row.status == "zero_captured" and not all(enrolled.values())
+            else row.status
+        )
+        coverage.update(status=status, exact_feed_refs=sorted(reported))
+        if status != row.status:
+            coverage["durable_captured_distinct"] = None
     facts = {"day": ledger.run_date, "outbox": parsed.outbox_fingerprint, **coverage}
     digest = sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {**facts, "digest": digest}
@@ -117,13 +182,13 @@ def record_source_review(
         if all(previous.get(field) == value for field, value in decision.items()):
             return previous
         raise ValueError("This publisher/day has a confirmed review.")
-    evidence = current_source_review_evidence(ledger, publisher)
+    evidence = current_source_review_evidence(ledger, publisher, lock_enrollment=True)
     if evidence is None or evidence["digest"] != expected_evidence:
         raise ValueError("Source review requires exact current evidence.")
     status = evidence["status"]
     if not (
         (status == "zero_captured" and reason == "confirmed_zero_intake")
-        or (status in {"observation_incomplete", "intake_unconfirmed", "publisher_unobserved", "no_exact_enrollment"}
+        or (status in {"observation_incomplete", "intake_unconfirmed", "publisher_unobserved", "no_exact_enrollment", "enrollment_mismatch"}
             and reason == "observation_incomplete")
     ):
         raise ValueError("Review reason does not match the committed evidence.")
