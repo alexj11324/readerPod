@@ -49,7 +49,7 @@ def _clerk_identity(token: str, *, enrollment: bool = False) -> tuple[str, str] 
         signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
         options: dict[str, Any] = {"verify_aud": bool(settings.CLERK_AUDIENCE)}
         if enrollment:
-            options["require"] = ["sub", "exp"]
+            options["require"] = ["sub", "sid", "exp"]
         args: dict[str, Any] = {"algorithms": ["RS256"], "options": options}
         if issuer:
             args["issuer"] = issuer
@@ -60,6 +60,11 @@ def _clerk_identity(token: str, *, enrollment: bool = False) -> tuple[str, str] 
         email = payload.get("email")
         if not isinstance(subject, str) or not 1 <= len(subject) <= 128:
             return None
+        if enrollment:
+            session = payload.get("sid")
+            if (not isinstance(session, str) or not 1 <= len(session) <= 128 or session.strip() != session
+                    or payload.get("sts") not in (None, "active") or payload.get("act") is not None):
+                return None
         return subject, (email[:254] if isinstance(email, str) else "")
     except Exception:
         return None

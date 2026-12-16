@@ -25,10 +25,16 @@ def bearer(settings, monkeypatch):
     verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
     monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
 
-    def sign(subject, offset=300, include_exp=True):
+    def sign(subject, offset=300, *, include_exp=True, session="sess_synthetic", status=None, actor=None):
         claims = {"iss": settings.CLERK_ISSUER, "aud": settings.CLERK_AUDIENCE, "sub": subject}
         if include_exp:
             claims["exp"] = int(timezone.now().timestamp()) + offset
+        if session is not None:
+            claims["sid"] = session
+        if status is not None:
+            claims["sts"] = status
+        if actor is not None:
+            claims["act"] = actor
         token = jwt.encode(claims, key, algorithm="RS256")
         return {"Authorization": f"Bearer {token}", EXPECTED: ARTIFACT}
 
@@ -42,9 +48,13 @@ def initialize(client, headers, body="{}"):
 @pytest.mark.django_db
 def test_setup_accepts_only_same_artifact_exact_session_and_is_idempotent(client, bearer):
     subject = "fixture-native-new-owner"
-    valid = bearer(subject)
-    unauthorized = ({}, bearer(subject,-60), bearer(subject,include_exp=False),
-                    valid | {"X-Worker-Secret": "fixture-worker"})
+    valid = bearer(subject, status="active")
+    unauthorized = (
+        {}, bearer(subject, -60), bearer(subject, include_exp=False),
+        bearer(subject, session=None), bearer(subject, session=""),
+        bearer(subject, status="pending"), bearer(subject, actor={"sub": "fixture-operator"}),
+        valid | {"X-Worker-Secret": "fixture-worker"},
+    )
     for denied in unauthorized:
         assert initialize(client, denied).status_code == 401
     for mismatch in ({}, {EXPECTED: "b" * 64}):
