@@ -4241,3 +4241,87 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   assert.deepEqual(await f.read(base+"complete.json"),report);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),release);
 });
+
+test("a list removal restores only a current active exact source", async () => {
+  const { sourcePollingDisposition } = await import("../discover.ts");
+  const domain = "journal.fixture.example";
+  const source = Object.freeze({ domain, feedUrl: "https://feeds." + domain + "/rss", isActive: true });
+  const active = Object.freeze({ is_active: true, is_withdrawn: false });
+  const paused = Object.freeze({ is_active: false, is_withdrawn: false });
+  const withdrawn = Object.freeze({ is_active: false, is_withdrawn: true });
+  const approved = new Set([domain]), removed = new Set();
+  assert.equal(sourcePollingDisposition(source, active, true, approved), "policy_hold");
+  assert.equal(sourcePollingDisposition(source, active, true, removed), "active");
+  assert.equal(sourcePollingDisposition({...source, domain: "display.fixture.example"}, active, true, approved), "policy_hold");
+  assert.equal(sourcePollingDisposition({...source, feedUrl: "https://independent.fixture.example/rss"}, active, true, approved), "policy_hold");
+  const neighbor = { ...source, domain: "not-"+domain, feedUrl: "https://not-"+domain+"/rss" };
+  assert.equal(sourcePollingDisposition(neighbor, active, true, approved), "active");
+  for (const policy of [approved, removed]) {
+    assert.equal(sourcePollingDisposition(source, paused, true, policy), "paused");
+    assert.equal(sourcePollingDisposition(source, withdrawn, true, policy), "withdrawn");
+    assert.equal(sourcePollingDisposition(source, undefined, false, policy), "unverified");
+    assert.equal(sourcePollingDisposition(source, active, false, policy), "unverified");
+    assert.equal(sourcePollingDisposition({...source, isActive: false}, active, true, policy), "paused");
+  }
+  assert.deepEqual(active, { is_active: true, is_withdrawn: false });
+});
+
+test("ordinary scheduled polling will not use an incomplete or cached directory to grant a source", async t => {
+  const f = await setup(t, []);
+  const row = (slug, flags) => ({
+    slug, name: "Synthetic journal " + slug, domain: slug+".fixture.example",
+    feed_url: "https://"+slug+".fixture.example/rss", adapter: "rss",
+    kind: "publisher", source_category: "traditional_media", ...flags,
+  });
+  const active = row("approved", {is_active: true, is_withdrawn: false});
+  const paused = row("manual-pause", {is_active: false, is_withdrawn: false});
+  const withdrawn = row("withdrawn", {is_active: false, is_withdrawn: true});
+  const conflict = row("conflict", {is_active: true, is_withdrawn: false});
+  const incompatibleAlias = {...conflict, feed_url: conflict.feed_url+"/", is_active:false};
+  const missingLifecycle = row("missing-lifecycle", {is_active: true, is_withdrawn: false});
+  const embedded = CURATED_DISCOVER_SOURCES.find(s => s.adapter === "rss" && s.isActive !== false);
+  assert.ok(embedded, "fixture needs an independently known embedded feed");
+  const requests = [];
+  let stale = true;
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/catalog/source-directory") || url.endsWith("/catalog/source-states")) {
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.redirect, "manual");
+      assert.equal(new Headers(init.headers).get("x-worker-secret"),"example");
+      return url.endsWith("/source-directory")
+        ? Response.json({sources:[active,paused,withdrawn,conflict,incompatibleAlias,missingLifecycle]},
+          {headers:stale ? {Age:"1"} : {}})
+        : Response.json({sources:[active,paused,withdrawn,conflict,incompatibleAlias,
+          {feed_url:embedded.feedUrl, is_active:true, is_withdrawn:false}]});
+    }
+    if (url === active.feed_url) {
+      requests.push(url);
+      return new Response('<rss version="2.0"><channel><title>Empty Synthetic Journal</title></channel></rss>',
+        {headers:{"content-type":"application/rss+xml"}});
+    }
+    if (url.includes(".fixture.example/") || url === embedded.feedUrl) {
+      requests.push(url);
+      throw Error("an unverified feed was attempted");
+    }
+    return baseFetch(input, init);
+  });
+  const run = () => refreshDiscoverCatalog(f.env, undefined, undefined, {dailyRunDate:day});
+  await f.bucket.delete(marker);
+  await assert.rejects(run, /free_refresh_directory_unavailable/);
+  assert.deepEqual(requests, [], "old cache status cannot authorize any origin");
+  assert.equal(await f.read(marker),undefined);
+  stale = false;
+  await run();
+  assert.deepEqual(requests,[active.feed_url]);
+  const receipt = await f.read(marker);
+  assert.equal(receipt.collection_verified_empty,true);
+  const reasons = reference => receipt.sourceSettlement.find(entry => entry.feedRef === readingDigest(reference))?.notAttempted;
+  const reasonFor = domain => receipt.sourceSettlement.find(entry => entry.publisher === domain)?.notAttempted;
+  assert.equal(reasonFor(paused.domain), "paused");
+  assert.equal(reasonFor(withdrawn.domain), "withdrawn");
+  assert.equal(reasonFor(conflict.domain), "paused");
+  assert.equal(reasonFor(missingLifecycle.domain), "unverified");
+  assert.equal(reasons(embedded.feedUrl), "unverified");
+});

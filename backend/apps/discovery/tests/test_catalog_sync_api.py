@@ -2182,3 +2182,36 @@ def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sy
     assert "Synthetic legacy feed" not in stored.per_source_metrics
     replicate()
     assert DiscoverDailyRunLedger.objects.filter(run_date=day).count() == 1
+
+
+def test_removing_owner_paywall_membership_cannot_write_source_lifecycle(catalog_sync_client, monkeypatch):
+    from apps.discovery import metadata_policy
+
+    domain = "policy-toggle.example.org"
+    sources = [
+        DiscoverySource.objects.create(
+            name=f"Fixture {name}", site_domain=domain,
+            feed_url=f"https://{domain}/{name}", is_active=active, is_withdrawn=withdrawn,
+        )
+        for name, active, withdrawn in (
+            ("active", True, False), ("manual-pause", False, False),
+            ("withdrawn", False, True), ("old-unlabelled", False, False),
+        )
+    ]
+    before = {s.feed_url: (s.is_active, s.is_withdrawn, s.updated_at) for s in sources}
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    for domains, held in ((frozenset({domain}), True), (frozenset(), False)):
+        monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", domains)
+        assert metadata_policy.discover_owner_paywall_held(domain) is held
+        for path in ("/discover/catalog/source-states", "/discover/catalog/source-directory?purpose=acquisition"):
+            response = catalog_sync_client.get(path, headers=headers)
+            assert response.status_code == 200
+            observed = {
+                row["feed_url"]: (row["is_active"], row["is_withdrawn"])
+                for row in response.json()["sources"] if row["feed_url"] in before
+            }
+            assert observed == {key: values[:2] for key, values in before.items()}
+        assert {
+            s.feed_url: (s.is_active, s.is_withdrawn, s.updated_at)
+            for s in DiscoverySource.objects.filter(pk__in=[source.pk for source in sources])
+        } == before
