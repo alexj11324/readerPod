@@ -29,7 +29,10 @@ from apps.discovery.author_arrivals import (
     author_feed_directory,
 )
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
-from apps.discovery.metadata_policy import discover_owner_paywall_held
+from apps.discovery.metadata_policy import (
+    discover_owner_paywall_held,
+    exclude_owner_paywall_domains,
+)
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDecision,
@@ -847,22 +850,24 @@ def _unassessed_items():
 def get_pending_author_catalog_items(request: Any, since: datetime):
     """Bounded public metadata for the internal Worker Jev refresh."""
     rows = (
-        _unassessed_items()
-        .filter(
-            discovered_at__gte=_aware_datetime(since),
-            rights_basis="author_feed_or_archive_metadata_only",
-            rights_state=CatalogItem.RightsState.METADATA_ONLY,
-            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-            article__access_state__in=[
-                CanonicalArticle.AccessState.METADATA_ONLY,
-                CanonicalArticle.AccessState.PUBLIC_FULL,
-                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
-            ],
-            is_suppressed=False,
-            is_dead_link=False,
+        exclude_owner_paywall_domains(
+            _unassessed_items()
+            .filter(
+                discovered_at__gte=_aware_datetime(since),
+                rights_basis="author_feed_or_archive_metadata_only",
+                rights_state=CatalogItem.RightsState.METADATA_ONLY,
+                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                article__access_state__in=[
+                    CanonicalArticle.AccessState.METADATA_ONLY,
+                    CanonicalArticle.AccessState.PUBLIC_FULL,
+                    CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                ],
+                is_suppressed=False,
+                is_dead_link=False,
+            )
+            .filter(Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False))
+            .exclude(triage_action=CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER)
         )
-        .filter(Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False))
-        .exclude(triage_action=CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER)
         .order_by("-discovered_at", "pk")
         .values("canonical_url", "title", "summary", "source_name", "source_domain", "content_kind", "topics")[:50]
     )
@@ -1108,9 +1113,27 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     ).exclude(
                         source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
                     ).exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).first()
-                    if (not declared_source or not feed_identity_key(exact)
-                            or any(discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
-                                   for value in (exact, declared_source.site_domain, item_payload.canonical_url))):
+                    exact_key = directory_feed_key(exact)
+                    has_blocked_alias = bool(declared_source and exact_key) and any(
+                        directory_feed_key(alias_url) == exact_key
+                        for alias_url in discover_polling_source_rows()
+                        .filter(Q(is_active=False) | Q(is_withdrawn=True))
+                        .values_list("feed_url", flat=True)
+                    )
+                    if (
+                        not declared_source
+                        or not feed_identity_key(exact)
+                        or has_blocked_alias
+                        or any(
+                            discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
+                            for value in (
+                                exact,
+                                declared_source.site_domain,
+                                item_payload.source_domain,
+                                item_payload.canonical_url,
+                            )
+                        )
+                    ):
                         blocked += 1
                         continue
                     if declared_source.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY:

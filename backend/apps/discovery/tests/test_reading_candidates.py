@@ -714,3 +714,33 @@ def test_owner_paywall_projection_is_single_strict_authority(malformed):
 
     with pytest.raises(ValueError, match="Invalid Discover owner paywall"):
         validate_owner_paywall_projection(malformed)
+
+
+def test_reading_candidates_obey_feed_url_paywall_overlay_and_restore_active_only(client, monkeypatch):
+    from apps.discovery import metadata_policy
+
+    blocked_feed_domain = "blocked-feed-host.fixture.example"
+    open_domain = "open-reader-display.fixture.example"
+    make_articles(1, open_domain, start=101)
+    active_item = CatalogItem.objects.select_related("source").get(pk=UUID(int=101))
+    active_item.source.feed_url = f"https://feeds.{blocked_feed_domain}/rss.xml"
+    active_item.source.save(update_fields=["feed_url"])
+
+    make_articles(1, "paused-display.fixture.example", start=102)
+    paused_item = CatalogItem.objects.select_related("source").get(pk=UUID(int=102))
+    paused_item.source.feed_url = f"https://feeds.{blocked_feed_domain}/paused.xml"
+    paused_item.source.is_active = False
+    paused_item.source.save(update_fields=["feed_url", "is_active"])
+
+    requested = [str(UUID(int=101)), str(UUID(int=102))]
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({blocked_feed_domain}))
+    assert ids(page(client, "archive", purpose="metadata")) == []
+    assert ids(page(client, "verify", ids=requested, purpose="metadata")) == []
+    active_item.source.refresh_from_db()
+    assert active_item.source.is_active is True
+
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset())
+    assert ids(page(client, "archive", purpose="metadata")) == [101]
+    assert ids(page(client, "verify", ids=requested, purpose="metadata")) == [101]
+    paused_item.source.refresh_from_db()
+    assert paused_item.source.is_active is False
