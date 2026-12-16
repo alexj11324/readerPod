@@ -3,24 +3,27 @@ import importlib.util
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 path=Path(__file__).with_name("readerpod-paired-release.py")
 spec=importlib.util.spec_from_file_location("release",path)
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-old=m.PRELAUNCH_INCUMBENT; d0=m.PRELAUNCH_OLD_IMAGE; d1="sha256:"+"1"*64
+current = m.current_capability
+old=current.WORKER; d0=current.DJANGO_IMAGE; d1="sha256:"+"1"*64
 w1="11111111-1111-4111-8111-111111111111"
 owned="22222222-2222-4222-8222-222222222222"
 competing="44444444-4444-4444-8444-444444444444"
 rollback="33333333-3333-4333-8333-333333333333"
-plan={"original_worker":old,"w0_source":m.PRELAUNCH_SOURCE,"from_digest":d0,"to_digest":d1,
+plan={"original_worker":old,"w0_source":current.WORKER_SOURCE,"from_digest":d0,"to_digest":d1,
       "source":"a"*40,"change_id":"fixture-review","artifact_id":"d"*64,
-      "migration_leaf_digest":"sha256:"+"1"*64,"app_path":"fixture-app"}
+      "migration_leaf_digest":current.LEAF,"app_path":current.APP_PATH}
 env={"GITHUB_ACTIONS":"true","GITHUB_REF":"refs/heads/main","READERPOD_PROTECTED_RELEASE":"production-approved",
      "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"]}
 def trial(fault=None,override=None):
-    state=dict(worker=old,image=d0,rollout=None); calls=[]; observed=dict(plan,**(override or {}))
+    state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
+    receipt_reads = []
     class Signer:
         def __init__(self,*a,**kw):pass
         def __enter__(self):return self
@@ -29,34 +32,62 @@ def trial(fault=None,override=None):
         gate=SimpleNamespace(DIGEST=m.re.compile(r"sha256:[a-f0-9]{64}"),VERSION=m.re.compile(r"[a-f0-9-]{36}")))
     def snapshot(_):
         return dict(app_path=plan["app_path"],worker_version=state["worker"],active_rollout_id=state["rollout"],
-           container_image=gate.IMAGE_PREFIX+state["image"])
-    gate.snapshot=snapshot
+           container_image=gate.IMAGE_PREFIX+state["image"],app_version=state["app_version"])
+    def cf(method, route):
+        assert method == "GET" and route == plan["app_path"] + "/rollouts/" + owned
+        receipt_reads.append(state["worker"])
+        if fault == "worker_races_ownership_read" and len(receipt_reads) == 2:
+            state["worker"] = "unrelated"
+        return {
+            "id": owned, "target_version": 138, "status": "completed",
+            "description": "ReaderPod protected django-first " + (
+                "unrelated-operation" if fault == "wrong_operation" and len(receipt_reads) > 1 else plan["change_id"]
+            ),
+            "current_configuration": {"image": gate.IMAGE_PREFIX + d0},
+            "target_configuration": {"image": gate.IMAGE_PREFIX + d1},
+        }
+    def authority(get):
+        assert get is cf
+        return plan["app_path"], {
+            "version": state["app_version"], "active_rollout_id": state["rollout"],
+            "configuration": {"image": gate.IMAGE_PREFIX + state["image"]},
+        }, {"versions": [{"version_id": state["worker"], "percentage": 100}]}
+    gate.snapshot,gate.cf,gate.authority=snapshot,cf,authority
     def apply(change,p,phase):
         assert p["expected_worker_in_phase"]==state["worker"]==old
         assert p["from_digest"]==state["image"]
+        expected_revision = 138 if phase == "rollback-django" else 137
+        assert p["expected_app_version"] == state["app_version"] == expected_revision
         calls.append(phase)
         if fault=="before_receipt" and phase=="django-first":
             state["image"]=d1
             raise RuntimeError("ambiguous lost apply response")
         state["image"]=p["to_digest"]
+        state["app_version"]+=1
         if fault=="competing_rollout" and phase=="django-first":state["rollout"]=competing
         return {"rollout_id":owned if phase=="django-first" else rollback}
     gate.apply=apply
     def render(p,base,phase,signer,digest,g):
         assert phase=="W-D" and digest==d1
         return {}
-    def upload(*args):
+    def upload(_p, config, _g):
+        assert config["triggers"]["crons"] == [current.QUARTER_HOUR, current.LEGACY]
         calls.append("upload-W1")
         return w1
     def activate(p,worker):
         state["worker"]=worker
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
+        if worker == old and fault == "competing_revision_after_worker_restore":
+            state["app_version"] += 1
     def prove(g,p,signer,phase,worker,*,direct):
         assert direct
         assert (state["worker"],state["image"],phase)==(w1,d1,"W-D")
         calls.append("typed-proof")
         if fault=="other_worker":state["worker"]="unrelated"
-        if fault:raise RuntimeError("synthetic readiness unavailable")
+        if fault in ("same_image_competing_revision", "success_pair_competing_revision"):
+            state["app_version"] += 1
+        if fault and fault not in ("after_activate_schedule_drift", "success_pair_competing_revision"):
+            raise RuntimeError("synthetic readiness unavailable")
         return {"worker":worker}
     from contextlib import ExitStack
     with ExitStack() as stack:
@@ -67,10 +98,30 @@ def trial(fault=None,override=None):
             if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
         for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,ReleaseSigner=Signer,rendered=render,upload=upload,activate=activate,pair=prove).items():
             stack.enter_context(patch.object(m,name,val))
-        stack.enter_context(patch.object(m.time,"time",return_value=m.PRELAUNCH_PREVIOUS_TICKET_EXPIRY+(1 if fault!="still_live" else -1)))
+        def incumbent(_gate):
+            assert (state["worker"], state["image"]) == (old, d0)
+            if fault == "initial_schedule_drift":
+                raise RuntimeError("not exact schedules")
+            return state["app_version"]
+        schedule_reads = []
+        def schedules(_gate):
+            schedule_reads.append(state["worker"])
+            if fault == "before_activate_schedule_drift":
+                raise RuntimeError("not exact schedules")
+            if fault == "after_activate_schedule_drift" and state["worker"] == w1:
+                raise RuntimeError("not exact schedules")
+        def bindings(_gate, worker):
+            return {"binding": worker if fault == "binding_drift" else "unchanged"}
+        for name, val in dict(actual_incumbent=incumbent, schedules_unchanged=schedules, binding_inventory=bindings).items():
+            stack.enter_context(patch.object(current,name,val))
+        stack.enter_context(patch.object(m.time,"time",return_value=current.PRIOR_NOT_BEFORE+(1 if fault!="still_live" else -1)))
         p=path.parent.parent/"infra"
+        w0=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        config=json.loads((p/"wrangler.jsonc").read_text())
+        config["triggers"]["crons"]=[current.QUARTER_HOUR,current.LEGACY]
+        (w0/"wrangler.jsonc").write_text(json.dumps(config))
         try:
-            r=m.run_prelaunch_direct(observed,plan["change_id"],p,p)
+            r=m.run_prelaunch_direct(observed,plan["change_id"],w0,p)
             assert r["worker"]==w1 and fault is None and not override
         except RuntimeError as error:
             assert fault or override
@@ -84,17 +135,73 @@ def trial(fault=None,override=None):
                 assert "rollback_stage=prove_restored_deep_readiness rollback_reason=operation_failed" in str(error)
             if fault=="competing_rollout":
                 assert "stage=converge_django reason=competing_rollout rollback=rollback_not_owned" in str(error)
+            if fault in ("same_image_competing_revision", "success_pair_competing_revision",
+                         "worker_races_ownership_read", "wrong_operation"):
+                assert "rollback_stage=restore_worker rollback_reason=competing_rollout" in str(error)
+            if fault == "competing_revision_after_worker_restore":
+                assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
     return state,calls
 assert trial()[1]==["upload-W1","django-first","activate-W1","typed-proof"]
 s,c=trial("proof_fail");assert (s["worker"],s["image"])==(old,d0) and c[-3:]==["restore-incumbent","rollback-django","restored-health"]
 s,c=trial("before_receipt"); assert s["image"]==d1 and c==["upload-W1","django-first"]
 s,c=trial("competing_rollout");assert s["rollout"]==competing and c==["upload-W1","django-first"]
 s,c=trial("other_worker");assert s["worker"]=="unrelated" and c[-1]=="typed-proof"
+for fault in ("same_image_competing_revision", "success_pair_competing_revision"):
+    s,c=trial(fault)
+    assert (s["worker"],s["image"],s["app_version"],s["rollout"]) == (w1,d1,139,None)
+    assert c == ["upload-W1","django-first","activate-W1","typed-proof"]  # No rollback writes.
+s,c=trial("worker_races_ownership_read")
+assert (s["worker"],s["image"],s["app_version"]) == ("unrelated",d1,138)
+assert c == ["upload-W1","django-first","activate-W1","typed-proof"]
+s,c=trial("wrong_operation")
+assert (s["worker"],s["image"]) == (w1,d1) and c[-1] == "typed-proof"
+s,c=trial("competing_revision_after_worker_restore")
+assert (s["worker"],s["image"],s["app_version"],s["rollout"]) == (old,d1,139,None)
+assert c[-1] == "restore-incumbent" and "rollback-django" not in c
 assert trial("no_opt_in")[1]==trial("still_live")[1]==[]
 assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1})[1]==[]
 assert trial(override={"original_worker":"bc037095-0b54-4ef3-abe3-183ffde0f0e4"})[1]==[]
 assert trial(override={"from_digest":"sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"})[1]==[]
 trial("rollback_failure")
+def versions_only_commands():
+    import tempfile
+
+    observed = []
+    simulation_gate = SimpleNamespace(WORKER="fixture-worker",gate=SimpleNamespace(VERSION=m.re.compile(r"[a-f0-9-]{36}")))
+    config = {"triggers":{"crons":[current.QUARTER_HOUR,current.LEGACY]}}
+    def command(_infra,args,*,output=None):
+        observed.append(args[:2])
+        if output is not None:
+            assert args[:3] == ["versions","upload","--config"]
+            assert m.json.loads(Path(args[-1]).read_text()) == config
+            output.write_text(m.json.dumps({"type":"version-upload","worker_name":"fixture-worker","version_id":w1}))
+        else:
+            assert args == ["versions","deploy",w1+"@100%","--yes"]
+    with tempfile.TemporaryDirectory() as path, patch.object(m,"command",side_effect=command):
+        assert m.upload(Path(path),config,simulation_gate)==w1
+        m.activate(Path(path),w1)
+    assert observed == [["versions","upload"],["versions","deploy"]]
+
+
+versions_only_commands()
+scope=m.load_gate()
+for method, scope_path in (
+    ("PUT",f"/workers/scripts/{scope.WORKER}/schedules"),
+    ("POST",f"/workers/scripts/{scope.WORKER}/schedules"),
+    ("GET","/workers/scripts/worker-not-approved/schedules"),
+):
+    try:
+        scope.cf(method,scope_path)
+    except scope.Fatal as error:
+        assert str(error) in ("unsupported CF method/path","API scope mismatch")
+    else:
+        raise AssertionError("unexpected access to provider schedule mutation or other Worker")
+
+assert trial("initial_schedule_drift")[1] == []
+assert trial("binding_drift")[1] == ["upload-W1"]
+assert trial("before_activate_schedule_drift")[1] == ["upload-W1","django-first"]
+s,c=trial("after_activate_schedule_drift")
+assert s["worker"] == w1 and c == ["upload-W1","django-first","activate-W1","typed-proof"]
 
 def pair_trial(failures, competing=False, initial_drift=False):
     calls=[]

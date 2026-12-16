@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       w0_source:
-        description: Reviewed exact source of the signed-readiness-only predecessor
+        description: Reviewed exact source of the current Worker incumbent
         required: true
         type: string
       change_id:
@@ -45,6 +45,8 @@ jobs:
       BASE_IMAGE: ${{ inputs.python_base }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -60,10 +62,28 @@ jobs:
           [[ "$CHANGE_ID" =~ ^[A-Za-z0-9._-]{8,56}$ ]]
           [[ "$BASE_IMAGE" =~ ^docker\.io/library/python@sha256:[0-9a-f]{64}$ ]]
           mkdir -m 700 .readerpod-release
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?head_sha=$GITHUB_SHA&status=success" > .readerpod-release/exact-ci.json
-          jq -e --arg s "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$s and .conclusion=="success")' .readerpod-release/exact-ci.json >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          for workflow in backend-ci.yml security-ci.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA" \
+              | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/$workflow" \
+                  -f scripts/readerpod-exact-main-ci.jq >/dev/null
+          done
+          python3 -B scripts/readerpod_current_capability.py --repository "$GITHUB_REPOSITORY" --source "$GITHUB_SHA"
           python3 scripts/readerpod-ordered-cloudflare-rollout.py snapshot > .readerpod-release/previous.json
-          jq -e --arg w "$ORIGINAL_WORKER" '.worker_version==$w and .active_rollout_id==null' .readerpod-release/previous.json >/dev/null
+          PYTHONPATH=scripts python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import readerpod_current_capability as current
+
+          snapshot = json.loads(Path(".readerpod-release/previous.json").read_text())
+          current.require(os.environ["ORIGINAL_WORKER"] == snapshot["worker_version"] == current.WORKER
+                          and os.environ["W0_SOURCE"] == current.WORKER_SOURCE
+                          and snapshot["app_path"] == current.APP_PATH
+                          and snapshot["active_rollout_id"] is None
+                          and snapshot["container_image"].endswith("@" + current.DJANGO_IMAGE),
+                          "unexpected current-capability build incumbent")
+          PY
       - name: Calculate deployed source's normalized migration graph
         run: |
           set -euo pipefail
@@ -117,6 +137,7 @@ jobs:
           APP=$(jq -r '.app_path' .readerpod-release/previous.json)
           SCHEMA=$(cat .readerpod-release/schema.txt)
           [[ "$PREV" =~ ^sha256:[a-f0-9]{64}$ && "$SCHEMA" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$SCHEMA" = "$(PYTHONPATH=scripts python3 -Bc 'import readerpod_current_capability as current; print(current.LEAF)')"
           jq -n --arg source "$GITHUB_SHA" --arg change "$CHANGE_ID" --arg artifact "$ARTIFACT" --arg w0 "$ORIGINAL_WORKER" --arg w0_source "$W0_SOURCE" \
             --arg cold "$PREV" --arg hot "$DIGEST" --arg app "$APP" --arg leaf "$SCHEMA" --arg account "$CLOUDFLARE_ACCOUNT_ID" \
             '{source:$source,change_id:$change,artifact_id:$artifact,original_worker:$w0,w0_source:$w0_source,from_digest:$cold,
