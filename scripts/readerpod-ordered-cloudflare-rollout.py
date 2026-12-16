@@ -125,7 +125,13 @@ def rollout_body(before,plan,stage,change):
     require(before["container_image"]==IMAGE_PREFIX+source,"current image changed after protected snapshot")
     require(plan["app_path"]==before["app_path"] and plan["account_id"]==A and plan["worker_name"]==WORKER,"manifest scope mismatch")
     require(stage in ("django-first","rollback-django"),"wrong rollout phase")
-    return {"description":"ReaderPod protected "+stage+" "+change,"strategy":"rolling","kind":"full_auto",
+    description = "ReaderPod protected "+stage+" "+change
+    run = plan.get("rollback_run_id")
+    if run is not None:
+        require(stage == "rollback-django" and isinstance(run,str)
+                and re.fullmatch(r"[1-9][0-9]{0,19}", run), "invalid protected rollback run identity")
+        description += " run:" + run
+    return {"description":description,"strategy":"rolling","kind":"full_auto",
             "step_percentage":100,"target_configuration":{"image":IMAGE_PREFIX+out}}
 
 def operator_proof(nonce,expected_host=OPERATOR_HOST):

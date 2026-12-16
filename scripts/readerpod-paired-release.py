@@ -376,7 +376,8 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
         need(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main" and
              os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved" and
              os.environ.get("READERPOD_PRELAUNCH_DIRECT") == "explicitly-approved" and
-             plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
+             plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change
+             and re.fullmatch(r"[1-9][0-9]{0,19}", os.environ.get("GITHUB_RUN_ID","")),
              "not the reviewed protected prelaunch release")
         old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
         reader = custody.github_reader(os.environ["GITHUB_REPOSITORY"], current_capability.command)
@@ -455,7 +456,8 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         check_position(gate,plan,old,d1)
                         current_rollout(old)
                         reverse={**plan,"from_digest":d1,"to_digest":d0,
-                                 "expected_worker_in_phase":old,"expected_app_version":owned_revision}
+                                 "expected_worker_in_phase":old,"expected_app_version":owned_revision,
+                                 "rollback_run_id":os.environ["GITHUB_RUN_ID"]}
                         rstage = Stage.RESTORE_IMAGE
                         receipt=gate.apply(change,reverse,"rollback-django")
                         step_need(gate.gate.VERSION.fullmatch(receipt.get("rollout_id","")), Reason.RECEIPT)
@@ -465,7 +467,12 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         check_position(gate,plan,old,d0)
                         rstage = Stage.DEEP
                         prove_restored_incumbent(gate,plan,old,d0)
+                        rollback_proof = custody.attest_rollback(
+                            gate, baseline, receipt["rollout_id"], change, os.environ["GITHUB_RUN_ID"],
+                            d1, current_capability,
+                        )
                         outcome = "exact_incumbent_deep_ready"
+                        print(json.dumps(rollback_proof), flush=True)
                         print("Restored exact incumbent Worker and running Django; deep readiness passed",flush=True)
                 except Exception as recovery:
                     outcome = f"failed rollback_stage={rstage.value} rollback_reason={safe_reason(recovery).value}"

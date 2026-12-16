@@ -35,7 +35,7 @@ def pack(body):
     return out.getvalue()
 
 
-def scenario(n, age=33, fault=None):
+def scenario(n, age=33, fault=None, restored=False):
     issue = NOW - timedelta(days=age)
     start, receipt, end = (issue + timedelta(seconds=s) for s in (0, 90, 100))
     worker = str(UUID(int=n))
@@ -64,6 +64,8 @@ def scenario(n, age=33, fault=None):
             return version
         if path == APP + "/rollouts":
             return rollouts
+        if path == APP + "/rollouts/" + owned["id"]:
+            return owned
         if path == APP + "/instances-v2":
             return []
         raise AssertionError(path)
@@ -134,6 +136,49 @@ def scenario(n, age=33, fault=None):
     if fault == "unreadable_old_log":
         del routes[f"actions/jobs/{n+100}/steps/8/logs"]
 
+    if restored:
+        restore_id, restore_run = str(UUID(int=600 + n)), n + 1000
+        current_deployment = str(UUID(int=500 + n))
+        app["version"] = n + 2
+        restore_time = NOW - timedelta(hours=1)
+        deploy["id"] = current_deployment
+        deploy["created_on"] = restore_time.isoformat()
+        reverse = {**owned, "id": restore_id, "target_version": n + 2,
+                   "description": f"ReaderPod protected rollback-django rollback-case-{n} run:{restore_run}",
+                   "current_configuration": {"image": PREFIX + digest(n + 1)}}
+        rollouts.append(reverse)
+        downstream = run(restore_run, 454588242, c.PAIRED_PATH)
+        downstream.update(head_sha=oid(n + 1), conclusion="failure",
+                          run_started_at=(restore_time - timedelta(minutes=3)).isoformat(),
+                          updated_at=(restore_time + timedelta(minutes=2)).isoformat())
+        failed = step(c.DIRECT, 8, "failure")
+        failed.update(started_at=downstream["run_started_at"], completed_at=downstream["updated_at"])
+        job_restore = job(restore_run, "paired", [step(c.CHECK, 6), step(c.BRIDGE, 7, "skipped"), failed])
+        job_restore.update(head_sha=downstream["head_sha"], conclusion="failure")
+        marked = {"event": "readerpod_verified_rollback_v1", "run": restore_run,
+                  "restored": {"worker": worker, "deployment": current_deployment, "rollout": restore_id,
+                               "revision": n + 2, "source": source, "artifact": artifact, "image": image,
+                               "app_path": APP, "change": f"rollback-case-{n}"},
+                  "origin": {"run": n, "deployed_at": (start + timedelta(seconds=40)).isoformat(),
+                             "rollout": owned["id"]}}
+        logs = f"actions/jobs/{restore_run+100}/steps/8/logs"
+        if fault == "same_image_new_worker_deployment":
+            deploy["id"] = str(UUID(int=9911))
+        if fault == "same_image_foreign_revision":
+            app["version"] += 1
+        if fault == "rollback_wrong_origin":
+            marked["origin"]["run"] = 481
+        if fault == "rollback_wrong_actor":
+            downstream["actor"]["id"] = 24
+        if fault == "rollback_wrong_descriptor":
+            reverse["description"] = reverse["description"].split(" run:")[0]
+        raw_line = (restore_time.isoformat() + " " + json.dumps(marked) + "\n").encode()
+        routes[f"actions/runs/{restore_run}"] = downstream
+        routes[f"actions/runs/{restore_run}/attempts/1/jobs?per_page=100"] = payload("jobs", [job_restore])
+        routes[logs] = raw_line * (2 if fault == "rollback_duplicate_receipt" else 1)
+        if fault == "rollback_absent_receipt":
+            routes[logs] = b"unrelated result\n"
+
     def read(path, *, raw=False):
         if path not in routes:
             raise RuntimeError("protected evidence unavailable")
@@ -170,7 +215,20 @@ def test():
         except RuntimeError:
             continue
         raise AssertionError(f"accepted {val}")
-    print("successive protected custody A→B→C: two positives, retained 61-day proof, fourteen fail-closed cases")
+    recovered = c.resolve(*scenario(138, age=61, restored=True), NOW)
+    c.require_candidate(candidate(recovered, 140), recovered)
+    assert recovered.live.image == recovered.anchor.image == b.live.image
+    assert recovered.live.deployment != b.live.deployment and recovered.anchor.deployed_at < recovered.live.deployed_at
+    assert recovered.live.revision == 140 and recovered.deployment_run == b.deployment_run
+    for fault in ("same_image_new_worker_deployment", "same_image_foreign_revision", "rollback_wrong_origin",
+                  "rollback_wrong_actor", "rollback_wrong_descriptor", "rollback_duplicate_receipt",
+                  "rollback_absent_receipt", "expired"):
+        try:
+            c.resolve(*scenario(138, age=61, fault=fault, restored=True), NOW)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted {fault}")
+    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 22 fail-closed cases")
 
 
 if __name__ == "__main__":

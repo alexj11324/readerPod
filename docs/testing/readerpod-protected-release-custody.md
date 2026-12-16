@@ -23,6 +23,16 @@ and expired before proceeding. Fresh provider checks still precede mutation
 and guard rollback under the same serialized workflow. A conflicting deploy
 or rollout, or an ambiguous/partial receipt, stops the cut.
 
+A failed cut that restores the owner-approved prior pair can also be the base
+for the next normal release. The reverse Django rollout identifies its
+protected workflow run in its existing operation descriptor. Only after the
+exact reverse rollout, deployed Worker, running fleet, and deep readiness
+are verified does the protected step record a typed restoration outcome.
+That outcome binds the restored provider incarnation and the original
+signed deployment. The next preflight requires both the exact restored
+incarnation and the independently verified original signed receipt and
+producer artifact. Older rollbacks without this bound evidence still hold.
+
 There is no requirement to have deployed recently. Release producer
 artifacts inherit the existing repository retention rather than expiring
 after two days. GitHub retention is bounded, does not extend old artifacts

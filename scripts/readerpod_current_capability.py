@@ -58,7 +58,7 @@ class RolloutOwnershipError(RuntimeError):
 
 
 def owned_completed_rollout(gate, app_path, rollout_id, worker, from_digest, to_digest, change, *,
-                            expected_revision=None):
+                            expected_revision=None, description=None):
     # Read this immutable receipt first. The last read before a write must still
     # observe the exact current app revision and selected Worker, not just the OCI.
     if not gate.gate.VERSION.fullmatch(rollout_id):
@@ -73,7 +73,7 @@ def owned_completed_rollout(gate, app_path, rollout_id, worker, from_digest, to_
         and app.get("active_rollout_id") is None
         and deployment["versions"] == [{"version_id": worker, "percentage": 100}]
         and receipt.get("id") == rollout_id and receipt.get("status") == "completed"
-        and receipt.get("description") == f"ReaderPod protected django-first {change}"
+        and receipt.get("description") == (description or f"ReaderPod protected django-first {change}")
         and receipt.get("current_configuration", {}).get("image") == gate.IMAGE_PREFIX + from_digest
         and receipt.get("target_configuration", {}).get("image") == gate.IMAGE_PREFIX + to_digest
         and app["configuration"]["image"] == gate.IMAGE_PREFIX + to_digest

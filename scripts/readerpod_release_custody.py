@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
@@ -67,6 +67,7 @@ class Serving:
     revision: int
     rollout: str
     change: str
+    rollback_run: int | None = None
 
 
 def serving_authority(app, deployment, version, rollouts, image_prefix):
@@ -100,20 +101,34 @@ def serving_authority(app, deployment, version, rollouts, image_prefix):
     rollout = one([row for row in rollouts if row.get("target_version") == revision],
                   "missing or ambiguous current scheduler receipt")
     description = rollout.get("description", "")
-    prefix = "ReaderPod protected django-first "
+    change, rollback_run, prior = rollout_operation(rollout, image, image_prefix)
+    require(bool(description), "missing protected rollout descriptor")
+    return Serving(worker, deployment["id"], instant(deployment.get("created_on")), source, artifact, int(expiry),
+                   image.removeprefix(image_prefix), prior, revision, rollout["id"], change, rollback_run)
+
+
+def rollout_operation(rollout, image, image_prefix):
+    description = rollout.get("description")
+    shape = re.fullmatch(r"ReaderPod protected (django-first|rollback-django) ([A-Za-z0-9._-]{8,56})"
+                         r"(?: run:([1-9][0-9]{0,19}))?", description or "")
     old_image = rollout.get("current_configuration", {}).get("image")
-    require(rollout.get("status") == "completed" and exact(UUID, rollout.get("id"))
-            and isinstance(description, str) and description.startswith(prefix)
-            and exact(CHANGE, description.removeprefix(prefix))
+    require(rollout.get("status") == "completed" and exact(UUID, rollout.get("id")) and shape is not None
+            and (shape[1] == "rollback-django") == (shape[3] is not None)
+            and type(rollout.get("target_version")) is int
             and rollout.get("target_configuration", {}).get("image") == image
             and isinstance(old_image, str) and old_image.startswith(image_prefix)
             and exact(DIGEST, old_image.removeprefix(image_prefix)) and old_image != image,
             "current Django operation is not a completed protected transition")
-    return Serving(worker, deployment["id"], instant(deployment.get("created_on")), source, artifact, int(expiry), image.removeprefix(image_prefix),
-                   old_image.removeprefix(image_prefix), revision, rollout["id"], description.removeprefix(prefix))
+    return shape[2], int(shape[3]) if shape[3] is not None else None, old_image.removeprefix(image_prefix)
 
 
-def run_matches(run, source, workflow, path):
+def operation_description(live):
+    if live.rollback_run is not None:
+        return f"ReaderPod protected rollback-django {live.change} run:{live.rollback_run}"
+    return f"ReaderPod protected django-first {live.change}"
+
+
+def run_matches(run, source, workflow, path, *, outcome="success"):
     repo = run.get("repository", {})
     head = run.get("head_repository", {})
     owner = repo.get("owner", {}).get("id")
@@ -121,7 +136,7 @@ def run_matches(run, source, workflow, path):
         type(run.get("id")) is int and run["id"] > 0 and run.get("workflow_id") == workflow
         and run.get("run_attempt") == 1 and run.get("event") == "workflow_dispatch"
         and run.get("head_branch") == "main" and run.get("head_sha") == source and run.get("path") == path
-        and run.get("status") == "completed" and run.get("conclusion") == "success"
+        and run.get("status") == "completed" and run.get("conclusion") == outcome
         and repo.get("full_name", "").lower() == head.get("full_name", "").lower() == REPOSITORY
         and type(repo.get("id")) is int and repo["id"] > 0 and repo["id"] == head.get("id")
         and type(owner) is int and owner > 0 and owner == run.get("actor", {}).get("id")
@@ -129,24 +144,24 @@ def run_matches(run, source, workflow, path):
     )
 
 
-def successful_step(job, name):
+def successful_step(job, name, *, outcome="success"):
     step = one([row for row in job.get("steps", []) if row.get("name") == name],
                "missing or ambiguous protected step")
-    require(step.get("status") == "completed" and step.get("conclusion") == "success"
+    require(step.get("status") == "completed" and step.get("conclusion") == outcome
             and type(step.get("number")) is int and step["number"] > 0, "unverified protected step")
     return step
 
 
-def paired_step(run, job, live):
-    require(run_matches(run, live.source, 454588242, PAIRED_PATH)
-            and job.get("run_id") == run["id"] and job.get("head_sha") == live.source
+def paired_step(run, job, source, *, outcome="success"):
+    require(run_matches(run, source, 454588242, PAIRED_PATH, outcome=outcome)
+            and job.get("run_id") == run["id"] and job.get("head_sha") == source
             and job.get("name") == "paired" and job.get("status") == "completed"
-            and job.get("conclusion") == "success", "unverified previous paired release job")
+            and job.get("conclusion") == outcome, "unverified previous paired release job")
     require(one([s for s in job.get("steps", []) if s.get("name") == BRIDGE],
                 "unverified previous direct release").get("conclusion") == "skipped",
             "previous release was not a direct current-capability cut")
     successful_step(job, CHECK)
-    return successful_step(job, DIRECT)
+    return successful_step(job, DIRECT, outcome=outcome)
 
 
 def signed_receipt(raw, step, live, now):
@@ -237,6 +252,7 @@ def producer_manifest(manifest, run, job, live, app_path, account, worker_name):
 @dataclass(frozen=True)
 class Custody:
     live: Serving
+    anchor: Serving
     build_run: int
     deployment_run: int
     archive: int
@@ -257,6 +273,71 @@ def workflow_job(read, run, name):
     return job
 
 
+def rollback_state(live, app_path):
+    return {"worker": live.worker, "deployment": live.deployment, "rollout": live.rollout,
+            "revision": live.revision, "source": live.source, "artifact": live.artifact,
+            "image": live.image, "app_path": app_path, "change": live.change}
+
+
+def rollback_receipt(anchor, restored, app_path, run):
+    return {"event": "readerpod_verified_rollback_v1", "run": int(run),
+            "restored": rollback_state(restored, app_path),
+            "origin": {"run": anchor.deployment_run, "deployed_at": anchor.anchor.deployed_at.isoformat(),
+                       "rollout": anchor.anchor.rollout}}
+
+
+def read_rollback_anchor(read, gate, live, app_path, now):
+    run = unique_json(read(f"actions/runs/{live.rollback_run}"))
+    source = run.get("head_sha")
+    require(run.get("id") == live.rollback_run and exact(SOURCE, source) and source != live.source,
+            "unverified rollback run identity")
+    job = workflow_job(read, run, "paired")
+    step = paired_step(run, job, source, outcome="failure")
+    start, end = instant(step["started_at"]), instant(step["completed_at"])
+    require(start <= end <= now, "invalid rollback step times")
+    rows = []
+    for line in read(f"actions/jobs/{job['id']}/steps/{step['number']}/logs", raw=True).decode().splitlines():
+        ts, sep, value = line.partition(" ")
+        if not sep or not value.startswith("{"):
+            continue
+        entry = unique_json(value)
+        if isinstance(entry, dict) and entry.get("event") == "readerpod_verified_rollback_v1":
+            require(start <= instant(ts).replace(microsecond=0) <= end, "rollback output outside its exact step")
+            rows.append(entry)
+    row = one(rows, "missing or ambiguous restored-pair receipt")
+    require(row.get("run") == live.rollback_run and row.get("restored") == rollback_state(live, app_path),
+            "rollback receipt does not bind the currently serving incarnation")
+    origin = row.get("origin", {})
+    original_time = instant(origin.get("deployed_at"))
+    require(type(origin.get("run")) is int and origin["run"] > 0 and origin["run"] != live.rollback_run
+            and exact(UUID, origin.get("rollout")) and origin["rollout"] != live.rollout
+            and original_time < start, "unverified original publication anchor")
+    r = gate.cf("GET", f"{app_path}/rollouts/{origin['rollout']}")
+    require(r.get("id") == origin["rollout"] and 0 < r.get("target_version", 0) < live.revision,
+            "original protected rollout not retained")
+    change, rollback_run, prior = rollout_operation(r, gate.IMAGE_PREFIX + live.image, gate.IMAGE_PREFIX)
+    require(rollback_run is None, "rollback must anchor an original signed deployment")
+    return replace(live, deployed_at=original_time, previous_image=prior, change=change,
+                   rollout=origin["rollout"], rollback_run=None), origin["run"]
+
+
+def attest_rollback(gate, witness, receipt, change, run, d1, capability):
+    """Emit exact restore witness only after the caller proves deep readiness."""
+    require(isinstance(run, str) and bool(re.fullmatch(r"[1-9][0-9]{0,19}", run)), "invalid rollback run")
+    live, prior = witness.live, witness.manifest
+    descriptor = f"ReaderPod protected rollback-django {change} run:{run}"
+    revision, app, deployment = capability.owned_completed_rollout(
+        gate, prior["app_path"], receipt, live.worker, d1, live.image, change, description=descriptor,
+    )
+    fleet = gate.gate.normalize(gate.A, gate.WORKER, deployment, app,
+                                gate.cf("GET", f"{prior['app_path']}/instances-v2"))["container"]
+    require(revision > live.revision and fleet["rollout_complete"] and fleet["active_image_digests"] == [live.image]
+            and fleet["running_instance_count"] >= 1 and exact(UUID, deployment.get("id")),
+            "restored runtime was not proven")
+    restored = replace(live, deployment=deployment["id"], rollout=receipt, revision=revision, change=change)
+    return rollback_receipt(witness, restored, prior["app_path"], run)
+
+
 def resolve(gate, read, now):
     """Resolve one prior actually serving pair using only scoped provider/GitHub reads."""
     app_path, app, deployment = gate.authority(gate.cf)
@@ -271,6 +352,8 @@ def resolve(gate, read, now):
     container = fleet["container"]
     require(container["rollout_complete"] and container["active_image_digests"] == [live.image]
             and container["running_instance_count"] >= 1, "running incumbent image not proven")
+    anchor, origin_run = (read_rollback_anchor(read, gate, live, app_path, now)
+                          if live.rollback_run is not None else (live, None))
     query = f"?head_sha={live.source}&per_page=100"
 
     def runs(path, workflow):
@@ -280,19 +363,21 @@ def resolve(gate, read, now):
 
     deploy = []
     for run in runs(PAIRED_PATH, 454588242):
-        if not instant(run["run_started_at"]).timestamp() <= live.deployed_at.timestamp() <= instant(
+        if origin_run is not None and run["id"] != origin_run:
+            continue
+        if not instant(run["run_started_at"]).timestamp() <= anchor.deployed_at.timestamp() <= instant(
             run["updated_at"]
         ).timestamp():
             continue
         job = workflow_job(read, run, "paired")
         start = instant(job.get("started_at"))
         end = instant(job.get("completed_at"))
-        if start <= live.deployed_at.replace(microsecond=0) <= end:
+        if start <= anchor.deployed_at.replace(microsecond=0) <= end:
             deploy.append((run, job))
     run, job = one(deploy, "no unique protected deployment owned the active Worker position")
-    step = paired_step(run, job, live)
+    step = paired_step(run, job, anchor.source)
     raw = read(f"actions/jobs/{job['id']}/steps/{step['number']}/logs", raw=True)
-    signed_receipt(raw.decode(), step, live, now)
+    signed_receipt(raw.decode(), step, anchor, now)
 
     matched = []
     for build in runs(BUILD_PATH, 454588240):
@@ -302,9 +387,9 @@ def resolve(gate, read, now):
             candidate = read_producer_archive(read, a, build, live.source)
             if candidate.get("artifact_id") != live.artifact:
                 continue
-            manifest = producer_manifest(candidate, build, workflow_job(read, build, "build"), live,
+            manifest = producer_manifest(candidate, build, workflow_job(read, build, "build"), anchor,
                                          app_path, gate.A, gate.WORKER)
-            matched.append(Custody(live, build["id"], run["id"], a["id"], manifest))
+            matched.append(Custody(live, anchor, build["id"], run["id"], a["id"], manifest))
     return one(matched, "missing, expired or ambiguous manifest for the active protected pair")
 
 
@@ -356,7 +441,7 @@ def check_live(gate, witness, capability):
     capability.schedules_unchanged(gate)
     revision, app, deployment = capability.owned_completed_rollout(
         gate, prior["app_path"], live.rollout, live.worker, live.previous_image, live.image,
-        live.change, expected_revision=live.revision,
+        live.change, expected_revision=live.revision, description=operation_description(live),
     )
     require(deployment.get("id") == live.deployment, "Worker deployment position changed")
     fleet = gate.gate.normalize(gate.A, gate.WORKER, deployment, app,

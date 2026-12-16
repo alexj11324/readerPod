@@ -23,7 +23,7 @@ plan={"original_worker":old,"w0_source":base_source,"from_digest":d0,"to_digest"
       "source":"a"*40,"change_id":"fixture-review","artifact_id":"d"*64,
       "migration_leaf_digest":base_schema,"app_path":base_app,"account_id":"fixture-account","worker_name":"fixture-worker"}
 env={"GITHUB_ACTIONS":"true","GITHUB_REF":"refs/heads/main","READERPOD_PROTECTED_RELEASE":"production-approved",
-     "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"], "GITHUB_REPOSITORY":m.custody.REPOSITORY,"REVIEWED_TARGET":"exact-fixture"}
+     "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"], "GITHUB_REPOSITORY":m.custody.REPOSITORY,"REVIEWED_TARGET":"exact-fixture","GITHUB_RUN_ID":"1234"}
 def trial(fault=None,override=None):
     state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
     receipt_reads = []
@@ -61,6 +61,7 @@ def trial(fault=None,override=None):
         assert p["from_digest"]==state["image"]
         expected_revision = 138 if phase == "rollback-django" else 137
         assert p["expected_app_version"] == state["app_version"] == expected_revision
+        assert p.get("rollback_run_id") == ("1234" if phase == "rollback-django" else None)
         calls.append(phase)
         if fault=="before_receipt" and phase=="django-first":
             state["image"]=d1
@@ -131,8 +132,13 @@ def trial(fault=None,override=None):
         def main_position(*_):
             if fault == "canonical_changed" and calls == ["upload-W1"]:
                 raise RuntimeError("canonical head moved")
+        def rollback_proof(g, w, rid, op, run, failed_digest, capability):
+            assert g is gate and (rid, op, run, failed_digest) == (rollback, plan["change_id"], "1234", d1)
+            assert (state["worker"], state["image"], state["app_version"]) == (old, d0, 139)
+            assert calls[-1] == "restored-health"
+            return {"synthetic": "owned rollback attestation"}
         for name, val in dict(resolve=resolve, require_target=lambda *_: (config,config), check_live=incumbent,
-                              require_current_main=main_position).items():
+                              require_current_main=main_position, attest_rollback=rollback_proof).items():
             stack.enter_context(patch.object(m.custody,name,val))
 
         try:
