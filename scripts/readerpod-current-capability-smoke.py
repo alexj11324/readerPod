@@ -46,11 +46,20 @@ for change in ({"id": 49692092013, "conclusion": "failure"}, {"run_attempt": 2},
                {"head_repository": {"full_name": "unreviewed/fork"}}, {"head_sha": c.DJANGO_SOURCE}):
     denied(lambda change=change: verify_run({**run, **change}))
 receipt = {"worker": c.WORKER, "source": c.DJANGO_SOURCE, "container_digest": c.DJANGO_IMAGE, "db": "postgresql"}
-line = f"ft-owned-forward\t{c.RUN_STEP}\t{c.SIGNED_AT} "
-c.check_receipt(line + json.dumps(receipt))
-denied(lambda: c.check_receipt(line + json.dumps({**receipt, "db": "sqlite"})))
-denied(lambda: c.check_receipt("\n".join([line+json.dumps(receipt)]*2)))
-denied(lambda: c.check_receipt("resume\t" + line.split("\t", 1)[1] + json.dumps(receipt)))
+step = {"name": c.RUN_STEP, "number": c.RUN_STEP_NUMBER, "status": "completed", "conclusion": "success",
+        "started_at": "2026-12-16T01:37:02Z", "completed_at": "2026-12-16T01:37:46Z"}
+line = c.SIGNED_AT + " " + json.dumps(receipt)
+c.check_receipt("2026-12-16T01:37:02.001Z \x1b[36;1mstep annotation\x1b[0m\n" + line + "\n", step)
+c.check_receipt(line + "\r\n", step)
+denied(lambda: c.check_receipt(c.SIGNED_AT + " " + json.dumps({**receipt, "db": "sqlite"}), step))
+denied(lambda: c.check_receipt("\n".join([line]*2), step))
+denied(lambda: c.check_receipt(c.SIGNED_AT + ' {"worker":"a","worker":"b"}', step))
+denied(lambda: c.check_receipt("ft-owned-forward\t" + c.RUN_STEP + "\t" + line, step))
+denied(lambda: c.check_receipt(line.replace(c.SIGNED_AT, "2026-12-16T01:37:45.7622582Z"), step))
+for override in ({"number": 8}, {"name": c.CHECK_STEP}, {"conclusion": "failure"},
+                 {"completed_at": "2026-12-16T01:37:45Z"},
+                 {"started_at": "2026-12-16T01:37:47Z"}, {"started_at": "2026-12-16T01:37:02"}):
+    denied(lambda override=override: c.check_receipt(line, {**step, **override}))
 
 previous = {"source": c.DJANGO_SOURCE, "change_id": "readerpod-ft-302-20261216", "artifact_id": c.DJANGO_ARTIFACT,
                 "from_digest": c.DJANGO_PRIOR_IMAGE, "to_digest": c.DJANGO_IMAGE, "migration_leaf_digest": c.LEAF,

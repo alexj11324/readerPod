@@ -34,6 +34,7 @@ W_JOB = 153075276022
 D_RUN = 49691759413
 RUN_STEP = "Activate the exact signed FT Worker without a Container or schema mutation"
 CHECK_STEP = "Verify exact already-converged FT build, protected job, source and CI"
+RUN_STEP_NUMBER = 7
 SIGNED_AT = "2026-12-16T01:37:46.7622582Z"
 PRIOR_NOT_BEFORE = datetime.fromisoformat(SIGNED_AT).timestamp() + 1920
 QUARTER_HOUR = "*/15 * * * *"
@@ -94,14 +95,22 @@ def check_run(row, *, run, source, workflow, path):
                     for key in ("repository", "head_repository")), "protected run identity mismatch")
 
 
-def check_receipt(log):
+def check_receipt(log, step):
+    # The raw step log keeps the provider timestamp but has no CLI-added job or
+    # step columns. The API has already scoped the input to this exact job/step.
+    require(step.get("name") == RUN_STEP and type(step.get("number")) is int
+            and step["number"] == RUN_STEP_NUMBER and step.get("status") == "completed"
+            and step.get("conclusion") == "success", "protected activation step identity mismatch")
+    # GitHub's step envelope stores whole seconds, unlike individual log lines.
+    start = datetime.fromisoformat(step["started_at"])
+    end = datetime.fromisoformat(step["completed_at"])
+    signed_second = datetime.fromisoformat(SIGNED_AT).replace(microsecond=0)
+    require(start.tzinfo is not None and end.tzinfo is not None and start <= signed_second <= end,
+            "protected receipt outside activation step window")
     expected = {"source": DJANGO_SOURCE, "worker": WORKER, "container_digest": DJANGO_IMAGE, "db": "postgresql"}
     matches = []
-    for line in log.splitlines():
-        fields = line.split("\t", 2)
-        if len(fields) != 3 or fields[:2] != ["ft-owned-forward", RUN_STEP]:
-            continue
-        stamp, sep, payload = fields[2].partition(" ")
+    for line in log.split("\n"):
+        stamp, sep, payload = line.removesuffix("\r").partition(" ")
         if sep and stamp == SIGNED_AT:
             matches.append(unique_json(payload))
     require(matches == [expected], "missing or ambiguous protected Worker receipt")
@@ -139,14 +148,23 @@ def github_proof(repository, candidate):
     selected = [job for job in jobs["jobs"] if job.get("id") == W_JOB]
     require(len(selected) == 1, "exact protected Worker job missing")
     job = selected[0]
+    steps = job.get("steps", [])
+    activation = [step for step in steps if step.get("name") == RUN_STEP]
     require(job.get("run_id") == W_RUN and job.get("head_sha") == WORKER_SOURCE
             and job.get("name") == "ft-owned-forward" and job.get("status") == "completed"
-            and job.get("conclusion") == "success"
-            and all(sum(step.get("name") == name and step.get("status") == "completed"
-                        and step.get("conclusion") == "success" for step in job.get("steps", [])) == 1
-                    for name in (CHECK_STEP, RUN_STEP)), "protected activation step identity mismatch")
-    output = command(["gh", "run", "view", str(W_RUN), "--job", str(W_JOB), "--repo", repository, "--log"])
-    check_receipt(output.decode())
+            and job.get("conclusion") == "success" and len(activation) == 1
+            and sum(step.get("name") == CHECK_STEP and step.get("status") == "completed"
+                    and step.get("conclusion") == "success" for step in steps) == 1
+            and activation[0].get("number") == RUN_STEP_NUMBER,
+            "protected activation step identity mismatch")
+    # Capture (never display) the official step plaintext; GitHub group markers
+    # elsewhere in that stream contain terminal escapes. Do not parse gh run
+    # view's version-dependent presentation, or fall back to another artifact.
+    output = command([
+        "gh", "api", "--allow-escape-sequences", "-H", "X-GitHub-Api-Version: 2026-03-10",
+        f"{root}/jobs/{W_JOB}/steps/{RUN_STEP_NUMBER}/logs",
+    ], 32_768)
+    check_receipt(output.decode(), activation[0])
     check_run(read(f"runs/{D_RUN}"), run=D_RUN, source=DJANGO_SOURCE, workflow=454588240,
               path=".github/workflows/build-readerpod-release.yml")
     artifact = read(f"artifacts/{PRIOR_ARTIFACT}")
