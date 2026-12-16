@@ -89,6 +89,8 @@ export interface CanonicalFeedDocument {
 export interface ParseCanonicalFeedOptions {
   contentType?: string;
   maxEntries?: number;
+  /** Internal observer: number of entries before URL/shape filtering. */
+  onRawEntryCount?: (count: number) => void;
   allowRelativeToBase?: boolean;
   /** Opt-in channel identity for source discovery, never an article-level assertion. */
   includeGenerator?: boolean;
@@ -588,6 +590,7 @@ function parseFeedDocument(
       null;
 
     const rawItems = Array.isArray(feed.items) ? feed.items : [];
+    options.onRawEntryCount?.(rawItems.length);
     for (const rawItem of rawItems) {
       if (!rawItem || typeof rawItem !== "object") continue;
       const item = rawItem as Record<string, unknown>;
@@ -701,6 +704,7 @@ function parseFeedDocument(
     const avatarUrl = resolveFeedUrl(feed.logo || feed.icon, baseUrl);
 
     const rawEntries = Array.isArray(feed.entries) ? feed.entries : [];
+    options.onRawEntryCount?.(rawEntries.length);
     for (const rawEntry of rawEntries) {
       if (!rawEntry || typeof rawEntry !== "object") continue;
       const entry = rawEntry as Record<string, unknown>;
@@ -867,6 +871,7 @@ function parseFeedDocument(
   const nextPageUrl = resolveFeedUrl(nextAtomLink?.href, baseUrl);
 
   const rawItems = Array.isArray(feed.items) ? feed.items : [];
+  options.onRawEntryCount?.(rawItems.length);
   for (const rawItem of rawItems) {
     if (!rawItem || typeof rawItem !== "object") continue;
     const item = rawItem as Record<string, unknown>;

@@ -23,7 +23,8 @@ import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnly
 import type { PublisherObserver } from "./publisher-observations";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
-import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
+import { publisherCaptureReceipt, sourceSettlementReceipt, type SourceSettlement } from "./discover-source-settlement";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
@@ -3360,11 +3361,12 @@ export function observePublisherFeed(xml: string, source: DiscoverSourceDef, now
   return { sample: feedArticles(observation.preview, source, nowIso), metadata: observation.metadata };
 }
 
-function readSourceFeed(xml: string, source: DiscoverSourceDef) {
+function readSourceFeed(xml: string, source: DiscoverSourceDef, onRawEntryCount?: (count: number) => void) {
   if (!xml || xml.length < 40) return null;
   return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
     maxEntries: resolveDiscoverSourceItemBudget(source) * 2,
     includeGenerator: true,
+    onRawEntryCount,
   });
 }
 
@@ -3806,6 +3808,8 @@ async function fetchSingleFeed(
   publisherOwned?: true;
   publisherBinding?: string;
   notModified?: boolean;
+  settlement?: SourceSettlement["disposition"];
+  rawEntries?: number;
   etag?: string;
   lastModified?: string;
 }> {
@@ -3919,18 +3923,24 @@ async function fetchSingleFeed(
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
-    const envelope = completeRss ? await readFeedEnvelope(resp, { timeoutMs }) : null;
-    if (envelope?.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
-    const xml = envelope?.text ?? await readFeedText(resp, { timeoutMs });
+    const envelope = await readFeedEnvelope(resp, { timeoutMs });
+    if (completeRss && envelope.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
+    let rawCount: number | null = null;
     const channel = completeRss
-      ? parseCompleteCanonicalFeed(xml, source.feedUrl)
-      : readSourceFeed(xml, source);
+      ? parseCompleteCanonicalFeed(envelope.text, source.feedUrl)
+      : readSourceFeed(envelope.text, source, count => { rawCount = count; });
+    // Only a successful complete parse with neither raw entries nor a
+    // continuation proves this feed returned zero. Bounded parses still
+    // contribute a measured sample, never a complete publisher supply count.
+    const settlement = !channel ? "invalid_feed" : envelope.clipped || !!channel.next_page_url
+      ? "sampled" : rawCount === 0 ? "verified_empty_feed" : "parsed";
     const items = feedArticles(channel, source, nowIso, completeRss);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
     const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
       ? [source.domain, publisherHost(finalUrl)] : [];
-    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins,
+    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins, settlement,
+      rawEntries: rawCount ?? undefined,
       failure: items.length ? undefined : "no_eligible_items" };
   } catch {
     return { source, items: [], ok: false, ...(checkCustody ? { publisherOwned: true as const } : {}),
@@ -4683,8 +4693,33 @@ export async function refreshDiscoverCatalog(
           await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
         }
         const { items: _items, ...stats } = snapshot;
+        const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
+        const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
+          const reference = sourceStateDigest(source);
+          const result = settledBySource.get(reference);
+          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
+          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
+            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
+            : requiresDirectoryAuthority && !lifecycle ? "unverified"
+            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+            : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
+          return {
+            source: reference, publisher: publisherHost(source.domain),
+            disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
+              : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
+            observed: result?.items.map(item => item.canonical_url) ?? [],
+            rawEntries: result?.rawEntries,
+            notAttempted,
+          };
+        }), preparedPgSyncPayload ? items.filter(item => item.daily_feed_key)
+          .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
         await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
-          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at,
+          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at, sourceSettlement,
+          publisherCapture: sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined,
+          captureIntake: sourceSettlement && preparedPgSyncPayload?.items_fingerprint ? {
+            runDate: preparedPgSyncPayload.run_date, syncKey: preparedPgSyncPayload.sync_key,
+            outboxFingerprint: preparedPgSyncPayload.items_fingerprint,
+          } : undefined,
           zero_background_ai: {
             translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
             embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,

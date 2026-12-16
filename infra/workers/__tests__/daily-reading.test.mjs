@@ -2925,3 +2925,86 @@ test("Related never reports a partial authority check as complete: signed=" + si
     setContainerFetchForTests(null);
   }
 });
+
+
+test("completed source receipt separates actual settled fresh, empty, 304, parse failure, transport and not attempted",async t=>{
+  const {sourceStateDigest}=await import("../discover.ts");
+  const f=await setup(t,[]);
+  const tests=["fresh","empty","unchanged","invalid","transport","paused"];
+  const input=tests.map(slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+    adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:slug!=="paused",
+    qualityWeight:0.8,dailyCandidateBudget:10}));
+  const stateKey="discover/source-state/v1.json";
+  await f.bucket.put(stateKey,JSON.stringify({unchanged:{
+    sourceDigest:sourceStateDigest(input[2]),platformChecked:true,etag:"old"
+  }}));
+  const capturedUrl="https://fresh.example.org/articles/synthetic-new";
+  const seen=[];
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const u=new URL(String(value));
+    seen.push(u.host);
+    const rss = entries => new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+
+      entries+"</channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+    if(u.host==="fresh.example.org"){
+      const entry="<item><title>Independent Synthetic Astronomy Witness</title><link>"+capturedUrl+"</link>"+
+        "<description>A distinctive article synopsis safely tagged in this fixture.</description><pubDate>"+
+        new Date(now).toUTCString()+"</pubDate></item>";
+      return rss(entry+entry);
+    }
+    if(u.host==="empty.example.org")return rss("");
+    if(u.host==="unchanged.example.org"){
+      assert.equal(new Headers(init.headers).get("If-None-Match"),"old");return new Response(null,{status:304});
+    }
+    if(u.host==="invalid.example.org")return new Response("<rss><channel><malformed>");
+    if(u.host==="transport.example.org")throw new TypeError("synthetic network error");
+    throw new Error("Unexpected network");
+  });
+  const result=await refreshDiscoverCatalog(f.env,undefined,input,{dailyRunDate:day});
+  assert.equal(result.items.length,1);
+  const receipt=await f.read(marker);
+  const condensed=Object.fromEntries(receipt.sourceSettlement.map(row=>[row.publisher,
+    [row.disposition,row.observedDistinct,row.durableCapturedDistinct]]));
+  assert.deepEqual(condensed,{
+    "fresh.example.org":["parsed",1,1],
+    "empty.example.org":["verified_empty_feed",0,0],
+    "unchanged.example.org":["conditional_unchanged",null,0],
+    "invalid.example.org":["invalid_feed",null,0],
+    "transport.example.org":["unavailable",null,0],
+    "paused.example.org":["not_attempted",null,0],
+  });
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="paused.example.org").notAttempted,"paused");
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="empty.example.org").rawEntries,0);
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="fresh.example.org").rawEntries,2);
+  assert.deepEqual(receipt.publisherCapture.find(row=>row.publisher==="fresh.example.org"),{
+    publisher:"fresh.example.org",sources:1,durableCapturedDistinct:1,incompleteSourceObservations:1,status:"captured"
+  });
+  const status=publisher=>receipt.publisherCapture.find(v=>v.publisher===publisher+".example.org").status;
+  assert.equal(status("empty"),"zero_captured");
+  for(const publisher of ["unchanged","invalid","transport","paused"])assert.equal(status(publisher),"observation_incomplete");
+  assert.equal(receipt.run_date,day);
+  assert.equal(receipt.captureIntake.runDate,day);
+  assert.equal(receipt.captureIntake.syncKey,"full:"+day);
+  const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+  assert.equal(outbox.items_fingerprint,receipt.captureIntake.outboxFingerprint);
+  const before=[...seen];
+  await scheduleDailyReading(f.env,clock("05:15"));
+  assert.deepEqual(seen,before,"the existing day marker prevents another origin poll");
+  assert.deepEqual(await f.read(marker),receipt,"duplicate scheduled delivery does not record another receipt");
+  assert.equal(seen.includes("paused.example.org"),false);
+  assert.equal(JSON.stringify(receipt.sourceSettlement).includes(capturedUrl),false);
+  assert.ok([...f.bucket.store.keys()].some(key=>key.includes("outbox")));
+});
+
+
+test("publisher capture denominators do not double count shared canonical metadata or report an uncommitted outbox",async()=>{
+  const {publisherCaptureReceipt, sourceSettlementReceipt}=await import("../discover-source-settlement.ts");
+  const url="https://same-publisher.example.org/articles/fixture";
+  const common={publisher:"same-publisher.example.org",disposition:"parsed",observed:[url],rawEntries:1};
+  const rows=[{...common,source:"official-rss"},{...common,source:"official-index"}];
+  const captured=sourceSettlementReceipt(rows,[{source:"official-index",url},{source:"official-index",url}]);
+  assert.deepEqual(captured.map(row=>row.durableCapturedDistinct),[0,1]);
+  assert.equal(publisherCaptureReceipt(captured)[0].durableCapturedDistinct,1);
+  const absent=publisherCaptureReceipt(sourceSettlementReceipt(rows,null))[0];
+  assert.equal(absent.durableCapturedDistinct,null);
+  assert.equal(absent.status,"intake_unconfirmed");
+});
