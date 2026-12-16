@@ -157,15 +157,7 @@ public struct ArticleReaderView: View {
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
     private var displayBlocks: [ContentBlock] {
-        // Historical unverified handoffs are not authorized article text. A
-        // successful retry supplies ordinary blocks; existing full caches stay intact.
-        if liveItem.accessState == .paywallPreview && (!liveItem.hasOwnerPaywallBadge || liveItem.bodyCompleteness == .full) {
-            return []
-        }
-        if liveItem.sourceType == .web && liveItem.accessState == .fetchFailed &&
-            (liveItem.fallbackReason == "publisher_restricted" || liveItem.fallbackReason == "article_identity_conflict") {
-            return []
-        }
+        guard !liveItem.suppressesReaderBody else { return [] }
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -1045,16 +1037,7 @@ public struct ArticleReaderView: View {
     }
 
     private var canRunFullArticleFeatures: Bool { liveItem.accessState != .paywallPreview && canRunProseFeature }
-    private var canRunProseFeature: Bool {
-        let prose = displayBlocks.filter {
-            !["image", "cover", "video", "divider"].contains($0.blockType)
-                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-        }
-        if liveItem.sourceType == .web {
-            return liveItem.hasReadableAuthorizedWebBody(prose)
-        }
-        return liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && !prose.isEmpty
-    }
+    private var canRunProseFeature: Bool { liveItem.canRunReaderProseFeature(displayBlocks) }
     private func requestLiveTranslationsIfNeeded() async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
             translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,

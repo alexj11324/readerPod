@@ -212,6 +212,41 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         accessState == .paywallPreview && !hasOwnerPaywallBadge ? .fetchFailed : accessState
     }
 
+    var suppressesReaderBody: Bool {
+        if accessState == .paywallPreview {
+            return !hasOwnerPaywallBadge || bodyCompleteness == .full
+        }
+        return sourceType == .web && accessState == .fetchFailed &&
+            (fallbackReason == "publisher_restricted" || fallbackReason == "article_identity_conflict")
+    }
+
+    func canRunReaderProseFeature(_ displayedBlocks: [ContentBlock]) -> Bool {
+        let prose = displayedBlocks.filter {
+            !["image", "cover", "video", "divider"].contains($0.blockType)
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        if sourceType == .web { return hasReadableAuthorizedWebBody(prose) }
+        return accessState != .fetchFailed && accessState != .unsupportedFormat && !prose.isEmpty
+    }
+
+    mutating func preserveReadableWebEdition(from existing: Self, in remote: Self) {
+        // Ambiguous legacy handoff cannot revoke the verified same saved edition.
+        guard (remote.accessState == .metadataOnly || remote.accessState == .publicFull ||
+               remote.fallbackReason == "article_public_access_unverified"),
+              !remote.hasOwnerPaywallBadge,
+              existing.articleID == remote.articleID,
+              existing.contentVersion == remote.contentVersion,
+              existing.sourceType == .web,
+              existing.accessState == .publicFull,
+              existing.bodyCompleteness == .full,
+              existing.hasReadableAuthorizedWebBody(existing.blocks) else { return }
+        blocks = existing.blocks
+        bodyCompleteness = existing.bodyCompleteness
+        accessState = existing.accessState
+        fallbackReason = existing.fallbackReason
+        importStatus = existing.importStatus
+    }
+
     nonisolated func hasReadableAuthorizedWebBody(_ inspectedBlocks: [ContentBlock]) -> Bool {
         guard accessState == .publicFull || accessState == .authorizedFull else { return false }
         let readable = inspectedBlocks.filter {

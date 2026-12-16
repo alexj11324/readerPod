@@ -1246,8 +1246,8 @@ class SemanticHTMLParser:
         canonical = soup.select_one('link[rel="canonical"]')
         href = str(canonical.get("href") or "").strip() if canonical else ""
         if source_type == "web" and not href:
-            for field in ("og:url", "twitter:url"):
-                tag = soup.find("meta", attrs={"property": field}) or soup.find("meta", attrs={"name": field})
+            for meta_name in ("og:url", "twitter:url"):
+                tag = soup.find("meta", attrs={"property": meta_name}) or soup.find("meta", attrs={"name": meta_name})
                 if tag and (value := str(tag.get("content") or "").strip()):
                     href = value
                     break

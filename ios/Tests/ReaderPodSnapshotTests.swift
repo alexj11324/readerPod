@@ -875,6 +875,35 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ownerHeld.accessState = .paywallPreview
         XCTAssertFalse(ownerHeld.hasReadableAuthorizedWebBody(prose))
 
+        var sameBody = ownerHeld
+        sameBody.accessState = .publicFull
+        sameBody.ownerPaywallConfirmedInSession = false
+        sameBody.fallbackReason = nil
+        sameBody.blocks = prose
+        sameBody.importStatus = "ready"
+        var neutral = sameBody
+        neutral.accessState = .fetchFailed
+        neutral.fallbackReason = "article_public_access_unverified"
+        neutral.blocks = []
+        neutral.bodyCompleteness = .empty
+        neutral.importStatus = "failed"
+        var merged = neutral
+        merged.preserveReadableWebEdition(from: sameBody, in: neutral)
+        XCTAssertEqual(merged.blocks, prose)
+        XCTAssertEqual(merged.accessState, .publicFull)
+        XCTAssertEqual(merged.bodyCompleteness, .full)
+        XCTAssertEqual(merged.importStatus, "ready")
+
+        var denied = neutral
+        denied.fallbackReason = "publisher_restricted"
+        var newEdition = neutral
+        newEdition.contentVersion += 1
+        for remote in [denied, newEdition, ownerHeld] {
+            merged = remote
+            merged.preserveReadableWebEdition(from: sameBody, in: remote)
+            XCTAssertEqual(merged, remote)
+        }
+
         XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDomain, "wsj.com")
         XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDisplayName, "The Wall Street Journal")
         XCTAssertEqual(legacyAppleNewsWSJ.effectiveBylineDisplay, "The Wall Street Journal")

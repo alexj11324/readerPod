@@ -699,23 +699,7 @@ public final class ReaderPodAppStore {
                                 updated.authors = existing.authors
                             }
                         }
-                        // An ambiguous historical handoff is not evidence that an
-                        // already readable copy of this exact saved edition lost access.
-                        if (remote.accessState == .metadataOnly || remote.accessState == .publicFull ||
-                            remote.fallbackReason == "article_public_access_unverified"),
-                           !remote.hasOwnerPaywallBadge,
-                           existing.articleID == remote.articleID,
-                           existing.contentVersion == remote.contentVersion,
-                           existing.sourceType == .web,
-                           existing.accessState == .publicFull,
-                           existing.bodyCompleteness == .full,
-                           existing.hasReadableAuthorizedWebBody(existing.blocks) {
-                            updated.blocks = existing.blocks
-                            updated.bodyCompleteness = existing.bodyCompleteness
-                            updated.accessState = existing.accessState
-                            updated.fallbackReason = existing.fallbackReason
-                            updated.importStatus = existing.importStatus
-                        }
+                        updated.preserveReadableWebEdition(from: existing, in: remote)
                         // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
                         var seenTags = Set<String>()
                         let mergedTags = (existing.tags + updated.tags)
