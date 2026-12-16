@@ -254,7 +254,41 @@ def native_identity(target):
     return source, f"readerpod-main-{source}", artifact, f"readerpod-main-manifest-{runtime_key}"
 
 
-def read_native_manifest(read, target, run_id, archive_id, upload_sha, witness, now):
+def require_retained_native_intents_clear(read, source, name, workflow_id, run_id, archive_id=None):
+    """Veto prior retained intents; an empty index is not proof of historical emptiness.
+
+    The future single publisher must also reconcile retained official run records
+    and preserve the manual/automatic exclusivity before any mutation.
+    """
+    from readerpod_release_event import REPOSITORY_ID, valid_run
+
+    prior = complete_list(unique_json(read(f"actions/artifacts?name={name}&per_page=100")), "artifacts")
+    own = []
+    for row in prior:
+        origin = row.get("workflow_run", {})
+        prior_source, prior_id = origin.get("head_sha"), origin.get("id")
+        require(row.get("name") == name and row.get("expired") is False
+                and origin.get("repository_id") == origin.get("head_repository_id") == REPOSITORY_ID
+                and origin.get("head_branch") == "main" and exact(SOURCE, prior_source)
+                and type(prior_id) is int and prior_id > 0 and type(row.get("id")) is int and row["id"] > 0,
+                "unverified native release intent index")
+        if prior_id == run_id:
+            require(prior_source == source, "native intent does not bind current source")
+            own.append(row["id"])
+            continue
+        earlier = unique_json(read(f"actions/runs/{prior_id}"))
+        require(valid_run(earlier, prior_source, workflow_id, prior_id, status="completed"),
+                "another same-runtime release is active or unknown")
+        previous_job = workflow_job(read, earlier, NATIVE_JOB)
+        require(previous_job.get("head_sha") == prior_source and previous_job.get("run_id") == prior_id
+                and previous_job.get("status") == "completed", "unverified previous native release job")
+        successful_step(previous_job, DIRECT, outcome="skipped")
+    require(own == ([] if archive_id is None else [archive_id]), "duplicate or missing current native intent")
+    existing_manual = unique_json(read(f"actions/workflows/454588242/runs?head_sha={source}&per_page=100"))
+    require(not complete_list(existing_manual, "workflow_runs"), "separate protected deploy attempt already exists")
+
+
+def read_native_manifest(read, target, run_id, archive_id, upload_sha, producer_image, witness, now):
     """Verify a trusted upload-action output in the current held native job.
 
     This does not obtain incumbent custody, authorize a workflow or perform a
@@ -265,7 +299,8 @@ def read_native_manifest(read, target, run_id, archive_id, upload_sha, witness, 
     source, change, artifact, name = native_identity(target)
     require(isinstance(witness, Custody) and witness.live.source != source
             and type(run_id) is int and run_id > 0 and type(archive_id) is int and archive_id > 0
-            and exact(SHA, upload_sha), "missing native producer or incumbent authority")
+            and exact(SHA, upload_sha) and exact(DIGEST, producer_image),
+            "missing native producer or incumbent authority")
     require_current_main(read, source)
     workflow = unique_json(read(f"actions/workflows/{WORKFLOW_NAME}"))
     run = unique_json(read(f"actions/runs/{run_id}"))
@@ -293,9 +328,11 @@ def read_native_manifest(read, target, run_id, archive_id, upload_sha, witness, 
             "native archive does not bind the immutable producer upload")
     manifest = decode_archive(read(f"actions/artifacts/{archive_id}/zip", raw=True), meta, run, source, name=name)
     require(manifest.get("source") == source and manifest.get("change_id") == change
-            and manifest.get("artifact_id") == artifact and manifest.get("reviewed_target") == target,
+            and manifest.get("artifact_id") == artifact and manifest.get("reviewed_target") == target
+            and manifest.get("to_digest") == producer_image,
             "native manifest source or runtime does not match the reviewed target")
     require_candidate(manifest, witness)
+    require_retained_native_intents_clear(read, source, name, workflow_id, run_id, archive_id)
     require_current_main(read, source)
     return manifest
 

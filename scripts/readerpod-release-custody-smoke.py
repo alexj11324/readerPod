@@ -272,13 +272,41 @@ def native_attempt(witness, fault=None):
     attempts = payload("workflow_runs", [run])
     archives = payload("artifacts", [row])
     reference = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": source}}
+    global_index = payload("artifacts", [meta])
+    manual_attempts = payload("workflow_runs", [])
     values = {f"actions/workflows/{WORKFLOW_NAME}": {"path": WORKFLOW, "id": workflow_id, "state": "active"},
               f"actions/runs/{run_id}": run,
               f"actions/workflows/{workflow_id}/runs?head_sha={source}&per_page=100": attempts,
               f"actions/runs/{run_id}/attempts/1/jobs?per_page=100": payload("jobs", [job]),
               f"actions/runs/{run_id}/artifacts?name={name}&per_page=100": archives,
               f"actions/artifacts/{archive_id}": meta,
-              f"actions/artifacts/{archive_id}/zip": blob}
+              f"actions/artifacts/{archive_id}/zip": blob,
+              f"actions/artifacts?name={name}&per_page=100": global_index,
+              f"actions/workflows/454588242/runs?head_sha={source}&per_page=100": manual_attempts}
+    if fault in ("previous_superseded", "previous_failed", "previous_running", "previous_unknown",
+                 "previous_changed_authority", "previous_published"):
+        earlier_id, previous_source = run_id - 1, oid(137)
+        earlier = {**run, "id": earlier_id, "head_sha": previous_source, "status": "completed"}
+        if fault == "previous_running":
+            earlier["status"] = "in_progress"
+        if fault == "previous_changed_authority":
+            earlier["actor"] = {"id": 4, "type": "User"}
+        prior_cut = {**upload, "name": c.DIRECT,
+                     "conclusion": {"previous_failed": "failure", "previous_published": "success",
+                                    "previous_unknown": None}.get(fault, "skipped")}
+        earlier_job = {**job, "run_id": earlier_id, "head_sha": previous_source, "status": "completed",
+                       "steps": [producer, upload, prior_cut]}
+        global_index["artifacts"].append({**meta, "id": archive_id + 3, "workflow_run": {
+            **meta["workflow_run"], "id": earlier_id, "head_sha": previous_source,
+        }})
+        global_index["total_count"] += 1
+        values[f"actions/runs/{earlier_id}"] = earlier
+        values[f"actions/runs/{earlier_id}/attempts/1/jobs?per_page=100"] = payload("jobs", [earlier_job])
+    if fault == "legacy_attempt":
+        manual_attempts["workflow_runs"].append({"id": 8})
+        manual_attempts["total_count"] += 1
+    if fault == "incomplete_global_index":
+        global_index["total_count"] += 1
     if fault == "wrong_job":
         job["name"] = "Shared CI Job"
     if fault == "replayed":
@@ -322,24 +350,28 @@ def native_attempt(witness, fault=None):
             return json.dumps(refs.pop(0)).encode()
         return values[path] if raw else json.dumps(values[path]).encode()
 
-    return c.read_native_manifest(read, target, run_id, archive_id, output_sha,
+    actual_image = digest(1 if fault == "wrong_producer_image" else 139)
+    return c.read_native_manifest(read, target, run_id, archive_id, output_sha, actual_image,
                                   None if fault == "unverified_incumbent" else witness, NOW)
 
 
 def test_native():
     witness = c.resolve(*scenario(138, age=61, restored=True), NOW)
     assert native_attempt(witness)["source"] == oid(139)
+    assert native_attempt(witness, "previous_superseded")["source"] == oid(139)
     for fault in ("wrong_job", "replayed", "terminal", "wrong_job_head", "wrong_producer",
                   "upload_before_producer", "archive_uploaded_by_ci", "archive_wrong_run", "archive_wrong_repo",
                   "wrong_archive_id", "wrong_archive_sha", "stale_main", "main_changed_after_upload", "expired",
                   "tampered", "duplicate_job_run", "duplicate_archive", "wrong_predecessor", "wrong_trees",
-                  "unverified_incumbent"):
+                  "unverified_incumbent", "previous_failed", "previous_running", "previous_unknown",
+                  "previous_changed_authority", "previous_published", "legacy_attempt", "incomplete_global_index",
+                  "wrong_producer_image"):
         try:
             native_attempt(witness, fault)
         except RuntimeError:
             continue
         raise AssertionError(f"accepted native fault: {fault}")
-    print("Same-run native immutable artifact: accepted exact upload; 20 fail-closed cases; no workflow deployed")
+    print("Same-run native immutable artifact: accepted exact upload; 28 fail-closed cases; superseded bytes never count as a deployment")
 
 
 if __name__ == "__main__":
