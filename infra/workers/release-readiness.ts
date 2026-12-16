@@ -1,4 +1,4 @@
-import { verifiesReleaseTicket } from "./release-ticket";
+import { releasePurpose, verifiesReleaseTicket } from "./release-ticket";
 
 type ReleaseEnv = {
   RELEASE_VERIFY_HOST?: string;
@@ -51,13 +51,15 @@ export function releaseArrivalHeaders(request: Request, env: ReleaseEnv): Header
 export async function privateReleaseProbe(
   request: Request, env: ReleaseEnv,
   workerServiceSecret: string, forward: (request: Request) => Promise<Response>,
+  nativeForward?: (readiness: boolean, nonce: string, workerServiceSecret: string) => Promise<Response>,
 ): Promise<Response> {
   const url = new URL(request.url);
   const headers = { "Cache-Control": "private, no-store" };
   const artifactMode = env.RELEASE_PAIR_MODE === "artifact-v1";
+  const purpose = releasePurpose(request);
   const authorized = artifactMode
     ? await verifiesReleaseTicket(request, env)
-    : env.RELEASE_VERIFY_STAGE === "true" && await authorizedReleaseStage(request, env);
+    : purpose === "proof" && env.RELEASE_VERIFY_STAGE === "true" && await authorizedReleaseStage(request, env);
   if (request.method !== "GET" || !authorized) {
     return Response.json({ code: "not_found" }, { status: 404, headers });
   }
@@ -66,6 +68,18 @@ export async function privateReleaseProbe(
   const workerVersion = env.RELEASE_VERSION?.id ?? "";
   if (!/^[0-9a-f]{32}$/.test(nonce) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(workerVersion) ||
       url.searchParams.getAll("nonce").length !== 1 || !workerServiceSecret) return unready();
+  if (purpose !== "proof" && !nativeForward) return unready();
+  if (purpose === "ready") {
+    try {
+      const response = await nativeForward!(true, "", "");
+      const body: unknown = response.status === 200 ? await response.json() : undefined;
+      if (!isDjangoHttpReady(body) || request.signal.aborted) return unready();
+      // This authentic receipt proves HTTP transport on this Worker, not the mounted artifact.
+      return Response.json({ nonce, workerVersion }, { headers });
+    } catch {
+      return unready();
+    }
+  }
   const internal = new URL("/v1/internal/release-ready", url);
   internal.searchParams.set("nonce", nonce);
   // Log fixed milestones only after the protected gate and nonce shape pass.
@@ -91,7 +105,9 @@ export async function privateReleaseProbe(
     if (stopIfAborted()) return unready();
     // Fresh request: discard every incoming credential, cookie and header.
     observe("forward_begin");
-    const result = await forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret }, signal: request.signal }));
+    const result = await (purpose === "native-proof"
+      ? nativeForward!(false, nonce, workerServiceSecret)
+      : forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret }, signal: request.signal })));
     if (stopIfAborted()) return unready();
     observe("forward_http");
     if (result.status !== 200) return reject("upstream_http");
@@ -117,4 +133,54 @@ export async function privateReleaseProbe(
     if (!stopIfAborted()) observe("forward_error");
     return unready();
   }
+}
+
+function isDjangoHttpReady(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const body = value as Record<string, unknown>;
+  return Object.keys(body).length === 3 && body.status === "ok" && body.service === "readerpod-backend" &&
+    typeof body.version === "string" && /^\d+\.\d+\.\d+$/.test(body.version);
+}
+
+type NativePort = { fetch(request: Request): Promise<Response> };
+type NativeContainer = { readonly running: boolean; getTcpPort(port: number): NativePort };
+
+export async function nativeReleaseContainerFetch(
+  container: NativeContainer | undefined, operatorHost: string | undefined, readiness: boolean,
+  nonce: string, workerServiceSecret: string, start: (signal: AbortSignal) => Promise<void>, renewActivity: () => void,
+): Promise<Response> {
+  const unavailable = () => new Response(null, { status: 503, headers: { "Cache-Control": "private, no-store" } });
+  if (!container || !operatorHost || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(operatorHost) ||
+      (readiness ? nonce !== "" || workerServiceSecret !== "" : !/^[0-9a-f]{32}$/.test(nonce) || !workerServiceSecret)) {
+    return unavailable();
+  }
+  const url = new URL(readiness ? "/v1/health" : "/v1/internal/release-ready", `http://${operatorHost}`);
+  if (!readiness) url.searchParams.set("nonce", nonce);
+  // RPC uses scalars on our pinned compatibility date; the deadline is local to the DO.
+  const signal = AbortSignal.timeout(readiness ? 43_000 : 31_000);
+  try {
+    if (readiness && !container.running && !signal.aborted) await start(signal);
+    if (!container.running || signal.aborted) return unavailable();
+    renewActivity();
+    const tcp = container.getTcpPort(8000);
+    const headers = readiness ? undefined : { "X-Worker-Secret": workerServiceSecret };
+    const internal = new Request(url, { headers, signal, redirect: "manual" });
+    while (!signal.aborted) {
+      try {
+        const result = await tcp.fetch(internal);
+        if (!readiness) return signal.aborted ? unavailable() : result;
+        if (result.status !== 200) return unavailable();
+        const body: unknown = await result.json();
+        return !signal.aborted && isDjangoHttpReady(body) ? Response.json(body) : unavailable();
+      } catch (error) {
+        // An otherwise running instance may not yet be listening. Never retry a real HTTP response.
+        if (!readiness || signal.aborted || !container.running ||
+            !(error instanceof Error) || !/not listening|connection refused/i.test(error.message)) return unavailable();
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    }
+  } catch {
+    return unavailable();
+  }
+  return unavailable();
 }

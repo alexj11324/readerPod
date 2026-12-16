@@ -6,4 +6,4 @@
 - [x] T004 Verify one fresh signed check for the first direct GET 404, terminal confirmation failure, exact pair and ownership-gated rollback (FR-004).
 - [ ] T005 Verify exact final branch and canonical Backend, Security and SDD checks after normal review.
 - [ ] T006 Under separate protected authorization, use fresh canonical artifact and collect signed forward receipt plus independent runtime evidence. Keep #351 open until then.
-- [x] T007 Require Django HTTP readiness and the owned running fleet before activating the new Worker; cover the cold readiness replay and denial cases (FR-005).
+- [x] T007 Replace the failed incumbent health gate with bounded purpose-signed native Django HTTP on the production primary, recheck ownership, and require the separate full signed proof (FR-005).

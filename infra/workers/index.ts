@@ -12,7 +12,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import {
   READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
 } from "./reading-verify-observation";
-import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
+import { authorizedReleaseStage, matchesPairedDjango, nativeReleaseContainerFetch, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
@@ -3059,6 +3059,8 @@ export async function handleCachedTtsSynthesize(
 }
 
 export class DjangoBackendContainer extends Container<Env> {
+  private readonly releaseContainer: Parameters<typeof nativeReleaseContainerFetch>[0];
+  private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
   sleepAfter = "10m";
 
@@ -3069,13 +3071,22 @@ export class DjangoBackendContainer extends Container<Env> {
       : super.fetch(request);
   }
 
+  async nativeReleaseFetch(readiness: boolean, nonce: string, workerServiceSecret: string): Promise<Response> {
+    return nativeReleaseContainerFetch(this.releaseContainer, this.releaseOperatorHost, readiness, nonce, workerServiceSecret,
+      signal => this.start(undefined, { signal, portToCheck: this.defaultPort }),
+      () => this.renewActivityTimeout());
+  }
+
   override onStart() {
     observeReadingVerifyPortReady();
     return super.onStart();
   }
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState & { readonly container?: Parameters<typeof nativeReleaseContainerFetch>[0] }, env: Env) {
     super(ctx, env);
+    // The legacy SDK public types do not expose its inherited context/environment.
+    this.releaseContainer = ctx.container;
+    this.releaseOperatorHost = env.RELEASE_VERIFY_HOST;
     const workerSharedSecret = getConfiguredWorkerSecret(env);
     if (env.RELEASE_VERIFY_STAGE === "true") this.sleepAfter = "1m";
     const r2Endpoint =
@@ -3183,7 +3194,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (endpointPath === "/v1/ops/release-ready") {
       return privateReleaseProbe(request, env, getConfiguredWorkerSecret(env),
-        (internal) => fetchDjangoContainer(env, internal));
+        (internal) => fetchDjangoContainer(env, internal),
+        // The pinned Worker compatibility date cannot transfer Request.signal over RPC.
+        (readiness, nonce, secret) => getContainer(env.DJANGO_BACKEND, "primary").nativeReleaseFetch(readiness, nonce, secret));
     }
     if (url.pathname === "/health") {
       return Response.json({

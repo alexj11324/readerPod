@@ -55,7 +55,8 @@ class ReleaseSigner:
             "RELEASE_EXPECTED_DJANGO_ARTIFACT": self.artifact,
         }
 
-    def next_request(self, phase: str, worker_version: str, *, nonce: str | None = None) -> tuple[str, str, str]:
+    def next_request(self, phase: str, worker_version: str, *, nonce: str | None = None,
+                     purpose: str = "proof") -> tuple[str, str, str]:
         if self._key is None or phase not in ("W0-D", "W-D") or not _WORKER.fullmatch(worker_version):
             raise RuntimeError("release probe signer's scope is closed")
         iat = int(self.clock())
@@ -65,8 +66,11 @@ class ReleaseSigner:
         nonce = secrets.token_hex(16) if nonce is None else nonce
         if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
             raise ValueError("invalid release nonce")
+        if purpose not in ("proof", "ready", "native-proof") or (purpose != "proof" and phase != "W-D"):
+            raise ValueError("invalid release ticket purpose")
+        domain = "readerpod-release-ticket-v1" if purpose == "proof" else f"readerpod-release-{purpose}-ticket-v1"
         body = "\n".join((
-            "readerpod-release-ticket-v1", "GET", self.host, _ROUTE, phase, self.django_source,
+            domain, "GET", self.host, _ROUTE, phase, self.django_source,
             self.artifact, worker_version, nonce, str(iat), str(exp),
         )).encode("ascii")
         signature = self._key.sign(body).hex()
