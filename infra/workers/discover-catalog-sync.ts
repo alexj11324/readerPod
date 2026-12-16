@@ -80,6 +80,7 @@ interface DiscoverCatalogSyncProgressRecord {
   completed_canonical_urls: string[];
   run_replicated?: boolean;
   run_fingerprint?: string;
+  source_capture_superseded?: string;
   updated_at: string;
 }
 
@@ -214,6 +215,15 @@ async function readCatalogSyncProgressRecord(
   if (!object) return null;
   const parsed = (await object.json()) as DiscoverCatalogSyncProgressRecord;
   return parsed && parsed.kind === "discover_catalog_pg_sync_progress" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+function exactSupersededSourceCapture(
+  payload: DiscoverCatalogPgSyncQueueMessage, progress: DiscoverCatalogSyncProgressRecord | null,
+) {
+  const digest = payload.run?.source_capture_digest;
+  return Boolean(payload.run?.source_capture && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest) &&
+    payload.sync_key === "full:" + payload.run_date && payload.items_fingerprint &&
+    progress?.items_fingerprint === payload.items_fingerprint && progress.source_capture_superseded === digest);
 }
 
 async function writeCatalogSyncProgressRecord(
@@ -444,6 +454,8 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
           continue;
         }
         if (!catalogSyncOutboxDueForRepublish(payload)) continue;
+        if (payload.run?.source_capture &&
+            exactSupersededSourceCapture(payload, await readCatalogSyncProgressRecord(env, payload.sync_key))) continue;
         const queueMessage = { ...payload } as Record<string, unknown>;
         delete queueMessage.captured_items;
         delete queueMessage.queue_publish_state;
@@ -488,6 +500,7 @@ export type DiscoverCatalogPgSyncReconcileStatus =
   | "missing_snapshot"
   | "already_synced"
   | "outbox_pending"
+  | "superseded_held"
   | "queued"
   | "outbox_write_failed";
 
@@ -508,11 +521,14 @@ export async function reconcileDiscoverCatalogPgSync(
     discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate)),
     await catalogItemIdentityFingerprint(items)
   ) as Record<string, unknown>;
+  const pending = await readCatalogSyncOutboxRecord(env, syncKey);
+  if (pending?.run?.source_capture &&
+      exactSupersededSourceCapture(pending, await readCatalogSyncProgressRecord(env, syncKey))) return "superseded_held";
   const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
   if (successRecord && isCatalogRunCovered(successRecord, run)) {
     return "already_synced";
   }
-  if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
+  if (pending) return "outbox_pending";
 
   const sent = await enqueueDiscoverCatalogPgSync(
     env,
@@ -769,7 +785,7 @@ export async function fetchDiscoverCatalogSourceDirectory(
 export async function postBatchToDjango(
   env: DiscoverCatalogPgSyncEnv,
   payload: Record<string, unknown>
-): Promise<void> {
+): Promise<"replicated" | "superseded"> {
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!workerSecret) throw new Error("missing_worker_secret");
   const headers: Record<string, string> = {
@@ -801,10 +817,26 @@ export async function postBatchToDjango(
         })
       );
     } else {
-      return;
+      return "replicated";
     }
 
+    const final = payload.run as {
+      source_capture?: { outbox_fingerprint?: string }; source_capture_digest?: string;
+    } | undefined;
+    const captureFingerprint = final?.source_capture?.outbox_fingerprint;
+    const settlementDigest = final?.source_capture_digest;
+    if (resp.status === 409 && captureFingerprint && /^[a-f0-9]{64}$/.test(captureFingerprint) &&
+        settlementDigest && /^[a-f0-9]{64}$/.test(settlementDigest) &&
+        resp.headers.get("Cache-Control") === "private, no-store" &&
+        resp.headers.get("X-ReaderPod-Source-Capture-Superseded") === `${captureFingerprint}:${settlementDigest}` &&
+        !resp.redirected && !resp.headers.has("Age") &&
+        !resp.headers.has("X-Cache") && !resp.headers.has("Warning")) {
+      const detail = (await resp.json().catch(() => null)) as {code?: string} | null;
+      if (detail?.code === "source_capture_superseded") return "superseded";
+      throw new Error("django_source_capture_superseded_unconfirmed");
+    }
     if (!resp.ok) {
+      if (final?.source_capture) throw new Error(`django_source_capture_final_http_${resp.status}`);
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
@@ -815,11 +847,14 @@ export async function postBatchToDjango(
     if (result.skipped_items > 0) {
       throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
     }
-    const final = payload.run as { source_capture?: { outbox_fingerprint?: string } } | undefined;
     if (final?.source_capture &&
-        resp.headers.get("X-ReaderPod-Source-Capture-Final") !== final.source_capture.outbox_fingerprint) {
+        (!captureFingerprint || !settlementDigest || resp.status !== 200 || resp.redirected ||
+         resp.headers.get("Cache-Control") !== "private, no-store" || resp.headers.has("Age") ||
+         resp.headers.has("X-Cache") || resp.headers.has("Warning") ||
+         resp.headers.get("X-ReaderPod-Source-Capture-Final") !== `${captureFingerprint}:${settlementDigest}`)) {
       throw new Error("django_source_capture_final_unconfirmed");
     }
+    return "replicated";
   } finally {
     clearTimeout(timer);
   }
@@ -839,12 +874,13 @@ async function syncCatalogItemsToPostgres(
     runFingerprint?: string | null;
     projectionVersion?: string;
   } = {}
-): Promise<number> {
-  if (!backendConfigured(env)) return 0;
+): Promise<"replicated" | "superseded"> {
+  if (!backendConfigured(env)) return "replicated";
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const completedCanonicalUrls = [...(options.completedCanonicalUrls || [])];
   let runReplicated = options.runReplicated === true;
+  let superseded: string | undefined;
   let firstPostedChunk = true;
   const writeProgress = async () => {
     if (!options.itemsFingerprint) return;
@@ -855,13 +891,14 @@ async function syncCatalogItemsToPostgres(
       completed_canonical_urls: completedCanonicalUrls,
       run_replicated: runReplicated || undefined,
       run_fingerprint: options.runFingerprint || undefined,
+      source_capture_superseded: superseded,
       updated_at: new Date().toISOString(),
     });
   };
 
   const postFinalRun = async () => {
     if (!run || runReplicated) return;
-    await postBatchToDjango(env, {
+    const result = await postBatchToDjango(env, {
       run_date: runDate,
       sync_key: `${syncKey}:run`,
       projection_version: options.projectionVersion,
@@ -869,15 +906,20 @@ async function syncCatalogItemsToPostgres(
       items: [],
       run,
     });
-    runReplicated = true;
+    if (result === "superseded") {
+      if (typeof run.source_capture_digest !== "string" || !options.itemsFingerprint) {
+        throw new Error("django_source_capture_superseded_unbound");
+      }
+      superseded = run.source_capture_digest;
+    } else {
+      runReplicated = true;
+    }
     await writeProgress();
   };
   if (items.length === 0) {
     await postFinalRun();
-    return 0;
+    return superseded ? "superseded" : "replicated";
   }
-
-  let synced = 0;
   const completedBeforeResume = completedCanonicalUrls.length;
   for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
     const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
@@ -900,10 +942,9 @@ async function syncCatalogItemsToPostgres(
     runReplicated = runReplicated || includeRun;
     firstPostedChunk = false;
     await writeProgress();
-    synced += chunk.length;
   }
   if (run?.source_capture) await postFinalRun();
-  return synced;
+  return superseded ? "superseded" : "replicated";
 }
 
 async function postUserSignalToDjango(
@@ -1038,6 +1079,11 @@ export async function handleDiscoverCatalogPgSyncQueue(
           throw new Error("catalog_source_capture_outbox_mismatch");
         }
       }
+      if (outboxRecord?.run?.source_capture &&
+          exactSupersededSourceCapture(outboxRecord, await readCatalogSyncProgressRecord(env, body.sync_key))) {
+        message.ack();
+        continue;
+      }
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
         await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
         message.ack();
@@ -1121,7 +1167,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
           : []
       );
       const pendingItems = items.filter((item) => !completedUrls.has(item.canonical_url));
-      await syncCatalogItemsToPostgres(
+      const result = await syncCatalogItemsToPostgres(
         env,
         pendingItems,
         sources,
@@ -1138,6 +1184,12 @@ export async function handleDiscoverCatalogPgSyncQueue(
           projectionVersion: outboxRecord?.queued_at || body.queued_at,
         }
       );
+      if (result === "superseded") {
+        // Keep the older exact capture outbox for audit/recovery. Its own
+        // digest must match the progress disposition to stop redelivery.
+        message.ack();
+        continue;
+      }
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.

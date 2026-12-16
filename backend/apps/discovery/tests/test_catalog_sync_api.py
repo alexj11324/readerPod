@@ -1850,12 +1850,16 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
                       "observed_distinct": 0, "durable_captured_distinct": 0}],
     }
     def report(char, minute, scope="run", rank="daily_run_marker", day="2026-12-16"):
+        import hashlib
+        import json
+
+        evidence = {"completion": "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
+        digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return {
             "sync_key": f"full:{day}:{scope}", "run_date": day,
             "run": {"generated_at": f"2026-12-16T05:{minute:02d}:00Z", "completion_time_source": rank,
                     "item_count": 0, "item_identity_fingerprint": "d" * 64,
-                    "source_capture": {"completion": "verified_empty", "outbox_fingerprint": char * 64,
-                                       "publishers": [row]}},
+                    "source_capture": evidence, "source_capture_digest": digest},
         }
     endpoint = "/discover/catalog/upsert-batch"
     for invalid in [report("a", 2, "chunk:0"), report("a", 2, day="2026-12-15")]:
@@ -1866,9 +1870,14 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
     newest = report("b", 3)
     for _ in range(2):
         response = catalog_sync_client.post(endpoint, headers=_AUTH, json=newest)
-        assert response.status_code == 200 and response.headers["X-ReaderPod-Source-Capture-Final"] == "b" * 64
+        assert response.status_code == 200
+        assert response.headers["X-ReaderPod-Source-Capture-Final"] == ("b" * 64 + ":" + newest["run"]["source_capture_digest"])
     for stale in [report("a", 2), report("a", 4, rank="legacy_snapshot_generated_at"), report("a", 3)]:
         response = catalog_sync_client.post(endpoint, headers=_AUTH, json=stale)
         assert response.status_code == 409 and response.json()["code"] == "source_capture_superseded"
         assert "X-ReaderPod-Source-Capture-Final" not in response.headers
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert response.headers["X-ReaderPod-Source-Capture-Superseded"] == (
+            stale["run"]["source_capture"]["outbox_fingerprint"] + ":" + stale["run"]["source_capture_digest"]
+        )
     assert DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]["outbox_fingerprint"] == "b" * 64

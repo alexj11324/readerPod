@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -160,6 +161,7 @@ class DiscoverCatalogSyncRunSchema(Schema):
     jev_last_error: str | None = None
     zero_background_ai: dict[str, int] = Field(default_factory=dict)
     source_capture: SourceCaptureEvidence | None = None
+    source_capture_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class DiscoverCatalogSyncBatchSchema(Schema):
@@ -991,9 +993,15 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         )
 
     source_capture = payload.run.source_capture if payload.run else None
+    capture_digest = None
+    if source_capture is not None:
+        capture_digest = hashlib.sha256(json.dumps(
+            [payload.run_date, source_capture.model_dump(mode="json")],
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode()).hexdigest()
     if source_capture is not None and (
-        payload.sync_key != f"full:{payload.run_date}:run" or payload.items or payload.sources
-        or not payload.run
+        not payload.run or payload.run.source_capture_digest != capture_digest
+        or payload.sync_key != f"full:{payload.run_date}:run" or payload.items or payload.sources
         or _aware_datetime(payload.run.generated_at).astimezone(UTC).date().isoformat() != payload.run_date
         or (source_capture.completion == "verified_empty") != (payload.run.item_count == 0)
     ):
@@ -1360,10 +1368,12 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         stored = _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
         if source_capture is not None:
             if not stored:
+                response.headers["X-ReaderPod-Source-Capture-Superseded"] = f"{source_capture.outbox_fingerprint}:{capture_digest}"
+                response.headers["Cache-Control"] = "private, no-store"
                 return Status(409, ErrorResponseSchema(
                     code="source_capture_superseded", message="Newer authoritative source evidence is already recorded.",
                 ))
-            response.headers["X-ReaderPod-Source-Capture-Final"] = source_capture.outbox_fingerprint
+            response.headers["X-ReaderPod-Source-Capture-Final"] = f"{source_capture.outbox_fingerprint}:{capture_digest}"
             response.headers["Cache-Control"] = "private, no-store"
 
     return Status(
