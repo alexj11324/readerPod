@@ -21,6 +21,7 @@ test("protected artifact readiness requires a matching, expiring Ed25519 ticket"
     return `${issued}.${expiry}.${signature}`;
   };
   let forwarded = 0;
+  let fault="";
   const probe = (signed, reported = artifact, options = {}, suffix = "") =>
     privateReleaseProbe(new Request(`https://${host}${route}?nonce=${nonce}${suffix}`,
       { headers: { "X-ReaderPod-Release-Ticket": signed, "X-ReaderPod-Release-Verify": "a".repeat(64),
@@ -29,10 +30,20 @@ test("protected artifact readiness requires a matching, expiring Ed25519 ticket"
       assert.equal(new URL(request.url).pathname, "/v1/internal/release-ready");
       assert.equal(request.headers.get("cookie"), null);
       assert.equal(request.headers.get("x-readerpod-release-ticket"), null);
-      return Response.json({ nonce, djangoSource: source,
-        migrationLeafDigest: "sha256:" + "e".repeat(64), pendingMigrations: 0,
-        dbVendor: "postgresql", djangoArtifact: reported },
-      { headers: { "cache-control": "private, no-store" } });
+      const payload = { nonce, djangoSource: source, migrationLeafDigest: "sha256:" + "e".repeat(64),
+        pendingMigrations: 0, dbVendor: "postgresql", djangoArtifact: reported };
+      if (fault === "nonce") payload.nonce = "0".repeat(32);
+      if (fault === "source_shape") payload.djangoSource = "synthetic-private-marker";
+      if (fault === "source_mismatch") payload.djangoSource = "0".repeat(40);
+      if (fault === "migration_leaf_shape") payload.migrationLeafDigest = "invalid";
+      if (fault === "pending_migrations") payload.pendingMigrations = 1;
+      if (fault === "db_vendor") payload.dbVendor = "sqlite";
+      if (fault === "artifact_mismatch") payload.djangoArtifact = "0".repeat(64);
+      if (fault === "malformed_json" || fault === "null_json") {
+        return new Response(fault === "malformed_json" ? "{" : "null", { headers: { "cache-control": "private, no-store" } });
+      }
+      return Response.json(payload, { status: fault === "upstream_http" ? 503 : 200,
+        headers: { "cache-control": fault === "cache_control" ? "no-store" : "private, no-store" } });
     });
   assert.equal((await probe("", artifact, { RELEASE_VERIFY_SECRET: "a".repeat(64) })).status, 404);
   assert.equal((await probe(await ticket("f".repeat(32)))).status, 404);
@@ -44,7 +55,31 @@ test("protected artifact readiness requires a matching, expiring Ed25519 ticket"
   assert.equal(ready.headers.get("cache-control"), "private, no-store");
   assert.equal((await ready.json()).djangoArtifact, artifact);
   assert.deepEqual(events.map(e=>e[1]?.stage),["forward_begin","forward_http","response_rejected","forward_begin","forward_http","proof_ok"]);
-  assert(events.every(e=>e.length===2&&e[0]==="readerpod_release_proof"&&Object.keys(e[1]).sort().join(",")==="elapsed_ms,stage"&&Number.isSafeInteger(e[1].elapsed_ms)));
+  assert(events.every(e=>e.length===2&&e[0]==="readerpod_release_proof"&&Object.keys(e[1]).sort().join(",")===(e[1].stage==="response_rejected"?"elapsed_ms,reason,stage":"elapsed_ms,stage")&&Number.isSafeInteger(e[1].elapsed_ms)));
+  for (const name of ["upstream_http", "cache_control", "nonce", "source_shape", "source_mismatch",
+    "migration_leaf_shape", "pending_migrations", "db_vendor", "artifact_mismatch"]) {
+    fault=name;
+    const before=events.length;
+    const response=await probe(await ticket());
+    assert.equal(response.status,503);
+    assert.deepEqual(await response.json(),{code:"release_pair_unavailable"});
+    const added=events.slice(before);
+    assert.deepEqual(added.map(e=>e[1].stage),["forward_begin","forward_http","response_rejected"]);
+    assert.equal(added[2][1].reason,name);
+    assert.deepEqual(Object.keys(added[2][1]).sort(),["elapsed_ms","reason","stage"]);
+    assert(!JSON.stringify(added).includes("synthetic-private-marker"));
+  }
+  for (const name of ["malformed_json", "null_json"]) {
+    fault=name;
+    const before=events.length;
+    const response=await probe(await ticket());
+    assert.equal(response.status,503);
+    assert.deepEqual(await response.json(),{code:"release_pair_unavailable"});
+    const added=events.slice(before);
+    assert.deepEqual(added.map(e=>e[1].stage),["forward_begin","forward_http","forward_error"]);
+    assert.deepEqual(Object.keys(added[2][1]).sort(),["elapsed_ms","stage"]);
+  }
+  fault="";
   const startEvents=events.length;
   for (const ignoresAbort of [false,true]){
     const outer=new AbortController();
