@@ -4283,6 +4283,10 @@ function buildUrlResolutionSummary(res: UrlResolutionResult | null) {
   };
 }
 
+function isScmpPublisher(host: string): boolean {
+  return host === "scmp.com" || host === "www.scmp.com";
+}
+
 async function buildPaywallHandoffResponse(
   targetUrl: string,
   policy: PaywallPolicyEvaluation,
@@ -4292,9 +4296,35 @@ async function buildPaywallHandoffResponse(
     originalUrl?: string | null;
     wrapperMeta?: WrapperMetadata;
     urlResolution?: UrlResolutionResult | null;
+    ordinaryReader?: boolean;
   }
 ): Promise<Response> {
   const cleanDomain = policy.domain.replace(/^www\./, "");
+  if (resolutionContext?.ordinaryReader && isScmpPublisher(policy.domain)) {
+    const held = discoverOwnerPaywallHeld(policy.domain);
+    const result = held
+      ? { reason: "owner_policy", article: undefined }
+      : await (await import("./discover-reading")).inspectOrdinaryScmpArticle(targetUrl, env || {});
+    const headers = { "Cache-Control": "no-store" };
+    if (result.article) {
+      return Response.json({
+        ...result.article,
+        paywall_policy: "open_web",
+        is_paywall_allowlisted: false,
+        ...(resolutionContext.originalUrl && resolutionContext.originalUrl !== result.article.canonical_url
+          ? { original_url: resolutionContext.originalUrl } : {}),
+      }, { headers });
+    }
+    const restricted = held || ["http_401", "http_403", "access_denied", "declared_paid"].includes(result.reason);
+    return Response.json({
+      canonical_url: targetUrl,
+      title: cleanFallbackTitle(targetUrl),
+      authors: [PUBLISHER_DISPLAY_NAMES["scmp.com"]],
+      blocks: [],
+      access_state: restricted ? "paywall_direct" : "fetch_failed",
+      fallback_reason: held ? "owner_policy" : restricted ? "publisher_restricted" : "article_public_access_unverified",
+    }, { headers });
+  }
   const meta = await fetchLightweightPublicMetadata(targetUrl, policy.matchedPublisherDomain);
   const wrapperMeta = resolutionContext?.wrapperMeta;
   const fallbackSlugTitle = cleanFallbackTitle(targetUrl);
@@ -4584,8 +4614,19 @@ export async function handleWebExtract(
     if (activePolicy.decision === "blocklisted") {
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
-    if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
-      return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
+    const ordinaryScmp = !isDiscoverContext && isScmpPublisher(activePolicy.domain);
+    if (activePolicy.decision === "paywall_handoff" && (!suppliedHtml.trim() || ordinaryScmp)) {
+      // This is still the existing exact-owner saved-copy check. It cannot
+      // grant origin rights or bypass an active owner policy.
+      if (ordinaryScmp && existingImport && body.context === "import" &&
+          !discoverOwnerPaywallHeld(activePolicy.domain) && !matchUrlResolverAdapter(parsedUrl)) {
+        const prior = await existingImport();
+        if (prior) return prior;
+      }
+      if (ordinaryScmp && didImportFallbackStart?.()) return new Response(null, { status: 499 });
+      return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx, {
+        ordinaryReader: !isDiscoverContext,
+      });
     }
 
     if (env?.DISCOVER_PUBLIC_READING === "true") {
@@ -4716,6 +4757,7 @@ export async function handleWebExtract(
             originalUrl: rawUrl,
             wrapperMeta: urlResolution.wrapperMeta,
             urlResolution,
+            ordinaryReader: !isDiscoverContext,
           });
         }
       }
@@ -4886,6 +4928,7 @@ export async function handleWebExtract(
                 originalUrl: rawUrl,
                 wrapperMeta: urlResolution?.wrapperMeta,
                 urlResolution,
+                ordinaryReader: !isDiscoverContext,
               });
             }
           }

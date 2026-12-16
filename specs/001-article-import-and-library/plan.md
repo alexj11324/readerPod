@@ -101,3 +101,7 @@ Resolve actual operation receipts before reconciliation. Use the existing accoun
 ## Reuse of an existing readable save (#9)
 
 After existing URL and extraction access checks, and only for inputs outside the existing wrapper adapters, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss, a recognized wrapper, or an older backend without the internal lookup continues the existing resolver/extractor/import path. Reuse the saved canonical copy rather than querying the original site to guess whether it has changed. No new cache, alias table, public endpoint or migration.
+
+### #399 bounded Reader verification
+
+Reuse canonical public article identity, the constrained first-party redirect rules, and the existing strict public HTML proof. Keep the ordinary signed path bounded to SCMP and preserve exact same-owner import reuse. No data migration or paywall roster change. New Swift behavior follows separately from verified Worker responses.

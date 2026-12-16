@@ -161,3 +161,7 @@ Acceptance: a same-URL sibling and its annotations survive normal refresh, recon
 ## Reuse of an existing readable save (#9)
 
 An authenticated ordinary import must return the existing same-owner public save without contacting the origin when the request’s normalized URL is the exact stored canonical URL, current access checks permit reuse, and the stored body is readable. Pending, unavailable, private, other-owner and nonmatching URLs stay on the existing import path. Known resolver wrappers, including Apple News, still use normal URL resolution and final-publisher policy; this fast path does not infer new aliases or redirect destinations.
+
+### Public articles on a mixed-access publisher (#399)
+
+Signed Reader and standard imports may use a full body when the exact publisher article demonstrably exposes that body through its ordinary anonymous origin response. A legacy publisher classification alone is not an article-level denial. Explicit owner policy or admin restrictions still win; restricted or unverified articles never become full text. This is not a Discover eligibility change or authorization to use a recovery provider.

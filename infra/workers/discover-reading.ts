@@ -1,9 +1,10 @@
 import type { DiscoverCatalogSnapshot, DiscoverEnv } from "./discover";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import {
-  evaluatePaywallPolicy, extractArticleFromHtml, PublicArticleShortfall, recoveryAccess, type WebExtractResponse,
+  evaluatePaywallPolicy, extractArticleFromHtml, PublicArticleShortfall, recoveryAccess, type ExtractEnv, type WebExtractResponse,
 } from "./extract";
 import { articleRedirect, publisherAddress } from "./article-address";
+import { canonicalizeUrl } from "./article-identity";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
@@ -46,11 +47,12 @@ interface ReadingRequest {
   stage: "free" | "recovery" | "confirm";
   sourceDomain?: string;
   feedTrailingSlash?: boolean;
+  ordinaryScmp?: boolean;
   // A redirect is a new outbound request, not inherited permission.
   beforeRedirect?: () => Promise<boolean>;
 }
 
-async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, options?: ReadingRequest) {
+async function fetchReviewedPage(url: string, env: ExtractEnv, audit: boolean, options?: ReadingRequest) {
   const sourceDomain = options?.sourceDomain;
   const firstParty = sourceDomain && firstPartyArticle(url, sourceDomain) ? sourceDomain : undefined;
   if (!firstParty && !reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
@@ -68,7 +70,12 @@ async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, 
   for (let hop = 0; hop < 2 && res.status >= 300 && res.status < 400; hop++) {
     const next = articleRedirect(initial, current, res.status, res.headers.get("location"),
       options?.stage === "free" ? firstParty : undefined);
-    if (!next || evaluatePaywallPolicy(next.href, env).decision !== "open") break;
+    if (!next) break;
+    const nextPolicy = evaluatePaywallPolicy(next.href, env);
+    // articleRedirect has already limited this to the same path and approved
+    // slash / www spelling. Never follow a different publisher or admin hold.
+    if (nextPolicy.decision !== "open" && !(options?.ordinaryScmp &&
+        nextPolicy.decision === "paywall_handoff" && nextPolicy.matchedPublisherDomain === "scmp.com")) break;
     await res.body?.cancel().catch(() => {});
     if (options?.beforeRedirect && !(await options.beforeRedirect())) return { reason: "eligibility_changed" };
     current = next;
@@ -128,6 +135,25 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
   const article = { ...result, canonical_url: url };
   if (!validPublicText(article, url) || canonical.origin !== candidate.origin || canonical.pathname.replace(/\/$/, "") !== candidate.pathname.replace(/\/$/, "")) return { reason: "incomplete_article" };
   return { reason: "public_full", article };
+}
+
+// An explicit public declaration for an exact SCMP article can clear the
+// legacy reader handoff. It cannot authorize Discover or another publisher.
+export async function inspectOrdinaryScmpArticle(url: string, env: ExtractEnv): Promise<ReadingInspection> {
+  const canonical = canonicalizeUrl(url);
+  if (!canonical || !firstPartyArticle(canonical, "scmp.com")) return { reason: "unreviewed_path" };
+  try {
+    const page = await fetchReviewedPage(canonical, env, true, {
+      stage: "free", sourceDomain: "scmp.com", ordinaryScmp: true,
+      feedTrailingSlash: new URL(url).pathname.endsWith("/"),
+    });
+    if (!page.html || !completeHtml(page.html)) return { reason: page.reason || "incomplete_html" };
+    const access = recoveryAccess(page.html, page.address).state;
+    if (access === "marked" || access === "blocked") return { reason: "access_denied" };
+    return await inspectPublicHtml(page.address, page.html, true);
+  } catch (error) {
+    return { reason: error instanceof Error && error.message === "restricted_article" ? "access_denied" : "unverified" };
+  }
 }
 
 export async function readPublicArticle(url: string, env: DiscoverEnv) {
