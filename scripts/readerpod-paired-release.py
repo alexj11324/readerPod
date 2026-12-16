@@ -1,5 +1,6 @@
 """Run the reviewed release as one process so its diagnostic signer never leaves RAM."""
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 import argparse
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.request
 
 import readerpod_current_capability as current_capability
+import readerpod_release_custody as custody
 from readerpod_release_signer import ReleaseSigner, OPERATOR_USER_AGENT
 
 def load_gate():
@@ -374,21 +376,24 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
         need(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main" and
              os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved" and
              os.environ.get("READERPOD_PRELAUNCH_DIRECT") == "explicitly-approved" and
-             plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
+             plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change
+             and re.fullmatch(r"[1-9][0-9]{0,19}", os.environ.get("GITHUB_RUN_ID","")),
              "not the reviewed protected prelaunch release")
         old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
-        need(old == current_capability.WORKER and plan["w0_source"] == current_capability.WORKER_SOURCE and
-             d0 == current_capability.DJANGO_IMAGE and plan["app_path"] == current_capability.APP_PATH and
-             d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= current_capability.PRIOR_NOT_BEFORE and
-             plan["migration_leaf_digest"] == current_capability.LEAF,
-             "unverified current-capability predecessor, artifact, schema or ticket expiry")
-        base_config = current_capability.unique_json((incumbent_infra / "wrangler.jsonc").read_bytes())
-        cut_config = current_capability.unique_json((w1_infra / "wrangler.jsonc").read_bytes())
-        current_capability.check_config(base_config, cut_config)
+        reader = custody.github_reader(os.environ["GITHUB_REPOSITORY"], current_capability.command)
+        baseline = custody.resolve(gate, reader, datetime.now(UTC))
+        custody.require_candidate(plan, baseline)
+        base_config, cut_config = custody.require_target(
+            current_capability.command, plan["source"], os.environ["REVIEWED_TARGET"], baseline.live,
+            current_capability.check_config,
+        )
+        need(custody.unique_json((incumbent_infra / "wrangler.jsonc").read_bytes()) == base_config
+             and custody.unique_json((w1_infra / "wrangler.jsonc").read_bytes()) == cut_config,
+             "release workspace does not match the authorized runtime trees")
         base = base_config["vars"]
         need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
         stage = Stage.INCUMBENT
-        current_capability.actual_incumbent(gate)
+        custody.check_live(gate, baseline, current_capability)
         incumbent_bindings = current_capability.binding_inventory(gate, old)
         stage = Stage.SIGNER
         with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
@@ -396,9 +401,10 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
             candidate = rendered(w1_infra,base,"W-D",signer,d1,gate)
             candidate["triggers"] = cut_config["triggers"]
             stage = Stage.UPLOAD
+            custody.require_current_main(reader, plan["source"])
             w1 = upload(w1_infra,candidate,gate)
             stage = Stage.PRE_CONTAINER
-            incumbent_revision = current_capability.actual_incumbent(gate)
+            incumbent_revision = custody.check_live(gate, baseline, current_capability)
             need(current_capability.binding_inventory(gate, w1) == incumbent_bindings,
                  "rendered Worker binding inventory changed")
             known_rollout = None
@@ -414,6 +420,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
 
             try:
                 stage = Stage.APPLY
+                custody.require_current_main(reader, plan["source"])
                 known_rollout = gate.apply(
                     change, {**plan, "expected_worker_in_phase": old, "expected_app_version": incumbent_revision},
                     "django-first",
@@ -425,6 +432,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                 check_position(gate,plan,old,d1)
                 owned_revision = current_rollout(old)
                 stage = Stage.ACTIVATE
+                custody.require_current_main(reader, plan["source"])
                 activate(w1_infra,w1)
                 stage = Stage.ACTIVE
                 check_position(gate,plan,w1,d1)
@@ -449,7 +457,8 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         check_position(gate,plan,old,d1)
                         current_rollout(old)
                         reverse={**plan,"from_digest":d1,"to_digest":d0,
-                                 "expected_worker_in_phase":old,"expected_app_version":owned_revision}
+                                 "expected_worker_in_phase":old,"expected_app_version":owned_revision,
+                                 "rollback_run_id":os.environ["GITHUB_RUN_ID"]}
                         rstage = Stage.RESTORE_IMAGE
                         receipt=gate.apply(change,reverse,"rollback-django")
                         step_need(gate.gate.VERSION.fullmatch(receipt.get("rollout_id","")), Reason.RECEIPT)
@@ -459,7 +468,12 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         check_position(gate,plan,old,d0)
                         rstage = Stage.DEEP
                         prove_restored_incumbent(gate,plan,old,d0)
+                        rollback_proof = custody.attest_rollback(
+                            gate, baseline, receipt["rollout_id"], change, os.environ["GITHUB_RUN_ID"],
+                            d1, current_capability,
+                        )
                         outcome = "exact_incumbent_deep_ready"
+                        print(json.dumps(rollback_proof), flush=True)
                         print("Restored exact incumbent Worker and running Django; deep readiness passed",flush=True)
                 except Exception as recovery:
                     outcome = f"failed rollback_stage={rstage.value} rollback_reason={safe_reason(recovery).value}"

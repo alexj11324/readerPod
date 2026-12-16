@@ -213,6 +213,7 @@ class DiscoverCatalogSourceDirectoryEntrySchema(Schema):
 
 class DiscoverCatalogSourceDirectoryResponseSchema(Schema):
     ok: bool
+    purpose: Literal["acquisition"] | None = None
     sources: list[DiscoverCatalogSourceDirectoryEntrySchema]
 
 
@@ -578,7 +579,7 @@ def _adapter_for_source(source: DiscoverySource) -> str:
     return "rss"
 
 
-def _polling_sources(*, lifecycle_only: bool = False) -> Iterator[DiscoverySource]:
+def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False) -> Iterator[DiscoverySource]:
     """An HTTP identifier is not sufficient evidence of a publisher feed."""
     rows = (
         DiscoverySource.objects.exclude(source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED)
@@ -587,6 +588,9 @@ def _polling_sources(*, lifecycle_only: bool = False) -> Iterator[DiscoverySourc
     )
     if lifecycle_only:
         rows = rows.only("feed_url", "is_active", "is_withdrawn")
+    elif acquisition:
+        rows = rows.only("feed_url", "is_active", "is_withdrawn", "discovery_method", "site_domain",
+                         "source_category", "source_kind", "name", "daily_candidate_budget")
     for row in rows:
         # Include real paused and withdrawn feeds to veto embedded defaults.
         if feed_identity_key(row.feed_url):
@@ -599,7 +603,7 @@ def _polling_sources(*, lifecycle_only: bool = False) -> Iterator[DiscoverySourc
     response={200: DiscoverCatalogSourceDirectoryResponseSchema},
     operation_id="getDiscoverCatalogSourceDirectory",
 )
-def get_discover_catalog_source_directory(request: Any):
+def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquisition"] | None = None):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
     authors_by_domain_feed: dict[str, dict[str, AuthorProfile | None]] = {}
 
@@ -613,26 +617,34 @@ def get_discover_catalog_source_directory(request: Any):
                 # A colliding exact claim is not a verified default byline.
                 claims[feed_key] = None
 
-    # Index once, avoiding both a catalog-sized IN clause and a scan per alias.
-    authors = AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url")
-    authors_by_id = authors.in_bulk()
-    for author in authors_by_id.values():
-        remember_author_feed(author, author.feed_url)
-    aliases = AuthorIdentity.objects.filter(
-        ~Q(feed_url="") | Q(platform="substack")
-    ).values_list("author_id", "feed_url", "platform", "domain")
-    feed_only = set()
-    for author_id, feed_url, platform, alias_domain in aliases:
-        if platform == "substack":
-            feed_only.update(substack_identity_domains([(alias_domain, feed_url)]))
-        author = authors_by_id.get(author_id)
-        if author:
-            remember_author_feed(author, feed_url)
+    if purpose == "acquisition":
+        # Body verification does not use authorship, titles or topics to grant
+        # admission. Retain the positive platform veto, without rebuilding all
+        # author identities, exact byline claims and source-topic payloads.
+        feed_only = substack_identity_domains(
+            AuthorIdentity.objects.filter(platform="substack").values_list("domain", "feed_url")
+        )
+    else:
+        # Index once, avoiding both a catalog-sized IN clause and a scan per alias.
+        authors = AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url")
+        authors_by_id = authors.in_bulk()
+        for author in authors_by_id.values():
+            remember_author_feed(author, author.feed_url)
+        aliases = AuthorIdentity.objects.filter(
+            ~Q(feed_url="") | Q(platform="substack")
+        ).values_list("author_id", "feed_url", "platform", "domain")
+        feed_only = set()
+        for author_id, feed_url, platform, alias_domain in aliases:
+            if platform == "substack":
+                feed_only.update(substack_identity_domains([(alias_domain, feed_url)]))
+            author = authors_by_id.get(author_id)
+            if author:
+                remember_author_feed(author, feed_url)
 
     entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
     used_slugs: set[str] = set()
     grouped_sources: dict[str, list[DiscoverySource]] = {}
-    for row in _polling_sources():
+    for row in _polling_sources(acquisition=purpose == "acquisition"):
         grouped_sources.setdefault(row.feed_url, []).append(row)
 
     for duplicates in grouped_sources.values():
@@ -673,7 +685,7 @@ def get_discover_catalog_source_directory(request: Any):
                 feed_url=source.feed_url,
                 adapter=_adapter_for_source(source),
                 source_category=category,
-                topics=list(source.default_topics or []),
+                topics=[] if purpose == "acquisition" else list(source.default_topics or []),
                 default_author=author.display_name if author else None,
                 kind=kind,
                 quality_weight=0.85,
@@ -683,7 +695,7 @@ def get_discover_catalog_source_directory(request: Any):
                 is_withdrawn=lifecycle_is_withdrawn,
             )
         )
-    return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=entries)
+    return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=entries, purpose=purpose)
 
 
 @router.get(

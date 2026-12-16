@@ -785,11 +785,13 @@ export async function fetchDiscoverCatalogSourceStates(
 }
 
 export async function fetchDiscoverCatalogSourceDirectory(
-  env: DiscoverCatalogPgSyncEnv, verification?: "current",
+  env: DiscoverCatalogPgSyncEnv, verification?: "current", purpose?: "acquisition",
 ): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
+  const path = "/catalog/source-directory" + (purpose ? "?purpose=" + purpose : "");
   const payload = (await fetchDiscoverCatalogGetJson(
-    env, "/catalog/source-directory", DJANGO_DIRECTORY_TIMEOUT_MS, verification,
-  )) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
+    env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification,
+  )) as { sources?: DiscoverCatalogSourceDirectoryEntry[]; purpose?: unknown } | null;
+  if (purpose && payload?.purpose !== purpose) return [];
   const rows = payload?.sources;
   if (!Array.isArray(rows)) return [];
   if (verification && rows.some(source => !source?.feed_url || !source.slug || !source.name ||
