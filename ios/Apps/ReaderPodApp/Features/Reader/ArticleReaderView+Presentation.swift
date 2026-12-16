@@ -101,6 +101,7 @@ extension ReaderScrollMetrics {
             let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
             nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
         }
+        guard nextFrames != blockFrames else { return false }
         blockFrames = nextFrames
         return true
     }

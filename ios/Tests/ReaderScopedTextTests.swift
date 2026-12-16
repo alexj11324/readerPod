@@ -2,7 +2,32 @@
 import Foundation
 import ReaderPodCore
 import Testing
+import XCTest
 @testable import ReaderPod
+
+final class ReaderCodeCopyBodyXCTests: XCTestCase {
+    @MainActor
+    func testCopyRequiresTheSameCurrentlyVisibleCodeBody() {
+        let rendered = ContentBlock(locatorID: "copy-fence", position: 0, blockType: "code",
+                                    plainText: "\te\u{0301}  \n")
+        var article = ReaderScopedTextTests().work("copy")
+        article.blocks = [rendered]
+        let unavailable = article.withoutPublishedBody()
+        XCTAssertEqual(unavailable.id, article.id)
+        XCTAssertEqual(unavailable.articleID, article.articleID)
+        XCTAssertEqual(unavailable.contentVersion, article.contentVersion)
+        XCTAssertEqual(unavailable.readOwnerKey, article.readOwnerKey)
+        XCTAssertEqual(unavailable.accessState, .metadataOnly)
+
+        let resolve = ArticleReaderView.currentCodeCopyText
+        XCTAssertEqual(resolve(rendered, article.blocks).map { Array($0.utf8) }, Array(rendered.plainText.utf8))
+        XCTAssertNil(resolve(rendered, unavailable.blocks))
+        XCTAssertNil(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
+                          blockType: "code", plainText: "\t\u{00E9}  \n")]))
+        XCTAssertNil(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
+                          blockType: "paragraph", plainText: rendered.plainText)]))
+    }
+}
 
 @Suite("Private reader text and delivery")
 @MainActor
@@ -10,7 +35,7 @@ struct ReaderScopedTextTests {
     private let paragraph = ContentBlock(
         locatorID: "p-1", position: 0, blockType: "paragraph", plainText: "A deep, snow-lined ravine."
     )
-    private func work(_ id: String) -> LibraryItemViewModel {
+    fileprivate func work(_ id: String) -> LibraryItemViewModel {
         LibraryItemViewModel(
             id: id, articleID: "article-\(id)", sourceType: .web,
             canonicalURL: "https://readerpod.invalid/common", sourceDomain: "fixture",

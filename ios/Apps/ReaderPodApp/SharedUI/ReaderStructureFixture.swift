@@ -66,6 +66,46 @@ A **[field guide](https://reference.example/long/original?section=reader#introdu
         return entries
     }
 
+    @MainActor static func installCopyAndScroll(_ store: ReaderPodAppStore, control: Bool) {
+        guard ReaderPodIsolatedAcceptance.requested else { return }
+        let firstCode = "\tlet literal = \"资料🙂 | 猫\"  \n\n    print(literal)\n    // preserve tail  "
+        let secondCode = "  SELECT 'emoji🙂';  \n\n\t-- second fence\n  -- second tail  "
+        let paragraphs = (0..<120).map { index in
+            let marker = String(format: "%03d", index)
+            var value = "Reader fixture anchor \(marker) · baseline prose. This is a fixed offline passage for checking scroll and stable block position. It is intentionally long enough to wrap in the ordinary reader."
+            if !control && index == 1 {
+                value += "\n\n| A | B |\n| --- | --- |\n| Reference | literal \\| pipe |"
+            }
+            if !control && index == 2 {
+                value += "\n\n```swift\n\(firstCode)\n```\n\n```\n\(secondCode)\n```"
+            }
+            return value
+        }
+        let source = MarkdownBlockProjector.project(markdown: paragraphs.joined(separator: "\n\n"))
+        guard let noteBlock = source.blocks.first(where: { $0.plainText.hasPrefix("Reader fixture anchor 003") }) else {
+            return
+        }
+        let card = DiscoverCardItem(
+            id: "isolated-reader-copy-scroll", articleID: "isolated-reader-copy-scroll-article",
+            canonicalURL: "https://reader-fixture.example/articles/code-and-scroll",
+            sourceName: "Reader fixture", sourceDomain: "reader-fixture.example", authors: [],
+            title: "Reader Copy & Scroll Fixture", summary: "", detectedLanguage: "en",
+            translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: 8, coverImageURL: nil,
+            editorialTone: .slate, topics: [], reasonKind: .editorialPick, reasonLabel: "Top Picks",
+            publishedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            blocks: source.blocks, contentKind: "article", bodyCompleteness: .full
+        )
+        let item = store.saveDiscoverCard(card, recordSaveSignal: false, suppressBanner: true)
+        store.languagePreferences.preferredReadLanguage = .en
+        store.languagePreferences.autoTranslateArticles = false
+        guard !control, let anchor = HighlightAnchorResolver.makeAnchor(
+            locatorID: noteBlock.locatorID, in: noteBlock.plainText,
+            selectedUTF16Range: UTF16TextRange(location: 0, length: 6),
+            track: .original, viewLanguage: "en", contentVersion: item.contentVersion
+        ) else { return }
+        store.upsertAnchoredAnnotation(item: item, anchor: anchor, noteBody: "Fixture replacement target")
+    }
+
     @MainActor static func install(_ store: ReaderPodAppStore) {
         guard ReaderPodIsolatedAcceptance.requested else { return }
         let source = MarkdownBlockProjector.project(markdown: markdown)

@@ -3,6 +3,18 @@ import os
 import Testing
 @testable import ReaderPodCore
 
+@Test func fencedCodeCanonicalClipboardBytesSurviveContentBlockCodable() throws {
+    let samples = [
+        "\tlet literal = \"资料🙂 | 猫\"  \n\n    print(literal)\n    // preserve tail  ",
+        "  SELECT 'emoji🙂';  \n\n\t-- second fence\n  -- second tail  "
+    ]
+    let source = "```swift\n\(samples[0])\n```\n\n```\n\(samples[1])\n```"
+    let blocks = MarkdownBlockProjector.project(markdown: source).blocks.filter { $0.blockType == "code" }
+    #expect(blocks.map { Array($0.plainText.utf8) } == samples.map { Array($0.utf8) })
+    let persisted = try JSONDecoder().decode([ContentBlock].self, from: JSONEncoder().encode(blocks))
+    #expect(persisted.map { Array($0.plainText.utf8) } == samples.map { Array($0.utf8) })
+}
+
 private struct ConformanceFixtureSuite: Decodable, Sendable {
     let schemaVersion: Int
     let contentFormat: String

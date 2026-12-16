@@ -141,13 +141,9 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private func updateVisibleBlocks(_ visibleIDs: [String]) {
-        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visibleIDs.isEmpty else { return }
-        let visibleSet = Set(visibleIDs)
-        guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
-        let blocks = displayBlocks
-        guard !blocks.isEmpty else { return }
-        guard scrollMetrics.updateVisibleBlocks(blocks, visible: visibleSet) else { return }
+    private func updateVisibleBlocks(_ blocks: [ContentBlock], visible: Set<String>) {
+        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visible.isEmpty else { return }
+        guard scrollMetrics.updateVisibleBlocks(blocks, visible: visible) else { return }
         recomputeViewportAnchors(blocks: blocks)
     }
 
@@ -287,6 +283,15 @@ public struct ArticleReaderView: View {
             if isCurrent() { clearGuardedBody(from: .retry) }
         }
     }
+    // A saved Reader can temporarily lose its visible body without changing
+    // owner, edition or item identity. A delayed Copy must use the current block.
+    static func currentCodeCopyText(for rendered: ContentBlock, in blocks: [ContentBlock]) -> String? {
+        guard rendered.blockType == "code",
+              let current = blocks.first(where: { $0.blockType == "code" && $0.locatorID == rendered.locatorID }),
+              current.plainText.utf8.elementsEqual(rendered.plainText.utf8) else { return nil }
+        return current.plainText
+    }
+
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private func refreshFindSnapshot() {
         findController.updateArticleSnapshot(signature: findSnapshotKey, scope: liveItem.textScope, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
@@ -298,6 +303,8 @@ public struct ArticleReaderView: View {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
                 let currentItem = liveItem
+                let renderedCopyScope = currentItem.textScope
+                let renderedCopyEpoch = store.readingEpoch
                 let blocks = displayBlocks
                 let lastProse = blocks.last(where: { $0.representsReadingText })?.locatorID
                 let previewTextBlocks = blocks.filter {
@@ -474,6 +481,18 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
+                                    onCopyCode: block.blockType == "code" ? {
+                                        #if canImport(UIKit)
+                                        let current = liveItem
+                                        guard readerOnScreen, store.readingEpoch == renderedCopyEpoch,
+                                              current.id == currentItem.id,
+                                              renderedCopyScope.isCurrent, current.textScope == renderedCopyScope,
+                                              let text = Self.currentCodeCopyText(for: block, in: displayBlocks) else { return }
+                                        UIPasteboard.general.string = text
+                                        showToast(icon: "doc.on.doc", message: "Code copied")
+                                        UIAccessibility.post(notification: .announcement, argument: "Code copied")
+                                        #endif
+                                    } : nil,
                                     onAskFolio: { selectedQuote in
                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
                                     },
@@ -532,11 +551,14 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { visibleIDs in
+                    guard store.readingEpoch == renderedCopyEpoch,
+                          renderedCopyScope == liveItem.textScope,
+                          renderedCopyScope.isCurrent else { return }
                     let locators = Set(visibleIDs)
-                    readingTextVisible = displayBlocks.contains { block in
+                    readingTextVisible = blocks.contains { block in
                         locators.contains(block.locatorID) && block.representsReadingText
                     }
-                    updateVisibleBlocks(visibleIDs)
+                    updateVisibleBlocks(blocks, visible: locators)
                 }
                 .readerPodSoftScrollEdges(hideTopEdge: showBrandMasthead && !isScrolledPastMasthead)
                 .toolbarColorScheme(
@@ -669,7 +691,10 @@ public struct ArticleReaderView: View {
                     clearGuardedBody(from: .retry)
                 }
             }
-            .onChange(of: store.readingEpoch) { _, _ in clearGuardedBody() }
+            .onChange(of: store.readingEpoch) { _, _ in
+                clearGuardedBody()
+                if toastState?.message == "Code copied" { toastState = nil }
+            }
             .onChange(of: readingWork, initial: true) { _, work in switchReadingWork(work) }
             .task(id: visit?.id) {
                 guard let current = visit else { return }

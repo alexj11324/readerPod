@@ -5,6 +5,25 @@ import SwiftUI
 import UIKit
 #endif
 
+#if DEBUG && targetEnvironment(simulator)
+/// Report the size that reached this actual SwiftUI Copy button to its existing
+/// accessibility element. Never changes a production or paired-test button.
+private struct ReaderCopyFixtureCategoryWitness: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var size
+    func body(content: Content) -> some View {
+        if ProcessInfo.processInfo.arguments.contains("--reader-copy-size-witness"),
+           ProcessInfo.processInfo.arguments.contains("--reader-performance-copy-qa"),
+           ReaderPodIsolatedAcceptance.requested,
+           ReaderPodLoopbackSession.active == nil,
+           ReaderPodIsolatedAcceptance.store != nil {
+            content.accessibilityValue(Text(verbatim: size == .large ? "Reader size: large" : size == .accessibility5 ? "Reader size: accessibility5" : "Reader size: unexpected"))
+        } else {
+            content
+        }
+    }
+}
+#endif
+
 /// Layout-stable paragraph & content block renderer for `ArticleReaderView`.
 ///
 /// Architectural guarantees:
@@ -37,6 +56,7 @@ struct ReaderContentBlockView: View {
     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
     let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
+    var onCopyCode: (() -> Void)? = nil
     let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
@@ -347,13 +367,33 @@ struct ReaderContentBlockView: View {
 
         case "code":
             VStack(alignment: .leading, spacing: 0) {
-                if let codeLanguage, !codeLanguage.isEmpty {
-                    Text(codeLanguage)
-                        .font(DesignTokens.Typography.captionSemibold)
+                HStack {
+                    if let codeLanguage, !codeLanguage.isEmpty {
+                        Text(codeLanguage)
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    }
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    #if canImport(UIKit)
+                    if let onCopyCode {
+                        let copyButton = Button(action: onCopyCode) {
+                            Label("Copy code", systemImage: "doc.on.doc")
+                                .labelStyle(.titleAndIcon)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.top, DesignTokens.Spacing.sm)
+                        .accessibilityIdentifier("reader.code.copy")
+                        #if DEBUG && targetEnvironment(simulator)
+                        copyButton.modifier(ReaderCopyFixtureCategoryWitness())
+                        #else
+                        copyButton
+                        #endif
+                    }
+                    #endif
                 }
+                .padding(.horizontal, DesignTokens.Spacing.md)
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(highlightedAttributedString(block.plainText, track: .original))
                         .font(.footnote.monospaced())

@@ -1695,6 +1695,99 @@ extension ReaderPodIsolatedJourneyUITests {
         try verifyWideReferenceTable(ax5: true)
     }
 
+
+    @MainActor func testReaderMixedFixtureTraversesCodeBoundaryAndReturnsToAnchor() throws {
+        try verifyReaderFixtureTraversal(control: false)
+    }
+
+    @MainActor func testReaderControlFixtureTraversesSameAnchors() throws {
+        try verifyReaderFixtureTraversal(control: true)
+    }
+
+    @MainActor private func verifyReaderFixtureTraversal(control: Bool) throws {
+        let app = control
+            ? launch("queue", "--reader-performance-copy-qa", "--reader-performance-control")
+            : launch("queue", "--reader-performance-copy-qa")
+        let row = firstWithLabel("Reader Copy & Scroll Fixture", app)
+        try require(row, "Missing the credentialless matched Reader fixture")
+        row.tap()
+        let initial = firstWithLabel("Reader fixture anchor 000", app)
+        try reveal(initial, in: app)
+        try require(initial, "Missing the shared start-of-Reader anchor")
+        let code = app.buttons.matching(identifier: "reader.code.copy")
+        if !control {
+            let boundary = code.element(boundBy: 1)
+            try reveal(boundary, in: app)
+            try require(boundary, "Mixed Reader must actually traverse the second code fence")
+        }
+        let terminal = firstWithLabel("Reader fixture anchor 003", app)
+        try reveal(terminal, in: app)
+        try require(terminal, "Missing the same post-boundary prose in both variants")
+        if control { XCTAssertFalse(code.firstMatch.exists) }
+        for _ in 0..<7 where !(initial.exists && initial.isHittable) { app.swipeDown() }
+        try require(initial, "Reversing the scroll must return to the same prose anchor")
+        if control { XCTAssertFalse(code.firstMatch.exists) }
+    }
+
+    @MainActor func testFencedCodeCopyAndReadingPosition() throws {
+        try verifyFencedCodeCopy(ax5: false)
+    }
+
+    @MainActor func testFencedCodeCopyAndReadingPositionAX5() throws {
+        try verifyFencedCodeCopy(ax5: true)
+    }
+
+    @MainActor private func verifyFencedCodeCopy(ax5: Bool) throws {
+        let category = ax5 ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"
+        let expectedSize = ax5 ? "Reader size: accessibility5" : "Reader size: large"
+        let app = launch("queue", "--reader-performance-copy-qa", "--reader-copy-size-witness",
+                         "-UIPreferredContentSizeCategoryName", category)
+        let row = firstWithLabel("Reader Copy & Scroll Fixture", app)
+        try require(row, "Missing isolated code fixture")
+        row.tap()
+        let copy = app.buttons.matching(identifier: "reader.code.copy")
+        let note = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "reader_block_note_pin_")).firstMatch
+        let samples = [
+            "\tlet literal = \"资料🙂 | 猫\"  \n\n    print(literal)\n    // preserve tail  ",
+            "  SELECT 'emoji🙂';  \n\n\t-- second fence\n  -- second tail  "
+        ]
+        for (index, expected) in samples.enumerated() {
+            let button = copy.element(boundBy: index)
+            // The previous note sits below both fences. Return above it before
+            // asking the shared downward-only reveal helper to find fence two.
+            if index > 0 {
+                for _ in 0..<7 where !(button.exists && button.isHittable) { app.swipeDown() }
+            }
+            try reveal(button, in: app)
+            try require(button, "Missing scoped Copy code action")
+            XCTAssertEqual(button.label, "Copy code")
+            XCTAssertEqual(button.value as? String, expectedSize,
+                           "The actual SwiftUI Copy button did not receive the expected Dynamic Type size")
+            let before = button.frame
+            XCTAssertGreaterThanOrEqual(before.width, 44)
+            XCTAssertGreaterThanOrEqual(before.height, 44)
+            button.tap()
+            XCTAssertTrue(app.staticTexts["Code copied"].firstMatch.waitForExistence(timeout: 3))
+            XCTAssertEqual(button.frame.minY, before.minY, accuracy: 2, "Copy moved the reading position")
+            try reveal(note, in: app)
+            note.tap()
+            let editor = app.textViews.firstMatch
+            try require(editor, "Expected the existing multiline note editor")
+            editor.press(forDuration: 0.8)
+            let selectAll = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Select All")).firstMatch
+            try require(selectAll, "Use the system edit action; no clipboard getter")
+            selectAll.tap()
+            let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Paste")).firstMatch
+            try require(paste, "Missing native Paste action")
+            paste.tap()
+            XCTAssertTrue((editor.value as? String)?.utf8.elementsEqual(expected.utf8) == true,
+                          "Native paste did not preserve exact canonical code")
+            app.buttons["Cancel"].tap()
+            let discard = app.buttons["Discard Changes"].firstMatch
+            try require(discard, "Fixture note must not be written")
+            discard.tap()
+        }
+    }
     @MainActor private func verifyWideReferenceTable(ax5: Bool) throws {
         let app = launchLinkJourney("--reader-structure-qa", ax5: ax5)
         let row = firstWithLabel("Reference Tables", app)

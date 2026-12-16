@@ -14,6 +14,7 @@ struct ReaderPodLoopbackSession: Sendable {
     static let active: Self? = {
         let info = ProcessInfo.processInfo
         guard info.arguments.contains("--isolated-reader-qa"),
+              !info.arguments.contains("--reader-performance-copy-qa"),
               let actor = info.environment["READERPOD_SYNTHETIC_ACTOR"],
               ["a", "b"].contains(actor),
               Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String == "http://127.0.0.1:9",
@@ -74,6 +75,10 @@ enum ReaderPodIsolatedAcceptance {
         }
         guard !args.contains("--empty-library") else { return store }
         #if targetEnvironment(simulator)
+        if args.contains("--reader-performance-copy-qa") {
+            ReaderStructureFixture.installCopyAndScroll(store, control: args.contains("--reader-performance-control"))
+            return store
+        }
         if args.contains("--reader-structure-qa") {
             ReaderStructureFixture.install(store)
             return store
