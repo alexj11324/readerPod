@@ -15,7 +15,8 @@ import Testing
         ("GET", "publishers/asset/fixture.png", .artwork),
         ("GET", "reader-audio/audio/voices?lang=en", .voices),
         ("POST", "reader-audio/audio/synthesize", .synthesis),
-        ("POST", "feeds/fetch", .feed)
+        ("POST", "feeds/fetch", .feed),
+        ("POST", "extract", .extract)
     ]
     for (method, path, purpose) in examples {
         let url = try #require(URL(string: path, relativeTo: URL(string: base.absoluteString + "/"))?.absoluteURL)

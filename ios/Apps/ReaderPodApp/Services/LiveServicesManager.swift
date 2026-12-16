@@ -210,6 +210,21 @@ public enum LiveServicesManager {
         productReadLease == lease && preparedProductLease == lease
     }
 
+    static func requireProductAdmission() async throws -> ProductReadLease {
+        guard let lease = productReadLease else { throw URLError(.userAuthenticationRequired) }
+        if !hasProductAdmission(lease) {
+            do {
+                guard try await preparedProductToken() != nil else { throw URLError(.userAuthenticationRequired) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw URLError(.userAuthenticationRequired)
+            }
+        }
+        guard hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
+        return lease
+    }
+
     static func signedProductRequest(
         _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
     ) async throws -> (URLRequest, ProductReadLease) {

@@ -1520,6 +1520,7 @@ public final class ReaderPodAppStore {
         guard !isHealingIncompleteQueueItems else { return }
         isHealingIncompleteQueueItems = true
         defer { isHealingIncompleteQueueItems = false }
+        guard let lease = try? await LiveServicesManager.requireProductAdmission() else { return }
 
         purgePoisonedGmailItems()
         deduplicateLibraryItems()
@@ -1542,6 +1543,7 @@ public final class ReaderPodAppStore {
             return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape || isVideoArticleMissingVideoBlock
         }
         for candidate in candidates.prefix(6) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             healQueueAttemptedItemIDs.insert(candidate.id)
             await ensureExtractedIfPlaceholder(for: candidate.id)
         }
@@ -1557,12 +1559,14 @@ public final class ReaderPodAppStore {
         }
         var didUpdateArtwork = false
         for pod in podcastsMissingArtwork.prefix(12) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             podcastArtworkAttemptedItemIDs.insert(pod.id)
             if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
                 title: pod.title,
                 author: pod.authorsDisplay,
                 canonicalURL: pod.canonicalURL
             ) {
+                guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
                 PodcastArtworkCache.store(
                     url: artworkURL,
                     itemID: pod.id,
@@ -1584,6 +1588,7 @@ public final class ReaderPodAppStore {
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
             var resolvedAuthorID = candidate.authorID
