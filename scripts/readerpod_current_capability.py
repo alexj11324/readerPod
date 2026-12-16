@@ -4,7 +4,6 @@ import json
 import re
 import subprocess
 import time
-from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
@@ -12,33 +11,33 @@ from pathlib import Path
 from zipfile import ZipFile
 
 REPOSITORY = "alexj11324/readerpod"
-WORKER = "2c0ea623-e931-4a86-b94f-f65a711f8d4f"
-WORKER_SOURCE = "2f2681b7eb31eec81b2e1e23719e8c866e458699"
-WORKER_INFRA = "a108d09ac239c9c5626c97c5a79e7be4639bd072"
-DJANGO_SOURCE = "eab04f4c70e094b358ff047d99da47357fbd566c"
-DJANGO_TREE = "c02545ba94c5f8c02a029ff11051c32b3a5a1bbb"
-DJANGO_ARTIFACT = "29f0f4f779d94536da20790a01bf99e09ca54545416dd981cef0b4c5a795bfdd"
-DJANGO_IMAGE = "sha256:07b1ccddace5782fba79246e8cf212f9f3abacbb40a6c3c3ae2a8a9c84087e25"
-DJANGO_PRIOR_IMAGE = "sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1e0aefe6d8258e7"
+WORKER = "304b2f49-abe8-41a1-b016-ec16d7d5c8af"
+WORKER_SOURCE = "1bd1859dd4ba81c1c351d1c65d53aa7ae9d98793"
+WORKER_INFRA = "f13e1ce9a78045dc70fb119cf3380195348fe67f"
+DJANGO_SOURCE = WORKER_SOURCE
+DJANGO_TREE = "d5a9d7f0a3d39d4080069a86897486211fc81bfd"
+DJANGO_ARTIFACT = "265aae872c61634910d5594f2019bd8d74e62b76d6e2d14d280276e852c1e335"
+DJANGO_IMAGE = "sha256:95e0e62a5c4e7a2d41d4dece0884d9b6dd834092a567ded369caf4ce505257a3"
+DJANGO_PRIOR_IMAGE = "sha256:07b1ccddace5782fba79246e8cf212f9f3abacbb40a6c3c3ae2a8a9c84087e25"
 LEAF = "sha256:283997a6e389345ea533405af4a1acc7daf131d959ff9cee8d507062fcf90e66"
 APP_PATH = "/containers/applications/a03c8db2-aa89-47ab-939a-b02854a3196d"
-ROLLOUT = "f7222426-2177-422f-826f-f4e965264499"
-DJANGO_APP_REVISION = 137
-TARGET_REVIEW = "ef1ebae2b66f2db4299b24c43ab325e1961c0e3d"
-TARGET_BACKEND = "d5a9d7f0a3d39d4080069a86897486211fc81bfd"
-TARGET_INFRA = "f13e1ce9a78045dc70fb119cf3380195348fe67f"
-ARCHIVE_SHA = "1c0c46317fbd3bfd5930bc3d74a96e02293c658653e07c97be598bc49e7d762d"
-PRIOR_ARTIFACT = 16950941559
-W_RUN = 49694213087
-W_JOB = 153075276022
-D_RUN = 49691759413
-RUN_STEP = "Activate the exact signed FT Worker without a Container or schema mutation"
-CHECK_STEP = "Verify exact already-converged FT build, protected job, source and CI"
-RUN_STEP_NUMBER = 7
-SIGNED_AT = "2026-12-16T01:37:46.7622582Z"
+ROLLOUT = "a31552fb-36f7-496d-8281-60dc2dc7d876"
+DJANGO_APP_REVISION = 138
+TARGET_REVIEW = "5cdd13b37594219357931987258fb395da04ef84"
+TARGET_BACKEND = "3084c2da76e236d00ce0a40f7f50681cd314e35a"
+TARGET_INFRA = "41355c1aae2977c65a22bb835ba6fd0ac80ec65c"
+ARCHIVE_SHA = "ba8eba09e5ddc5861d548618790b96409b4c53d4c92199cd5e1bf3e475790bb5"
+PRIOR_ARTIFACT = 16961091407
+W_RUN = 49713726370
+W_JOB = 153140263099
+D_RUN = 49713354889
+RUN_STEP = "Direct prelaunch replacement, no bridge and no migration authority"
+CHECK_STEP = "Validate predecessor custody and install locked isolated dependencies"
+RUN_STEP_NUMBER = 8
+SIGNED_AT = "2026-12-16T03:56:15.4176382Z"
 PRIOR_NOT_BEFORE = datetime.fromisoformat(SIGNED_AT).timestamp() + 1920
 QUARTER_HOUR = "*/15 * * * *"
-LEGACY = "0 5 * * *"
+PREVIOUS_CHANGE = "readerpod-current-296-314-receipt-20261216"
 
 
 def require(ok, message):
@@ -56,12 +55,8 @@ def unique_json(raw):
 
 
 def check_config(previous, target):
-    require(previous.get("triggers", {}).get("crons") == [QUARTER_HOUR, LEGACY],
-            "unexpected stock schedules")
-    reviewed = deepcopy(previous)
-    reviewed["triggers"]["crons"] = [QUARTER_HOUR]
-    require(target == reviewed, "out-of-scope Worker configuration change")
-    target["triggers"]["crons"] = [QUARTER_HOUR, LEGACY]
+    require(previous.get("triggers", {}).get("crons") == [QUARTER_HOUR], "unexpected stock schedule")
+    require(target == previous, "out-of-scope Worker configuration change")
 
 
 def command(argv, maximum=1_000_000):
@@ -123,7 +118,7 @@ def check_prior_manifest(raw, candidate):
                 "unexpected protected prior archive contents")
         previous = unique_json(archive.read("manifest.json"))
     require(previous.get("source") == DJANGO_SOURCE and previous.get("artifact_id") == DJANGO_ARTIFACT
-            and previous.get("change_id") == "readerpod-ft-302-20261216"
+            and previous.get("change_id") == PREVIOUS_CHANGE
             and previous.get("from_digest") == DJANGO_PRIOR_IMAGE and previous.get("to_digest") == DJANGO_IMAGE
             and previous.get("migration_leaf_digest") == LEAF
             and previous.get("app_path") == APP_PATH, "prior Django manifest did not bind the current image")
@@ -141,8 +136,8 @@ def github_proof(repository, candidate):
     def read(path):
         return unique_json(command(["gh", "api", f"{root}/{path}"]))
 
-    check_run(read(f"runs/{W_RUN}"), run=W_RUN, source=WORKER_SOURCE, workflow=454612785,
-              path=".github/workflows/resume-readerpod-worker.yml")
+    check_run(read(f"runs/{W_RUN}"), run=W_RUN, source=WORKER_SOURCE, workflow=454588242,
+              path=".github/workflows/deploy-readerpod-paired-protected.yml")
     jobs = read(f"runs/{W_RUN}/attempts/1/jobs")
     require(jobs.get("total_count") == len(jobs.get("jobs", [])), "incomplete predecessor job list")
     selected = [job for job in jobs["jobs"] if job.get("id") == W_JOB]
@@ -151,11 +146,13 @@ def github_proof(repository, candidate):
     steps = job.get("steps", [])
     activation = [step for step in steps if step.get("name") == RUN_STEP]
     require(job.get("run_id") == W_RUN and job.get("head_sha") == WORKER_SOURCE
-            and job.get("name") == "ft-owned-forward" and job.get("status") == "completed"
+            and job.get("name") == "paired" and job.get("status") == "completed"
             and job.get("conclusion") == "success" and len(activation) == 1
             and sum(step.get("name") == CHECK_STEP and step.get("status") == "completed"
                     and step.get("conclusion") == "success" for step in steps) == 1
-            and activation[0].get("number") == RUN_STEP_NUMBER,
+            and activation[0].get("number") == RUN_STEP_NUMBER
+            and sum(step.get("name") == "Activate Worker bridge, roll Django, and activate exact paired Worker"
+                    and step.get("conclusion") == "skipped" for step in steps) == 1,
             "protected activation step identity mismatch")
     # Capture (never display) the official step plaintext; GitHub group markers
     # elsewhere in that stream contain terminal escapes. Do not parse gh run
@@ -181,7 +178,7 @@ def github_proof(repository, candidate):
 def schedules_unchanged(gate):
     payload = gate.cf("GET", f"/workers/scripts/{gate.WORKER}/schedules")
     rows = payload if isinstance(payload, list) else payload.get("schedules", [])
-    require(isinstance(rows, list) and sorted(row.get("cron", "") for row in rows) == [QUARTER_HOUR, LEGACY],
+    require(isinstance(rows, list) and sorted(row.get("cron", "") for row in rows) == [QUARTER_HOUR],
             "live schedules are not the unchanged current-capability baseline")
 
 
@@ -244,7 +241,7 @@ def owned_completed_rollout(gate, app_path, rollout_id, worker, from_digest, to_
 
 def actual_incumbent(gate):
     revision, app, deployment = owned_completed_rollout(
-        gate, APP_PATH, ROLLOUT, WORKER, DJANGO_PRIOR_IMAGE, DJANGO_IMAGE, "readerpod-ft-302-20261216",
+        gate, APP_PATH, ROLLOUT, WORKER, DJANGO_PRIOR_IMAGE, DJANGO_IMAGE, PREVIOUS_CHANGE,
         expected_revision=DJANGO_APP_REVISION,
     )
     fleet = gate.gate.normalize(gate.A, gate.WORKER, deployment, app, gate.cf("GET", f"{APP_PATH}/instances-v2"))

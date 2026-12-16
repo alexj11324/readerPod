@@ -71,7 +71,7 @@ def trial(fault=None,override=None):
         assert phase=="W-D" and digest==d1
         return {}
     def upload(_p, config, _g):
-        assert config["triggers"]["crons"] == [current.QUARTER_HOUR, current.LEGACY]
+        assert config["triggers"]["crons"] == [current.QUARTER_HOUR]
         calls.append("upload-W1")
         return w1
     def activate(p,worker):
@@ -118,7 +118,7 @@ def trial(fault=None,override=None):
         p=path.parent.parent/"infra"
         w0=Path(stack.enter_context(tempfile.TemporaryDirectory()))
         config=json.loads((p/"wrangler.jsonc").read_text())
-        config["triggers"]["crons"]=[current.QUARTER_HOUR,current.LEGACY]
+        config["triggers"]["crons"]=[current.QUARTER_HOUR]
         (w0/"wrangler.jsonc").write_text(json.dumps(config))
         try:
             r=m.run_prelaunch_direct(observed,plan["change_id"],w0,p)
@@ -168,7 +168,7 @@ def versions_only_commands():
 
     observed = []
     simulation_gate = SimpleNamespace(WORKER="fixture-worker",gate=SimpleNamespace(VERSION=m.re.compile(r"[a-f0-9-]{36}")))
-    config = {"triggers":{"crons":[current.QUARTER_HOUR,current.LEGACY]}}
+    config = {"triggers":{"crons":[current.QUARTER_HOUR]}}
     def command(_infra,args,*,output=None):
         observed.append(args[:2])
         if output is not None:
