@@ -58,6 +58,7 @@ import {
 } from "./google-news";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+  AUTHOR_REGISTRY_FRESH_TTL_MS,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   authorRegistryByIdKey,
   canonicalizeIdentityUrl,
@@ -5764,32 +5765,37 @@ export function countEditorialBibliographyWorks(
         published_at?: string | null;
         summary?: string | null;
       }>
-    | undefined
+    | undefined,
+  stopAt = Number.POSITIVE_INFINITY,
 ): number {
   if (!Array.isArray(articles)) return 0;
-  return articles.filter((article) => {
+  let count = 0;
+  for (const article of articles) {
     // Count only items that pass objective editorial hygiene. Intermediate archive/index
     // extraction can see catalog, event, chrome, or award-news links before createArticleAppender
     // drops them; counting those rows here would prematurely stop archive/targeted discovery.
-    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) return false;
+    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) continue;
     const kind = normalizeAuthorContentKind(article.content_kind, {
       url: article.url,
       title: article.title,
       audioUrl: article.audio_url,
       authoritative: article.kind_authoritative === true,
     });
-    if (kind === "article" || kind === "newsletter") return true;
     // X timeline volume is not bibliography evidence. Only a positive long-form proof —
     // FxTwitter's article object or a structural `/article/` URL — may satisfy the textual target.
-    return kind === "x_article" && hasVerifiedXArticleEvidence(article);
-  }).length;
+    if (kind === "article" || kind === "newsletter" || (kind === "x_article" && hasVerifiedXArticleEvidence(article))) {
+      count++;
+      if (count >= stopAt) break;
+    }
+  }
+  return count;
 }
 
 function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boolean {
   return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
 }
 
-function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
+export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
   if (rssOnlyPublication(record)) return false;
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
   // Precision healing is independent of the textual-count target: a registry can be inflated
@@ -5818,20 +5824,12 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
     if (cause) return true;
     if (edge.recall_exhausted !== true) return true;
   }
-  const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
-  const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
-  const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
-  if (!needsBackfill) return false;
-  if (record.bibliography_exhausted === true) {
-    // Exhaustion is only terminal for records written by the current discovery strategy.
-    // Older registries may have been marked exhausted before targeted byline/publication-index
-    // discovery existed; those sparse records must be revalidated once instead of staying frozen.
-    return (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
-  }
-  // Revalidate until the textual bibliography reaches the documented initial target (20)
-  // or a legitimate terminal exhausted marker exists. Podcast/video appearances are useful
-  // supplemental works, but they must not satisfy the requirement to find the author's articles.
-  return true;
+  // Exact current exhaustion is already the decision unless earlier checks found
+  // unresolved evidence. Otherwise, only a threshold count is needed on this hot path.
+  if (record.bibliography_exhausted === true &&
+      (record.bibliography_discovery_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION) return false;
+  return (!record.avatar_r2_key && !record.avatar_source_url) ||
+    countEditorialBibliographyWorks(record.articles, MIN_SUFFICIENT_ARTICLES) < MIN_SUFFICIENT_ARTICLES;
 }
 
 export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "native_rss" | "none"; articles: ReadonlyArray<unknown> }): boolean {
@@ -5925,9 +5923,13 @@ async function enqueueIncompleteAuthorRevalidation(
   record: AuthorRegistryRecord,
   env: AuthorResolveEnv | undefined,
   ctx: ExecutionContext | undefined,
-  params?: { articleUrl?: string | null; handle?: string | null }
+  params?: { articleUrl?: string | null; handle?: string | null; isStale?: boolean }
 ): Promise<void> {
-  if (!shouldRevalidateIncompleteAuthorRecord(record)) return;
+  // Only direct profile reads can retry an exact failed cold-start stub.
+  // Keep its cooldown and evidence identity stable across profile entry points.
+  const retryFailedColdStart = params?.isStale === true && !rssOnlyPublication(record) &&
+    record.enrichment_status === "failed" && record.source === "cold_start_zero_verification";
+  if (!retryFailedColdStart && !shouldRevalidateIncompleteAuthorRecord(record)) return;
   const legacyExhaustedStrategy =
     record.bibliography_exhausted === true &&
     (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
@@ -5938,14 +5940,14 @@ async function enqueueIncompleteAuthorRevalidation(
       authorId: record.author_id,
       domain: record.domain,
       authorName: record.display_name,
-      articleUrl: params?.articleUrl ?? record.unresolved_direct_article_url ?? null,
-      handle: params?.handle ?? null,
+      articleUrl: retryFailedColdStart ? null : params?.articleUrl ?? record.unresolved_direct_article_url ?? null,
+      handle: retryFailedColdStart ? null : params?.handle ?? null,
       trigger: "incomplete_revalidate",
       // Strategy-upgrade revalidation uses a forced refresh when it runs, but still respects
       // the incomplete-revalidation negative cache. Automatic paid discovery must never bypass
       // cost dedup; only an explicit user-initiated refresh may do that.
-      forceRefresh: legacyExhaustedStrategy || precisionHealRequired,
-      dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
+      forceRefresh: !retryFailedColdStart && (legacyExhaustedStrategy || precisionHealRequired),
+      dedupTtlMs: retryFailedColdStart ? AUTHOR_REGISTRY_FRESH_TTL_MS : INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
     },
     ctx
   ).catch(() => ({ enqueued: false, reason: "enqueue_error" }));
@@ -11487,7 +11489,7 @@ export async function enrichAuthorAndPersist(
 // ============================================================================
 
 /**
- * `GET /v1/authors/:authorId` — O(1) <100ms Author Registry read with Stale-While-Revalidate.
+ * `GET /v1/authors/:authorId` — Author Registry read with bounded repair for incomplete records.
  */
 export async function handleAuthorById(
   request: Request,
@@ -11515,33 +11517,7 @@ export async function handleAuthorById(
     lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
   }
 
-  if (lookup.isStale) {
-    const enqueuePromise = enqueueAuthorEnrichJob(
-      env,
-      {
-        authorId: lookup.record.author_id,
-        domain: lookup.record.domain,
-        authorName: lookup.record.display_name,
-        trigger: "stale_revalidate",
-        forceRefresh: true,
-      },
-      ctx
-    ).catch(() => {});
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(enqueuePromise);
-    } else {
-      await enqueuePromise;
-    }
-    const stalePayload = formatRegistryRecordAsPayload(lookup.record, {
-      requestUrl: request.url,
-      env,
-      fromCache: true,
-      staleWhileRevalidate: true,
-    });
-    return buildAuthorJsonResponse(stalePayload, "STALE");
-  }
-
-  await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx);
+  await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx, { isStale: lookup.isStale });
 
   const freshPayload = formatRegistryRecordAsPayload(lookup.record, {
     requestUrl: request.url,
@@ -11549,7 +11525,7 @@ export async function handleAuthorById(
     fromCache: true,
     staleWhileRevalidate: false,
   });
-  return buildAuthorJsonResponse(freshPayload, "HIT");
+  return buildAuthorJsonResponse(freshPayload, lookup.isStale ? "STALE" : "HIT");
 }
 
 // These endpoints return provider JSON, not HTML or a generic JSON Feed.
@@ -12607,7 +12583,7 @@ export async function handleAuthorArticlesPage(
 
 /**
  * `GET /v1/authors/resolve?domain=&author=&author_id=&handle=&url=&refresh=`
- * Registry-first (<100ms) read-through with 24h SWR, falling back on cold miss to
+ * Registry-first read-through, falling back on cold miss to
  * Layer 1 (RSSHub/Native RSS) -> Layer 2 (Firecrawl Cloud) -> Layer 3 (Registry + R2 Avatar CDN).
  */
 export async function handleAuthorResolve(
@@ -12651,37 +12627,10 @@ export async function handleAuthorResolve(
       if (lookup.didAutoHeal) {
         lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
       }
-      if (lookup.isStale) {
-        const enqueuePromise = enqueueAuthorEnrichJob(
-          env,
-          {
-            authorId: lookup.record.author_id,
-            domain: lookup.record.domain,
-            authorName: rawAuthor || lookup.record.display_name,
-            articleUrl: rawArticleUrl,
-            handle: rawHandle,
-            trigger: "stale_revalidate",
-            forceRefresh: true,
-          },
-          ctx
-        ).catch(() => {});
-        if (ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(enqueuePromise);
-        } else {
-          await enqueuePromise;
-        }
-        const stalePayload = formatRegistryRecordAsPayload(lookup.record, {
-          requestUrl: request.url,
-          env,
-          fromCache: true,
-          staleWhileRevalidate: true,
-        });
-        return buildAuthorJsonResponse(stalePayload, "STALE");
-      }
-
       await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx, {
         articleUrl: rawArticleUrl,
         handle: rawHandle,
+        isStale: lookup.isStale,
       });
 
       const freshPayload = formatRegistryRecordAsPayload(lookup.record, {
@@ -12690,7 +12639,7 @@ export async function handleAuthorResolve(
         fromCache: true,
         staleWhileRevalidate: false,
       });
-      return buildAuthorJsonResponse(freshPayload, "HIT");
+      return buildAuthorJsonResponse(freshPayload, lookup.isStale ? "STALE" : "HIT");
     }
   }
 

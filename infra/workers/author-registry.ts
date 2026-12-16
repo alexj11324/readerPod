@@ -11,9 +11,8 @@ import { authorFetch } from "./author-budget";
  *   - `authors/by-same-as/<sha256(canonical_url)>.json` -> `{ author_id }` pointer
  *   - `authors/avatars/<sha256>.<ext>` -> R2-mirrored author portrait (magic-byte + Content-Type
  *     validated, <= 2MB, served via `GET /v1/authors/avatar/:key` with 7-day immutable caching)
- *   - Freshness TTL: 24 hours. Stale records return IMMEDIATELY (<100ms) with
- *     `stale_while_revalidate: true`, `enrichment_status: "stale_refreshing"`, and enqueue
- *     async `{ kind: "author_enrich" }` on `IMPORT_QUEUE`.
+ *   - Freshness classification TTL: 24 hours. Age alone does not re-enrich a cached author.
+ *     Request handlers admit bounded repairs only for known incomplete records.
  */
 
 import { getContainer } from "@cloudflare/containers";
