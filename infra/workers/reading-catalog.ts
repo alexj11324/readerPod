@@ -59,7 +59,7 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 // always wins. A curator cannot authorize a new host by describing it as its own.
 export async function activeReadingSources(
   env: DiscoverEnv, mode: "active" | "withdrawn" = "active", publicationFacts?: ReadonlySet<string>,
-  purpose?: "acquisition",
+  purpose?: "acquisition", acquisitionSourceDomain?: string,
 ) {
   const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", purpose);
   if (!rows.length) return null;
@@ -74,18 +74,37 @@ export async function activeReadingSources(
       s.slug === item.source_slug && sourceStateDigest(s) === item.daily_feed_key &&
       s.domain === item.source_domain);
   }
+  // Restrict an ordinary first-party acquisition to its exact captured
+  // domain and all folded feed peers. Cross-labelled peers can still veto.
+  // The transport has already validated every row, including negative aliases.
+  const feedFamily = (value: string) => normalizeDiscoverDirectoryFeedKey(value).toLowerCase();
+  const families = acquisitionSourceDomain ? new Set(rows.filter(row =>
+    row.domain.trim().toLowerCase() === acquisitionSourceDomain).map(row => feedFamily(row.feed_url))) : null;
+  const sourceRows = families ? rows.filter(row => families.has(feedFamily(row.feed_url))) : rows;
+  const curated = families ? CURATED_DISCOVER_SOURCES.filter(row => families.has(feedFamily(row.feedUrl)))
+    : CURATED_DISCOVER_SOURCES;
   const facts = publicationFacts ?? await rssOnlyOrigins(env.CONTENT_BUCKET);
   const current = new Map<string, boolean>();
-  for (const row of rows) {
+  for (const row of sourceRows) {
     const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
     current.set(key, current.get(key) !== false && row.is_active === true && row.is_withdrawn === false);
   }
-  const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
+  const sources = mergeDiscoverSourceDirectories(curated, sourceRows)
     .filter(s => s.sourceCategory !== "substack" && !discoverOwnerPaywallHeld(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
-  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
-    // The same label or host can designate a replacement feed. A stale
-    // selection cannot acquire, authorize recovery or survive withdrawal.
-    if (s.slug !== item.source_slug || sourceStateDigest(s) !== item.daily_feed_key) return false;
+  const bySlug = new Map<string, typeof sources>();
+  for (const source of sources) {
+    const group = bySlug.get(source.slug);
+    if (group) group.push(source);
+    else bySlug.set(source.slug, [source]);
+  }
+  const digests = new Map<(typeof sources)[number], string>();
+  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) &&
+    (bySlug.get(item.source_slug) ?? []).some(s => {
+    // Resolve each exact publisher identity once per current observation.
+    // Per-item eligibility and every live authority boundary still run.
+    let digest = digests.get(s);
+    if (digest === undefined) digests.set(s, digest = sourceStateDigest(s));
+    if (digest !== item.daily_feed_key) return false;
     if (item.content_kind === "podcast_episode") {
       return s.adapter === "apple_podcasts_episodes" && s.kind === "podcast" &&
         s.domain === item.source_domain && chartEpisode(item);
@@ -338,7 +357,13 @@ async function verifyArticles(
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
     const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
-    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", undefined, purpose)) : directory;
+    const item = purpose === "acquisition" && candidates.length === 1 ? candidates[0] : undefined;
+    const capturedDomain = item && !item.catalog_source_id && item.source_slug && item.daily_feed_key &&
+      "direct_publisher" in item && item.direct_publisher === true && firstPartyArticle(item.canonical_url, item.source_domain)
+      ? item.source_domain : undefined;
+    const active = directory === undefined
+      ? await (publication?.directory() ?? activeReadingSources(env, "active", undefined, purpose, capturedDomain))
+      : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {

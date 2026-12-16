@@ -6,7 +6,7 @@ import { runDailyReading, scheduleDailyReading, supplementalLimits } from "../da
 import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
 import { PUBLISHED_READING_KEY, READING_TTL, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
 import { handleWebExtract } from "../extract.ts";
-import { canReadLink } from "../reading-catalog.ts";
+import { activeReadingSources, canReadLink } from "../reading-catalog.ts";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 
 const day = new Date().toISOString().slice(0,10);
@@ -4016,4 +4016,58 @@ test("an ordinary head redirect does not delegate cursor scope to a different or
   assert.equal(state.continuation,undefined);
   assert.equal(state.etag,undefined);
   assert.deepEqual(requests,[source.feedUrl,landing]);
+});
+
+test("captured first-party identity stays exact across 30 links, a repoint and negative peers", async t => {
+  const f = await setup(t, []);
+  const original = globalThis.fetch;
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", (request, options) => {
+    if (String(request).endsWith("/source-directory?purpose=acquisition")) ++reads;
+    return original(request, options);
+  });
+  const ordinary = Array.from({length: 30}, (_, i) => article("known-" + i));
+  const sample = () => activeReadingSources(f.env, "active", undefined, "acquisition", site);
+  const accepted = await sample();
+  assert.equal(ordinary.filter(i => accepted(i, true)).length, 30);
+  assert.equal(reads, 1);
+  assert.equal(accepted({...ordinary[0], daily_feed_key: undefined}, true), false);
+  assert.equal(accepted({...ordinary[0], source_slug: "unrelated"}, true), false);
+  assert.equal(accepted({...ordinary[0], canonical_url:"https://other.example.net/articles/x"}, true), false);
+
+  f.directoryRows = [{...f.directory, feed_url: f.directory.feed_url + "?rotated=1"}];
+  const repointed = await sample();
+  assert.equal(ordinary.filter(i => repointed(i, true)).length, 0);
+  f.directoryRows = [f.directory, {...f.directory, feed_url: f.directory.feed_url + "#veto",
+    slug: "veto", domain: "another-label.example.org", is_active: false, is_withdrawn: true}];
+  const vetoed = await sample();
+  assert.equal(ordinary.filter(i => vetoed(i, true)).length, 0);
+  assert.equal(reads, 3);
+  assert.equal(f.assessments.length, 0);
+  assert.equal(f.calls.length, 0);
+});
+
+test("30 registered first-party queue jobs preserve all current authority checks and normal publication", async t => {
+  const f = await setup(t, Array.from({length: 30}, (_, i) => "registered-article-" + i));
+  f.env.FIRECRAWL_DAILY_ENABLED = "false";
+  const origin = globalThis.fetch;
+  let acquisitionChecks = 0, ordinaryChecks = 0;
+  t.mock.method(globalThis, "fetch", (request, options) => {
+    const url = String(request);
+    if (url.endsWith("/source-directory?purpose=acquisition")) acquisitionChecks++;
+    if (url.endsWith("/source-directory") || url.endsWith("/source-states")) ordinaryChecks++;
+    return origin(request, options);
+  });
+  const queued = await startFree(f);
+  assert.equal(queued.length, 30);
+  assert.equal(ordinaryChecks, 1);
+  const assessmentCalls = f.assessments.length;
+  f.tasks.push(...queued);
+  await f.drain();
+  assert.equal(acquisitionChecks, 60, "ordinary origin and proof commit remain separate");
+  assert.equal(f.calls.length, 30);
+  assert.equal(f.assessments.length, assessmentCalls);
+  await f.execute(cycle);
+  const published = await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(new Set(published.items.map(i => i.canonical_url)), new Set(f.items.map(i => i.canonical_url)));
 });
