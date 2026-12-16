@@ -3893,3 +3893,117 @@ test("an empty first feed page with a valid next cursor survives another source 
   assert.equal((await state()).continuation,undefined);
   assert.deepEqual(requests.filter(([url])=>url.startsWith(paged.feedUrl)),[[paged.feedUrl,null],[next,null],[next,null]]);
 });
+
+for(const mode of ["paginated","clipped","index"]){
+  test("incomplete source coverage retains previously assessed exact source rows: "+mode,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const source=mode==="index"?{...(await import("../publication-index.ts")).PUBLICATION_INDEXES[0],dailyCandidateBudget:1}
+      : {slug:"existing",domain:"existing-source.example.org",feedUrl:"https://existing-source.example.org/rss",
+          adapter:"rss",name:"Synthetic Existing Publisher",topics:["science"],kind:"publisher",isActive:true,
+          qualityWeight:0.8,dailyCandidateBudget:5};
+    const url=suffix=>"https://"+source.domain+"/world/fictional-"+suffix;
+    const entry=suffix=>"<item><title>Synthetic Detailed Report "+suffix+"</title><link>"+url(suffix)+
+      "</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>";
+    const card=(target,i)=>({post:{author:{handle:source.domain},record:{createdAt:now},
+      embed:{external:{title:"Synthetic Detailed Report "+i,uri:target}}}});
+    const rss=(entry,next="")=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Witness Journal</title>'+
+      next+entry+"</channel></rss>";
+    let first=true;
+    t.mock.method(globalThis,"fetch",async (value,init)=>{
+      const target=String(value);
+      if(target.startsWith("https://reut.rs/")){
+        assert.equal(init.method,"HEAD");
+        return new Response(null,{status:302,headers:{location:url("resolved-"+target.at(-1))}});
+      }
+      assert.equal(target,source.feedUrl);
+      if(mode==="index")return Response.json({feed:first?[card(url("retained"),"old")]:
+        [card(url("current"),"new"),...Array.from({length:7},(_,i)=>card("https://reut.rs/hold"+i,i))]});
+      if(first)return new Response(rss(entry("retained")));
+      if(mode==="paginated")return new Response(rss(entry("current"),'<atom:link rel="next" href="'+source.feedUrl+'?page=2"/>'));
+      return new Response('<rss><channel><title>Clipped Witness</title>'+entry("current")+
+        '<item><title>Unfinished'+("z".repeat(4*1024*1024))+'</title></item></channel></rss>');
+    });
+    const opts=offset=>({dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10)});
+    const prior=await refreshDiscoverCatalog(f.env,undefined,[source],opts(0));
+    assert.equal(prior.items.length,1);
+    prior.items[0].jev_assessed=true;
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify(prior));
+    first=false;
+    const current=await refreshDiscoverCatalog(f.env,undefined,[source],opts(1));
+    assert.ok(current.items.some(item=>item.canonical_url===url("current")));
+    assert.ok(current.items.some(item=>item.canonical_url===url("retained")&&item.jev_assessed));
+  });
+}
+
+for(const platform of ["native","configured","previously-learned","new-generator","json-feed"]){
+  test("head-only channel never stages or requests an advertised archive page: "+platform,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const domain=platform==="native"?"synthetic-discover-only.substack.com":"synthetic-feed-only.example.org";
+    const source={slug:"feed-only-paging",domain,feedUrl:"https://"+domain+"/feed",
+      adapter:"rss",name:"Synthetic RSS-only publication",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:5,...(platform==="configured"?{sourceCategory:"substack"}:{})};
+    if(platform==="previously-learned")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([domain]));
+    const root=source.feedUrl, next=root+"?page=2", calls=[];
+    const internalFetch=globalThis.fetch;
+    t.mock.method(globalThis,"fetch",async (value,init)=>{
+      if(new URL(String(value)).hostname==="backend.example")return internalFetch(value,init);
+      calls.push(String(value));
+      assert.equal(String(value),root);
+      if(platform==="json-feed")return Response.json({version:"https://jsonfeed.org/version/1.1",
+        title:"Synthetic JSON publisher",next_url:next,items:[{id:"one",url:"https://"+domain+"/article/first",
+          title:"One Fictional JSON Feed Article",date_published:now,content_text:"Fictional fixture."}]});
+      const body='<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic Feed-only</title>'+
+        (platform==="new-generator"?"<generator>Substack</generator>":"")+
+        '<atom:link rel="next" href="'+next+'"/><item><title>One Fictional RSS Newsletter</title>'+
+        '<link>https://'+domain+'/p/first</link><author>Fictional Author</author><pubDate>'+
+        new Date(now).toUTCString()+"</pubDate></item></channel></rss>";
+      return new Response(body,{headers:{etag:'"head"'}});
+    });
+    const collect=offset=>refreshDiscoverCatalog(f.env,undefined,[source],{
+      dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+    });
+    const initial=await collect(0);
+    assert.equal(initial.items.length,1,"allow fresh head metadata");
+    const state=await f.read("discover/source-state/v1.json");
+    assert.equal(state[source.slug].continuation,undefined);
+    assert.equal(state[source.slug].etag,undefined,"the RSS-only prefix is not a complete feed");
+    if(platform==="new-generator"){
+      // A pending page staged before RSS-only discovery cannot slip through
+      // the next run even with a real prior coverage digest.
+      state[source.slug].captureCoverage=readingDigest(JSON.stringify(initial.items.map(row=>row.canonical_url).sort()));
+      state[source.slug].continuation={url:next,origin:new URL(root).origin,seen:[readingDigest(root)],etag:'"head"'};
+      await f.bucket.put("discover/source-state/v1.json",JSON.stringify(state));
+    }
+    await collect(1);
+    assert.deepEqual(calls,[root,root],"the next scheduled poll remains on the feed head");
+  });
+}
+
+test("an ordinary head redirect does not delegate cursor scope to a different origin",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const domain="enrolled-head.example.org";
+  const source={slug:"enrolled-origin",domain,feedUrl:"https://"+domain+"/rss",adapter:"rss",
+    name:"Synthetic Enrolled Head",topics:["science"],kind:"publisher",isActive:true,qualityWeight:0.8,dailyCandidateBudget:5};
+  const landing="https://alternate-head.example.org/rss", page=landing+"?page=2", requests=[];
+  const internalFetch=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(new URL(url).hostname==="backend.example")return internalFetch(input,init);
+    requests.push(url);
+    if(url===source.feedUrl)return new Response(null,{status:302,headers:{location:landing}});
+    assert.equal(url,landing);
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic Journal</title>'+
+      '<atom:link rel="next" href="'+page+'"/><item><title>One Current Fictional Paper</title>'+
+      '<link>https://'+domain+'/articles/fictional</link><pubDate>'+new Date(now).toUTCString()+
+      "</pubDate></item></channel></rss>");
+  });
+  const snapshot=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  assert.equal(snapshot.items.length,1);
+  const state=(await f.read("discover/source-state/v1.json"))[source.slug];
+  assert.equal(state.continuation,undefined);
+  assert.equal(state.etag,undefined);
+  assert.deepEqual(requests,[source.feedUrl,landing]);
+});

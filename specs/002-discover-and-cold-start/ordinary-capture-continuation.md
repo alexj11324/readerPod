@@ -8,10 +8,15 @@ with fresh and already-waiting work interleaved. Never publish unassessed
 metadata from this path.
 
 A conditional response is usable only for the exact source and committed raw
-catalog coverage. An explicitly paginated feed checkpoints its next same-origin
-cursor in the existing source state after durable capture. The next scheduled
-collection resumes it; no unrelated origin request or page validator may stand
-in for the original head validator. Bytes lost to the wire limit, malformed
+catalog coverage. An eligible, explicitly paginated ordinary publisher RSS/Atom
+feed checkpoints its next cursor in existing source state after durable capture,
+bound to the enrolled feed's exact origin; a head redirect does not delegate
+page scope. The next scheduled collection resumes it; no unrelated origin
+request or page validator may stand in for the original head validator. RSS-only
+(including Substack and its verified custom domains) and author-owned feeds
+remain head-only. Publication index URLs are not paged by this contract.
+An incomplete response or pending continuation preserves previously captured
+rows from the same exact source. Bytes lost to the wire limit, malformed
 structure, a blocked continuation and an interrupted fetch are incomplete, not
 proof of source totals. Reuse only the proven complete prefix, never a cut-off
 entry. No additional subscription, crawler, or recommendation pool is added. The approved publication index captures all

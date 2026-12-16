@@ -3852,6 +3852,7 @@ async function fetchSingleFeed(
   runDate?: string,
   completeRss = false,
   durableCapture = false,
+  knownFeedOnly?: ReadonlySet<string>,
 ): Promise<{
   source: DiscoverSourceDef;
   items: DiscoverCatalogArticle[];
@@ -3934,7 +3935,12 @@ async function fetchSingleFeed(
       };
     }
     // A legacy ETag alone says nothing about this channel's platform.
-    const continuation = durableCapture ? prevState?.continuation : undefined;
+    const mayContinue = durableCapture && source.sourceCategory !== "substack" &&
+      !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+    const origin = new URL(source.feedUrl).origin;
+    const pending = prevState?.continuation;
+    const continuation = mayContinue && pending?.origin === origin && sameScopedFeedPage(pending.url, origin)
+      ? pending : undefined;
     const useValidators = (!durableCapture || (!!prevState?.captureCoverage && !continuation)) &&
       source.adapter !== "xworkmind_ranking" &&
       (source.adapter === "apple_podcasts_episodes" || prevState?.platformChecked);
@@ -4013,10 +4019,13 @@ async function fetchSingleFeed(
     const items = feedArticles(channel, source, nowIso, completeRss, durableCapture);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
-    const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
-      ? [source.domain, publisherHost(finalUrl)] : [];
-    const next = durableCapture ? channel?.next_page_url : undefined;
-    const origin = continuation?.origin ?? new URL(finalUrl).origin;
+    const feedOnlyChannel = substackChannel(channel?.generator, source.feedUrl, finalUrl);
+    const origins = feedOnlyChannel && !source.isLinkAggregator ? [source.domain, publisherHost(finalUrl)] : [];
+    // Learn channel authority from the head before staging any next page.
+    // Native, configured, and previously verified RSS-only feeds stay head-only.
+    const advertised = channel?.next_page_url;
+    const next = mayContinue && channel?.format !== "json" && !feedOnlyChannel && sameScopedFeedPage(finalUrl, origin)
+      ? advertised : undefined;
     const seen = durableCapture ? [...new Set([...continuation?.seen ?? [], readingDigest(finalUrl)])] : [];
     const nextCursor = next && !envelope?.clipped && sameScopedFeedPage(next, origin) && !seen.includes(readingDigest(next))
       ? { url: next, origin, seen, etag: continuation ? continuation.etag : etag,
@@ -4025,9 +4034,9 @@ async function fetchSingleFeed(
       source, items, settlement, rawEntries: channel ? rawCount : undefined, ok: items.length > 0 || (durableCapture && !!channel),
       rssOnlyOrigins: origins, etag: continuation ? continuation.etag : etag,
       lastModified: continuation ? continuation.lastModified : lastModified,
-      captureComplete: durableCapture && !!channel && !!envelope && !envelope.clipped && !next,
+      captureComplete: durableCapture && !!channel && !envelope.clipped && !advertised,
       captureContinued: !!continuation, continuation: nextCursor,
-      failure: envelope?.clipped ? "partial_feed" : next && !nextCursor ? "feed_continuation_unavailable"
+      failure: envelope.clipped ? "partial_feed" : advertised && !nextCursor ? "feed_continuation_unavailable"
         : items.length ? undefined : "no_eligible_items",
     };
   } catch {
@@ -4455,6 +4464,10 @@ export async function refreshDiscoverCatalog(
       sourcesByDomain.set(domain, group);
     }
     const domainGroups = Array.from(sourcesByDomain.values());
+    const declarations = directorySources
+      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
+      .map(s => s.domain);
+    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) : undefined;
     const captureScope = durableCapture ? readingDigest(JSON.stringify(activeSources.map(
       source => sourceStateDigest(source)
     ).sort())) : "";
@@ -4529,7 +4542,7 @@ export async function refreshDiscoverCatalog(
                   ...(interruptedIndex ? { indexContinuation: interruptedIndex } : {}) }
               : sourceStates[source.slug];
             groupResults.push(await fetchSingleFeed(source, nowIso, state,
-              scheduled ? options?.observer : undefined, runDateUtc, capture, capture || captureIndex));
+              scheduled ? options?.observer : undefined, runDateUtc, capture, capture || captureIndex, feedOnlyBase));
           }
           return groupResults;
         })
@@ -4552,17 +4565,19 @@ export async function refreshDiscoverCatalog(
       }
     }
     if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
-    const declarations = directorySources
-      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
-      .map(s => s.domain);
     const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
-    const feedOnly = await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observedOrigins]);
+    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observedOrigins]);
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
-    // Seed with prior legitimate items from sources that returned 304 or failed transiently
+    // Partial observations never replace an exact source's prior raw cohort.
     const refreshedSourceSlugs = new Set<string>();
     for (const res of settled) {
-      if (res.ok && !res.notModified && !res.captureContinued && res.items.length > 0) {
+      const missingRssCoverage = durableCapture && ordinaryRss(res.source) && !res.captureComplete;
+      const index = res.indexEvidence;
+      const missingIndexCoverage = durableCapture && res.source.adapter === "publication_index" &&
+        (!!res.indexContinuation?.pending.length || !!(index && (index.partial || index.malformed || index.unavailable)));
+      if (res.ok && !res.notModified && !res.captureContinued && !missingRssCoverage && !missingIndexCoverage && res.items.length > 0) {
         refreshedSourceSlugs.add(res.source.slug);
       }
     }
