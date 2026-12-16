@@ -3,7 +3,10 @@ import io
 import zipfile
 
 import pytest
+from django.test import Client
 
+from apps.accounts.erasure_boundary import FrozenOwner, freeze_admitted_erasure_owner
+from apps.extended import service as extended_service
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
     ExportDeliveryLog,
@@ -20,6 +23,7 @@ from apps.extended.service import (
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import content_store
+from apps.sync.models import ErasureRequest
 
 
 def _auth(token: str, **extra: str) -> dict[str, str]:
@@ -267,6 +271,62 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
         },
     )
     assert imp_after.status_code == 401
+
+
+@pytest.mark.django_db
+def test_a_document_parse_in_flight_cannot_publish_after_its_owner_freezes(
+    ext_users, settings, monkeypatch,
+):
+    owner, peer = ext_users["alice"], ext_users["bob"]
+    test_secret = "synthetic-upload-finalization"
+    settings.WORKER_SHARED_SECRET = test_secret
+    app = Client()
+
+    def headers(user):
+        return {"X-Worker-Secret": test_secret, "X-ReaderPod-Api-User-Id": user.clerk_user_id}
+
+    def staged(user, kind, raw):
+        info = extended_service.create_document_upload(
+            user=user, asset_kind=kind, filename=f"sample.{kind}", file_size_bytes=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(), idempotency_key=f"fixture-document-{kind}",
+        )
+        doc = ExtendedDocument.objects.get(pk=info["document_id"])
+        document_binary_store.put_bytes(doc.r2_binary_key, raw)
+        return doc
+
+    def complete(user, doc):
+        return app.post(f"/v1/extended/documents/{doc.id}/complete", headers=headers(user))
+
+    existing = staged(owner, "pdf", _build_sample_pdf())
+    assert complete(owner, existing).status_code == 202
+    existing.refresh_from_db()
+
+    epub_bytes = _build_sample_epub()
+    own_epub = staged(owner, "epub", epub_bytes)
+    peer_epub = staged(peer, "epub", epub_bytes)
+    job = ErasureRequest.objects.create(user_id=owner.id)
+    parse = extended_service._parse_epub_bytes
+
+    def parse_and_freeze(data):
+        result = parse(data)
+        assert freeze_admitted_erasure_owner(job_id=job.id, owner_id=owner.id, verified_subject=owner.clerk_user_id)
+        return result
+
+    monkeypatch.setattr(extended_service, "_parse_epub_bytes", parse_and_freeze)
+    response = complete(owner, own_epub)
+    own_epub.refresh_from_db()
+    assert own_epub.article_id is None
+    assert own_epub.r2_locator_map_key is None
+    assert response.status_code == 401
+    with pytest.raises(FrozenOwner):
+        extended_service.serialize_document_status(existing)
+
+    other = complete(peer, peer_epub)
+    assert other.status_code == 202
+    assert other.json()["asset_kind"] == "epub"
+    assert other.json()["signed_binary_url"]
+    assert other.json()["signed_locator_map_url"]
+    assert document_binary_store.get_bytes(peer_epub.r2_binary_key) == epub_bytes
 
 
 @pytest.mark.django_db

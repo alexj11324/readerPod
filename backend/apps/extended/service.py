@@ -774,6 +774,21 @@ def create_document_upload(
         }
 
 
+def _fail_document_upload(
+    doc: ExtendedDocument, *, owner_subject: str, code: str, drm_rejected: bool = False,
+) -> ExtendedDocument:
+    with owner_grant(owner_subject):
+        fields = ["status", "error_code", "updated_at"]
+        if drm_rejected:
+            document_binary_store.delete_object(doc.r2_binary_key)
+            doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
+            fields.append("drm_status")
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = code
+        doc.save(update_fields=fields)
+    return doc
+
+
 def complete_document_upload(
     *, user: UserProfile, document_id: UUID, raw_bytes: bytes | None = None
 ) -> ExtendedDocument | None:
@@ -783,10 +798,7 @@ def complete_document_upload(
 
     data = raw_bytes if raw_bytes is not None else document_binary_store.get_bytes(doc.r2_binary_key)
     if data is None:
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "binary_not_uploaded"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(doc, owner_subject=user.clerk_user_id, code="binary_not_uploaded")
 
     base_title = os.path.splitext(doc.original_filename)[0] or "Uploaded Document"
     try:
@@ -795,19 +807,15 @@ def complete_document_upload(
         else:
             parsed = _parse_pdf_bytes(data, fallback_title=base_title)
     except DrmRejectedError:
-        document_binary_store.delete_object(doc.r2_binary_key)
-        doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "drm_encrypted_rejected"
-        doc.save(update_fields=["drm_status", "status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(
+            doc, owner_subject=user.clerk_user_id, code="drm_encrypted_rejected", drm_rejected=True,
+        )
     except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "document_parse_failed"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(doc, owner_subject=user.clerk_user_id, code="document_parse_failed")
 
-    with transaction.atomic():
+    # Parsing is read-only and may take time. Recheck at the existing atomic
+    # private write boundary so the admitted fence cannot overtake these writes.
+    with owner_grant(user.clerk_user_id):
         article = CanonicalArticle.objects.create(
             source_type=doc.asset_kind,
             canonical_url=f"document://{doc.asset_kind}/{doc.id}",
@@ -885,16 +893,17 @@ def complete_document_upload(
 
 
 def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
-    signed_bin = (
-        document_binary_store.build_signed_url(doc.r2_binary_key, method="get_object")
-        if doc.drm_status == ExtendedDocument.DrmStatus.DRM_FREE
-        else None
-    )
-    signed_loc = (
-        document_binary_store.build_signed_url(doc.r2_locator_map_key, method="get_object")
-        if doc.r2_locator_map_key
-        else None
-    )
+    with owner_grant(doc.user.clerk_user_id):
+        signed_bin = (
+            document_binary_store.build_signed_url(doc.r2_binary_key, method="get_object")
+            if doc.drm_status == ExtendedDocument.DrmStatus.DRM_FREE
+            else None
+        )
+        signed_loc = (
+            document_binary_store.build_signed_url(doc.r2_locator_map_key, method="get_object")
+            if doc.r2_locator_map_key
+            else None
+        )
     return {
         "document_id": doc.id,
         "article_id": doc.article_id,
