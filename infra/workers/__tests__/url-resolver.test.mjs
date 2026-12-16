@@ -236,6 +236,74 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     }
   });
 
+  it("does not start publisher extraction after a known wrapper resolves past the import handoff", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalSetTimeout = globalThis.setTimeout;
+    let expireImport;
+    let releaseWrapper;
+    let wrapperEntered;
+    const hold = new Promise((resolve) => { releaseWrapper = resolve; });
+    const entered = new Promise((resolve) => { wrapperEntered = resolve; });
+    const originPaths = [];
+    const containerPaths = [];
+
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay !== 8_000 || expireImport) return originalSetTimeout(fn, delay, ...args);
+      expireImport = fn;
+      return originalSetTimeout(() => {}, 60_000);
+    };
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      originPaths.push(target);
+      if (target !== APPLE_NEWS_WSJ_URL) {
+        throw new Error("publisher work must not start after import handoff");
+      }
+      wrapperEntered();
+      await hold;
+      return new Response(APPLE_NEWS_WSJ_FIXTURE, {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    };
+    setContainerFetchForTests(async (request) => {
+      const path = new URL(request.url).pathname;
+      containerPaths.push(path);
+      assert.equal(path, "/v1/library/imports");
+      assert.equal((await request.json()).url, APPLE_NEWS_WSJ_URL);
+      return Response.json({ deduplicated: false }, { status: 201 });
+    });
+    try {
+      const pending = worker.fetch(new Request("https://api.getreaderpod.app/v1/library/imports", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer fixture-clerk",
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idem-apple-late-01",
+        },
+        body: JSON.stringify({ url: APPLE_NEWS_WSJ_URL, saved_via: "manual" }),
+      }), { WORKER_SHARED_SECRET: "fixture-import-secret" }, { waitUntil() {} });
+      let harnessTimeout;
+      try {
+        await Promise.race([entered, new Promise((_, reject) => {
+          harnessTimeout = originalSetTimeout(() => reject(new Error("wrapper was not reached")), 2_000);
+        })]);
+      } finally {
+        clearTimeout(harnessTimeout);
+      }
+      assert.equal(typeof expireImport, "function");
+      expireImport();
+      assert.equal((await pending).status, 201);
+      releaseWrapper();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
+    } finally {
+      releaseWrapper();
+      globalThis.fetch = originalFetch;
+      globalThis.setTimeout = originalSetTimeout;
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("POST /v1/library/imports rewrites Apple News URL to canonical publisher URL for deduplication and preserves original_url", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {

@@ -823,7 +823,7 @@ export async function handleLibraryImportWithEdgeSSOT(
         }
       } : undefined;
       const extractResp = await Promise.race<Response | null>([
-        handleWebExtract(extractReq, env, ctx, lookup),
+        handleWebExtract(extractReq, env, ctx, lookup, () => fallbackStarted),
         timeoutPromise,
       ]);
       if (extractResp && extractResp === existingImport) return extractResp;

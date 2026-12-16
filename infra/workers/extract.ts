@@ -4541,7 +4541,8 @@ export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
   ctx?: ExecutionContext,
-  existingImport?: () => Promise<Response | null>
+  existingImport?: () => Promise<Response | null>,
+  didImportFallbackStart?: () => boolean
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4637,6 +4638,10 @@ export async function handleWebExtract(
         forceRefresh: body.force_refresh,
         context: body.context,
       });
+
+      // An in-flight resolver may finish after this import handed off to Django.
+      // Do not start a new publisher or provider phase from the abandoned result.
+      if (didImportFallbackStart?.()) return new Response(null, { status: 499 });
 
       if (urlResolution.status === "blocked") {
         return Response.json(
