@@ -92,11 +92,10 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         if !annieCard.waitForExistence(timeout: 4) {
             app.swipeUp()
         }
-        if annieCard.waitForExistence(timeout: 5) {
-            annieCard.tap()
-            let authorNameText = app.staticTexts["Annie Lowrey"].firstMatch
-            XCTAssertTrue(authorNameText.waitForExistence(timeout: 6), "Tapping a writer card must open AuthorDetailView for that canonical writer")
-        }
+        XCTAssertTrue(annieCard.waitForExistence(timeout: 5), "Add Sources must expose the canonical Annie Lowrey writer card")
+        annieCard.tap()
+        let authorNavigationBar = app.navigationBars["Annie Lowrey"].firstMatch
+        XCTAssertTrue(authorNavigationBar.waitForExistence(timeout: 6), "Tapping a writer card must open AuthorDetailView for that canonical writer")
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
