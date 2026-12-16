@@ -40,6 +40,7 @@ type StopCheckpoint = {
   kind: "origin_authority_unavailable";
   run_id: string;
   cursor: number;
+  index_page?: number;
   request_etag: string;
   plan_etag: string;
   position_etag: string | null;
@@ -184,10 +185,11 @@ async function acquireLease(env: Env, key: string) {
   return lease.etag;
 }
 
-async function cleanOriginBoundary(env: Env, prefix: string, cursor: number) {
+async function cleanOriginBoundary(env: Env, prefix: string, cursor: number, page = 0) {
+  const key = sourcePageKey(cursor, page);
   const [capture, submitted] = await Promise.all([
-    env.CONTENT_BUCKET.get(prefix + "capture-" + cursor + ".json"),
-    env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + cursor + "-", limit: 1 }),
+    env.CONTENT_BUCKET.get(prefix + "capture-" + key + ".json"),
+    env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + key + "-", limit: 1 }),
   ]);
   return !capture && !submitted.truncated && submitted.objects.length === 0;
 }
@@ -207,10 +209,12 @@ async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollect
   ]);
   const bound = await request?.json<ManualDiscoverCollectionJob>();
   const view = await position?.json<Position>();
+  const page = saved.index_page ?? 0;
   if (!bound || !same(bound, owner) || !request?.etag || request.etag !== saved.request_etag ||
       !plan?.etag || plan.etag !== saved.plan_etag || (position?.etag ?? null) !== saved.position_etag ||
-      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0) return false;
-  return cleanOriginBoundary(env, prefix, saved.cursor);
+      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0 ||
+      !Number.isSafeInteger(page) || page < 0 || page !== (view?.indexPage ?? 0)) return false;
+  return cleanOriginBoundary(env, prefix, saved.cursor, page);
 }
 
 async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
@@ -313,7 +317,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   }
   const leaseKey = prefix + "lease";
   const lease = await acquireLease(env, leaseKey);
-  let originBoundary: { cursor: number; positionEtag: string | null } | undefined;
+  let originBoundary: { cursor: number; page: number; positionEtag: string | null } | undefined;
   try {
     const global = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
     if (!global || !same(global, job) || await bucket.get(prefix + "hold.json")) return "denied";
@@ -328,7 +332,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
     const page = position.indexPage ?? 0;
     if (!Number.isSafeInteger(page) || page < 0) throw new Error("invalid_manual_position");
-    if (position.offset === 0 && page === 0) originBoundary = { cursor: position.cursor, positionEtag: stored?.etag ?? null };
+    if (position.offset === 0) originBoundary = { cursor: position.cursor, page, positionEtag: stored?.etag ?? null };
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
@@ -412,18 +416,21 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         // Authority was explicitly refused immediately before an unstarted
         // origin. The existing leased cursor must also prove nothing at this
         // boundary was captured or handed to the catalog queue.
-        const [owner, request, plan] = await Promise.all([
+        const [owner, request, plan, position, currentLease] = await Promise.all([
           bucket.get(ACTIVE_KEY), bucket.get(prefix + "request.json"), bucket.get(prefix + "plan.json"),
+          bucket.get(prefix + "position.json"), bucket.get(leaseKey),
         ]);
         const global = await owner?.json<ManualDiscoverCollectionJob>();
         const bound = await request?.json<ManualDiscoverCollectionJob>();
         if (!originBoundary || !owner?.etag || !global || !same(global, job) ||
             !request?.etag || !bound || !same(bound, job) || !plan?.etag ||
-            !await cleanOriginBoundary(env, prefix, originBoundary.cursor)) {
+            currentLease?.etag !== lease || (position?.etag ?? null) !== originBoundary.positionEtag ||
+            !await cleanOriginBoundary(env, prefix, originBoundary.cursor, originBoundary.page)) {
           throw new Error("manual_terminal_checkpoint_unverified");
         }
         const terminal: StopCheckpoint = {
           kind: "origin_authority_unavailable", run_id: job.run_id, cursor: originBoundary.cursor,
+          ...(originBoundary.page ? { index_page: originBoundary.page } : {}),
           request_etag: request.etag, plan_etag: plan.etag, position_etag: originBoundary.positionEtag,
           active_etag: owner.etag, lease_etag: lease, held_at: stamp(),
         };

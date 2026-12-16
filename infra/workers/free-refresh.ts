@@ -97,6 +97,7 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
   if (partial) {
     await bucket.put(prefix + "/partial.json", JSON.stringify({
       reason: "source_continuation_remaining", pending_sources: snapshot.operator_pending_sources,
+      ...(snapshot.operator_incomplete_sources ? { incomplete_sources: snapshot.operator_incomplete_sources } : {}),
       metadata_handed_off: items.length, keys, paid_review: "not_attempted",
     }));
     return;

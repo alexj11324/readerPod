@@ -257,6 +257,7 @@ export interface DiscoverCatalogArticle {
 export interface DiscoverCatalogSnapshot {
   /** Private selective-operator snapshot only; never a daily completion receipt. */
   operator_pending_sources?: number;
+  operator_incomplete_sources?: number;
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
   collection_verified_empty?: true;
@@ -4236,7 +4237,10 @@ export function isRecentAssessment(item: DiscoverCatalogArticle) {
   return age >= 0 && age < 7 * 86400_000;
 }
 
-type SourceCaptureBatch = Awaited<ReturnType<typeof fetchSingleFeed>>[];
+type SourceCaptureRow = Awaited<ReturnType<typeof fetchSingleFeed>> & {
+  operatorIncomplete?: { reason: "source_continuation_gone" | "source_continuation_incomplete"; cursor?: FeedContinuation };
+};
+type SourceCaptureBatch = SourceCaptureRow[];
 type FeedReviewMetrics = Awaited<ReturnType<typeof assessCatalogBatch>>;
 type CaptureWork = {
   day: string;
@@ -4375,12 +4379,13 @@ async function readOperatorSource(
   const digest = sourceStateDigest(source);
   const key = prefix + "/source-" + digest + ".json";
   const existing = await bucket.get(key);
-  const previous = await existing?.json<Awaited<ReturnType<typeof fetchSingleFeed>>>();
+  const previous = await existing?.json<SourceCaptureRow>();
   if (existing && (!existing.etag || !previous || sourceStateDigest(previous.source) !== digest)) {
     throw Error("discover_operator_capture_unbound");
   }
   const mayContinue = permitsFeedContinuation(source, feedOnly);
-  const restrictedPrior = !mayContinue && !!(previous?.continuation || previous?.captureContinued);
+  const restrictedPrior = !mayContinue && !!(previous?.continuation || previous?.captureContinued ||
+    previous?.operatorIncomplete?.cursor);
   if (previous && !restrictedPrior && !previous.continuation && !previous.indexContinuation?.pending.length) return previous;
   const pendingFeed = mayContinue ? previous?.continuation : undefined;
   const state: SourceConditionalState | undefined = previous
@@ -4390,9 +4395,18 @@ async function readOperatorSource(
   const next = await fetchSingleFeed(source, now, state, undefined, undefined, ordinaryRss(source), true, feedOnly);
   const rows = new Map((restrictedPrior ? [] : previous?.items ?? []).map(row => [row.canonical_url, row]));
   for (const row of next.items) rows.set(row.canonical_url, row);
-  const settled = { ...next, ok: next.ok || (!restrictedPrior && !!previous?.ok), items: [...rows.values()],
-    // A temporary page failure is not the end of an advertised RSS chain.
-    continuation: next.continuation ?? (!next.ok && !next.continuationGone ? pendingFeed : undefined),
+  const missingFeedPage = next.failure === "partial_feed" ||
+    (!!pendingFeed && !next.captureComplete && !next.continuation && (!!next.continuationGone || next.ok));
+  const settled: SourceCaptureRow = {
+    ...next, ok: next.ok || (!restrictedPrior && !!previous?.ok), items: [...rows.values()],
+    // A clipped or withdrawn page is not end-of-feed. Keep its exact prior
+    // cursor as held evidence but don't automatically repeat a terminal request.
+    ...(missingFeedPage ? { operatorIncomplete: {
+      reason: next.continuationGone ? "source_continuation_gone" : "source_continuation_incomplete",
+      ...(pendingFeed ? { cursor: pendingFeed } : {}),
+    } } : {}),
+    continuation: next.continuation ??
+      (!missingFeedPage && !next.ok && !next.continuationGone ? pendingFeed : undefined),
   };
   const committed = await bucket.put(key, JSON.stringify(settled), {
     onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
@@ -4574,7 +4588,7 @@ export async function refreshDiscoverCatalog(
       const wave = pendingGroups.slice(waveStart, waveStart + FEED_FETCH_DOMAIN_CONCURRENCY);
       const waveResults = await Promise.all(
         wave.map(async (group) => {
-          const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
+          const groupResults: SourceCaptureBatch = [];
           for (const source of group) {
             if (operatorCapture && (ordinaryRss(source) || source.adapter === "publication_index")) {
               groupResults.push(await readOperatorSource(operatorCapture, source, nowIso, feedOnlyBase));
@@ -4603,9 +4617,11 @@ export async function refreshDiscoverCatalog(
 
     // Queue retry resumes the exact isolated source receipts before assessment.
     // Never label scoped capture complete while remote work was only staged.
-    const operatorPending = operatorCapture
+    const operatorIncomplete = operatorCapture ? settled.filter(row => row.operatorIncomplete).length : 0;
+    const operatorResumable = operatorCapture
       ? settled.filter(row => row.continuation || row.indexContinuation?.pending.length).length : 0;
-    if (operatorPending && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
+    const operatorPending = operatorIncomplete + operatorResumable;
+    if (operatorResumable && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
     if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
@@ -5121,6 +5137,7 @@ export async function refreshDiscoverCatalog(
       daily_run_date: runDateUtc,
       ...(scheduled ? { collection_only: true } : {}),
       ...(operatorPending ? { operator_pending_sources: operatorPending } : {}),
+      ...(operatorIncomplete ? { operator_incomplete_sources: operatorIncomplete } : {}),
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,
       synced_sources: syncedSources,

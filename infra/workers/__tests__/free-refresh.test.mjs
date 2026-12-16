@@ -322,6 +322,54 @@ test("learned RSS-only authority prevents a saved operator archive cursor from b
   assert.equal(calls.length,0);
 });
 
+for(const status of [404,410,503,200,"clipped"]) test("operator RSS continuation settlement "+status, async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain="rss-review-fixture-fixture.example", feed="https://"+domain+"/rss", next=feed+"?page=2";
+  const originCalls=[];
+  t.mock.method(globalThis,"fetch",async(input)=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"rss-review-fixture",name:"Synthetic source",domain,feed_url:feed,kind:"publisher",
+      is_active:true,is_withdrawn:false,
+    }]});
+    originCalls.push(url);
+    if(url===next && status==="clipped") return new Response(
+      '<rss><channel><title>Fixture</title><item><title>Remainder clipped</title><description>'+
+      'x'.repeat(4*1024*1024)+'</description><link>https://'+domain+'/p/unconfirmed</link></item></channel></rss>',
+      {headers:{"content-type":"application/rss+xml"}});
+    if(url===next) return status===200 ? new Response("<rss><channel><title>Fixture</title><item><title>Remaining public story</title><link>https://"+domain+"/p/tail</link></item></channel></rss>",{headers:{"content-type":"application/rss+xml"}}) : new Response(null,{status});
+    assert.equal(url,feed);
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'+
+      '<title>Same returning feed with no generator marker</title><atom:link rel="next" href="'+next+'"/>'+
+      '<item><title>Public synthetic reporting</title><link>https://'+domain+'/p/report</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  const run=()=>runFreeRefresh(env,"rss-review-fixture");
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(key=>key.startsWith("discover/free-refresh/rss-review-fixture/source-"));
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+  const prefix="discover/free-refresh/rss-review-fixture/";
+  if(status===503) {
+    await assert.rejects(run(),/discover_operator_capture_pending/);
+    assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+    assert.equal(store.has(prefix+"complete.json"),false);
+    assert.equal(sent.length,0);
+  } else {
+    await run();
+    await run();
+    assert.equal(store.has(prefix+"complete.json"),status===200);
+    assert.equal(store.has(prefix+"partial.json"),status!==200);
+    assert.deepEqual(new Set(sent.flatMap(m=>m.canonical_urls)),new Set(
+      ["/p/report",...(status===200?["/p/tail"]:[])].map(path=>"https://"+domain+path)));
+    if(status!==200) {
+      assert.equal(JSON.parse(store.get(prefix+"partial.json")).incomplete_sources,1);
+      assert.equal(JSON.parse(store.get(sourceKey)).operatorIncomplete.cursor.url,next);
+    }
+  }
+  assert.deepEqual(originCalls,[feed,next]);
+  assert.equal(calls.length,0);
+});
+
 test("legacy queue exhausts bounded shortlink work with explicit partial metadata-only handoff, without paid retry", async t=>{
   const worker=(await import("../index.ts")).default;
   const {env,store,calls,sent}=jevFixture(t);
