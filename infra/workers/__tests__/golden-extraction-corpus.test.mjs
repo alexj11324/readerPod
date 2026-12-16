@@ -29,6 +29,73 @@ function makeExtractRequest(payload) {
 }
 
 describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("opens only a proven public SCMP article on the ordinary reader route", async () => {
+    const url = "https://www.scmp.com/news/world/article/3270001/synthetic-public";
+    let flag = true;
+    let status = 200;
+    let declared = true;
+    const alias = "https://scmp.com/news/world/article/3270001/synthetic-public/";
+    const fetched = [];
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = async (target, init) => {
+      const address = String(target);
+      fetched.push(address);
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.redirect, "manual");
+      if (address === alias) return new Response(null, { status: 301, headers: { Location: url } });
+      assert.equal(address, url, "no external fetch, provider, or metadata replay");
+      const paragraphs = [
+        "The synthetic morning report describes careful measurements from an independent community archive.",
+        "Its longer second section provides dated historical detail, comparison with reference records, and plain explanations.",
+        "Researchers verify each entry in the collection then write the summary in a public shared document.",
+      ].map(sentence => "<p>" + (sentence + " ").repeat(8) + "</p>").join("");
+      const json = declared ? JSON.stringify({
+        "@type": "NewsArticle", headline: "Synthetic public article", url, isAccessibleForFree: flag,
+      }) : "{}";
+      return new Response(
+        `<!doctype html><html lang="en"><head><title>Synthetic public article</title><link rel="canonical" href="${url}"><script type="application/ld+json">${json}</script></head><body><article><h1>Synthetic public article</h1>${paragraphs}</article></body></html>`,
+        { status, headers: { "content-type": "text/html" } },
+      );
+    };
+    try {
+      const request = (address = url) => handleWebExtract(makeExtractRequest({ url: address, context: "reader" }), {});
+      const prior = Response.json({ deduplicated: true });
+      const importRequest = () => makeExtractRequest({ url, context: "import" });
+      assert.strictEqual(await handleWebExtract(importRequest(), {}, undefined, async () => prior), prior);
+      const abandoned = await handleWebExtract(importRequest(), {}, undefined, async () => null, () => true);
+      assert.equal(abandoned.status, 499);
+      assert.deepEqual(fetched, []);
+      const publicArticle = await (await request()).json();
+      assert.equal(publicArticle.access_state, "public_full");
+      assert.equal(publicArticle.paywall_policy, "open_web");
+      assert.ok(publicArticle.blocks.some(block => block.plain_text.includes("independent community archive")));
+      const tracked = await (await request(url + "?utm_source=fixture#section")).json();
+      assert.equal(tracked.access_state, "public_full");
+      assert.equal(tracked.canonical_url, url);
+      const onAlias = await (await request(alias)).json();
+      assert.equal(onAlias.access_state, "public_full");
+      assert.equal(onAlias.canonical_url, url);
+      const unknownVariant = await (await request(url + "?edition=other")).json();
+      assert.equal(unknownVariant.fallback_reason, "article_public_access_unverified");
+      flag = false;
+      const held = await (await request()).json();
+      assert.equal(held.fallback_reason, "publisher_restricted");
+      assert.deepEqual(held.blocks, []);
+      status = 403;
+      const denied = await (await request()).json();
+      assert.equal(denied.fallback_reason, "publisher_restricted");
+      assert.deepEqual(denied.blocks, []);
+      status = 200;
+      declared = false;
+      const unknown = await (await request()).json();
+      assert.equal(unknown.access_state, "fetch_failed");
+      assert.equal(unknown.fallback_reason, "article_public_access_unverified");
+      assert.deepEqual(fetched, [url, url, alias, url, url, url, url]);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+  });
+
   it("shared metadata-only contract extracts Defuddle/OpenGraph origin metadata without body coupling", () => {
     const html = loadFixture("nyt-longform.html");
     const metadata = extractOriginMetadataFromHtml(

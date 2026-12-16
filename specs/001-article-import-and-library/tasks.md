@@ -122,3 +122,8 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 - [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
 - [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.
+
+### #399 acceptance
+
+- [ ] Verify the ordinary reader/import Worker against explicit public full text, declared restriction, origin denial, and absence of public proof; ensure the exact-owner replay precedes origin and the watchdog still ends abandoned work.
+- [ ] Confirm the new native client opens the verified complete article instead of Continue and does not render restricted or unverified content as full text.
