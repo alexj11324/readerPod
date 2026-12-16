@@ -55,12 +55,16 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
     evaluatePaywallPolicy(item.canonical_url, env).decision === "open";
 }
 
+type ActiveReadingSources = ((item: DiscoverCatalogArticle, directOnly?: boolean) => boolean) & {
+  ordinaryRecommendationHosts?: readonly string[];
+};
+
 // Daily feeds can have different database aliases. An inactive directory row
 // always wins. A curator cannot authorize a new host by describing it as its own.
 export async function activeReadingSources(
   env: DiscoverEnv, mode: "active" | "withdrawn" = "active", publicationFacts?: ReadonlySet<string>,
   purpose?: "acquisition",
-) {
+): Promise<ActiveReadingSources | null> {
   const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", purpose);
   if (!rows.length) return null;
   // The exact existing transport digest, not a folded alias or hostname,
@@ -82,7 +86,7 @@ export async function activeReadingSources(
   }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
     .filter(s => s.sourceCategory !== "substack" && !discoverOwnerPaywallHeld(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
-  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
+  const allows: ActiveReadingSources = (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
     // The same label or host can designate a replacement feed. A stale
     // selection cannot acquire, authorize recovery or survive withdrawal.
     if (s.slug !== item.source_slug || sourceStateDigest(s) !== item.daily_feed_key) return false;
@@ -94,6 +98,9 @@ export async function activeReadingSources(
         reviewedArticle(item.canonical_url))) return true;
     return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
   });
+  allows.ordinaryRecommendationHosts = sources
+    .filter(s => s.sourceCategory === "traditional_media" && !s.isLinkAggregator).map(s => s.domain);
+  return allows;
 }
 
 export async function postReadingCatalog(

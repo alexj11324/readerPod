@@ -86,6 +86,10 @@ import {
   type JevTriageAction,
 } from "./jev";
 import { sha256Hex } from "./r2-cache";
+import {
+  discoverExposureKey, finalDiscoverRecommendations, liveRecommendationKeys, readDiscoverRecommendationGate,
+  type DiscoverRecommendations,
+} from "./discover-exposure";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
   DISCOVER_PUBLIC_READING?: string;
@@ -267,6 +271,8 @@ export interface DiscoverCatalogSnapshot {
   generated_at: string;
   run_completed_at?: string;
   daily_run_date?: string;
+  /** Ranking-only projection, distinct from the durable approval inventory. */
+  recommendations?: DiscoverRecommendations;
   cadence_hours?: 24;
   source_count: number;
   synced_sources: number;
@@ -6307,6 +6313,12 @@ export async function handleDiscoverFeed(
     () => prepareReadingFilter(env, snapshot, observation));
   if (!ready) return selectionUnavailable();
   let readableItems = selectableArticles(snapshot.items).filter(eligible);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return selectionUnavailable();
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
+  const recommendable = (card: { canonical_url?: unknown; url?: unknown }) =>
+    !recommendationKeys || recommendationKeys.has(discoverExposureKey(card) ?? "");
+  const recommendationItems = recommendationKeys ? readableItems.filter(recommendable) : readableItems;
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
   // Use the same authorization snapshot for both engines. The window is public
@@ -6315,12 +6327,14 @@ export async function handleDiscoverFeed(
   // Stabilize scoring only. Every request still rechecks live publication,
   // current rights, withdrawals, expiration, visibility and read state.
   const rankTime = scanToken && Number.isFinite(editionTime) ? Math.min(editionTime, nowMs) : nowMs;
-  const rankedHome = buildSectionItems("top_picks", readableItems, { nowMs: rankTime, preferredTopics, profile });
+  const rankedHome = buildSectionItems("top_picks", recommendationItems, { nowMs: rankTime, preferredTopics, profile });
   if (start && start >= rankedHome.length) return invalidDiscoverCursor();
   const top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
   const end = start + top.length;
   const more = end < rankedHome.length;
-  const wantsRefill = url.searchParams.get("top_reserve") === "1";
+  // A hidden server reserve cannot safely change the final denominator
+  // when swapped into an independently filtered client view.
+  const wantsRefill = !recommendationKeys && url.searchParams.get("top_reserve") === "1";
   const scan = scanToken === null ? undefined : await prepareHomeScan(
     scanToken, start, end, rankedHome, snapshot, userId, preferredTopics,
     limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
@@ -6329,7 +6343,7 @@ export async function handleDiscoverFeed(
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
   const scoped = !!loadProjection && (scanToken !== null || more || env.DISCOVER_PUBLIC_READING === "true");
-  let homeItems = scoped ? top.map(row => row.item) : readableItems;
+  let homeItems = scoped ? top.map(row => row.item) : recommendationItems;
   const shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
     .map(row => canonicalizeUrl(row.item.canonical_url)!) : [];
   const projection = loadProjection ? await timeFeedIO(observation, "projection",
@@ -6339,13 +6353,21 @@ export async function handleDiscoverFeed(
   const excluded = hiddenKeys(profile, projection?.excluded);
   // Scope the live decision to this post-auth window. Never remove rows
   // before taking its continuation offset: a sparse page must still advance.
-  const checkWholeWindow = canCheckTogether(homeItems);
+  // Ranking-only omission must not become an affirmative availability count.
+  // Keep the established bounded proof where the whole inventory fits; for
+  // a larger inventory retain the existing per-window authority budget.
+  const fullInventoryFits = canCheckTogether(readableItems) &&
+    (!loadProjection || readableItems.length <= MAX_REFRESH_WINDOW);
+  const authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
+  const checkWholeWindow = canCheckTogether(authorityItems);
   const unresolved = new Set<string>();
-  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, homeItems, unresolved) : undefined;
+  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, authorityItems, unresolved) : undefined;
   if (authority === null) return selectionUnavailable();
   // Check before merging public denials into excluded: an independently
   // completed or hidden story can never fill this owner's window.
-  for (const url of unresolved) if (excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
+  for (const url of unresolved) {
+    if (!recommendable({canonical_url: url}) || excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
+  }
   if (authority) {
     for (const item of homeItems) if (!authority(item)) excluded.add(canonicalizeUrl(item.canonical_url)!);
     homeItems = homeItems.filter(authority);
@@ -6539,7 +6561,8 @@ export async function handleDiscoverFeed(
   const visible = [...sections.flatMap(sec => sec.cards), ...topAlternates];
   const clear = authority ?? await servingAuthority(env, snapshot, visible, unresolved);
   if (!clear) return selectionUnavailable();
-  const blocked = new Set((authority ? top.map(x => x.item) : visible).filter(c => !clear(c)).map(c => c.canonical_url));
+  const checked = authority ? recommendationKeys ? authorityItems : top.map(x => x.item) : visible;
+  const blocked = new Set(checked.filter(c => !clear(c)).map(c => c.canonical_url));
   if (blocked.size) readableItems = readableItems.filter(i => !blocked.has(i.canonical_url));
   observation?.authorized(readableItems.length);
   for (const section of sections) section.cards = section.cards.filter(clear);
@@ -6600,7 +6623,7 @@ export async function handleDiscoverFeed(
   };
   const cohort = scoped ? new Set(homeItems.map(item => canonicalizeUrl(item.canonical_url))) : undefined;
   const allowed = projectionFilter(snapshot, card => {
-    if (!eligible(card) || !clear(card)) return false;
+    if (!eligible(card) || !clear(card) || !recommendable(card)) return false;
     const url = card.canonical_url || card.url;
     return !cohort || (typeof url === "string" && cohort.has(canonicalizeUrl(url)));
   }, excluded);
@@ -6616,6 +6639,15 @@ export async function handleDiscoverFeed(
         return !!key && !seenImpressions.has(await impression!.tag(key));
       }));
       section.cards = section.cards.filter((_card, position) => check[position]);
+    }
+  }
+  if (recommendationKeys) {
+    const selected = new Set(finalDiscoverRecommendations(
+      payload.sections.flatMap(section => section.cards), liveRecommendationKeys(recommendationGate),
+    ));
+    for (const section of payload.sections) {
+      section.cards = section.cards.filter(card => selected.has(card));
+      if ("items" in section) section.items = section.cards;
     }
   }
   const served = new Map(payload.sections.flatMap(s => s.cards)
@@ -6793,7 +6825,11 @@ export async function handleDiscoverSectionPage(
 
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return privateSectionError();
-  const readableItems = selectableArticles(snapshot.items).filter(proof.eligible);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return privateSectionError();
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
+  const readableItems = selectableArticles(snapshot.items).filter(proof.eligible)
+    .filter(item => !recommendationKeys || recommendationKeys.has(discoverExposureKey(item) ?? ""));
   const savedSet = new Set(profile?.saved_urls || []);
   const scored = buildSectionItems(slug, readableItems, {
     nowMs: Date.now(),
@@ -6835,9 +6871,11 @@ export async function handleDiscoverSectionPage(
   // be resolved. A denial takes its place in the span; a timeout does not.
   const clear = await wholeWindowAuthority(env, snapshot, pageItems.map(row => row.item));
   if (!clear) return privateSectionError();
-  const cards = pageItems.filter(row => clear(row.item)).map((entry) =>
+  const authorized = pageItems.filter(row => clear(row.item)).map((entry) =>
     toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
   );
+  const cards = recommendationKeys
+    ? finalDiscoverRecommendations(authorized, liveRecommendationKeys(recommendationGate)) : authorized;
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
       enqueueMissing: true,
@@ -6856,9 +6894,14 @@ export async function handleDiscoverSectionPage(
       title: meta.title,
       subtitle: meta.subtitle,
       ranking_engine: "sql_rules_hybrid" as RankingEngineName,
-      total_count: pageItems.length === cards.length ? (checked ? checked.count : scored.length) : undefined,
+      total_count: recommendationKeys
+        ? !cursorValue && !checked?.start && !continuation ? cards.length : undefined
+        : pageItems.length === cards.length ? (checked ? checked.count : scored.length) : undefined,
       next_cursor: continuation,
-      ...(checked ? {
+      ...(recommendationKeys ? {
+        continuation_state: continuation ? "scan" : "end",
+        has_more: continuation ? undefined : false,
+      } : checked ? {
         continuation_state: hasMore ? "ready" : checked.scan ? "scan" : "end",
         has_more: hasMore ? true : checked.scan ? undefined : false,
       } : {}),
@@ -7004,7 +7047,13 @@ export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<str
   if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return null;
-  return checkedProjectionFilter(env, snapshot, rows, projectionFilter(snapshot, proof.eligible, hiddenKeys(profile)));
+  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  if (recommendationGate.state === "invalid") return null;
+  const recommendationKeys = liveRecommendationKeys(recommendationGate);
+  const eligible = projectionFilter(snapshot, card => proof.eligible(card) &&
+    (!recommendationKeys || recommendationKeys.has(discoverExposureKey(card) ?? "")), hiddenKeys(profile));
+  const filter = await checkedProjectionFilter(env, snapshot, rows, eligible);
+  return filter ? { filter, recommendationGate } : null;
 }
 
 export async function handleDiscoverRelated(
