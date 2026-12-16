@@ -76,9 +76,34 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
 
 test("handlePloySiteProxy falls back to built-in legal page when Ploy upstream returns 502", async () => {
   const mockFetch = async () => new Response("Bad Gateway", { status: 502 });
-  const req = new Request("https://getreaderpod.app/privacy", { method: "GET" });
+  const req = new Request("https://getreaderpod.app/terms", { method: "GET" });
   const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
   assert.equal(res.status, 200);
   const body = await res.text();
-  assert.match(body, /Privacy Policy/);
+  assert.match(body, /Terms of Service/);
+});
+
+test("serves the versioned privacy disclosure even when the marketing origin is healthy", async () => {
+  let originCalls = 0;
+  const staleMarketingPage = async () => {
+    originCalls += 1;
+    return new Response("old privacy copy", { status: 200 });
+  };
+  for (const path of ["/privacy", "/privacy/"]) {
+    const get = await handlePloySiteProxy(new Request("https://getreaderpod.app" + path), undefined, staleMarketingPage);
+    assert.equal(get.status, 200);
+    const body = await get.text();
+    assert.match(body, /Cloudflare AI Gateway/);
+    assert.match(body, /Google Vertex AI/);
+    assert.match(body, /Saved private translations can remain/);
+    assert.match(body, /cannot confirm account deletion/);
+    assert.doesNotMatch(body, /old privacy copy/);
+  }
+  const head = await handlePloySiteProxy(
+    new Request("https://getreaderpod.app/privacy", { method: "HEAD" }), undefined, staleMarketingPage,
+  );
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get("content-type") || "", /text\/html/);
+  assert.equal(await head.text(), "");
+  assert.equal(originCalls, 0);
 });

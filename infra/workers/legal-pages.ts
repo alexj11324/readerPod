@@ -79,7 +79,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
-      `<p class="muted">Last updated: December 7, 2026</p>
+      `<p class="muted">Last updated: December 16, 2026</p>
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Data We Collect</h2>
        <ul>
