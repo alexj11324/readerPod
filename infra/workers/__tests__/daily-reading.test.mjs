@@ -135,6 +135,9 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       return f.arrivals(JSON.parse(init.body));
     }
     if(f.channels?.some(feed=>feed.feed_url===url))return f.poll(url,init);
+    if(url==="https://backend.example/v1/discover/catalog/source-directory?purpose=acquisition") {
+      return Response.json({purpose:"acquisition",sources:f.unavailable?[]:f.directoryRows??[directory]});
+    }
     if(url==="https://backend.example/v1/discover/catalog/source-directory" ||
       url==="https://backend.example/v1/discover/catalog/source-states") {
       return Response.json({sources:f.unavailable?[]:f.directoryRows??[directory]});
@@ -2100,9 +2103,9 @@ function measuredRawCatalog(f) {
   return stats;
 }
 
-for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","feed-only","expired",
+for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","cross-labeled-alias","feed-only","expired",
   "missing","new-version","wrong-key","weak","missing-version","wrong-size","partial","failed",
-  "bare-304","cached-directory","malformed-alias","unrecognized-version","weaker-origin"])
+  "bare-304","cached-directory","wrong-purpose","malformed-alias","unrecognized-version","weaker-origin"])
 test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   const f=await setup(t,["free"]);
   const [{body}]=await startFree(f);
@@ -2115,14 +2118,15 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   let directoryCalls=0;
   const orig=globalThis.fetch;
   t.mock.method(globalThis,"fetch",(input,init)=>{
-    if(!String(input).endsWith("/catalog/source-directory"))return orig(input,init);
+    if(!String(input).endsWith("/catalog/source-directory?purpose=acquisition"))return orig(input,init);
     directoryCalls++;
     assert.equal(init.cache,"no-store");
     assert.equal(init.redirect,"manual");
     assert.equal(init.headers["Cache-Control"],"no-store, no-cache");
     if(directoryCalls>1){
       if(mode==="bare-304")return new Response(null,{status:304});
-      if(mode==="cached-directory")return Response.json({sources:[f.directory]},
+      if(mode==="wrong-purpose")return Response.json({sources:[f.directory]});
+      if(mode==="cached-directory")return Response.json({purpose:"acquisition",sources:[f.directory]},
         {headers:{"Age":"1","CF-Cache-Status":"HIT"}});
     }
     return orig(input,init);
@@ -2133,8 +2137,9 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
       await f.save();
     }
     if(mode==="directory-withdrawn")f.directory.is_withdrawn=true;
-    if(mode==="alias-veto" || mode==="malformed-alias")f.directoryRows=[f.directory,{
-      ...f.directory,feed_url:f.directory.feed_url+"#alias",slug:mode==="alias-veto"?"veto":"",is_active:false}];
+    if(mode==="alias-veto" || mode==="malformed-alias" || mode==="cross-labeled-alias")f.directoryRows=[f.directory,{
+      ...f.directory,feed_url:f.directory.feed_url+"#alias",slug:mode==="malformed-alias"?"":"veto",is_active:false,
+      ...(mode==="cross-labeled-alias"?{domain:"different-label.invalid",is_withdrawn:true}:{})}];
     if(mode==="feed-only")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([site]));
     if(mode==="missing")await f.bucket.delete(DISCOVER_CATALOG_R2_KEY);
     if(mode==="new-version")await f.save(); // Same body / ETag, different upload.
@@ -2154,7 +2159,7 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
     }
     return new Response(html(true),{headers:{"content-type":"text/html"}});
   };
-  const denied=["directory-withdrawn","alias-veto","feed-only","new-deny"].includes(mode);
+  const denied=["directory-withdrawn","alias-veto","cross-labeled-alias","feed-only","new-deny"].includes(mode);
   const allowed=["same","weaker-origin"].includes(mode);
   if(denied || allowed)await f.execute(body);
   else await assert.rejects(f.execute(body),/reading_catalog_not_current|reading_sources_unavailable|metadata_unavailable/);

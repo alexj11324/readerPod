@@ -518,6 +518,126 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["is_withdrawn"] is True
 
 
+def _record_postgres_plan(query, name, record_property):
+    import json
+
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return
+    plan = json.loads(query.explain(format="json", analyze=True))[0]
+    node = plan["Plan"]
+    record_property(name, {
+        "node": node["Node Type"], "index": node.get("Index Name"),
+        "rows": node["Actual Rows"], "milliseconds": plan["Execution Time"],
+    })
+
+
+def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client, record_property):
+    from time import perf_counter
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    root = "/discover/catalog/source-directory"
+    domains = ["active.publisher.example", "rolling.publisher.example", "withdrawn.publisher.example"]
+    DiscoverySource.objects.bulk_create([
+        DiscoverySource(name=f"Synthetic feed {i}", feed_url=f"https://{domain}/Feed", site_domain=domain,
+                        is_active=i != 2, is_withdrawn=i == 2, default_topics=["science"])
+        for i, domain in enumerate(domains)
+    ] + [
+        DiscoverySource(name="Synthetic peer case variant", feed_url=f"https://{domains[0]}/feed",
+                        site_domain=domains[0], is_active=False),
+    ])
+    author = AuthorProfile.objects.create(display_name="Synthetic rolling author", normalized_name="synthetic rolling author",
+                                          primary_domain=domains[1], feed_url=f"https://{domains[1]}/Feed")
+    AuthorIdentity.objects.create(author=author, platform="substack", domain="www." + domains[1])
+    noise = AuthorProfile.objects.bulk_create([
+        AuthorProfile(display_name=f"Synthetic unrelated author {i}", normalized_name=f"unrelated author {i}",
+                      primary_domain=f"unrelated-{i}.example", feed_url=f"https://unrelated-{i}.example/feed")
+        for i in range(600)
+    ])
+    AuthorIdentity.objects.bulk_create([
+        AuthorIdentity(author=author, platform="web", domain=author.primary_domain, feed_url=author.feed_url)
+        for author in noise
+    ])
+    with CaptureQueriesContext(connection) as legacy_queries:
+        legacy = catalog_sync_client.get(root, headers=_AUTH)
+    with CaptureQueriesContext(connection) as scoped_queries:
+        scoped = catalog_sync_client.get(root + "?purpose=acquisition", headers=_AUTH)
+    assert legacy.status_code == scoped.status_code == 200
+    assert scoped.json()["purpose"] == "acquisition"
+    keys = ("slug", "name", "domain", "feed_url", "adapter", "source_category", "is_active", "is_withdrawn")
+    def exact(rows):
+        return [tuple(row[k] for k in keys) for row in rows]
+    assert exact(legacy.json()["sources"]) == exact(scoped.json()["sources"])
+    assert len(scoped.json()["sources"]) == 4
+    rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
+    assert rows[f"https://{domains[0]}/Feed"]["is_active"]
+    assert not rows[f"https://{domains[0]}/feed"]["is_active"]
+    assert rows[f"https://{domains[1]}/Feed"]["source_category"] == "substack"
+    assert rows[f"https://{domains[2]}/Feed"]["is_withdrawn"]
+    assert all(row["default_author"] is None and not row["topics"] for row in rows.values())
+    assert len(scoped_queries) < len(legacy_queries)
+    sql = " ".join(q["sql"].lower() for q in scoped_queries)
+    assert "discovery_author_profile" not in sql and "substack" in sql
+    assert catalog_sync_client.get(root + "?purpose=acquisition").status_code == 401
+    # Warm serial loopback service timing; not a production SLO or threshold.
+    samples = {"legacy": [], "acquisition": []}
+    for i in range(8):
+        modes = ("legacy", "acquisition") if i % 2 == 0 else ("acquisition", "legacy")
+        for mode in modes:
+            started = perf_counter()
+            r = catalog_sync_client.get(root if mode == "legacy" else root + "?purpose=acquisition", headers=_AUTH)
+            samples[mode].append(round((perf_counter() - started) * 1000, 3))
+            assert r.status_code == 200
+    for mode, ms in samples.items():
+        record_property(f"{mode}_warm_serial_ms", sorted(ms))
+    record_property("legacy_and_acquisition_query_counts", [len(legacy_queries), len(scoped_queries)])
+    # Compare the existing platform index with the full OR query on actual
+    # fixture data; retain planner choices without forcing an index or timing.
+    from django.db.models import Q
+
+    aliases = {
+        "legacy_aliases": AuthorIdentity.objects.filter(~Q(feed_url="") | Q(platform="substack")),
+        "acquisition_aliases": AuthorIdentity.objects.filter(platform="substack"),
+    }
+    for mode, query in aliases.items():
+        _record_postgres_plan(query.values_list("domain", "feed_url"), mode + "_existing_index", record_property)
+
+
+def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client, record_property):
+
+    from apps.discovery.public_metadata import directory_feed_key
+
+    root = "/discover/catalog/source-directory?purpose=acquisition"
+    original = "https://shared-feed.example/Issues"
+    alias = "https://SHARED-FEED.EXAMPLE:443/Issues/#record"
+    left = DiscoverySource.objects.create(name="Synthetic original", feed_url=original,
+                                          site_domain="publisher.example")
+    right = DiscoverySource.objects.create(name="Synthetic conflicting label", feed_url=alias,
+                                           site_domain="other-label.example", is_active=False, is_withdrawn=True)
+    assert directory_feed_key(original) == directory_feed_key(alias)
+    probes = {
+        "raw_feed_url": DiscoverySource.objects.filter(feed_url=original),
+        "site_domain": DiscoverySource.objects.filter(site_domain=left.site_domain),
+    }
+    for lookup, qs in probes.items():
+        ids = qs.values_list("pk", flat=True)
+        assert list(ids) == [left.pk]
+        _record_postgres_plan(ids, lookup + "_existing_pgspec", record_property)
+    scoped = catalog_sync_client.get(root, headers=_AUTH)
+    assert scoped.status_code == 200 and scoped.json()["purpose"] == "acquisition"
+    rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
+    assert rows[left.feed_url]["is_active"] and not rows[left.feed_url]["is_withdrawn"]
+    assert not rows[right.feed_url]["is_active"] and rows[right.feed_url]["is_withdrawn"]
+    # A case-sensitive distinct path is not a duplicate merely because a
+    # bounding cohort must include it. Worker retains exact record identity.
+    different = DiscoverySource.objects.create(name="Synthetic distinct path", site_domain=left.site_domain,
+                                               feed_url="https://shared-feed.example/issues")
+    assert directory_feed_key(different.feed_url) != directory_feed_key(original)
+
+
 def test_catalog_source_directory_recognizes_custom_substack_without_an_alias_feed(catalog_sync_client):
     profile = AuthorProfile.objects.create(
         display_name="Research Writer", normalized_name="research writer", primary_domain="essays.example"
