@@ -24,6 +24,7 @@ export interface ReaderPodAIRequestOptions {
   model?: string;
   metadata?: Record<string, string>;
   preAdmission?: EdgeLiveAdmissionHandle;
+  omitLogPayload?: boolean;
 }
 
 const DEFAULT_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -127,6 +128,7 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
       "cf-aig-authorization": `Bearer ${token}`,
       ...(env.CF_AIG_BYOK_ALIAS ? { "cf-aig-byok-alias": env.CF_AIG_BYOK_ALIAS } : {}),
       "cf-aig-skip-cache": "true",
+      ...(opts.omitLogPayload ? {"cf-aig-collect-log-payload": "false"} : {}),
       "cf-aig-max-attempts": "3",
       "cf-aig-retry-delay": "400",
       "cf-aig-backoff": "exponential",

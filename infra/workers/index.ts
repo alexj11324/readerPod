@@ -986,10 +986,6 @@ function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
   return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
 }
 
-function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boolean {
-  return translationModelId(env) === normalizeAIGatewayModelId();
-}
-
 export function isTranslationQualityValid(
   sourceText: string,
   translatedText: string,
@@ -1028,39 +1024,6 @@ export function isTranslationQualityValid(
   return true;
 }
 
-export async function computeTranslationCacheKeys(params: {
-  targetLang: string;
-  text: string;
-  contentFormat?: TranslationContentFormat;
-  articleTitle?: string;
-  articleContext?: string;
-  promptVersion?: string;
-  model?: string;
-}): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
-  const contentFormat: TranslationContentFormat =
-    params.contentFormat === "markdown_v1" ? "markdown_v1" : "plain";
-  const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
-  const model = params.model || normalizeAIGatewayModelId();
-  const normalizedText = normalizeCacheText(params.text);
-  const titleNorm = normalizeCacheText(params.articleTitle || "");
-  const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
-  const contextDigest =
-    titleNorm || contextNorm
-      ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
-      : "none";
-
-  const v2Hash = await sha256Hex(
-    `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
-  );
-  const v1Hash = await sha256Hex(`${params.targetLang}\n${normalizedText}`);
-
-  return {
-    v2Key: `cache/translations/v2/${params.targetLang}/${v2Hash}.json`,
-    v1Key: `cache/translations/v1/${params.targetLang}/${v1Hash}.json`,
-    contextDigest,
-  };
-}
-
 function resolveValidatedTranslation(
   sourceText: string,
   rawCandidate: string,
@@ -1089,64 +1052,6 @@ function resolveValidatedTranslation(
   // without false positives on plain prose; in markdown_v1 mode it enforces full link/code/math/emphasis parity.
   void contentFormat;
   return { ok: true, text: effectiveText };
-}
-
-async function lookupTranslationCacheWithFallback(params: {
-  bucket: R2Bucket;
-  ctx?: Pick<ExecutionContext, "waitUntil">;
-  block: { locator_id: string; text: string };
-  targetLang: string;
-  contentFormat: TranslationContentFormat;
-  v2Key: string;
-  v1Key: string;
-  allowV1Fallback: boolean;
-}): Promise<string | null> {
-  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key, allowV1Fallback } = params;
-
-  // 1. Primary v2 key lookup
-  try {
-    const cachedV2 = await bucket.get(v2Key);
-    if (cachedV2) {
-      const parsed = (await cachedV2.json()) as { translated_text?: string };
-      const candidate = (parsed.translated_text || "").trim();
-      const validated = resolveValidatedTranslation(block.text, candidate, targetLang, contentFormat);
-      if (validated.ok) {
-        return validated.text;
-      }
-      // Poisoned v2 cache hit: evict and bypass cleanly
-      await scheduleR2Write(ctx, bucket.delete(v2Key));
-    }
-  } catch {
-    // Fall through cleanly on transient R2 read error
-  }
-
-  // 2. Read-only v1 fallback (only for the legacy Gemini model that historically wrote those entries)
-  if (!allowV1Fallback) return null;
-  try {
-    const cachedV1 = await bucket.get(v1Key);
-    if (cachedV1) {
-      const parsed = (await cachedV1.json()) as { translated_text?: string };
-      const candidate = (parsed.translated_text || "").trim();
-      if (!isTranslationQualityValid(block.text, candidate, targetLang)) {
-        // Poisoned v1 entry: evict and bypass cleanly
-        await scheduleR2Write(ctx, bucket.delete(v1Key));
-        return null;
-      }
-      const markerCheck = verifyMarkdownMarkerIntegrity(block.text, candidate);
-      if (markerCheck.ok) {
-        return candidate;
-      }
-      // Valid plain v1 entry lacking Markdown markers for a markdown_v1 request:
-      // bypass without deleting v1 so legacy plain callers keep hitting v1.
-      if (contentFormat !== "markdown_v1") {
-        await scheduleR2Write(ctx, bucket.delete(v1Key));
-      }
-    }
-  } catch {
-    // Fall through cleanly to live translation
-  }
-
-  return null;
 }
 
 async function translateBlocksOnce(
@@ -1189,8 +1094,7 @@ async function translateBlocksOnce(
 
 export async function handleLiveBlockTranslationStream(
   request: Request,
-  env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  env: Env
 ): Promise<Response> {
   let body: {
     target_lang?: string;
@@ -1204,7 +1108,7 @@ export async function handleLiveBlockTranslationStream(
   } catch {
     return Response.json(
       { code: "INVALID_REQUEST", message: "Invalid JSON body" },
-      { status: 400 }
+      { status: 400, headers: {"Cache-Control":"private, no-store"} }
     );
   }
 
@@ -1257,62 +1161,12 @@ export async function handleLiveBlockTranslationStream(
           return;
         }
 
-        const bucket = env.CONTENT_BUCKET;
-        const blockWriteKeys = new Map<string, string>();
+        // These are caller-supplied blocks, not content with verified ownership.
+        // Use the owner-bound article endpoint for persisted translations.
         const verified = new Map<string, string>();
-        const missBlocks: Array<{ locator_id: string; text: string }> = [];
-        let cacheHits = 0;
+        const missBlocks = blocks;
 
-        if (bucket) {
-          const lookups = await Promise.all(
-            blocks.map(async (block) => {
-              const keys = await computeTranslationCacheKeys({
-                targetLang,
-                text: block.text,
-                contentFormat,
-                articleTitle,
-                articleContext,
-                model: translationModelId(env),
-              });
-              blockWriteKeys.set(block.locator_id, keys.v2Key);
-              const cachedText = await lookupTranslationCacheWithFallback({
-                bucket,
-                ctx,
-                block,
-                targetLang,
-                contentFormat,
-                v2Key: keys.v2Key,
-                v1Key: keys.v1Key,
-                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-              });
-              return { block, cachedText };
-            })
-          );
-
-          for (const entry of lookups) {
-            if (entry.cachedText) {
-              verified.set(entry.block.locator_id, entry.cachedText);
-              cacheHits += 1;
-              safeEnqueue(
-                sseLine({
-                  type: "block",
-                  locator_id: entry.block.locator_id,
-                  translated_text: entry.cachedText,
-                  cached: true,
-                })
-              );
-            } else {
-              missBlocks.push(entry.block);
-            }
-          }
-        } else {
-          missBlocks.push(...blocks);
-        }
-
-        const cacheMisses = missBlocks.length;
-        const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
-
-        if (missBlocks.length > 0 && !closed) {
+        if (!closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
             targetLang,
             articleTitle,
@@ -1335,7 +1189,6 @@ export async function handleLiveBlockTranslationStream(
             );
             if (!validated.ok) return;
             verified.set(locatorId, validated.text);
-            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
             safeEnqueue(
               sseLine({
                 type: "block",
@@ -1396,7 +1249,6 @@ export async function handleLiveBlockTranslationStream(
                   );
                   if (validated.ok) {
                     verified.set(block.locator_id, validated.text);
-                    newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
                     safeEnqueue(
                       sseLine({
                         type: "block",
@@ -1414,34 +1266,14 @@ export async function handleLiveBlockTranslationStream(
             );
           }
 
-          if (bucket && newlyVerified.length > 0) {
-            const cachedAt = new Date().toISOString();
-            const writes = newlyVerified.map((item) => {
-              const r2Key = blockWriteKeys.get(item.locator_id);
-              if (!r2Key) return Promise.resolve();
-              return bucket.put(
-                r2Key,
-                JSON.stringify({
-                  translated_text: item.translated_text,
-                  target_lang: targetLang,
-                  content_format: contentFormat,
-                  prompt_version: TRANSLATION_PROMPT_VERSION,
-                  provider_model: translationModelId(env),
-                  cached_at: cachedAt,
-                }),
-                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-              );
-            });
-            await scheduleR2Write(ctx, Promise.all(writes));
-          }
         }
 
         safeEnqueue(
           sseLine({
             type: "done",
             validated_count: verified.size,
-            cache_hits: cacheHits,
-            cache_misses: cacheMisses,
+            cache_hits: 0,
+            cache_misses: blocks.length,
           })
         );
         safeClose();
@@ -1449,7 +1281,7 @@ export async function handleLiveBlockTranslationStream(
         safeEnqueue(
           sseLine({
             type: "error",
-            message: err instanceof Error ? err.message : String(err),
+            message: err instanceof EdgeBudgetAdmissionError ? err.message : "Translation could not complete.",
           })
         );
         safeClose();
@@ -1465,7 +1297,7 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "private, no-store, no-transform",
       "X-Accel-Buffering": "no",
     },
   });
@@ -1473,8 +1305,7 @@ export async function handleLiveBlockTranslationStream(
 
 export async function handleLiveBlockTranslation(
   request: Request,
-  env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  env: Env
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -1499,54 +1330,12 @@ export async function handleLiveBlockTranslation(
         cache_hits: 0,
         cache_misses: 0,
         blocks: [],
-      });
+      }, {headers: {"Cache-Control": "private, no-store"}});
     }
 
-    const bucket = env.CONTENT_BUCKET;
-    const blockWriteKeys = new Map<string, string>();
+    // The block payload has no verified ownership or deletion key.
     const verified = new Map<string, string>();
-    const missBlocks: Array<{ locator_id: string; text: string }> = [];
-    let cacheHits = 0;
-
-    if (bucket) {
-      const lookups = await Promise.all(
-        blocks.map(async (block) => {
-          const keys = await computeTranslationCacheKeys({
-            targetLang,
-            text: block.text,
-            contentFormat,
-            articleTitle,
-            articleContext,
-            model: translationModelId(env),
-          });
-          blockWriteKeys.set(block.locator_id, keys.v2Key);
-          const cachedText = await lookupTranslationCacheWithFallback({
-            bucket,
-            ctx,
-            block,
-            targetLang,
-            contentFormat,
-            v2Key: keys.v2Key,
-            v1Key: keys.v1Key,
-            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-          });
-          return { block, cachedText };
-        })
-      );
-
-      for (const entry of lookups) {
-        if (entry.cachedText) {
-          verified.set(entry.block.locator_id, entry.cachedText);
-          cacheHits += 1;
-        } else {
-          missBlocks.push(entry.block);
-        }
-      }
-    } else {
-      missBlocks.push(...blocks);
-    }
-
-    const cacheMisses = missBlocks.length;
+    const missBlocks = blocks;
     let retriedCount = 0;
 
     if (missBlocks.length > 0) {
@@ -1566,7 +1355,6 @@ export async function handleLiveBlockTranslation(
         // Structured batch generation can fail as a whole; bounded single-block retries below
         // still give independent paragraphs a chance without caching malformed output.
       }
-      const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
       const failedBlocks: Array<{ locator_id: string; text: string }> = [];
 
       for (const b of missBlocks) {
@@ -1574,7 +1362,6 @@ export async function handleLiveBlockTranslation(
         const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
         if (validated.ok) {
           verified.set(b.locator_id, validated.text);
-          newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
         } else {
           failedBlocks.push(b);
         }
@@ -1616,31 +1403,10 @@ export async function handleLiveBlockTranslation(
         for (const r of retryResults) {
           if (r) {
             verified.set(r.locator_id, r.translated_text);
-            newlyVerified.push(r);
           }
         }
       }
 
-      if (bucket && newlyVerified.length > 0) {
-        const cachedAt = new Date().toISOString();
-        const writes = newlyVerified.map((item) => {
-          const r2Key = blockWriteKeys.get(item.locator_id);
-          if (!r2Key) return Promise.resolve();
-          return bucket.put(
-            r2Key,
-            JSON.stringify({
-              translated_text: item.translated_text,
-              target_lang: targetLang,
-              content_format: contentFormat,
-              prompt_version: TRANSLATION_PROMPT_VERSION,
-              provider_model: translationModelId(env),
-              cached_at: cachedAt,
-            }),
-            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-          );
-        });
-        await scheduleR2Write(ctx, Promise.all(writes));
-      }
     }
 
     const orderedOutput = blocks
@@ -1650,7 +1416,7 @@ export async function handleLiveBlockTranslation(
         translated_text: verified.get(b.locator_id)!,
       }));
 
-    if (orderedOutput.length === 0 && cacheMisses > 0) {
+    if (orderedOutput.length === 0) {
       throw new Error("Translation upstream failed for every requested block");
     }
 
@@ -1660,13 +1426,14 @@ export async function handleLiveBlockTranslation(
         provider_model: translationModelId(env),
         validated_count: orderedOutput.length,
         retried_count: retriedCount,
-        cache_hits: cacheHits,
-        cache_misses: cacheMisses,
+        cache_hits: 0,
+        cache_misses: blocks.length,
         blocks: orderedOutput,
       },
       {
         headers: {
-          "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+          "X-ReaderPod-Cache": "MISS",
+          "Cache-Control": "private, no-store",
         },
       }
     );
@@ -1674,12 +1441,12 @@ export async function handleLiveBlockTranslation(
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
-        { status: err.httpStatus }
+        { status: err.httpStatus, headers: {"Cache-Control": "private, no-store"} }
       );
     }
     return Response.json(
-      { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
+      { code: "TRANSLATION_UPSTREAM_ERROR", message: "Translation could not complete." },
+      { status: 502, headers: {"Cache-Control": "private, no-store"} }
     );
   }
 }
@@ -3319,14 +3086,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslationStream(request, env, ctx);
+      return handleLiveBlockTranslationStream(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env, ctx);
+      return handleLiveBlockTranslation(request, env);
     }
     if (
       request.method === "POST" &&
