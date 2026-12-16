@@ -1,6 +1,8 @@
 """Actual controller under a closed synthetic platform; no calls or credentials."""
 import importlib.util
+import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -267,5 +269,32 @@ with patch.object(m,"DIRECT_PROOF_SECONDS",0.02),patch.object(m,"DIRECT_EDGE_GRA
     except m.ReleaseStepError as error:
         assert error.reason==m.Reason.DEADLINE
 assert m.signal.getitimer(m.signal.ITIMER_REAL)==(0,0)
+
+def exact_ci_receipt_trial():
+    sha = "a" * 40
+    workflow = ".github/workflows/security-ci.yml"
+    run = dict(head_sha=sha, path=workflow, head_branch="main", event="push",
+               status="completed", conclusion="success")
+    command = ["jq", "-e", "--arg", "sha", sha, "--arg", "path", workflow,
+               "-f", str(path.with_name("readerpod-exact-main-ci.jq"))]
+
+    def accepts(records):
+        result = subprocess.run(command, input=json.dumps({"workflow_runs": records}),
+                                text=True, capture_output=True, check=False)
+        return result.returncode == 0 and result.stdout.strip() == "true"
+
+    assert accepts([run])
+    assert not accepts([])
+    for changed in [
+        {"head_sha": "b" * 40}, {"path": ".github/workflows/backend-ci.yml"},
+        {"head_branch": "release"}, {"event": "pull_request"},
+        {"status": "in_progress"}, {"conclusion": "failure"},
+    ]:
+        rejected = dict(run, **changed)
+        assert not accepts([rejected])
+        assert accepts([rejected, run])
+
+
+exact_ci_receipt_trial()
 
 print("direct replacement controls passed: typed forward/rollback, bounded retry and fail-hard proof")

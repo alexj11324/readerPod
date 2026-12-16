@@ -42,7 +42,10 @@ def cf(method,path,body=None,*,timeout=16):
     tail=path.split("/")
     require(path in (f"/workers/scripts/{WORKER}/deployments","/containers/applications")
             or (len(tail) in (4,5) and tail[:3]==["","containers","applications"] and gate.VERSION.fullmatch(tail[3])
-                and (len(tail)==4 or tail[4] in ("rollouts","instances-v2"))),"API scope mismatch")
+                and (len(tail)==4 or tail[4] in ("rollouts","instances-v2")))
+            or (method=="GET" and len(tail)==6 and tail[:3]==["","containers","applications"]
+                and gate.VERSION.fullmatch(tail[3]) and tail[4]=="rollouts"
+                and gate.VERSION.fullmatch(tail[5])),"API scope mismatch")
     if method=="POST":require(len(tail)==5 and tail[4]=="rollouts","mutations limited to scoped Container scheduler")
     token=os.environ.get("CLOUDFLARE_API_TOKEN","")
     require(token and "\n" not in token and "\r" not in token,"missing protected operator token")

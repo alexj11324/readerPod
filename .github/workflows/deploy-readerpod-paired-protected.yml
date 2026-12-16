@@ -114,8 +114,11 @@ jobs:
               .worker_name==$target[0].worker_name and
               .to_digest==$target[0].from_digest' .readerpod-release/previous/manifest.json >/dev/null
             for workflow in backend-ci.yml security-ci.yml; do
-              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
-                | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$sha and .conclusion=="success")' > /dev/null
+              # A server-side status filter can omit a known completed exact run.
+              # Get the SHA-bounded results and check every required fact locally.
+              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA" \
+                | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/$workflow" \
+                    -f scripts/readerpod-exact-main-ci.jq > /dev/null
             done
           else
             # Any other stock behavior, schedule, asset or provider delta before W0 needs a new release plan.
