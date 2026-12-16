@@ -1070,13 +1070,7 @@ public struct ArticleReaderView: View {
         let pdf = store.originalPDFSelection(displayed)
         let openOriginal: (() -> Void)?
         if let pdf {
-            openOriginal = {
-                guard let url = store.originalPDFURL(pdf), FileManager.default.fileExists(atPath: url.path) else {
-                    showToast(icon: "exclamationmark.triangle", message: "Original PDF unavailable on this device")
-                    return
-                }
-                activeSheet = .originalPDF(pdf)
-            }
+            openOriginal = { activeSheet = .originalPDF(pdf) }
         } else if Self.publisherWebsiteURL(displayed.canonicalURL) != nil {
             openOriginal = { presentWebView() }
         } else {
