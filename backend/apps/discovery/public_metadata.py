@@ -2,29 +2,51 @@
 
 from urllib.parse import urlsplit
 
-from apps.discovery.registry import is_valid_publisher_domain, normalize_domain
-from apps.extraction.security import assert_safe_public_url
+from apps.discovery.registry import (
+    _PLAIN_ASCII_HOST_RE,
+    is_valid_normalized_publisher_domain,
+)
+from apps.extraction.security import _remove_dot_segments
 
 
 def publisher_domain(raw: str) -> str:
     """Domains are stored both with and without www. A URL here is never a domain."""
-    normalized = normalize_domain(raw)
-    if raw.lower() not in {normalized, "www." + normalized} or not is_valid_publisher_domain(raw):
+    if not raw or not _PLAIN_ASCII_HOST_RE.fullmatch(raw):
+        return ""
+    lower = raw.lower()
+    normalized = lower[4:] if lower.startswith("www.") else lower
+    if normalized.endswith(".") or not is_valid_normalized_publisher_domain(normalized):
         return ""
     return normalized
 
 
 def public_host(url: str) -> str:
     # Reject credentials and query strings before canonicalization can discard them.
-    if not url or len(url) > 2048 or any(c in url for c in ("?", "#", "\\")):
+    if (
+        not url
+        or len(url) > 2048
+        or not url.startswith("https://")
+        or any(c in url for c in ("?", "#", "\\"))
+        or any(c.isspace() or ord(c) < 32 for c in url)
+    ):
         return ""
     try:
         parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or parts.netloc != parts.hostname:
+        host = parts.hostname
+        if parts.scheme != "https" or not host or parts.netloc != host:
             return ""
-        if any(c.isspace() or ord(c) < 32 for c in url) or assert_safe_public_url(url) != url:
+        path = parts.path
+        if not path or (path != "/" and path.endswith("/")):
             return ""
-        return publisher_domain(parts.hostname)
+        if "/." in path and _remove_dot_segments(path) != path:
+            return ""
+        if (
+            host in {"localhost", "localhost.localdomain"}
+            or host.endswith(".local")
+            or host.endswith(".internal")
+        ):
+            return ""
+        return publisher_domain(host)
     except ValueError:
         return ""
 
