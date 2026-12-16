@@ -5,6 +5,22 @@ import SwiftUI
 import UIKit
 #endif
 
+#if DEBUG && targetEnvironment(simulator)
+private struct SignedReaderCopySizeWitness: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var size
+
+    func body(content: Content) -> some View {
+        if ProcessInfo.processInfo.arguments.contains("--reader-signed-copy-size-witness"),
+           ReaderPodLoopbackSession.active != nil {
+            content.accessibilityValue(Text(verbatim: size == .large ? "Reader size: large" :
+                size == .accessibility5 ? "Reader size: accessibility5" : "Reader size: unexpected"))
+        } else {
+            content
+        }
+    }
+}
+#endif
+
 /// Layout-stable paragraph & content block renderer for `ArticleReaderView`.
 ///
 /// Architectural guarantees:
@@ -358,7 +374,7 @@ struct ReaderContentBlockView: View {
                         Spacer(minLength: DesignTokens.Spacing.sm)
                         #if canImport(UIKit)
                         if let onCopyCode {
-                            Button(action: onCopyCode) {
+                            let copyButton = Button(action: onCopyCode) {
                                 Label("Copy code", systemImage: "doc.on.doc")
                                     .labelStyle(.titleAndIcon)
                                     .frame(minWidth: 44, minHeight: 44)
@@ -367,6 +383,11 @@ struct ReaderContentBlockView: View {
                             .buttonStyle(.plain)
                             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                             .accessibilityIdentifier("reader.code.copy")
+                            #if DEBUG && targetEnvironment(simulator)
+                            copyButton.modifier(SignedReaderCopySizeWitness())
+                            #else
+                            copyButton
+                            #endif
                         }
                         #endif
                     }

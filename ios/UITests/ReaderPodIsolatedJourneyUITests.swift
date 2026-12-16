@@ -896,6 +896,224 @@ final class ReaderPodIsolatedJourneyUITests: XCTestCase {
         evidence(app, "Mounted following")
     }
 
+    @MainActor private func requireSignedCodeCopyFixture() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["READERPOD_QA_SIGNED_CODE_COPY"] == "1",
+                          "Requires the dedicated paired synthetic code fixture; absence is not a pass.")
+    }
+
+    @MainActor func testMountedSignedCodeCopyPeerCannotSeeOwnerA() throws {
+        try requireSignedCodeCopyFixture()
+        let app = paired("queue", actor: "b")
+        let peer = firstWithLabel("Signed Owner B Control", app)
+        XCTAssertTrue(peer.waitForExistence(timeout: 18), "Prove B reached its actual signed Library first")
+        XCTAssertFalse(firstWithLabel("Signed Owner A Code Fixture", app).exists)
+        try require(peer, "Missing signed peer control")
+        peer.tap()
+        let prose = firstWithLabel("Synthetic B prose control", app)
+        XCTAssertTrue(prose.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["reader.code.copy"].firstMatch.exists)
+    }
+
+    @MainActor func testMountedSignedFencedCodeCopy() throws {
+        try verifySignedFencedCodeCopy(ax5: false)
+    }
+
+    @MainActor func testMountedSignedFencedCodeCopyAX5() throws {
+        try verifySignedFencedCodeCopy(ax5: true)
+    }
+
+    @MainActor private func verifySignedFencedCodeCopy(ax5: Bool) throws {
+        let category = ax5 ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"
+        let expectedSize = ax5 ? "Reader size: accessibility5" : "Reader size: large"
+        try requireSignedCodeCopyFixture()
+        let app = paired("queue", actor: "a", extra: ["--reader-signed-copy-size-witness",
+                         "-UIPreferredContentSizeCategoryName", category])
+        let row = firstWithLabel("Signed Owner A Code Fixture", app)
+        XCTAssertTrue(row.waitForExistence(timeout: 18), "Signed A must receive its actual saved code fixture")
+        try require(row, "Missing signed code fixture")
+        row.tap()
+        let copy = app.buttons.matching(identifier: "reader.code.copy")
+        let note = app.buttons["reader_block_note_pin_blk_v1_0006_cfa0bfd3"].firstMatch
+        let samples = [
+            "\tlet literal = \"资料🙂 | 猫\"  \n\n    print(literal)\n    // preserve tail  ",
+            "  SELECT 'emoji🙂';  \n\n\t-- second fence\n  -- second tail  "
+        ]
+        for (index, expected) in samples.enumerated() {
+            let button = copy.element(boundBy: index)
+            // The previous note sits below both fences. Return above it before
+            // asking the shared downward-only reveal helper to find fence two.
+            if index > 0 {
+                for _ in 0..<7 where !(button.exists && button.isHittable) { app.swipeDown() }
+            }
+            try reveal(button, in: app)
+            try require(button, "Missing scoped Copy code action")
+            XCTAssertEqual(button.label, "Copy code")
+            XCTAssertEqual(button.value as? String, expectedSize,
+                           "The actual SwiftUI Copy button did not receive the expected Dynamic Type size")
+            let before = button.frame
+            XCTAssertGreaterThanOrEqual(before.width, 44)
+            XCTAssertGreaterThanOrEqual(before.height, 44)
+            button.tap()
+            XCTAssertTrue(app.staticTexts["Code copied"].firstMatch.waitForExistence(timeout: 3))
+            XCTAssertEqual(button.frame.minY, before.minY, accuracy: 2, "Copy moved the reading position")
+            if index == 0 { evidence(app, ax5 ? "Copy confirmation · AX5" : "Copy confirmation · Large") }
+            // Keep the pin vertically clear of the toolbar and toast. Its
+            // accessibility frame can extend slightly past the trailing edge.
+            @MainActor func noteHitPoint() -> XCUICoordinate? {
+                guard note.exists, note.isHittable else { return nil }
+                let pin = note.frame
+                let screen = app.frame
+                guard [pin, screen].allSatisfy({ frame in
+                    !frame.isEmpty && [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
+                }) else { return nil }
+                let viewport = screen.insetBy(dx: 2, dy: screen.height * 0.23)
+                guard pin.height >= 44, viewport.minY <= pin.minY, pin.maxY <= viewport.maxY else { return nil }
+                let visible = pin.intersection(viewport)
+                guard !visible.isNull, visible.width >= 44 else { return nil }
+                return note.coordinate(withNormalizedOffset: CGVector(
+                    dx: (visible.midX - pin.minX) / pin.width,
+                    dy: (visible.midY - pin.minY) / pin.height
+                ))
+            }
+            for _ in 0..<7 {
+                if noteHitPoint() != nil { break }
+                let screen = app.frame
+                let viewport = screen.insetBy(dx: 2, dy: screen.height * 0.23)
+                let direction: CGFloat = note.exists && note.frame.midY < viewport.minY ? 1 : -1
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.51))
+                let end = start.withOffset(CGVector(dx: 0, dy: direction * screen.height * 0.24))
+                start.press(forDuration: 0.05, thenDragTo: end,
+                            withVelocity: .slow, thenHoldForDuration: 0)
+            }
+            try require(note, "The fixture note pin must be reachable")
+            guard let hitPoint = noteHitPoint() else {
+                XCTFail("The fixture note pin must have a visible 44-point hit target before tapping; pin: \(note.frame), screen: \(app.frame)")
+                return
+            }
+            hitPoint.tap()
+            guard app.navigationBars["Edit Note"].firstMatch.waitForExistence(timeout: 8) else {
+                XCTFail("The note pin must open the Edit Note sheet")
+                return
+            }
+            let editor = app.textViews["reader.note.editor"].firstMatch
+            try reveal(editor, in: app)
+            guard editor.isHittable && (editor.value as? String) == "Fixture replacement target" else {
+                XCTFail("The actual seeded editor must be visible before opening its edit menu")
+                return
+            }
+            editor.press(forDuration: 0.8)
+            guard let selectAll = nativeNoteEditAction("Select All", editor: editor, in: app) else { return }
+            selectAll.tap()
+            guard let paste = nativeNoteEditAction("Paste", editor: editor, in: app) else { return }
+            paste.tap()
+            XCTAssertTrue((editor.value as? String)?.utf8.elementsEqual(expected.utf8) == true,
+                          "Native paste did not preserve exact canonical code")
+            app.buttons["Cancel"].tap()
+            let discard = app.buttons["Discard Changes"].firstMatch
+            try require(discard, "Fixture note must not be written")
+            discard.tap()
+        }
+    }
+    /// Find an actual native edit-menu item, following only the observed iOS
+    /// Next Page control. Never substitute a clipboard read or a screen tap.
+    @MainActor private func nativeNoteEditAction(_ title: String, editor: XCUIElement,
+                                                in app: XCUIApplication) -> XCUIElement? {
+        let menuItems = app.menuItems
+        @MainActor func fail(_ message: String) -> XCUIElement? {
+            let attachment = XCTAttachment(string: app.debugDescription)
+            attachment.name = "Native edit menu AX hierarchy · \(title)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTFail(message)
+            return nil
+        }
+        @MainActor func nativeActions() -> [XCUIElement]? {
+            let compact = menuItems.allElementsBoundByIndex.filter { $0.exists && $0.isEnabled && $0.isHittable }
+            // In the captured iOS AX5 tree, expansion rehosts native edit
+            // actions as buttons inside cells of a separate collection, not
+            // in the Edit Note form. Scope to that action signature.
+            let collections = app.collectionViews
+                .containing(NSPredicate(format: "label == %@", "Paste"))
+                .allElementsBoundByIndex
+            let insertion: Set<String> = ["Paste", "Select", "Select All", "AutoFill"]
+            let selection: Set<String> = ["Cut", "Copy", "Paste"]
+            var expanded: [[XCUIElement]] = []
+            for collection in collections where collection.exists {
+                guard !collection.textViews["reader.note.editor"].exists else { continue }
+                let buttons = collection.cells.buttons.allElementsBoundByIndex.filter { $0.exists }
+                let labels = Set(buttons.map(\.label))
+                guard insertion.isSubset(of: labels) || selection.isSubset(of: labels) else { continue }
+                expanded.append(buttons.filter { $0.isEnabled && $0.isHittable })
+            }
+            guard expanded.count <= 1 else { return nil }
+            return compact + (expanded.first ?? [])
+        }
+        if nativeActions()?.isEmpty != false, !menuItems.firstMatch.waitForExistence(timeout: 8),
+           nativeActions()?.isEmpty != false {
+            return fail("Native edit menu did not appear for \(title)")
+        }
+
+        var visitedPages = Set<[String]>()
+        for page in 0...3 {
+            guard app.navigationBars["Edit Note"].firstMatch.exists, editor.exists,
+                  (editor.value as? String) == "Fixture replacement target" else {
+                return fail("The original seeded note editor is no longer available for \(title)")
+            }
+
+            guard let visible = nativeActions() else {
+                return fail("Multiple native edit collections while looking for \(title)")
+            }
+            let labels = visible.map(\.label).sorted()
+            guard !labels.isEmpty, visitedPages.insert(labels).inserted else {
+                return fail("Native edit menu is missing or did not advance while looking for \(title)")
+            }
+            let matching = visible.filter { $0.label == title }
+            guard matching.count <= 1 else {
+                return fail("Native edit menu has multiple visible \(title) actions")
+            }
+            if let first = matching.first { return first }
+            guard page < 3, let current = visible.max(by: { $0.frame.maxX < $1.frame.maxX }) else { break }
+
+            let paging = app.buttons.matching(NSPredicate(format: "label == %@", "Next Page"))
+                .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+            guard paging.count == 1, let next = paging.first else {
+                return fail("Expected one visible native Next Page control while looking for \(title)")
+            }
+            let currentFrame = current.frame
+            let nextFrame = next.frame
+            // The native pager visibly abuts the menu's trailing item (about
+            // 2pt overlap in the recorded AX5 hierarchy). Permit a small local
+            // layout tolerance, not any same-row app button farther away.
+            guard [currentFrame, nextFrame].allSatisfy({ frame in
+                !frame.isEmpty && [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
+            }),
+                  nextFrame.minX >= currentFrame.midX,
+                  abs(nextFrame.minX - currentFrame.maxX) <= 12,
+                  abs(nextFrame.midY - currentFrame.midY) <= 8 else {
+                return fail("Next Page is not adjacent to the active native edit menu")
+            }
+
+            next.tap()
+            // An old item can disappear before the expanded menu is ready,
+            // or persist on the expanded page. Prefer positive readiness of
+            // the requested native item within the existing transition bound.
+            let requested = menuItems.matching(NSPredicate(format: "label == %@", title)).firstMatch
+            let ready = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND hittable == true"), object: requested
+            )
+            if XCTWaiter().wait(for: [ready], timeout: 2) != .completed {
+                guard let settled = nativeActions()?.map(\.label).sorted(),
+                      !settled.isEmpty, settled != labels, !visitedPages.contains(settled) else {
+                    return fail("No hittable native \(title) or changed menu page after Next Page")
+                }
+            }
+            // The next loop resamples the live editor and proves uniqueness
+            // before returning a tappable action or permitting another page.
+        }
+
+        return fail("Did not find native \(title) within four edit-menu pages")
+    }
+
     @MainActor func testMountedQueueOwnerA() throws {
         let app = paired("queue", actor: "a")
         XCTAssertTrue(firstWithLabel("Learning from a tiny robot", app).waitForExistence(timeout: 18))
