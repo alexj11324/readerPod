@@ -685,12 +685,17 @@ test("oversized publisher XML never sends the partial entry to Jev or recovery",
   f.feed=async()=>{
     const body=await source().text();
     const split=body.indexOf("<description>",body.indexOf("</item>"))+"<description>".length;
-    return new Response(body.slice(0,split)+"文".repeat(1_400_000)+body.slice(split));
+    return new Response(body.slice(0,split)+"文".repeat(1_400_000)+body.slice(split),{
+      headers:{etag:'"clipped-must-not-advance"'},
+    });
   };
   await scheduleDailyReading(f.env,clock());
   await f.drain();
   assert.equal(runs(),1);
-  assert.equal((await f.read(marker)).item_count,1);
+  const receipt=await f.read(marker);
+  assert.equal(receipt.item_count,1);
+  assert.ok(Object.values(receipt.source_failures).includes("partial_feed"));
+  assert.ok(Object.values(await f.read("discover/source-state/v1.json")).every(state=>!state.etag&&!state.captureCoverage));
   assert.equal((await f.read(base+"complete.json")).published.articles,1);
   assert.deepEqual(f.calls,[article("free").canonical_url]);
   assert.deepEqual(f.posts,[]);
@@ -1923,18 +1928,20 @@ test("a reused slug cannot carry a sibling validator, title or approval", async 
       "</description><pubDate>"+ new Date().toUTCString() + "</pubDate></item></channel></rss>";
     return new Response(xml, {headers:{etag:'"one"', "last-modified":old.lastModified, "content-type":"application/rss+xml"}});
   };
-  const poll = () => refreshDiscoverCatalog(f.env,undefined,undefined,{dailyRunDate:day});
+  const poll = (offset=0) => refreshDiscoverCatalog(f.env,undefined,undefined,{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
   f.directoryRows = [first];
   assert.equal((await poll()).items.length,1);
-  assert.equal((await poll()).items.length,1);
+  assert.equal((await poll(1)).items.length,1);
   f.directoryRows = [second];
-  const failed = await poll();
+  const failed = await poll(2);
   assert.deepEqual(validators,[[null,null],['"one"',old.lastModified],[null,null]]);
   assert.deepEqual(failed.items,[]);
   assert.ok(failed.failed_sources.includes("journal"));
   // A separate state object may have been lost after the catalog was written.
   await f.bucket.delete("discover/source-state/v1.json");
-  const missing = await poll();
+  const missing = await poll(3);
   assert.deepEqual(validators.at(-1),[null,null]);
   assert.deepEqual(missing.items,[]);
   assert.ok(missing.failed_sources.includes("journal"));
@@ -3053,17 +3060,457 @@ test("an Inbox queue failure remains visible without stopping the scheduled Disc
   ]);
 });
 
+for (const count of [51,751]) test(`ordinary complete intake preserves all ${count} distinct articles before accepting next day's validator`,async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const source={slug:"bounded",domain:"bounded.example.org",feedUrl:"https://bounded.example.org/rss",
+    adapter:"rss",name:"Synthetic bounded source",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5};
+  const ids=Array.from({length:count},(_,i)=>"https://bounded.example.org/articles/synthetic-"+i);
+  const requestEtags=[];
+  const rss = '<rss version="2.0"><channel><title>Synthetic bounded journal</title>'+
+    ids.map((url,i)=>"<item><title>A distinct fictional research paper chapter "+i+"</title><link>"+
+      url+"</link><description>Fictional research details for local validation.</description><pubDate>"+
+      new Date(now).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>";
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    const validator=new Headers(init.headers).get("If-None-Match");
+    requestEtags.push(validator);
+    return new Response(validator?null:rss,{status:validator?304:200,
+      headers:{"content-type":"application/rss+xml",etag:'"synthetic-version"'}});
+  });
+  const first=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  const firstOutbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json");
+  assert.deepEqual(new Set(first.items.map(i=>i.canonical_url)),new Set(ids));
+  assert.deepEqual(new Set(firstOutbox.captured_items.map(i=>i.canonical_url)),new Set(ids));
+  const nextDay=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const second=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:nextDay});
+  assert.deepEqual(requestEtags,[null,'"synthetic-version"']);
+  assert.deepEqual(new Set(second.items.map(i=>i.canonical_url)),new Set(ids));
+  assert.equal(f.posts.length,0);
+});
+
+test("ordinary pagination resumes its durable cursor on the next collection, not page one",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const source={slug:"paged",domain:"paging.example.org",feedUrl:"https://paging.example.org/rss",
+    adapter:"rss",name:"Synthetic paged source",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:1};
+  const secondUrl=source.feedUrl+"?page=2";
+  const ids=n=>Array.from({length:2},(_,i)=>"https://paging.example.org/articles/synthetic-"+(n+i));
+  const xml=(items,next)=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic paged source</title>'+
+    (next?'<atom:link rel="next" href="'+next+'"/>':"")+items.map((url,i)=>"<item><title>Fictional "+url.split("-").at(-1)+" evidence report "+i+
+      "</title><link>"+url+"</link><description>Fictional research details for local validation.</description><pubDate>"+
+      new Date(now).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>";
+  const requests=[];
+  let interrupted=true;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const url=String(value);
+    if(url!==source.feedUrl && url!==secondUrl)return fetch1(value,init);
+    const tag=new Headers(init.headers).get("If-None-Match");
+    requests.push([url,tag]);
+    if(url===secondUrl&&interrupted){interrupted=false;return new Response(null,{status:503});}
+    if(url===source.feedUrl&&tag==='"head"') {
+      // The original source moved while the old cursor was pending. The old
+      // head validator must not be replaced by the page's validator.
+      return new Response(xml([...ids(0),...ids(2),...ids(4)],null),{
+        headers:{"content-type":"application/rss+xml",etag:'"next-head"'},
+      });
+    }
+    return new Response(tag?null:xml(url===secondUrl?ids(2):ids(0),url===secondUrl?null:secondUrl),{
+      status:tag?304:200,headers:{"content-type":"application/rss+xml",etag:url===secondUrl?'"page-two"':'"head"'},
+    });
+  });
+  const on=offset=>new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10);
+  const state=()=>f.read("discover/source-state/v1.json").then(x=>x.paged);
+  const urls=result=>new Set(result.items.map(i=>i.canonical_url));
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(0)})),new Set(ids(0)));
+  assert.equal((await state()).continuation.url,secondUrl);
+  assert.equal((await state()).etag,undefined,"never advertise the original head validator before tail commit");
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(1)})),new Set(ids(0)));
+  assert.equal((await state()).continuation.url,secondUrl);
+  const all=new Set([...ids(0),...ids(2)]);
+  const put=f.bucket.put.bind(f.bucket);
+  let rawWrites=0;
+  f.bucket.put=async(key,...rest)=>{
+    const result=await put(key,...rest);
+    if(key===DISCOVER_CATALOG_R2_KEY&&++rawWrites===1) throw Error("resumed raw capture ACK lost");
+    return result;
+  };
+  await assert.rejects(()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(2)}),/resumed raw capture ACK lost/);
+  assert.equal((await state()).continuation.url,secondUrl);
+  assert.deepEqual(urls(await f.read(DISCOVER_CATALOG_R2_KEY)),all);
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(2)})),all);
+  assert.equal(rawWrites,1,"a proven successful raw write must not be repeated");
+  f.bucket.put=put;
+  assert.equal((await state()).continuation,undefined);
+  assert.equal((await state()).etag,'"head"');
+  const projected=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+on(2))+".json");
+  assert.deepEqual(new Set(projected.captured_items.map(i=>i.canonical_url)),all);
+  const changed=new Set([...all,...ids(4)]);
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(3)})),changed);
+  assert.equal((await state()).etag,'"next-head"');
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(4)})),changed);
+  assert.deepEqual(requests,[[source.feedUrl,null],[secondUrl,null],[secondUrl,null],[source.feedUrl,'"head"'],[source.feedUrl,'"next-head"']]);
+  assert.equal(f.posts.length,0);
+});
+
+for(const committed of [false,true]){
+  test("ordinary first capture checkpoint ACK interruption, committed="+committed,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const source={slug:"ack",domain:"ack-feed.example.org",feedUrl:"https://ack-feed.example.org/rss",
+      adapter:"rss",name:"Synthetic Interrupted",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:1};
+    const originId="https://ack-feed.example.org/articles/fictional";
+    const xml='<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Fictional stable evidence</title>'+
+      '<link>'+originId+"</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item></channel></rss>";
+    const fetch1=globalThis.fetch;
+    let originCalls=0, tripped=false;
+    t.mock.method(globalThis,"fetch",async(value,init)=>{
+      if(String(value)!==source.feedUrl)return fetch1(value,init);
+      originCalls++;
+      assert.equal(new Headers(init.headers).get("If-None-Match"),null);
+      return new Response(xml,{headers:{etag:'"input"'}});
+    });
+    const put=f.bucket.put.bind(f.bucket), checkpoint="discover/acquisition/v1/feed-capture-current.json";
+    f.bucket.put=async(key,...rest)=>{
+      if(key===checkpoint&&!tripped){
+        tripped=true;
+        if(committed)await put(key,...rest);
+        throw Error("source capture checkpoint ACK lost");
+      }
+      return put(key,...rest);
+    };
+    await assert.rejects(()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day}),/source capture checkpoint ACK lost/);
+    assert.equal(Boolean(await f.read(checkpoint)),committed);
+    assert.equal((await f.read("discover/source-state/v1.json"))?.ack,undefined);
+    const final=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+    assert.deepEqual(final.items.map(i=>i.canonical_url),[originId]);
+    assert.equal(originCalls,committed?1:2);
+    // A retry of an already sealed capture reuses the final receipt entirely.
+    const replay=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+    assert.deepEqual(replay.items.map(i=>i.canonical_url),[originId]);
+    assert.equal(originCalls,committed?1:2);
+    assert.deepEqual(Object.keys(await f.read(checkpoint)).sort(),["closed","day","id"]);
+    assert.equal(f.posts.length,0);
+  });
+}
+
+for(const resultSaved of [false,true]){
+  test("ordinary model stage ACK loss never dispatches the same review twice, saved="+resultSaved,async t=>{
+    const f=await setup(t,[]);
+    f.env.JEV_MODEL="gemini-2.5-flash";
+    const source={slug:"review-ack",domain:"review-ack.example.org",feedUrl:"https://review-ack.example.org/rss",
+      adapter:"rss",name:"Synthetic Review",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:1};
+    const url="https://review-ack.example.org/articles/fictional-review";
+    const xml='<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Fictional stable documented archaeological evidence</title>'+
+      '<link>'+url+"</link><description>This fictional report documents distinctive synthetic archaeological evidence in a controlled fixture.</description>"+
+      "<pubDate>"+new Date(now).toUTCString()+"</pubDate></item></channel></rss>";
+    let originCalls=0, tripped=false;
+    const fetch1=globalThis.fetch;
+    t.mock.method(globalThis,"fetch",async(value,init)=>{
+      if(String(value)!==source.feedUrl)return fetch1(value,init);
+      originCalls++;
+      return new Response(xml,{headers:{etag:'"review-input"'}});
+    });
+    const put=f.bucket.put.bind(f.bucket);
+    const checkpoint="discover/acquisition/v1/feed-capture-current.json";
+    f.bucket.put=async(key,body,...rest)=>{
+      if(key===checkpoint&&!tripped&&JSON.parse(body).review?.result){
+        tripped=true;
+        if(resultSaved)await put(key,body,...rest);
+        throw Error("assessment result ACK lost");
+      }
+      return put(key,body,...rest);
+    };
+    await assert.rejects(()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day}),/assessment result ACK lost/);
+    assert.equal(f.assessments.length,1);
+    assert.equal(Boolean((await f.read(checkpoint)).review.result),resultSaved);
+    const final=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+    assert.equal(f.assessments.length,1);
+    assert.equal(originCalls,1);
+    assert.equal(final.items[0].canonical_url,url);
+    assert.equal(Boolean(final.items[0].jev_assessed),resultSaved);
+    assert.equal(final.feed_review_pending,resultSaved?0:1);
+    assert.equal(final.jev_last_error,resultSaved?null:"review_outcome_unknown");
+    const nextDay=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+    const later=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:nextDay});
+    assert.equal(f.assessments.length,1,"a lost-model-ACK identity does not become a fresh paid sample at midnight");
+    assert.equal(later.items[0].canonical_url,url);
+    assert.equal(later.feed_review_pending,resultSaved?0:1);
+    assert.equal(f.posts.length,0);
+  });
+}
+
+test("scheduled full capture does not discard verified history by age or admit future/different publishers",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const {PUBLISHER_FEED_AUDIT}=await import("../publisher-feeds.ts");
+  const source={slug:"historical-direct",domain:"historical.example.org",feedUrl:"https://historical.example.org/rss",
+    adapter:"rss",name:"Synthetic History",topics:["science"],kind:"publisher",isActive:true,
+    validationProvenance:PUBLISHER_FEED_AUDIT,qualityWeight:0.8,dailyCandidateBudget:1};
+  const old="https://historical.example.org/articles/valid-600-days";
+  const entries=[[old,Date.now()-600*86400000],["https://historical.example.org/articles/future-date",Date.now()+86400000],
+    ["https://elsewhere.example.org/articles/not-source",Date.now()]];
+  const xml='<rss version="2.0"><channel><title>Synthetic History</title>'+entries.map(([url,when],n)=>
+    "<item><title>Fictional synthetic history issue "+n+"</title><link>"+url+"</link><pubDate>"+
+    new Date(when).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>";
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    return new Response(xml,{headers:{etag:'"archival"'}});
+  });
+  const result=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  assert.deepEqual(result.items.map(item=>item.canonical_url),[old]);
+  assert.equal(result.feed_review_pending,1);
+  assert.equal(f.posts.length,0);
+});
+
+test("uncommitted source capture and ambiguous review recover after midnight without charging the old identity again",async t=>{
+  const f=await setup(t,[]);
+  const source={slug:"cross-midnight-ack",domain:"cross-midnight.example.org",feedUrl:"https://cross-midnight.example.org/rss",
+    adapter:"rss",name:"Synthetic Overnight Review",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:1};
+  const original="https://cross-midnight.example.org/articles/fictional-original";
+  const fresh="https://cross-midnight.example.org/articles/fictional-new";
+  let current=original, unsaved=true, requests=0;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    requests++;
+    const xml='<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Fictional stable historical evidence '+
+      current.split("-").at(-1)+"</title><link>"+current+"</link><description>Fictional observed evidence.</description>"+
+      "<pubDate>"+new Date(now).toUTCString()+"</pubDate></item></channel></rss>";
+    return new Response(xml,{headers:{etag:'"day-'+requests+'"'}});
+  });
+  const put=f.bucket.put.bind(f.bucket);
+  f.bucket.put=async(key,body,...rest)=>{
+    if(key==="discover/acquisition/v1/feed-capture-current.json"&&unsaved&&JSON.parse(body).review?.result){
+      unsaved=false;
+      throw Error("assessment result interrupted before raw survived midnight");
+    }
+    return put(key,body,...rest);
+  };
+  await assert.rejects(()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day}),/before raw survived midnight/);
+  assert.equal(f.assessments.length,1);
+  assert.equal((await f.read(DISCOVER_CATALOG_R2_KEY)).items.length,0);
+  current=fresh; // The source has really rotated away from the interrupted article.
+  const nextDay=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const recovered=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:nextDay});
+  assert.equal(requests,2);
+  assert.equal(f.assessments.length,2,"only the distinct fresh article gets the second model call");
+  const pending=recovered.items.find(item=>item.canonical_url===original);
+  assert.equal(Boolean(pending.jev_assessed),false);
+  assert.match(pending.feed_review_unknown,/^[a-f0-9]{64}$/);
+  assert.equal(recovered.items.find(item=>item.canonical_url===fresh).jev_assessed,true);
+  assert.equal(recovered.feed_review_pending,1);
+  const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+nextDay)+".json");
+  assert.deepEqual(new Set(outbox.captured_items.map(item=>item.canonical_url)),new Set([original,fresh]));
+});
+
+for(const withdrawn of [false,true]){
+  test("an interrupted capture holds an independently paused source without granting current visibility, withdrawn="+withdrawn,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const source=slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+      adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:1});
+    const a=source("paused-ack"), b=source("stable-ack");
+    const old="https://"+a.domain+"/articles/previous";
+    let currentA=old;
+    const fetch1=globalThis.fetch;
+    t.mock.method(globalThis,"fetch",async(value,init)=>{
+      const url=String(value);
+      if(url!==a.feedUrl && url!==b.feedUrl)return fetch1(value,init);
+      const item=url===a.feedUrl?currentA:"https://"+b.domain+"/articles/healthy";
+      return new Response('<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Distinct fictional source evidence</title>'+
+        '<link>'+item+"</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item></channel></rss>");
+    });
+    const put=f.bucket.put.bind(f.bucket);
+    let unavailable=true;
+    f.bucket.put=async(key,...rest)=>{
+      if(key===DISCOVER_CATALOG_R2_KEY&&unavailable){unavailable=false;throw Error("raw write not committed");}
+      return put(key,...rest);
+    };
+    await assert.rejects(()=>refreshDiscoverCatalog(f.env,undefined,[a,b],{dailyRunDate:day}),/raw write not committed/);
+    const offset=n=>new Date(Date.parse(day)+n*86400000).toISOString().slice(0,10);
+    f.directoryRows=[{feed_url:a.feedUrl,domain:a.domain,is_active:false,is_withdrawn:withdrawn}];
+    const paused=await refreshDiscoverCatalog(f.env,undefined,[{...a,isActive:false},b],{dailyRunDate:offset(1)});
+    assert.ok(!paused.items.some(item=>item.canonical_url===old));
+    assert.ok(paused.items.some(item=>item.canonical_url==="https://"+b.domain+"/articles/healthy"));
+    assert.equal((await f.read("discover/acquisition/v1/feed-capture-current.json")).parked?.length||0,withdrawn?0:1);
+    f.directoryRows=[{feed_url:a.feedUrl,domain:a.domain,is_active:true,is_withdrawn:false}];
+    currentA="https://"+a.domain+"/articles/next";
+    const current=await refreshDiscoverCatalog(f.env,undefined,[a,b],{dailyRunDate:offset(2)});
+    assert.equal(current.items.some(item=>item.canonical_url===old),!withdrawn);
+    assert.ok(current.items.some(item=>item.canonical_url===currentA));
+    assert.equal(f.posts.length,0);
+  });
+}
+
+test("ordinary pagination does not advance a validator or request an out-of-scope cursor",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const source={slug:"scoped-cursor",domain:"bounded-cursor.example.org",feedUrl:"https://bounded-cursor.example.org/rss",
+    adapter:"rss",name:"Synthetic Cursor",topics:["science"],kind:"publisher",isActive:true,qualityWeight:0.8,dailyCandidateBudget:1};
+  const unrelated="https://unrelated-cursor.example.org/path";
+  const xml='<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic Cursor</title>'+
+    '<atom:link rel="next" href="'+unrelated+'"/><item><title>Fictional scope evidence</title><link>'+
+    'https://bounded-cursor.example.org/articles/fictional-scope</link><pubDate>'+new Date(now).toUTCString()+
+    "</pubDate></item></channel></rss>";
+  const fetch1=globalThis.fetch, calls=[];
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    const url=String(value);
+    if(url!==source.feedUrl&&url!==unrelated)return fetch1(value,init);
+    calls.push(url);
+    if(url===unrelated)throw Error("out-of-scope origin contacted");
+    return new Response(xml,{headers:{etag:'"unverified-next"'}});
+  });
+  const result=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  assert.equal(result.items.length,1);
+  assert.equal(result.source_failures[source.slug],"feed_continuation_unavailable");
+  const state=(await f.read("discover/source-state/v1.json"))[source.slug];
+  assert.equal(state.etag,undefined);
+  assert.equal(state.continuation,undefined);
+  assert.deepEqual(calls,[source.feedUrl]);
+});
+
+test("scheduled publication index captures every safe direct result and drains its own shortlinks without a repeat query",async t=>{
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const index={...PUBLICATION_INDEXES[0],dailyCandidateBudget:1};
+  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/direct-fictional-"+i);
+  const shorts=Array.from({length:8},(_,i)=>"https://reut.rs/short"+i);
+  const valid=shorts.slice(0,7).map((_,i)=>"https://www."+index.domain+"/world/resolved-fictional-"+i);
+  const cards=[...direct,...shorts].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:now},
+    embed:{external:{title:"Fictional long form public research report "+i,uri}}}}));
+  const headCalls=[], queries=[], unsafe=[];
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    const url=String(value);
+    if(url===index.feedUrl){queries.push(url);return Response.json({feed:cards});}
+    if(shorts.includes(url)){
+      assert.equal(init.method,"HEAD");
+      assert.equal(init.redirect,"manual");
+      headCalls.push(url);
+      const target=valid[shorts.indexOf(url)]||"https://wrong.example.org/foreign";
+      return new Response(null,{status:302,headers:{location:target}});
+    }
+    if(url.includes("wrong.example.org")||url.includes(index.domain+"/world/")){unsafe.push(url);throw Error("unexpected destination fetch");}
+    return fetch1(value,init);
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,[index],{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  const keys=result=>new Set(result.items.map(i=>i.canonical_url));
+  const state=async()=> (await f.read("discover/source-state/v1.json"))[index.slug].indexContinuation;
+  assert.deepEqual(keys(await run(0)),new Set([...direct,...valid.slice(0,3)]));
+  assert.equal((await state()).pending.length,5);
+  assert.deepEqual(keys(await run(1)),new Set([...direct,...valid.slice(0,6)]));
+  assert.equal((await state()).pending.length,2);
+  assert.deepEqual(keys(await run(2)),new Set([...direct,...valid]));
+  assert.equal((await state()).pending.length,0);
+  assert.deepEqual(queries,[index.feedUrl]);
+  assert.deepEqual(headCalls,shorts);
+  assert.deepEqual(keys(await run(3)),new Set([...direct,...valid]));
+  assert.equal(queries.length,2,"only the next ordinary fresh sample queries the provider");
+  assert.deepEqual(headCalls,shorts,"a successfully or definitively resolved exact shortlink does not trigger another HEAD");
+  assert.deepEqual(unsafe,[]);
+  assert.equal(f.posts.length,0);
+});
+
+test("previously captured unassessed input cannot bypass the review checkpoint when every source fails",async t=>{
+  const f=await setup(t,[]);
+  const originalAI=f.env.AI;
+  f.env.AI=undefined;
+  const source={slug:"failed-review",domain:"failed-review.example.org",feedUrl:"https://failed-review.example.org/rss",
+    adapter:"rss",name:"Synthetic Review Retry",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:1};
+  const url="https://failed-review.example.org/articles/fictional-owner";
+  let available=true,lost=true;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    if(!available)return new Response(null,{status:503});
+    return new Response('<rss version="2.0"><channel><title>Synthetic Journal</title><item><title>Fictional retained review article</title>'+
+      '<link>'+url+"</link><description>Fictional research.</description><pubDate>"+new Date(now).toUTCString()+
+      "</pubDate></item></channel></rss>");
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,[source],{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  assert.equal((await run(0)).feed_review_pending,1);
+  available=false;
+  f.env.AI=originalAI;
+  const put=f.bucket.put.bind(f.bucket);
+  f.bucket.put=async(key,body,...rest)=>{
+    if(key==="discover/acquisition/v1/feed-capture-current.json"&&lost&&JSON.parse(body).review?.result){
+      lost=false;
+      throw Error("synthetic provider result persistence interruption");
+    }
+    return put(key,body,...rest);
+  };
+  await assert.rejects(()=>run(1),/synthetic provider result persistence interruption/);
+  assert.equal(f.assessments.length,1);
+  const after=await run(2);
+  assert.equal(f.assessments.length,1);
+  assert.equal(after.items[0].canonical_url,url);
+  assert.equal(after.feed_review_pending,1);
+  assert.match(after.items[0].feed_review_unknown,/^[a-f0-9]{64}$/);
+  assert.equal(f.posts.length,0);
+});
+
+test("a shortlink-only incomplete source leaves no qualifying raw rows or completion proof and resumes later",async t=>{
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const f=await setup(t,[]);
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  f.env.AI=undefined;
+  const source={...PUBLICATION_INDEXES[0],dailyCandidateBudget:1};
+  const short="https://reut.rs/pending-article";
+  const approved="https://www."+source.domain+"/world/fictional-pending";
+  let reachable=false,queries=0,head=0;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(value,init)=>{
+    const url=String(value);
+    if(url===source.feedUrl){
+      queries++;
+      return Response.json({feed:[{post:{author:{handle:source.domain},record:{createdAt:now},
+        embed:{external:{title:"Fictional pending publisher article",uri:short}}}}]});
+    }
+    if(url===short&&init.method==="HEAD"){
+      head++;
+      return new Response(null,{status:reachable?302:503,headers:reachable?{location:approved}:{}});
+    }
+    return fetch1(value,init);
+  });
+  assert.equal((await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day})).items.length,0);
+  assert.equal(await f.read(marker),undefined);
+  assert.equal(await f.read(DISCOVER_CATALOG_R2_KEY),undefined);
+  assert.equal((await f.read("discover/acquisition/v1/feed-capture-current.json")).settled[0].indexContinuation.pending.length,1);
+  reachable=true;
+  const later=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const recovered=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:later});
+  assert.deepEqual(recovered.items.map(item=>item.canonical_url),[approved]);
+  assert.equal(queries,1);
+  assert.equal(head,2,"a real failed shortlink is retried without a second discovery query");
+  assert.equal(f.posts.length,0);
+});
+
 test("completed source receipt separates actual settled fresh, empty, 304, parse failure, transport and not attempted",async t=>{
-  const {sourceStateDigest}=await import("../discover.ts");
   const f=await setup(t,[]);
   const tests=["fresh","empty","unchanged","invalid","transport","paused"];
   const input=tests.map(slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
     adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:slug!=="paused",
     qualityWeight:0.8,dailyCandidateBudget:10}));
-  const stateKey="discover/source-state/v1.json";
-  await f.bucket.put(stateKey,JSON.stringify({unchanged:{
-    sourceDigest:sourceStateDigest(input[2]),platformChecked:true,etag:"old"
-  }}));
+  const previous=new Date(Date.parse(day)-86400000).toISOString().slice(0,10);
+  f.snapshot.daily_run_date=previous;
+  await f.save();
+  let priorWarmup=true;
   const capturedUrl="https://fresh.example.org/articles/synthetic-new";
   const seen=[];
   t.mock.method(globalThis,"fetch",async (value,init)=>{
@@ -3079,14 +3526,23 @@ test("completed source receipt separates actual settled fresh, empty, 304, parse
     }
     if(u.host==="empty.example.org")return rss("");
     if(u.host==="unchanged.example.org"){
+      if(priorWarmup){
+        const prior=rss("<item><title>Earlier Synthetic Research Notes</title><link>https://unchanged.example.org/articles/prior</link><pubDate>"+
+          new Date(now).toUTCString()+"</pubDate></item>");
+        prior.headers.set("etag","old");
+        return prior;
+      }
       assert.equal(new Headers(init.headers).get("If-None-Match"),"old");return new Response(null,{status:304});
     }
     if(u.host==="invalid.example.org")return new Response("<rss><channel><malformed>");
     if(u.host==="transport.example.org")throw new TypeError("synthetic network error");
     throw new Error("Unexpected network");
   });
+  await refreshDiscoverCatalog(f.env,undefined,[input[2]],{dailyRunDate:previous});
+  priorWarmup=false;
+  seen.length=0;
   const result=await refreshDiscoverCatalog(f.env,undefined,input,{dailyRunDate:day});
-  assert.equal(result.items.length,1);
+  assert.equal(result.items.length,2);
   const receipt=await f.read(marker);
   const condensed=Object.fromEntries(receipt.sourceSettlement.map(row=>[row.publisher,
     [row.disposition,row.observedDistinct,row.durableCapturedDistinct]]));
@@ -3324,4 +3780,233 @@ test("the one publication snapshot cannot outlive its lease during a slow direct
   await assert.rejects(()=>f.execute(projection),/reading_catalog_not_current/);
   assert.equal(directoryReads,1);
   assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),existing);
+});
+
+for(const loseAck of [false,true]) test("verified empty ordinary collection replays its exact receipt without a raw pointer: "+loseAck,async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const origin="empty-source.example.org";
+  const source={slug:"exact-empty-feed",domain:origin,feedUrl:"https://"+origin+"/rss",
+    adapter:"rss",name:"Synthetic empty journal",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5};
+  let upstream=0, finalCalls=0;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    if(new URL(String(value)).host==="backend.example"){
+      const request=JSON.parse(init.body);
+      assert.equal(init.headers["X-Worker-Secret"],"example");
+      assert.equal(request.sync_key,"full:"+day+":run");
+      assert.deepEqual(request.items,[]);
+      finalCalls++;
+      const hash=request.run.source_capture.outbox_fingerprint+":"+request.run.source_capture_digest;
+      return Response.json({ok:true,sync_key:request.sync_key,skipped_items:0},{headers:{"X-ReaderPod-Source-Capture-Final":hash,"Cache-Control":"private, no-store"}});
+    }
+    assert.equal(new URL(String(value)).host,origin);
+    upstream++;
+    return new Response('<rss version="2.0"><channel><title>A verified empty journal</title></channel></rss>',{
+      headers:{etag:'"empty"'}
+    });
+  });
+  const rawBefore=await f.read(DISCOVER_CATALOG_R2_KEY);
+  const put=f.bucket.put.bind(f.bucket);
+  if(loseAck) f.bucket.put=async(key,...args)=>{
+    const result=await put(key,...args);
+    if(key===marker)throw Error("synthetic marker ACK lost");
+    return result;
+  };
+  const run=()=>refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  if(loseAck) await assert.rejects(run,/synthetic marker ACK lost/);
+  else assert.equal((await run()).collection_verified_empty,true);
+  f.bucket.put=put;
+  const authoritative=await f.read(marker);
+  const fingerprint=authoritative.captureIntake.outboxFingerprint;
+  const outboxKey="discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json";
+  assert.equal((await f.read(outboxKey)).items_fingerprint,fingerprint);
+  assert.equal((await f.read(outboxKey)).run.source_capture.completion,"verified_empty");
+  assert.equal((await run()).collection_verified_empty,true);
+  assert.equal(upstream,1);
+  assert.deepEqual(await f.read(marker),authoritative);
+  assert.deepEqual(await f.read(DISCOVER_CATALOG_R2_KEY),rawBefore);
+  for (const wrong of [
+    {...authoritative,capture_checkpoint_id:"different-checkpoint"},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,syncKey:"full:wrong-day"}},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,settlementDigest:"f".repeat(64)}},
+    {...authoritative,captureIntake:{...authoritative.captureIntake,outboxFingerprint:"e".repeat(64)}},
+  ]) {
+    await f.bucket.put(marker, JSON.stringify(wrong), {customMetadata:{source_capture:"verified_empty"}});
+    await assert.rejects(run,/discover_capture_checkpoint_changed/);
+    assert.equal(upstream,1);
+    assert.deepEqual(await f.read(marker),wrong);
+    assert.equal((await f.read(outboxKey)).items_fingerprint,fingerprint);
+  }
+  await f.bucket.put(marker,JSON.stringify(authoritative),{customMetadata:{source_capture:"verified_empty"}});
+  const pending=(await f.read(outboxKey));
+  let acked=0;
+  await worker.queue({messages:[{body:pending,attempts:1,ack(){acked++;},
+    retry(){assert.fail("unexpected verified empty intake retry");}}]},f.env,context);
+  assert.equal(acked,1);
+  assert.equal(finalCalls,1);
+  assert.equal(await f.read(outboxKey),undefined);
+  assert.equal((await run()).collection_verified_empty,true,"settled success is enough after outbox cleanup");
+  assert.equal(upstream,1);
+});
+
+test("an empty first feed page with a valid next cursor survives another source committing", async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const sources=["paged-empty","sibling"].map(slug=>({
+    slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+    adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5,
+  }));
+  const [paged,sibling]=sources;
+  const next=paged.feedUrl+"?page=2";
+  const tail="https://"+paged.domain+"/articles/synthetic-tail";
+  const kept="https://"+sibling.domain+"/articles/synthetic-ordinary";
+  const requests=[];
+  const rss=(url,cursor)=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic journal</title>'+
+    (cursor?'<atom:link rel="next" href="'+cursor+'"/>':"")+
+    (url?"<item><title>Fictional Research Witness</title><link>"+url+
+      "</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>":"")+"</channel></rss>";
+  let tailFailure=true;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const url=String(value);
+    const tag=new Headers(init.headers).get("If-None-Match");
+    requests.push([url,tag]);
+    if(url===paged.feedUrl)return new Response(rss(null,next),{headers:{etag:'"head"'}});
+    if(url===next&&tailFailure){tailFailure=false;return new Response(null,{status:503});}
+    if(url===next)return new Response(rss(tail));
+    if(url===sibling.feedUrl)return new Response(tag?null:rss(kept),{status:tag?304:200,headers:{etag:'"sibling"'}});
+    throw Error("unexpected synthetic URL");
+  });
+  const run=offset=>refreshDiscoverCatalog(f.env,undefined,sources,{
+    dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+  });
+  const state=async()=>(await f.read("discover/source-state/v1.json"))[paged.slug];
+  assert.deepEqual((await run(0)).items.map(row=>row.canonical_url),[kept]);
+  assert.equal((await state()).etag,undefined);
+  assert.equal((await state()).continuation?.url,next);
+  assert.equal((await f.read(marker)).sourceSettlement.find(row=>row.publisher===paged.domain).disposition,"sampled");
+  assert.deepEqual((await run(1)).items.map(row=>row.canonical_url),[kept]);
+  assert.equal((await state()).continuation?.url,next);
+  assert.deepEqual(new Set((await run(2)).items.map(row=>row.canonical_url)),new Set([kept,tail]));
+  assert.equal((await state()).etag,'"head"');
+  assert.equal((await state()).continuation,undefined);
+  assert.deepEqual(requests.filter(([url])=>url.startsWith(paged.feedUrl)),[[paged.feedUrl,null],[next,null],[next,null]]);
+});
+
+for(const mode of ["paginated","clipped","index"]){
+  test("incomplete source coverage retains previously assessed exact source rows: "+mode,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const source=mode==="index"?{...(await import("../publication-index.ts")).PUBLICATION_INDEXES[0],dailyCandidateBudget:1}
+      : {slug:"existing",domain:"existing-source.example.org",feedUrl:"https://existing-source.example.org/rss",
+          adapter:"rss",name:"Synthetic Existing Publisher",topics:["science"],kind:"publisher",isActive:true,
+          qualityWeight:0.8,dailyCandidateBudget:5};
+    const url=suffix=>"https://"+source.domain+"/world/fictional-"+suffix;
+    const entry=suffix=>"<item><title>Synthetic Detailed Report "+suffix+"</title><link>"+url(suffix)+
+      "</link><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>";
+    const card=(target,i)=>({post:{author:{handle:source.domain},record:{createdAt:now},
+      embed:{external:{title:"Synthetic Detailed Report "+i,uri:target}}}});
+    const rss=(entry,next="")=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Witness Journal</title>'+
+      next+entry+"</channel></rss>";
+    let first=true;
+    t.mock.method(globalThis,"fetch",async (value,init)=>{
+      const target=String(value);
+      if(target.startsWith("https://reut.rs/")){
+        assert.equal(init.method,"HEAD");
+        return new Response(null,{status:302,headers:{location:url("resolved-"+target.at(-1))}});
+      }
+      assert.equal(target,source.feedUrl);
+      if(mode==="index")return Response.json({feed:first?[card(url("retained"),"old")]:
+        [card(url("current"),"new"),...Array.from({length:7},(_,i)=>card("https://reut.rs/hold"+i,i))]});
+      if(first)return new Response(rss(entry("retained")));
+      if(mode==="paginated")return new Response(rss(entry("current"),'<atom:link rel="next" href="'+source.feedUrl+'?page=2"/>'));
+      return new Response('<rss><channel><title>Clipped Witness</title>'+entry("current")+
+        '<item><title>Unfinished'+("z".repeat(4*1024*1024))+'</title></item></channel></rss>');
+    });
+    const opts=offset=>({dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10)});
+    const prior=await refreshDiscoverCatalog(f.env,undefined,[source],opts(0));
+    assert.equal(prior.items.length,1);
+    prior.items[0].jev_assessed=true;
+    await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify(prior));
+    first=false;
+    const current=await refreshDiscoverCatalog(f.env,undefined,[source],opts(1));
+    assert.ok(current.items.some(item=>item.canonical_url===url("current")));
+    assert.ok(current.items.some(item=>item.canonical_url===url("retained")&&item.jev_assessed));
+  });
+}
+
+const nonPublisherFeedKinds=["author","newsletter","podcast","curator"];
+for(const platform of ["native","configured","previously-learned","new-generator","json-feed","publisher-aggregator",...nonPublisherFeedKinds]){
+  test("head-only channel never stages or requests an advertised archive page: "+platform,async t=>{
+    const f=await setup(t,[]);
+    f.env.AI=undefined;
+    const domain=platform==="native"?"synthetic-discover-only.substack.com":"synthetic-feed-only.example.org";
+    const source={slug:"feed-only-paging",domain,feedUrl:"https://"+domain+"/feed",
+      adapter:"rss",name:"Synthetic RSS-only publication",topics:["science"],
+      kind:nonPublisherFeedKinds.includes(platform)?platform:"publisher",isActive:true,
+      isLinkAggregator:platform==="publisher-aggregator",qualityWeight:0.8,dailyCandidateBudget:5,
+      ...(platform==="configured"?{sourceCategory:"substack"}:{})};
+    if(platform==="previously-learned")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([domain]));
+    const root=source.feedUrl, next=root+"?page=2", calls=[];
+    const internalFetch=globalThis.fetch;
+    t.mock.method(globalThis,"fetch",async (value,init)=>{
+      if(new URL(String(value)).hostname==="backend.example")return internalFetch(value,init);
+      calls.push(String(value));
+      assert.equal(String(value),root);
+      if(platform==="json-feed")return Response.json({version:"https://jsonfeed.org/version/1.1",
+        title:"Synthetic JSON publisher",next_url:next,items:[{id:"one",url:"https://"+domain+"/article/first",
+          title:"One Fictional JSON Feed Article",date_published:now,content_text:"Fictional fixture."}]});
+      const body='<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic Feed-only</title>'+
+        (platform==="new-generator"?"<generator>Substack</generator>":"")+
+        '<atom:link rel="next" href="'+next+'"/><item><title>One Fictional RSS Newsletter</title>'+
+        '<link>https://'+domain+'/p/first</link><author>Fictional Author</author><pubDate>'+
+        new Date(now).toUTCString()+"</pubDate></item></channel></rss>";
+      return new Response(body,{headers:{etag:'"head"'}});
+    });
+    const collect=offset=>refreshDiscoverCatalog(f.env,undefined,[source],{
+      dailyRunDate:new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10),
+    });
+    const initial=await collect(0);
+    assert.equal(initial.items.length,1,"allow fresh head metadata");
+    const state=await f.read("discover/source-state/v1.json");
+    assert.equal(state[source.slug].continuation,undefined);
+    assert.equal(state[source.slug].etag,undefined,"the RSS-only prefix is not a complete feed");
+    if(platform==="new-generator"){
+      // A pending page staged before RSS-only discovery cannot slip through
+      // the next run even with a real prior coverage digest.
+      state[source.slug].captureCoverage=readingDigest(JSON.stringify(initial.items.map(row=>row.canonical_url).sort()));
+      state[source.slug].continuation={url:next,origin:new URL(root).origin,seen:[readingDigest(root)],etag:'"head"'};
+      await f.bucket.put("discover/source-state/v1.json",JSON.stringify(state));
+    }
+    await collect(1);
+    assert.deepEqual(calls,[root,root],"the next scheduled poll remains on the feed head");
+  });
+}
+
+test("an ordinary head redirect does not delegate cursor scope to a different origin",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const domain="enrolled-head.example.org";
+  const source={slug:"enrolled-origin",domain,feedUrl:"https://"+domain+"/rss",adapter:"rss",
+    name:"Synthetic Enrolled Head",topics:["science"],kind:"publisher",isActive:true,qualityWeight:0.8,dailyCandidateBudget:5};
+  const landing="https://alternate-head.example.org/rss", page=landing+"?page=2", requests=[];
+  const internalFetch=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(new URL(url).hostname==="backend.example")return internalFetch(input,init);
+    requests.push(url);
+    if(url===source.feedUrl)return new Response(null,{status:302,headers:{location:landing}});
+    assert.equal(url,landing);
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic Journal</title>'+
+      '<atom:link rel="next" href="'+page+'"/><item><title>One Current Fictional Paper</title>'+
+      '<link>https://'+domain+'/articles/fictional</link><pubDate>'+new Date(now).toUTCString()+
+      "</pubDate></item></channel></rss>");
+  });
+  const snapshot=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  assert.equal(snapshot.items.length,1);
+  const state=(await f.read("discover/source-state/v1.json"))[source.slug];
+  assert.equal(state.continuation,undefined);
+  assert.equal(state.etag,undefined);
+  assert.deepEqual(requests,[source.feedUrl,landing]);
 });

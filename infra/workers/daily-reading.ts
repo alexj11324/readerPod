@@ -45,7 +45,9 @@ export type DailyReadingJob =
 interface Qualification {
   status: "pending" | "complete";
   pending: string[];
+  feed_pending?: number;
 }
+const pendingCount = (q?: Qualification) => (q?.pending.length ?? 0) + (q?.feed_pending ?? 0);
 interface Progress {
   qualification?: Qualification;
   day: string;
@@ -108,7 +110,7 @@ async function persistQualification(env: DailyEnv, day: string, qualification: Q
 
 async function stagePending(env: DailyEnv, selection: Selection) {
   const { day, qualification } = selection;
-  if (!qualification?.pending.length || qualification.status !== "pending") throw Error("qualification_conflict");
+  if (!qualification || !pendingCount(qualification) || qualification.status !== "pending") throw Error("qualification_conflict");
   await persistQualification(env, day, qualification);
   const stop = JSON.stringify(hold(day));
   const key = prefix(day) + "complete.json";
@@ -125,7 +127,7 @@ function enabled(env: RecoveryEnv): env is DailyEnv {
 }
 
 function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
-  return !!catalog.jev_last_error && catalog.items.some(i => i.content_kind === "article") &&
+  return !catalog.feed_review_pending && !!catalog.jev_last_error && catalog.items.some(i => i.content_kind === "article") &&
     !catalog.items.some(i => i.content_kind === "article" && i.jev_assessed && isRecentAssessment(i));
 }
 
@@ -280,7 +282,7 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
     if (seen.has(url)) continue;
     // A suppressed daily item must not return through a historical alias.
     seen.add(url);
-    if (!canReadLink(item, env)) continue;
+    if (!canReadLink(item, env) || (catalog.feed_review_pending && !item.jev_assessed)) continue;
     const direct = sources(item, true);
     if (direct || sources(item)) items.push({ ...item, acquisition_lane: "daily", direct_publisher: direct });
   }
@@ -402,7 +404,8 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   for (const item of undecided) retry.add(item.id);
   for (const item of pending) if (item.jev_assessed) retry.delete(item.id);
   const qualification: Qualification = {
-    status: retry.size ? "pending" : "complete",
+    status: retry.size || catalog.feed_review_pending ? "pending" : "complete",
+    ...(catalog.feed_review_pending ? { feed_pending: catalog.feed_review_pending } : {}),
     pending: [...retry],
   };
   // Partial classifier failures are reflected in the release. Retry that page
@@ -796,7 +799,7 @@ async function finish(
   }
   const deferred = items.filter(i => waiting.has(digestOf(i))).map(i => ({ ...i, carried_from: i.carried_from || selection.started }));
   const progress: Progress = { day, cursors: selection.cursors, qualification: selection.qualification, deferred };
-  const pendingQualification = selection.qualification?.pending.length || 0;
+  const pendingQualification = pendingCount(selection.qualification);
   const receipt = {
     day, started_at: selection.started, ...(pendingQualification
       ? { released_at: stamp(), pending_qualification: pendingQualification }
@@ -846,7 +849,7 @@ async function advance(env: DailyEnv, day: string) {
     const staged = await read<Selection>(env, provisional);
     selection = staged || await select(env, day, input);
     if (selection.day !== day) throw Error("cycle_expired");
-    if (selection.qualification?.pending.length) {
+    if (pendingCount(selection.qualification)) {
       if (!staged && !await env.CONTENT_BUCKET.put(provisional, JSON.stringify(selection), createOnce)) return;
       await stagePending(env, selection);
     }

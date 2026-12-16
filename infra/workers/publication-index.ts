@@ -1,5 +1,6 @@
 import type { DiscoverSourceDef } from "./discover";
 import { parseCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
+import { sha256HexSync } from "./markdown-content";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
 const bluesky = (domain: string) =>
@@ -99,7 +100,8 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
 }
 
 function destination(raw: string, domain: string): string | null {
-  const u = new URL(raw);
+  let u: URL;
+  try { u = new URL(raw); } catch { return null; }
   if (u.protocol !== "https:" || u.username || u.password || u.port ||
       (u.hostname !== domain && u.hostname !== "www." + domain) ||
       u.pathname.length < 12 || /^\/(video|videos|gallery|podcasts?|live|liveblog|pictures|games|hub|profile|authors?)\//i.test(u.pathname)) return null;
@@ -112,13 +114,110 @@ function destination(raw: string, domain: string): string | null {
 
 export type PublicationIndexEvidence = { parsed: number; partial: number; malformed: number; unavailable: number };
 
-export async function readPublicationLinks(source: DiscoverSourceDef, now: string, limit: number, agent: string) {
+// An unresolved short link is private source work, not an article or a
+// publisher-coverage result. It can only resume through the same fixed adapter.
+export type PendingPublicationLink = Link;
+export type IndexCaptureContinuation = {
+  pending: PendingPublicationLink[];
+  resume: boolean;
+  resolved?: Record<string,string|null>;
+};
+
+export async function readPublicationLinks(
+  source: DiscoverSourceDef, now: string, limit: number, agent: string, capture?: IndexCaptureContinuation,
+) {
   const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
   if (!fixed) return { links: [], failure: "unregistered_index" };
   const { domain } = fixed;
   const errors: string[] = [];
   const indexEvidence: PublicationIndexEvidence = { parsed: 0, partial: 0, malformed: 0, unavailable: 0 };
   const links = new Map<string, Link>();
+  const pending = new Map((capture?.pending ?? []).map(row => [row.url, row]));
+  const retry = new Map<string, PendingPublicationLink>();
+  const resolved = new Map(capture?.resume ? Object.entries(capture.resolved ?? {}) : []);
+  const continuation = (resume: boolean): IndexCaptureContinuation | undefined => {
+    if (!capture) return undefined;
+    const remaining = [...pending.values(), ...retry.values()];
+    return remaining.length || resolved.size
+      ? { pending: remaining, resume: remaining.length > 0 && resume, resolved: Object.fromEntries(resolved) } : undefined;
+  };
+  const seen = new Set<string>();
+  const reached = new Set<string>();
+  let remainingHeads = limit + 2;
+
+  const accept = async (entries: readonly Link[], init: RequestInit, controller: AbortController) => {
+    let attempts = 0;
+    for (const entry of entries) {
+      if (controller.signal.aborted || (!capture && links.size >= limit)) break;
+      const pendingInput = capture?.pending.length ? entry.url : undefined;
+      if (pendingInput) reached.add(pendingInput);
+      const age = Date.parse(now) - Date.parse(entry.observed);
+      if (!Number.isFinite(age) || age < -3600000 || (!capture && age > 7 * 86400000) || !entry.title || !entry.url) continue;
+      let staged: PendingPublicationLink | undefined;
+      try {
+        const url = new URL(entry.url);
+        let target = entry.url;
+        if (url.hostname === shortHosts.get(domain)) {
+          if (url.origin !== "https://" + url.hostname || url.username || url.password ||
+              !/^\/[A-Za-z0-9_-]{3,32}$/.test(url.pathname)) continue;
+          const key = url.origin + url.pathname;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          pending.delete(key);
+          staged = { ...entry, url: key };
+          const resolutionKey = sha256HexSync(JSON.stringify([key, entry.observed, entry.title]));
+          const cached = capture?.resolved?.[resolutionKey];
+          if (cached === null) {
+            resolved.set(resolutionKey, null);
+            continue;
+          }
+          if (cached) {
+            const direct = destination(cached, domain);
+            if (direct) {
+              resolved.set(resolutionKey, direct);
+              links.set(direct, { ...entry, url: direct });
+              continue;
+            }
+          }
+          if (capture ? remainingHeads <= 0 : ++attempts > limit + 2) {
+            if (capture) pending.set(key, staged);
+            continue;
+          }
+          if (capture) remainingHeads--;
+          const head = await fetch(key, { ...init, method: "HEAD", redirect: "manual" }).catch(() => null);
+          if (!head) {
+            if (capture) retry.set(key, staged);
+            continue;
+          }
+          if (![301,302,303,307,308].includes(head.status)) {
+            if (capture && (head.status === 429 || head.status >= 500)) retry.set(key, staged);
+            else if (capture) resolved.set(resolutionKey, null);
+            continue;
+          }
+          target = head.headers.get("location") ?? "";
+          const direct = destination(target, domain);
+          if (capture) resolved.set(resolutionKey, direct);
+        }
+        const direct = destination(target, domain);
+        if (direct) links.set(direct, { ...entry, url: direct });
+      } catch { /* Invalid card or blocked shortlink stays out of the catalog. */ }
+    }
+  };
+
+  if (capture?.resume && capture.pending.length) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
+    try {
+      await accept(capture.pending, init, controller);
+      // Work that was not reached remains private for the next permitted wave.
+      for (const entry of capture.pending) if (reached.has(entry.url) && !seen.has(entry.url)) pending.delete(entry.url);
+      // Alternate continuation with a normal fresh sample if work remains,
+      // so temporarily failing shortlinks cannot starve new observations.
+      return { links: [...links.values()], continuation: continuation(links.size > 0) };
+    } finally { clearTimeout(timer); }
+  }
+
   const endpoints = [...new Set([fixed.feedUrl, bing(domain), hn(domain)])];
   for (const endpoint of endpoints) {
     const controller = new AbortController();
@@ -127,26 +226,8 @@ export async function readPublicationLinks(source: DiscoverSourceDef, now: strin
     try {
       const { links: entries, partial } = await readIndex(endpoint, domain, init);
       indexEvidence[partial ? "partial" : "parsed"]++;
-      let attempts = 0;
-      for (const entry of entries) {
-        if (controller.signal.aborted || links.size >= limit) break;
-        const age = Date.parse(now) - Date.parse(entry.observed);
-        if (!Number.isFinite(age) || age < -3600000 || age > 7 * 86400000 || !entry.title || !entry.url) continue;
-        try {
-          const url = new URL(entry.url);
-          let target = entry.url;
-          if (url.hostname === shortHosts.get(domain)) {
-            if (url.origin !== "https://" + url.hostname || url.username || url.password ||
-                !/^\/[A-Za-z0-9_-]{3,32}$/.test(url.pathname) || ++attempts > limit + 2) continue;
-            const head = await fetch(url.origin + url.pathname, { ...init, method: "HEAD", redirect: "manual" });
-            if (![301,302,303,307,308].includes(head.status)) continue;
-            target = head.headers.get("location") ?? "";
-          }
-          const direct = destination(target, domain);
-          if (direct) links.set(direct, { ...entry, url: direct });
-        } catch { /* Invalid card or blocked shortlink. Never follow an untrusted hop. */ }
-      }
-      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, indexEvidence };
+      await accept(entries, init, controller);
+      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, continuation: continuation(true), indexEvidence };
       errors.push("no_links");
     } catch (err) {
       const malformed = err instanceof SyntaxError || (err instanceof Error && err.message === "invalid_index_sample");
@@ -156,5 +237,5 @@ export async function readPublicationLinks(source: DiscoverSourceDef, now: strin
       clearTimeout(timer);
     }
   }
-  return { links: [], failure: errors.join(","), indexEvidence };
+  return { links: [], failure: errors.join(","), continuation: continuation(true), indexEvidence };
 }

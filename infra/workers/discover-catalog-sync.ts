@@ -206,6 +206,23 @@ export async function readCatalogSyncSuccessRecord(
   return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
 }
 
+export async function exactEmptySourceCaptureRecorded(
+  env: DiscoverCatalogPgSyncEnv,
+  receipt: { runDate: string; syncKey: string; outboxFingerprint: string; settlementDigest: string },
+  completedAt: string,
+) {
+  const { runDate, syncKey, outboxFingerprint, settlementDigest } = receipt;
+  const pending = await readCatalogSyncOutboxRecord(env, syncKey);
+  const sourceCapture = pending?.run?.source_capture as { completion?: string; outbox_fingerprint?: string } | undefined;
+  if (pending?.sync_key === syncKey && pending.run_date === runDate &&
+      pending.items_fingerprint === outboxFingerprint && pending.captured_items?.length === 0 &&
+      sourceCapture?.completion === "verified_empty" && sourceCapture.outbox_fingerprint === outboxFingerprint &&
+      pending.run?.source_capture_digest === settlementDigest && catalogRunGeneratedAt(pending.run) === completedAt) return true;
+  const final = await readCatalogSyncSuccessRecord(env, syncKey);
+  return final?.run_date === runDate && final.item_count === 0 && final.items_fingerprint === outboxFingerprint &&
+    final.source_capture_digest === settlementDigest && final.run_generated_at === completedAt;
+}
+
 async function readCatalogSyncProgressRecord(
   env: DiscoverCatalogPgSyncEnv,
   syncKey: string

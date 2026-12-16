@@ -1,6 +1,6 @@
 import { bodyAuthority, canCheckTogether, servingAuthority, wholeWindowAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
-import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
+import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain, type IndexCaptureContinuation } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
 import {
@@ -21,6 +21,7 @@ import {
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
 import type { PublisherObserver } from "./publisher-observations";
+import { ROOT as DAILY_READING_ROOT } from "./reading-store";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
 import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
@@ -52,6 +53,7 @@ import {
 } from "./discover-metadata";
 import {
   discoverCatalogRunPayload,
+  exactEmptySourceCaptureRecorded,
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
   prepareDiscoverCatalogPgSyncOutbox,
@@ -223,6 +225,8 @@ export interface DiscoverCatalogArticle {
   catalog_source_id?: string;
   carried_from?: string;
   approval_proof_cutoff_at?: string;
+  // Private exact failed-ACK classification identity, not admission or expiry.
+  feed_review_unknown?: string;
   quality_weight: number;
   content_kind?: DiscoverContentKind;
   rights_state?: "metadata_only" | "public_or_licensed_full";
@@ -268,6 +272,8 @@ export interface DiscoverCatalogSnapshot {
   source_failures?: Record<string, string>;
   item_count: number;
   daily_candidate_count?: number;
+  feed_review_pending?: number;
+  capture_checkpoint_id?: string;
   daily_candidate_within_target_band?: boolean;
   xworkmind_item_count?: number;
   podcast_item_count?: number;
@@ -465,9 +471,10 @@ export async function fetchWithoutCleartextRedirects(
   return (await fetchFeedResponse(url, init, maxRedirects)).response;
 }
 
-async function fetchFeedResponse(url: string, init: RequestInit, maxRedirects = 5) {
+async function fetchFeedResponse(url: string, init: RequestInit, maxRedirects = 5, continuationOrigin?: string) {
   let currentUrl = url;
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    if (continuationOrigin && !sameScopedFeedPage(currentUrl, continuationOrigin)) throw Error("feed_page_outside_source");
     const response = await fetch(currentUrl, { ...init, redirect: "manual" });
     if (!REDIRECT_STATUSES.has(response.status)) return { response, finalUrl: currentUrl };
     const location = response.headers.get("location");
@@ -3374,7 +3381,9 @@ function readSourceFeed(xml: string, source: DiscoverSourceDef, onRawEntryCount?
   });
 }
 
-function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string, complete = false) {
+function feedArticles(
+  canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string, complete = false, retainHistory = false,
+) {
   if (!canonical) return [];
   const sourceItemBudget = complete ? canonical.entries.length : resolveDiscoverSourceItemBudget(source);
   const results: DiscoverCatalogArticle[] = [];
@@ -3430,7 +3439,7 @@ function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverS
     const canonicalUrl = canonicalizeUrl(rawLink);
     if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
     if (source.validationProvenance === PUBLISHER_FEED_AUDIT &&
-        !acceptPublisherEntry(canonicalUrl, source.domain, entry.published_at, nowIso)) continue;
+        !acceptPublisherEntry(canonicalUrl, source.domain, entry.published_at, nowIso, retainHistory)) continue;
     seenUrls.add(canonicalUrl);
 
     const contentText = entry.content_text || stripHtmlTags(rawContent);
@@ -3628,15 +3637,49 @@ export function parseXWorkMindRankingsHtml(
   return results;
 }
 
+interface FeedContinuation {
+  url: string;
+  origin: string;
+  seen: string[];
+  etag?: string;
+  lastModified?: string;
+}
+
+function sameScopedFeedPage(value: string, origin: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === origin && !url.username && !url.password && !url.hash;
+  } catch { return false; }
+}
+
 interface SourceConditionalState {
   // A mutable human-readable slug is not sufficient to scope a validator.
   sourceDigest?: string;
   // Private, one-way binding to the enrolled source's custody and scope.
   publisherBinding?: string;
   platformChecked?: boolean;
+  // Binds a validator to the exact ordinary source rows committed in the raw catalog.
+  captureCoverage?: string;
+  continuation?: FeedContinuation;
+  indexContinuation?: IndexCaptureContinuation;
   etag?: string;
   lastModified?: string;
   lastRunDate?: string;
+}
+
+function capturedCoverage(items: readonly DiscoverCatalogArticle[]) {
+  const bySource = new Map<string, string[]>();
+  for (const item of items) {
+    if (!item.daily_feed_key) continue;
+    const keys = bySource.get(item.daily_feed_key) ?? [];
+    keys.push(item.canonical_url);
+    bySource.set(item.daily_feed_key, keys);
+  }
+  return new Map([...bySource].map(([feed, keys]) => [feed, readingDigest(JSON.stringify(keys.sort()))]));
+}
+
+function ordinaryRss(source: DiscoverSourceDef) {
+  return !source.adapter || source.adapter === "rss";
 }
 
 function dailyRunMarkerKey(runDateUtc: string): string {
@@ -3808,6 +3851,8 @@ async function fetchSingleFeed(
   observer?: PublisherObserver,
   runDate?: string,
   completeRss = false,
+  durableCapture = false,
+  knownFeedOnly?: ReadonlySet<string>,
 ): Promise<{
   source: DiscoverSourceDef;
   items: DiscoverCatalogArticle[];
@@ -3817,6 +3862,11 @@ async function fetchSingleFeed(
   publisherOwned?: true;
   publisherBinding?: string;
   notModified?: boolean;
+  captureComplete?: boolean;
+  captureContinued?: boolean;
+  continuationGone?: boolean;
+  continuation?: FeedContinuation;
+  indexContinuation?: IndexCaptureContinuation;
   settlement?: SourceSettlement["disposition"];
   rawEntries?: number;
   indexEvidence?: SourceSettlement["indexEvidence"];
@@ -3827,7 +3877,11 @@ async function fetchSingleFeed(
     return { source, items: [], ok: false };
   }
   if (source.adapter === "publication_index") {
-    const result = await readPublicationLinks(source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT);
+    const prior = prevState?.sourceDigest === sourceStateDigest(source) ? prevState.indexContinuation : undefined;
+    const result = await readPublicationLinks(
+      source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT,
+      durableCapture ? prior ?? { pending: [], resume: false } : undefined,
+    );
     const items = new Map<string, DiscoverCatalogArticle>();
     for (const link of result.links) {
       const item = buildCuratedLinkItem({
@@ -3836,8 +3890,12 @@ async function fetchSingleFeed(
       if (item) items.set(item.canonical_url, { ...item, summary: link.summary || "" });
     }
     return {
-      source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items",
-      settlement: result.indexEvidence && (result.indexEvidence.parsed || result.indexEvidence.partial) ? "sampled" : "unavailable",
+      source, items: [...items.values()], ok: items.size > 0, indexContinuation: result.continuation,
+      captureContinued: durableCapture && !!prior?.resume && prior.pending.length > 0,
+      failure: result.failure ?? "no_eligible_items",
+      settlement: result.indexEvidence
+        ? (result.indexEvidence.parsed || result.indexEvidence.partial ? "sampled" : "unavailable")
+        : (items.size ? "sampled" : "unavailable"),
       indexEvidence: result.indexEvidence,
     };
   }
@@ -3877,7 +3935,15 @@ async function fetchSingleFeed(
       };
     }
     // A legacy ETag alone says nothing about this channel's platform.
-    const useValidators = source.adapter !== "xworkmind_ranking" &&
+    const mayContinue = durableCapture && source.kind === "publisher" && !source.isLinkAggregator &&
+      source.sourceCategory !== "substack" &&
+      !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+    const origin = new URL(source.feedUrl).origin;
+    const pending = prevState?.continuation;
+    const continuation = mayContinue && pending?.origin === origin && sameScopedFeedPage(pending.url, origin)
+      ? pending : undefined;
+    const useValidators = (!durableCapture || (!!prevState?.captureCoverage && !continuation)) &&
+      source.adapter !== "xworkmind_ranking" &&
       (source.adapter === "apple_podcasts_episodes" || prevState?.platformChecked);
     if (useValidators && prevState?.etag) {
       headers["If-None-Match"] = prevState.etag;
@@ -3886,12 +3952,12 @@ async function fetchSingleFeed(
       headers["If-Modified-Since"] = prevState.lastModified;
     }
 
-    const { response: resp, finalUrl } = await fetchFeedResponse(source.feedUrl, {
+    const { response: resp, finalUrl } = await fetchFeedResponse(continuation?.url ?? source.feedUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
       headers,
-    });
+    }, 5, continuation?.origin);
     if (intake?.kind === "poll") {
       try {
         const observed = await intake.accept(resp, finalUrl);
@@ -3920,7 +3986,10 @@ async function fetchSingleFeed(
     }
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      return { source, items: [], ok: false, failure: `http_${resp.status}` };
+      return {
+        source, items: [], ok: false, failure: `http_${resp.status}`,
+        continuationGone: !!continuation && [404,410].includes(resp.status),
+      };
     }
     const etag = resp.headers.get("etag") || undefined;
     const lastModified = resp.headers.get("last-modified") || undefined;
@@ -3938,24 +4007,39 @@ async function fetchSingleFeed(
     }
 
     const envelope = await readFeedEnvelope(resp, { timeoutMs });
-    if (completeRss && envelope.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
-    let rawCount: number | null = null;
+    if (completeRss && envelope.clipped && !durableCapture) return { source, items: [], ok: false, failure: "partial_feed" };
+    let rawCount: number | undefined;
+    const countEntries = (count: number) => { rawCount = count; };
     const channel = completeRss
-      ? parseCompleteCanonicalFeed(envelope.text, source.feedUrl)
-      : readSourceFeed(envelope.text, source, count => { rawCount = count; });
-    // Only a successful complete parse with neither raw entries nor a
-    // continuation proves this feed returned zero. Bounded parses still
-    // contribute a measured sample, never a complete publisher supply count.
-    const settlement = !channel ? "invalid_feed" : envelope.clipped || !!channel.next_page_url
+      ? parseCompleteCanonicalFeed(envelope.text, source.feedUrl, countEntries)
+      : readSourceFeed(envelope.text, source, countEntries);
+    // A continuation (even its final page) is not a full source observation
+    // for this run. It must never be recorded as a verified empty source.
+    const settlement = !channel ? "invalid_feed" : envelope.clipped || !!channel.next_page_url || !!continuation
       ? "sampled" : rawCount === 0 ? "verified_empty_feed" : "parsed";
-    const items = feedArticles(channel, source, nowIso, completeRss);
+    const items = feedArticles(channel, source, nowIso, completeRss, durableCapture);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
-    const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
-      ? [source.domain, publisherHost(finalUrl)] : [];
-    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins, settlement,
-      rawEntries: rawCount ?? undefined,
-      failure: items.length ? undefined : "no_eligible_items" };
+    const feedOnlyChannel = substackChannel(channel?.generator, source.feedUrl, finalUrl);
+    const origins = feedOnlyChannel && !source.isLinkAggregator ? [source.domain, publisherHost(finalUrl)] : [];
+    // Learn channel authority from the head before staging any next page.
+    // Native, configured, and previously verified RSS-only feeds stay head-only.
+    const advertised = channel?.next_page_url;
+    const next = mayContinue && channel?.format !== "json" && !feedOnlyChannel && sameScopedFeedPage(finalUrl, origin)
+      ? advertised : undefined;
+    const seen = durableCapture ? [...new Set([...continuation?.seen ?? [], readingDigest(finalUrl)])] : [];
+    const nextCursor = next && !envelope?.clipped && sameScopedFeedPage(next, origin) && !seen.includes(readingDigest(next))
+      ? { url: next, origin, seen, etag: continuation ? continuation.etag : etag,
+          lastModified: continuation ? continuation.lastModified : lastModified } : undefined;
+    return {
+      source, items, settlement, rawEntries: channel ? rawCount : undefined, ok: items.length > 0 || (durableCapture && !!channel),
+      rssOnlyOrigins: origins, etag: continuation ? continuation.etag : etag,
+      lastModified: continuation ? continuation.lastModified : lastModified,
+      captureComplete: durableCapture && !!channel && !envelope.clipped && !advertised,
+      captureContinued: !!continuation, continuation: nextCursor,
+      failure: envelope.clipped ? "partial_feed" : advertised && !nextCursor ? "feed_continuation_unavailable"
+        : items.length ? undefined : "no_eligible_items",
+    };
   } catch {
     return { source, items: [], ok: false, ...(checkCustody ? { publisherOwned: true as const } : {}),
       failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
@@ -4147,6 +4231,137 @@ export function isRecentAssessment(item: DiscoverCatalogArticle) {
   return age >= 0 && age < 7 * 86400_000;
 }
 
+type SourceCaptureBatch = Awaited<ReturnType<typeof fetchSingleFeed>>[];
+type FeedReviewMetrics = Awaited<ReturnType<typeof assessCatalogBatch>>;
+type CaptureWork = {
+  day: string;
+  scope: string;
+  id: string;
+  settled: SourceCaptureBatch;
+  recovered?: DiscoverCatalogArticle[];
+  parked?: DiscoverCatalogArticle[];
+  review?: {
+    input: string;
+    identities: string[];
+    result?: { rows: DiscoverCatalogArticle[]; metrics: FeedReviewMetrics };
+  };
+};
+type CaptureCheckpoint = { value: CaptureWork; etag: string };
+type ClosedCaptureCheckpoint = { closed: true; day: string; id: string; parked?: DiscoverCatalogArticle[] };
+type CaptureHead = CaptureCheckpoint | { closed: ClosedCaptureCheckpoint; etag: string };
+const captureWorkKey = DAILY_READING_ROOT + "feed-capture-current.json";
+const captureWorkIdentity = ({ day, scope, settled, recovered, parked }: Omit<CaptureWork, "id" | "review">) =>
+  readingDigest(JSON.stringify([day, scope, settled, recovered, parked]));
+
+async function readCaptureCheckpoint(bucket: R2Bucket): Promise<CaptureHead | undefined> {
+  const stored = await bucket.get(captureWorkKey);
+  if (!stored) return undefined;
+  const value = await stored.json<CaptureWork | ClosedCaptureCheckpoint>();
+  if (!stored.etag || !/^\d{4}-\d{2}-\d{2}$/.test(value.day) || !/^[a-f0-9]{64}$/.test(value.id)) {
+    throw Error("discover_capture_checkpoint_changed");
+  }
+  if ("closed" in value) {
+    if (value.closed !== true) throw Error("discover_capture_checkpoint_changed");
+    return { closed: value, etag: stored.etag };
+  }
+  if (!/^[a-f0-9]{64}$/.test(value.scope) || !Array.isArray(value.settled) ||
+      value.id !== captureWorkIdentity(value)) {
+    throw Error("discover_capture_checkpoint_changed");
+  }
+  return { value, etag: stored.etag };
+}
+
+async function saveCaptureCheckpoint(bucket: R2Bucket, value: CaptureWork, prior?: CaptureHead) {
+  const stored = await bucket.put(captureWorkKey, JSON.stringify(value), {
+    onlyIf: prior ? { etagMatches: prior.etag } : { etagDoesNotMatch: "*" },
+  }) as { etag?: string } | null;
+  if (!stored?.etag) throw Error("discover_capture_checkpoint_changed");
+  return { value, etag: stored.etag };
+}
+
+const assessmentIdentity = (row: DiscoverCatalogArticle) => readingDigest(JSON.stringify([
+  JEV_ARTICLE_INTEL_VERSION, row.daily_feed_key, row.canonical_url, row.source_slug, row.source_name,
+  row.source_domain, row.title, row.summary, row.author_name, row.published_at,
+]));
+
+async function sealCaptureCheckpoint(bucket: R2Bucket, day: string, id: string) {
+  const current = await readCaptureCheckpoint(bucket);
+  if (!current || "closed" in current || current.value.day !== day || current.value.id !== id) return;
+  await bucket.put(captureWorkKey, JSON.stringify({
+    closed: true, day, id, ...(current.value.parked?.length ? { parked: current.value.parked } : {}),
+  } satisfies ClosedCaptureCheckpoint), {
+    onlyIf: { etagMatches: current.etag },
+  });
+}
+
+async function recoverOrdinaryCapture(
+  work: CaptureWork | ClosedCaptureCheckpoint, active: Set<string>, withdrawn: Set<string>, rawCommitted: boolean,
+) {
+  const live = "settled" in work && !rawCommitted ? work : undefined;
+  const previous = live?.settled.filter(result => active.has(sourceStateDigest(result.source))) ?? [];
+  const recovered = new Map<string, DiscoverCatalogArticle>();
+  const parked = new Map<string, DiscoverCatalogArticle>();
+  const exactReview = new Map(live?.review?.result?.rows.map(row => [assessmentIdentity(row), row]));
+  const uncertain = live?.review?.result ? new Set<string>() : new Set(live?.review?.identities);
+  const raw = [...work.parked ?? [], ...live?.recovered ?? [], ...live?.settled.flatMap(result => result.items.map(row => ({
+    ...row, daily_feed_key: sourceStateDigest(result.source),
+  }))) ?? []];
+  for (const row of raw) {
+    if (!row.daily_feed_key || withdrawn.has(row.daily_feed_key)) continue;
+    const identity = assessmentIdentity(row);
+    const decision = exactReview.get(identity);
+    if (decision?.jev_assessed && isRecentAssessment(decision) && await matchesCatalogJevEvidence(row, decision)) {
+      for (const [field, value] of Object.entries(decision)) {
+        if (field.startsWith("jev_")) Object.assign(row, { [field]: value });
+      }
+      row.topics = decision.topics;
+    } else if (uncertain.has(identity)) row.feed_review_unknown = identity;
+    if (active.has(row.daily_feed_key)) recovered.set(row.canonical_url, row);
+    else parked.set(JSON.stringify([row.daily_feed_key,row.canonical_url]), row);
+  }
+  return { rows: [...recovered.values()], parked: [...parked.values()], previous };
+}
+
+async function assessCaptured(
+  env: DiscoverEnv, checkpoint: CaptureCheckpoint, rows: DiscoverCatalogArticle[],
+): Promise<FeedReviewMetrics> {
+  const input = readingDigest(JSON.stringify(rows.map(assessmentIdentity).sort()));
+  const prior = checkpoint.value.review;
+  if (prior) {
+    // Missing supplier/accounting ACK is not a permission to send again.
+    // Changed assessment inputs also cannot consume another stage's receipt.
+    if (!prior.result) {
+      const reserved = new Set(prior.identities);
+      for (const row of rows) {
+        const identity = assessmentIdentity(row);
+        if (reserved.has(identity)) row.feed_review_unknown = identity;
+      }
+      return { jevEnrichedCount: 0, jevBatchRequestCount: 0, jevInputTokens: 0, jevOutputTokens: 0,
+        jevEstimatedCostUsd: 0, jevLastError: "review_outcome_unknown" };
+    }
+    const exact = new Map(prior.result.rows.map(row => [assessmentIdentity(row), row]));
+    for (const row of rows) {
+      const decision = exact.get(assessmentIdentity(row));
+      if (!decision?.jev_assessed || !await matchesCatalogJevEvidence(row, decision)) continue;
+      for (const [field, value] of Object.entries(decision)) {
+        if (field.startsWith("jev_")) Object.assign(row, { [field]: value });
+      }
+      row.topics = decision.topics;
+    }
+    return prior.input === input ? prior.result.metrics : {
+      ...prior.result.metrics, jevEnrichedCount: rows.filter(row => row.jev_assessed).length,
+    };
+  }
+  const started = await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
+    ...checkpoint.value, review: { input, identities: rows.map(assessmentIdentity) },
+  }, checkpoint);
+  const metrics = await assessCatalogBatch(env, rows);
+  await saveCaptureCheckpoint(env.CONTENT_BUCKET!, {
+    ...started.value, review: { ...started.value.review!, result: { rows: rows.filter(row => row.jev_assessed), metrics } },
+  }, started);
+  return metrics;
+}
+
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
@@ -4159,31 +4374,51 @@ export async function refreshDiscoverCatalog(
 
     // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
     // retain previous valid metadata instead of dropping items or escalating to paid providers.
+    const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
+    const durableCapture = scheduled && !!env.CONTENT_BUCKET && !options?.observer;
     let priorItems: DiscoverCatalogArticle[] = [];
+    let priorSnapshot: DiscoverCatalogSnapshot | undefined;
+    let catalogParent: string | undefined, stateParent: string | undefined;
     let sourceStates: Record<string, SourceConditionalState> = {};
     if (env.CONTENT_BUCKET) {
       try {
         const prevObj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
         if (prevObj) {
+          catalogParent = prevObj.etag;
           const prevSnap = (await prevObj.json()) as DiscoverCatalogSnapshot;
+          priorSnapshot = prevSnap;
+          if (durableCapture && (!catalogParent || !Array.isArray(prevSnap?.items) ||
+              (prevSnap.daily_run_date && prevSnap.daily_run_date > runDateUtc))) throw Error("discover_capture_catalog_changed");
           if (Array.isArray(prevSnap?.items)) {
             priorItems = prevSnap.items;
           }
         }
       } catch {
-        // Ignore prior catalog read error
+        if (durableCapture) throw Error("discover_capture_catalog_unavailable");
       }
       try {
         const stObj = await env.CONTENT_BUCKET.get(SOURCE_STATE_R2_KEY);
         if (stObj && !options?.isolated) {
+          stateParent = stObj.etag;
           sourceStates = (await stObj.json()) as Record<string, SourceConditionalState>;
+          if (durableCapture && (!stateParent || !sourceStates || typeof sourceStates !== "object" ||
+              Array.isArray(sourceStates))) throw Error("discover_capture_source_state_changed");
         }
       } catch {
+        if (durableCapture) throw Error("discover_capture_source_state_unavailable");
         sourceStates = {};
       }
     }
 
-    const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
+    if (durableCapture) {
+      const persisted = capturedCoverage(priorItems);
+      for (const [slug, state] of Object.entries(sourceStates)) {
+        if ((state.captureCoverage || state.continuation) &&
+            (!state.sourceDigest || persisted.get(state.sourceDigest) !== state.captureCoverage)) {
+          sourceStates[slug] = { ...state, captureCoverage: undefined, continuation: undefined };
+        }
+      }
+    }
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
     const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated) && shouldReadPostgresDirectory;
     const [lifecycleStates, postgresDirectory] = await Promise.all([
@@ -4218,7 +4453,7 @@ export async function refreshDiscoverCatalog(
     }));
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
-      if (!source.dailyCandidateBudget) continue;
+      if (!source.dailyCandidateBudget && !(durableCapture && (ordinaryRss(source) || source.adapter === "publication_index"))) continue;
       let domain = source.domain.toLowerCase();
       try {
         domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
@@ -4230,15 +4465,85 @@ export async function refreshDiscoverCatalog(
       sourcesByDomain.set(domain, group);
     }
     const domainGroups = Array.from(sourcesByDomain.values());
-    const settled: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
-    for (let waveStart = 0; waveStart < domainGroups.length; waveStart += FEED_FETCH_DOMAIN_CONCURRENCY) {
-      const wave = domainGroups.slice(waveStart, waveStart + FEED_FETCH_DOMAIN_CONCURRENCY);
+    const declarations = directorySources
+      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
+      .map(s => s.domain);
+    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) : undefined;
+    const captureScope = durableCapture ? readingDigest(JSON.stringify(activeSources.map(
+      source => sourceStateDigest(source)
+    ).sort())) : "";
+    const captureBucket = durableCapture ? env.CONTENT_BUCKET : undefined;
+    const captureHead = captureBucket ? await readCaptureCheckpoint(captureBucket) : undefined;
+    const storedDay = captureHead && ("closed" in captureHead ? captureHead.closed.day : captureHead.value.day);
+    if (storedDay && storedDay > runDateUtc) throw Error("discover_capture_checkpoint_changed");
+    if (captureHead && storedDay === runDateUtc) {
+      const id = "closed" in captureHead ? captureHead.closed.id : captureHead.value.id;
+      // A wholly empty capture has a durable marker/outbox but deliberately
+      // does not replace the last nonempty raw catalog. Its exact receipt is
+      // therefore also the replay witness, including a lost marker ACK.
+      const marker = await captureBucket?.get(dailyRunMarkerKey(runDateUtc));
+      if (marker?.customMetadata?.source_capture === "verified_empty") {
+        const receipt = await marker.json<Omit<DiscoverCatalogSnapshot, "items"> & {
+          run_date: string; completed_at: string; sourceSettlement?: unknown; publisherCapture?: unknown;
+          captureIntake?: { runDate: string; syncKey: string; outboxFingerprint: string; settlementDigest: string };
+          zero_background_ai?: unknown;
+        }>();
+        if (receipt.run_date !== runDateUtc || receipt.daily_run_date !== runDateUtc ||
+            receipt.capture_checkpoint_id !== id || receipt.collection_verified_empty !== true ||
+            receipt.item_count !== 0 || receipt.captureIntake?.runDate !== runDateUtc ||
+            receipt.captureIntake.syncKey !== `full:${runDateUtc}` ||
+            !/^[a-f0-9]{64}$/.test(receipt.captureIntake.outboxFingerprint) ||
+            !/^[a-f0-9]{64}$/.test(receipt.captureIntake.settlementDigest) ||
+            !await exactEmptySourceCaptureRecorded(env, receipt.captureIntake, receipt.completed_at)) {
+          throw Error("discover_capture_checkpoint_changed");
+        }
+        const { run_date, completed_at, sourceSettlement, publisherCapture, captureIntake, zero_background_ai,
+          ...stats } = receipt;
+        return { ...stats, items: [] };
+      }
+      if ("closed" in captureHead) {
+        if (priorSnapshot?.daily_run_date === runDateUtc && priorSnapshot.capture_checkpoint_id === id && marker) return priorSnapshot;
+        throw Error("discover_capture_checkpoint_changed");
+      }
+    }
+    const open = captureHead && "value" in captureHead ? captureHead : undefined;
+    let checkpoint = storedDay === runDateUtc ? open : undefined;
+    const activeDigests = new Set(activeSources.map(sourceStateDigest));
+    const withdrawnDigests = new Set(directorySources.filter(source =>
+      lifecycleStates.get(directoryFeedKey(source.feedUrl))?.is_withdrawn === true).map(sourceStateDigest));
+    const earlier = captureHead && ("closed" in captureHead ? captureHead.closed : captureHead.value);
+    const interrupted = earlier && (storedDay !== runDateUtc || checkpoint?.value.scope !== captureScope)
+      ? await recoverOrdinaryCapture(earlier, activeDigests, withdrawnDigests, priorSnapshot?.capture_checkpoint_id === earlier.id)
+      : undefined;
+    const recovered = interrupted?.rows ?? checkpoint?.value.recovered;
+    const parked = interrupted?.parked ?? checkpoint?.value.parked;
+    const interruptedCursors = new Map(interrupted?.previous.filter(row => row.continuation)
+      .map(row => [sourceStateDigest(row.source), row.continuation!]));
+    // A registry change may block the previously staged source, not its
+    // unrelated siblings. Never revive a captured row under a replaced slug.
+    const settled: SourceCaptureBatch = checkpoint?.value.settled.filter(
+      row => activeDigests.has(sourceStateDigest(row.source)),
+    ) ?? [];
+    const observed = new Set(settled.map(row => sourceStateDigest(row.source)));
+    const pendingGroups = domainGroups.map(group => group.filter(source => !observed.has(sourceStateDigest(source))));
+    for (let waveStart = 0; waveStart < pendingGroups.length; waveStart += FEED_FETCH_DOMAIN_CONCURRENCY) {
+      const wave = pendingGroups.slice(waveStart, waveStart + FEED_FETCH_DOMAIN_CONCURRENCY);
       const waveResults = await Promise.all(
         wave.map(async (group) => {
           const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
           for (const source of group) {
-            groupResults.push(await fetchSingleFeed(source, nowIso, sourceStates[source.slug],
-              scheduled ? options?.observer : undefined, runDateUtc));
+            const capture = durableCapture && ordinaryRss(source);
+            const captureIndex = durableCapture && source.adapter === "publication_index";
+            const interruptedIndex = captureIndex && interrupted?.previous.find(row =>
+              sourceStateDigest(row.source) === sourceStateDigest(source))?.indexContinuation;
+            const interruptedCursor = capture && interruptedCursors.get(sourceStateDigest(source));
+            const state = interruptedCursor || interruptedIndex
+              ? { ...sourceStates[source.slug], sourceDigest: sourceStateDigest(source),
+                  ...(interruptedCursor ? { continuation: interruptedCursor } : {}),
+                  ...(interruptedIndex ? { indexContinuation: interruptedIndex } : {}) }
+              : sourceStates[source.slug];
+            groupResults.push(await fetchSingleFeed(source, nowIso, state,
+              scheduled ? options?.observer : undefined, runDateUtc, capture, capture || captureIndex, feedOnlyBase));
           }
           return groupResults;
         })
@@ -4248,17 +4553,32 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    const declarations = directorySources
-      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
-      .map(s => s.domain);
-    const observed = settled.flatMap(r => r.rssOnlyOrigins ?? []);
-    const feedOnly = await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observed]);
+    if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
+      const capture = {
+        day: runDateUtc, scope: captureScope, settled,
+        ...(recovered?.length ? { recovered } : {}), ...(parked?.length ? { parked } : {}),
+      };
+      const id = captureWorkIdentity(capture);
+      if (checkpoint?.value.id !== id) {
+        checkpoint = await saveCaptureCheckpoint(captureBucket, {
+          ...capture, id, review: checkpoint?.value.review,
+        }, checkpoint ?? captureHead);
+      }
+    }
+    if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
+    const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
+    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observedOrigins]);
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
-    // Seed with prior legitimate items from sources that returned 304 or failed transiently
+    // Partial observations never replace an exact source's prior raw cohort.
     const refreshedSourceSlugs = new Set<string>();
     for (const res of settled) {
-      if (res.ok && !res.notModified && res.items.length > 0) {
+      const missingRssCoverage = durableCapture && ordinaryRss(res.source) && !res.captureComplete;
+      const index = res.indexEvidence;
+      const missingIndexCoverage = durableCapture && res.source.adapter === "publication_index" &&
+        (!!res.indexContinuation?.pending.length || !!(index && (index.partial || index.malformed || index.unavailable)));
+      if (res.ok && !res.notModified && !res.captureContinued && !missingRssCoverage && !missingIndexCoverage && res.items.length > 0) {
         refreshedSourceSlugs.add(res.source.slug);
       }
     }
@@ -4284,11 +4604,25 @@ export async function refreshDiscoverCatalog(
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
-      if (!options?.isolated && !refreshedSourceSlugs.has(oldItem.source_slug)) {
+      const unfinishedOrdinary = durableCapture && latest && ordinaryRss(latest.source) &&
+        !oldItem.jev_assessed && oldItem.daily_feed_key === currentSlugs.get(oldItem.source_slug) &&
+        latest.failure !== "http_410";
+      if (!options?.isolated && (!refreshedSourceSlugs.has(oldItem.source_slug) || unfinishedOrdinary)) {
         byUrl.set(oldItem.canonical_url, oldItem);
       }
     }
 
+    if (recovered) for (const row of recovered) {
+      if (!row.daily_feed_key || !activeDigests.has(row.daily_feed_key) || rssOnlyItem(row, feedOnly) ||
+          discoverOwnerPaywallHeld(row.source_domain) || discoverOwnerPaywallUrl(row.canonical_url) ||
+          isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+          isNonEssayDiscoverCandidate(row)) continue;
+      for (const rows of [priorByUrl, byUrl]) {
+        const current = rows.get(row.canonical_url);
+        if (!current || (!current.jev_assessed && assessmentIdentity(current) === assessmentIdentity(row) &&
+            (row.jev_assessed || row.feed_review_unknown))) rows.set(row.canonical_url, row);
+      }
+    }
     let syncedSources = 0;
     const failedSources: string[] = [];
     const failures = new Map<string, string>();
@@ -4300,15 +4634,34 @@ export async function refreshDiscoverCatalog(
       if (res.publisherOwned) delete nextSourceStates[res.source.slug];
       if (res.ok) {
         syncedSources += 1;
+        const legacyHeaders = !durableCapture || !ordinaryRss(res.source) || res.notModified;
         nextSourceStates[res.source.slug] = {
           sourceDigest: sourceStateDigest(res.source),
           publisherBinding: res.publisherBinding,
-          etag: res.etag,
-          lastModified: res.lastModified,
+          etag: legacyHeaders ? res.etag : undefined,
+          lastModified: legacyHeaders ? res.lastModified : undefined,
+          captureCoverage: res.notModified ? sourceStates[res.source.slug]?.captureCoverage : undefined,
+          continuation: res.continuation,
+          indexContinuation: res.indexContinuation,
           lastRunDate: runDateUtc,
           platformChecked: !res.notModified || nextSourceStates[res.source.slug]?.platformChecked === true,
         };
+        if (res.failure === "feed_continuation_unavailable" || res.failure === "partial_feed") {
+          failures.set(res.source.slug, res.failure);
+        }
       } else {
+        if (durableCapture && res.source.adapter === "publication_index") {
+          // The unresolved input is private and only tied to this exact index.
+          nextSourceStates[res.source.slug] = {
+            ...nextSourceStates[res.source.slug], sourceDigest: sourceStateDigest(res.source),
+            indexContinuation: res.indexContinuation,
+          };
+        }
+        if (res.continuationGone && nextSourceStates[res.source.slug]) {
+          nextSourceStates[res.source.slug] = {
+            ...nextSourceStates[res.source.slug], continuation: undefined, captureCoverage: undefined,
+          };
+        }
         failedSources.push(res.source.slug);
         failures.set(res.source.slug, res.failure ?? "unavailable");
       }
@@ -4417,21 +4770,50 @@ export async function refreshDiscoverCatalog(
               ...recoveredMetadataCarry,
             };
         mergedItem.daily_feed_key = sourceStateDigest(res.source);
+        if (durableCapture && priorAssessed?.feed_review_unknown === assessmentIdentity(mergedItem)) {
+          mergedItem.feed_review_unknown = priorAssessed.feed_review_unknown;
+        }
         const existing = byUrl.get(item.canonical_url);
-        if (!existing || mergedItem.quality_weight > existing.quality_weight) {
+        if (!existing || mergedItem.quality_weight > existing.quality_weight ||
+            (durableCapture && existing.source_slug === mergedItem.source_slug &&
+              existing.daily_feed_key === mergedItem.daily_feed_key)) {
           byUrl.set(item.canonical_url, mergedItem);
         }
       }
     }
 
     const dailyCandidateCount = settled.reduce((sum, res) => sum + res.items.length, 0);
-    const candidateBudget = assertDiscoverCandidateBudget(dailyCandidateCount);
+    // The daily limit paces inspection/classification, not valid raw capture.
+    const candidateBudget = durableCapture
+      ? { candidateCount: dailyCandidateCount,
+          withinTargetBand: dailyCandidateCount >= DISCOVER_CONTRACT.dailyCandidateMin &&
+            dailyCandidateCount <= DISCOVER_CONTRACT.dailyCandidateMax }
+      : assertDiscoverCandidateBudget(dailyCandidateCount);
 
     const sortTimestamp = (item: DiscoverCatalogArticle): number =>
       Date.parse(item.published_at || item.discovered_at || "") || 0;
 
     const items = Array.from(byUrl.values())
       .sort((a, b) => sortTimestamp(b) - sortTimestamp(a));
+
+    if (durableCapture) {
+      const persisted = capturedCoverage(items);
+      for (const result of settled) {
+        if ((!result.captureComplete && !result.continuation) || !result.ok || result.notModified) continue;
+        const state = nextSourceStates[result.source.slug];
+        const coverage = state?.sourceDigest && persisted.get(state.sourceDigest);
+        if (coverage) {
+          state.captureCoverage = coverage;
+          if (result.captureComplete) {
+            state.etag = result.etag;
+            state.lastModified = result.lastModified;
+          }
+        }
+        // A valid first page need not contain any canonical articles. Its
+        // same-source cursor still advances; absent coverage permits no
+        // conditional request and does not certify an empty full feed.
+      }
+    }
 
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
     // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
@@ -4449,6 +4831,10 @@ export async function refreshDiscoverCatalog(
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
       for (const it of items) {
+        if (durableCapture && it.feed_review_unknown && it.feed_review_unknown === assessmentIdentity(it)) {
+          jevLastError ||= "review_outcome_unknown";
+          continue;
+        }
         if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
             it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
             (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
@@ -4476,9 +4862,36 @@ export async function refreshDiscoverCatalog(
         });
 
       if (unassessedAll.length > 0) {
-        // Gate D / Issue #11 hard daily candidate ceiling (420-700 daily raw candidates)
-        const boundedCandidates = unassessedAll.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
-        ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError } = await assessCatalogBatch(env, boundedCandidates));
+        // Review is paced; it neither truncates captured work nor closes a
+        // feed validator. Interleave older durable work with newly seen items.
+        let reviewOrder = unassessedAll;
+        if (durableCapture) {
+          const backfill: DiscoverCatalogArticle[] = [], fresh: DiscoverCatalogArticle[] = [];
+          for (const item of reviewOrder) {
+            const old = priorByUrl.get(item.canonical_url);
+            (old && !old.jev_assessed && old.daily_feed_key === item.daily_feed_key ? backfill : fresh).push(item);
+          }
+          const admittedAt = (row: DiscoverCatalogArticle) => Date.parse(priorByUrl.get(row.canonical_url)?.discovered_at || "") || 0;
+          backfill.sort((a,b)=> admittedAt(a) - admittedAt(b));
+          reviewOrder = [];
+          for (let i = 0; i < Math.max(backfill.length, fresh.length); i++) {
+            if (fresh[i]) reviewOrder.push(fresh[i]);
+            if (backfill[i]) reviewOrder.push(backfill[i]);
+          }
+        }
+        const boundedCandidates = reviewOrder.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
+        if (captureBucket && !checkpoint) {
+          // An all-failed poll may retain earlier unassessed raw work. It
+          // follows the same durable before-dispatch rule as fresh input.
+          const capture = { day: runDateUtc, scope: captureScope, settled, recovered: items, parked };
+          checkpoint = await saveCaptureCheckpoint(captureBucket, {
+            ...capture, id: captureWorkIdentity(capture),
+          }, captureHead);
+        }
+        const result = checkpoint ? await assessCaptured(env, checkpoint, boundedCandidates)
+          : await assessCatalogBatch(env, boundedCandidates);
+        ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd } = result);
+        jevLastError = result.jevLastError || jevLastError;
       }
     }
 
@@ -4647,7 +5060,7 @@ export async function refreshDiscoverCatalog(
     const xworkmindItemCount = items.filter((it) => it.source_slug === "xworkmind-overseas").length;
     const podcastItemCount = items.filter((it) => it.content_kind === "podcast_episode").length;
 
-    const snapshot: DiscoverCatalogSnapshot = {
+    let snapshot: DiscoverCatalogSnapshot = {
       version: 1,
       generated_at: nowIso,
       run_completed_at: scheduled ? new Date().toISOString() : nowIso,
@@ -4661,6 +5074,9 @@ export async function refreshDiscoverCatalog(
       source_failures: Object.fromEntries(failures),
       item_count: items.length,
       daily_candidate_count: candidateBudget.candidateCount,
+      ...(checkpoint ? { capture_checkpoint_id: checkpoint.value.id } : {}),
+      ...(durableCapture ? { feed_review_pending: items.filter(item =>
+        item.content_kind === "article" && !item.jev_assessed && !rssOnlyItem(item, feedOnly)).length } : {}),
       daily_candidate_within_target_band: candidateBudget.withinTargetBand,
       xworkmind_item_count: xworkmindItemCount,
       podcast_item_count: podcastItemCount,
@@ -4676,11 +5092,14 @@ export async function refreshDiscoverCatalog(
     };
 
     if (options?.isolated) return snapshot;
+    const rawAlreadyCommitted = !!checkpoint && priorSnapshot?.daily_run_date === runDateUtc &&
+      priorSnapshot.capture_checkpoint_id === checkpoint.value.id;
+    if (rawAlreadyCommitted) snapshot = priorSnapshot!;
     const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
-    const verifiedEmpty = scheduled && !items.length && activeSources.length > 0 &&
+    const verifiedEmpty = scheduled && !snapshot.items.length && activeSources.length > 0 &&
       activeSources.every(source => settledBySource.get(sourceStateDigest(source))?.settlement === "verified_empty_feed");
     if (verifiedEmpty) snapshot.collection_verified_empty = true;
-    if (items.length || (verifiedEmpty && isDiscoverCatalogPgSyncConfigured(env))) {
+    if (snapshot.items.length || (verifiedEmpty && isDiscoverCatalogPgSyncConfigured(env))) {
       if (env.CONTENT_BUCKET) {
         const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
           const reference = sourceStateDigest(source);
@@ -4729,7 +5148,7 @@ export async function refreshDiscoverCatalog(
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
         // that may rotate out before the next daily crawl.
         const preparedPgSyncPayload = isDiscoverCatalogPgSyncConfigured(env)
-          ? await prepareDiscoverCatalogPgSyncOutbox(env, pgSyncMessage, items)
+          ? await prepareDiscoverCatalogPgSyncOutbox(env, pgSyncMessage, snapshot.items)
           : null;
         if (isDiscoverCatalogPgSyncConfigured(env) && !preparedPgSyncPayload) {
           throw new Error("discover_catalog_pg_sync_outbox_write_failed");
@@ -4738,8 +5157,18 @@ export async function refreshDiscoverCatalog(
         // Publication order is deliberate. A source validator must never point
         // to an unpublished catalog. The completion marker is the last commit.
         const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
-        if (!verifiedEmpty) await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
-        await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), metadata);
+        const guard = (etag?: string) => durableCapture
+          ? { onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" } } : {};
+        if (!rawAlreadyCommitted && !verifiedEmpty) {
+          const rawCommit = await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
+            ...metadata, ...guard(catalogParent),
+          });
+          if (durableCapture && !rawCommit) throw Error("discover_capture_catalog_changed");
+        }
+        const stateCommit = await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), {
+          ...metadata, ...guard(stateParent),
+        });
+        if (durableCapture && !stateCommit) throw Error("discover_capture_source_state_changed");
         if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
@@ -4762,6 +5191,11 @@ export async function refreshDiscoverCatalog(
           // The marker and outbox must both be durable before the PG consumer
           // can use a completed source settlement. Existing outbox retry stays.
           await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
+        if (checkpoint) {
+          // The canonical raw catalog and the existing outbox now own every
+          // row. Compact only the exact finished private work checkpoint.
+          await sealCaptureCheckpoint(env.CONTENT_BUCKET, runDateUtc, checkpoint.value.id).catch(() => undefined);
         }
       }
       if (!verifiedEmpty) inMemoryCatalog = { snapshot, loadedAt: Date.now() };
