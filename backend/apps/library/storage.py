@@ -5,8 +5,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 
 from apps.extraction.markdown_content import (
@@ -166,6 +164,8 @@ class ContentStore:
         return "memory"
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -213,6 +213,8 @@ class ContentStore:
 
     def get_text(self, key: str) -> str | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read().decode("utf-8")
@@ -231,6 +233,8 @@ class ContentStore:
 
     def head_object(self, key: str) -> dict[str, Any] | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().head_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return {
