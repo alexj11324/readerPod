@@ -72,13 +72,14 @@ test("watchdog failure log is one bounded stage and code; never retry or echo up
         if (fail === "bad-json") return fake(key, range, new Uint8Array(body.length));
         return fake(key, range);
       }},
+      RSS_QUEUE:{ async send() {} },
       IMPORT_QUEUE:{ async send(job) {
         ++sends;
         assert.deepEqual(job, {kind:"discover_cycle", day});
         throw sensitive;
       }},
     };
-    await worker.scheduled({ scheduledTime:Date.parse(day+"T05:00:00Z"), cron:"0 5 * * *" }, env, {});
+    await worker.scheduled({ scheduledTime:Date.parse(day+"T05:00:00Z"), cron:"*/15 * * * *" }, env, {});
     assert.equal(sends, fail === "enqueue" ? 1 : 0);
     assert.equal(log.mock.calls.length, before + 1);
     assert.deepEqual(log.mock.calls[before].arguments, ["discover_cycle_failed", phase, code]);
