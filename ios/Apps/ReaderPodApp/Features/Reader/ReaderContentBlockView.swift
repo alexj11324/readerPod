@@ -35,6 +35,7 @@ struct ReaderContentBlockView: View {
     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
     let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
+    var onCopyCode: (() -> Void)? = nil
     let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
@@ -329,13 +330,29 @@ struct ReaderContentBlockView: View {
 
         case "code":
             VStack(alignment: .leading, spacing: 0) {
-                if let codeLanguage, !codeLanguage.isEmpty {
-                    Text(codeLanguage)
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.top, DesignTokens.Spacing.sm)
+                HStack {
+                    if let codeLanguage, !codeLanguage.isEmpty {
+                        Text(codeLanguage)
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    }
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    #if canImport(UIKit)
+                    Button {
+                        UIPasteboard.general.string = block.plainText
+                        onCopyCode?()
+                    } label: {
+                        Label("Copy code", systemImage: "doc.on.doc")
+                            .labelStyle(.titleAndIcon)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .accessibilityIdentifier("reader.code.copy")
+                    #endif
                 }
+                .padding(.horizontal, DesignTokens.Spacing.md)
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(highlightedAttributedString(block.plainText, track: .original))
                         .font(.footnote.monospaced())

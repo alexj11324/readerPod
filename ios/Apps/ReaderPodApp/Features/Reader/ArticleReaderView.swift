@@ -375,6 +375,12 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
+                                    onCopyCode: {
+                                        showToast(icon: "doc.on.doc", message: "Code copied")
+                                        #if canImport(UIKit)
+                                        UIAccessibility.post(notification: .announcement, argument: "Code copied")
+                                        #endif
+                                    },
                                     onAskFolio: { selectedQuote in
                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
                                     },
