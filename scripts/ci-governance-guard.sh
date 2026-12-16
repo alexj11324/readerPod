@@ -5,7 +5,7 @@ set -euo pipefail
 # Enforces:
 # 1. Valid YAML across all .github/workflows/*.yml, .github/dependabot.yml, and .mergify.yml
 # 2. Explicit top-level `permissions:` (least privilege) on every workflow
-# 3. Explicit `timeout-minutes:` on every job in every workflow
+# 3. Explicit timeout on runner jobs, including the real jobs behind local workflow calls
 # 4. PR `concurrency:` with `cancel-in-progress` on all PR-blocking workflows
 # 5. Zero top-level `on.pull_request.paths` or `paths-ignore` on workflows owning Required Status Checks
 # 6. Exact 1:1 parity of the 4 Ruleset #29108623 Required Status Checks across workflows and .mergify.yml
@@ -64,12 +64,28 @@ ruby -ryaml -e '
       errors << "#{path}: missing explicit top-level `permissions:` (least privilege required)"
     end
 
-    # 3. Explicit timeout-minutes on every job
+    # 3. GitHub disallows timeout-minutes on jobs.<id>.uses. The local
+    # reusable workflow must put the same bound on its actual runner jobs.
     jobs = doc["jobs"] || {}
     jobs.each do |job_id, job|
       next unless job.is_a?(Hash)
       discovered_job_names << job["name"].to_s if job["name"]
-      unless job["timeout-minutes"].is_a?(Integer) && job["timeout-minutes"] > 0
+      if job.key?("uses")
+        ref = job["uses"]
+        local_ref = ref.is_a?(String) && ref.match?(%r{\A\./\.github/workflows/[a-zA-Z0-9_-]+\.yml\z})
+        target = local_ref ? ref.delete_prefix("./") : nil
+        callee = target && !File.symlink?(target) ? parsed_workflows[target] : nil
+        trigger = callee.is_a?(Hash) ? (callee["on"] || callee[true]) : nil
+        runners = callee.is_a?(Hash) ? callee["jobs"] : nil
+        unless !job.key?("timeout-minutes") && !job.key?("runs-on") && !job.key?("steps") &&
+               trigger.is_a?(Hash) && trigger.key?("workflow_call") &&
+               runners.is_a?(Hash) && !runners.empty? && runners.values.all? { |step_job|
+                 step_job.is_a?(Hash) && !step_job.key?("uses") && step_job["runs-on"] &&
+                   step_job["timeout-minutes"].is_a?(Integer) && step_job["timeout-minutes"] > 0
+               }
+          errors << "#{path}: job `#{job_id}` must call a local reusable workflow with bounded runner jobs"
+        end
+      elsif !job["timeout-minutes"].is_a?(Integer) || job["timeout-minutes"] <= 0
         errors << "#{path}: job `#{job_id}` missing positive integer `timeout-minutes`"
       end
     end
