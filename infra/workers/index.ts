@@ -70,7 +70,11 @@ import {
   beginFeedObservation, type DiscoverResponseObservation, type FeedReviewSink,
 } from "./discover-observability";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
-import { handleListDynamicVoices } from "./voices";
+import {
+  handleListDynamicVoices,
+  handleVoicePreview,
+  validateVoiceForSynthesis,
+} from "./voices";
 import {
   generateArticleSummary,
   handleAISummarySseStream,
@@ -2959,10 +2963,37 @@ export async function handleCachedTtsSynthesize(
   }
 
   const rawText = (parsedBody?.text || "").trim();
+  if (!parsedBody || !rawText) {
+    return Response.json(
+      { code: "INVALID_TTS_REQUEST", message: "Non-empty JSON text is required." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   const normalizedText = normalizeCacheText(rawText);
-  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
-  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
-  const lang = (parsedBody?.language || parsedBody?.lang || "").trim();
+  const rawProvider = (parsedBody.provider || "edge_tts").trim();
+  const rawVoice = (parsedBody.voice_id || parsedBody.voice || "en-US-AriaNeural").trim();
+  const lang = (parsedBody.language || parsedBody.lang || "").trim();
+
+  const voiceCheck = validateVoiceForSynthesis({
+    provider: rawProvider,
+    voiceId: rawVoice,
+    language: lang,
+  });
+  if (!voiceCheck.ok) {
+    return Response.json(
+      {
+        code: voiceCheck.code,
+        provider: rawProvider,
+        voice_id: rawVoice,
+        fallback_voice_id: voiceCheck.fallbackVoiceId,
+        message: voiceCheck.message,
+      },
+      { status: voiceCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const requestedProvider = voiceCheck.provider;
+  const requestedVoice = voiceCheck.providerVoiceId;
   const bucket = env.CONTENT_BUCKET;
   let r2Key: string | null = null;
 
@@ -3123,10 +3154,14 @@ export async function handleCachedTtsSynthesize(
   }
 
   // `edge_tts` (or explicit container fallback when CF_AIG_TOKEN is absent): stream from Django StreamingHttpResponse
+  const forwardBody =
+    requestedVoice !== rawVoice
+      ? JSON.stringify({ ...parsedBody, provider: requestedProvider, voice_id: requestedVoice })
+      : rawBody;
   const forwarded = new Request(request.url, {
     method: request.method,
     headers: request.headers,
-    body: rawBody,
+    body: forwardBody,
   });
 
   const upstream = await fetchUpstream(forwarded);
@@ -3469,6 +3504,20 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       (url.pathname === "/v1/reader-audio/audio/voices" || url.pathname === "/v1/reader-audio/voices")
     ) {
       return handleListDynamicVoices(request);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      const voicePreviewMatch = /^\/v1\/reader-audio\/(?:audio\/)?voices\/([^/]+)\/preview$/.exec(
+        url.pathname
+      );
+      if (voicePreviewMatch) {
+        return handleVoicePreview(
+          request,
+          voicePreviewMatch[1],
+          env,
+          ctx,
+          (synthReq) => handleCachedTtsSynthesize(synthReq, env, ctx)
+        );
+      }
     }
     if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
       return handleAuthorResolve(request, ctx, env);
