@@ -2015,7 +2015,7 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
   try {
     const body = (await request.json()) as {
       to?: string;
-      template?: EmailTemplateName;
+      template?: string;
       data?: Record<string, unknown>;
       from_address?: string;
       from_name?: string;
@@ -3299,13 +3299,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
-      const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
-      if (tpl === "kindle_setup") return retiredIntegration();
+      const requestedTemplate = url.searchParams.get("template") || "welcome";
+      if (requestedTemplate === "kindle_setup") return retiredIntegration();
       const samplePayloads: EmailTemplatePayloads = {
         welcome: { userName: "Alex", appUrl: "https://getreaderpod.app" },
         verification_code: { code: "482910", expiresMinutes: 10 },
         support_receipt: { ticketId: "RP-1042", topic: "Bilingual Reader", messagePreview: "Love the bilingual mode!" },
-        kindle_setup: { kindleEmail: "reader@kindle.com" },
         reading_digest: {
           userName: "Alex",
           periodLabel: "Weekly Digest",
@@ -3314,8 +3313,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           ],
         },
       };
-      const payload = samplePayloads[tpl] || samplePayloads.welcome;
-      const rendered = renderEmailTemplate(tpl in samplePayloads ? tpl : "welcome", payload as never);
+      const tpl = Object.hasOwn(samplePayloads, requestedTemplate) ? requestedTemplate as EmailTemplateName : "welcome";
+      const rendered = renderEmailTemplate(tpl, samplePayloads[tpl]);
       return new Response(rendered.html, {
         status: 200,
         headers: { "Content-Type": "text/html; charset=utf-8" },
