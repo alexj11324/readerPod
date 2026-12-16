@@ -1,6 +1,8 @@
 import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from uuid import UUID
@@ -20,6 +22,13 @@ from apps.core.provider_governance import (
     build_scoped_cache_key,
 )
 from apps.discovery.models import CatalogItem
+from apps.extraction.markdown_content import (
+    _render_inline_with_rich_spans,
+    _serialize_table_block,
+    extract_block_markdown_fragment,
+    extract_translated_inline_markdown,
+    parse_gfm_table_markdown,
+)
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle
 from apps.library.storage import (
@@ -41,8 +50,21 @@ BCP47_RE = re.compile(r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$")
 PASSTHROUGH_BLOCK_TYPES = frozenset({"code", "formula", "divider", "image"})
 DEFAULT_PROMPT_VERSION = "v1"
 DEFAULT_SEGMENT_SIZE = 6
+DEFAULT_MAX_SEGMENT_CONCURRENCY = 3
 DEFAULT_PROVIDER_MODEL = "gemini-3.8-flash"
 DEFAULT_MONTHLY_TOKEN_QUOTA = 2_000_000
+
+_INFLIGHT_LOCKS_GUARD = threading.Lock()
+_INFLIGHT_ARTICLE_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
+
+
+def _get_article_translation_lock(key: tuple[Any, ...]) -> threading.Lock:
+    with _INFLIGHT_LOCKS_GUARD:
+        lock = _INFLIGHT_ARTICLE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INFLIGHT_ARTICLE_LOCKS[key] = lock
+        return lock
 
 
 class InvalidLanguageTagError(ValueError):
@@ -145,23 +167,24 @@ class OpenAIGatewayTranslationClient:
             return False
 
     def _gateway_client(self) -> CloudflareAIGatewayClient:
-        if self._gateway is not None:
-            return self._gateway
-        return CloudflareAIGatewayClient(
-            compat_url=self.base_url,
-            cf_aig_token=self.api_key,
-            model=self.model,
-        )
+        if self._gateway is None:
+            self._gateway = CloudflareAIGatewayClient(
+                compat_url=self.base_url,
+                cf_aig_token=self.api_key,
+                model=self.model,
+            )
+        return self._gateway
 
     def _request_json_translation(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
+        action: str = "translation:card_metadata",
     ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
         gateway = self._gateway_client()
         translation_metadata = cloudflare_ai_gateway_metadata(
-            action="translation:card_metadata",
+            action=action,
             trigger="user_tap_translate",
         )
         if gateway.is_vertex_configured() and self._can_call_gateway(
@@ -203,6 +226,7 @@ class OpenAIGatewayTranslationClient:
         result = self._request_json_translation(
             system_prompt="You are a precise technical translator. Output valid JSON only.",
             user_prompt=prompt,
+            action="translation:card_metadata",
         )
         if result is not None:
             data, resp = result
@@ -233,11 +257,17 @@ class OpenAIGatewayTranslationClient:
         segment_index: int,
     ) -> SegmentTranslationResult:
         payload = [
-            {"locator_id": b["locator_id"], "text": b.get("plain_text", "")}
+            {
+                "locator_id": b["locator_id"],
+                "text": b.get("source_markdown") or b.get("plain_text", ""),
+            }
             for b in blocks
         ]
         prompt = (
             f"Translate each block from {source_lang} to {target_lang}, preserving every locator_id exactly. "
+            "Preserve ALL Markdown links `[label](exact_unchanged_url)` (translate label text only; NEVER alter URLs), "
+            "inline formatting (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`), and GFM Markdown tables "
+            "(`| col | col |`, separator row `| --- | --- |`, exact column/row counts, and cell links) intact. "
             f"Use this glossary for consistent terminology: {json.dumps(glossary, ensure_ascii=False)}. "
             'Return strict JSON: {"blocks": [{"locator_id": "...", "translated_text": "..."}], "glossary": {}}.\n'
             f"Input: {json.dumps(payload, ensure_ascii=False)}"
@@ -245,6 +275,7 @@ class OpenAIGatewayTranslationClient:
         result = self._request_json_translation(
             system_prompt="You are a precise long-form translator. Output valid JSON only.",
             user_prompt=prompt,
+            action="translation:article_blocks",
         )
         if result is not None:
             data, resp = result
@@ -553,11 +584,80 @@ def translate_discover_cards(
     return {"target_lang": validated_lang, "items": results}
 
 
+def _build_source_markdown_for_block(
+    block: dict[str, Any],
+    *,
+    markdown_body: str | None = None,
+    sidecar_block: dict[str, Any] | None = None,
+) -> str | None:
+    """Return canonical Markdown representation for blocks with links, inline formatting, or GFM tables."""
+    block_type = str(block.get("block_type") or "paragraph")
+    if block_type == "table":
+        if markdown_body and sidecar_block:
+            frag = extract_block_markdown_fragment(
+                markdown_body,
+                sidecar_block.get("md_start"),
+                sidecar_block.get("md_end"),
+            )
+            if frag:
+                return frag
+        md_table, _ = _serialize_table_block(str(block.get("plain_text") or ""))
+        return md_table
+
+    rich_spans = block.get("rich_spans")
+    plain_text = str(block.get("plain_text") or "")
+    if isinstance(rich_spans, list) and rich_spans and plain_text:
+        return _render_inline_with_rich_spans(plain_text, rich_spans)
+    return None
+
+
+def _normalize_translated_block_content(
+    source_block: dict[str, Any],
+    raw_translated: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Preserve clickable Markdown links/inline spans and GFM table structure from LLM output."""
+    block_type = str(source_block.get("block_type") or "paragraph")
+    if block_type == "table":
+        parsed_table = parse_gfm_table_markdown(raw_translated)
+        if parsed_table is not None:
+            gfm_markdown, _ = parsed_table
+            return gfm_markdown, []
+        return raw_translated, []
+
+    has_source_spans = bool(source_block.get("rich_spans"))
+    has_markdown_link = "](" in raw_translated
+    if has_source_spans or has_markdown_link:
+        parsed_plain, parsed_spans = extract_translated_inline_markdown(raw_translated)
+        if parsed_spans:
+            return parsed_plain, parsed_spans
+    return raw_translated, []
+
+
 def _load_source_blocks(article: CanonicalArticle) -> list[dict[str, Any]]:
     """Load canonical ContentBlocks (Markdown-first or v1 fallback) or TranscriptSegments."""
     payload = article_content_repo.read_article_content(article)
     if payload and payload.get("blocks"):
-        return list(payload["blocks"])
+        markdown_body = payload.get("markdown_body")
+        sidecar = payload.get("sidecar") if isinstance(payload.get("sidecar"), dict) else None
+        sb_by_locator: dict[str, dict[str, Any]] = {}
+        if sidecar:
+            for sb in sidecar.get("blocks") or []:
+                if isinstance(sb, dict) and sb.get("locator_id"):
+                    sb_by_locator[str(sb["locator_id"])] = sb
+
+        enriched: list[dict[str, Any]] = []
+        for raw in payload["blocks"]:
+            blk = dict(raw)
+            loc_id = str(blk.get("locator_id") or "")
+            src_md = _build_source_markdown_for_block(
+                blk,
+                markdown_body=markdown_body if isinstance(markdown_body, str) else None,
+                sidecar_block=sb_by_locator.get(loc_id),
+            )
+            if src_md:
+                blk["source_markdown"] = src_md
+            enriched.append(blk)
+        return enriched
 
     transcript = TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
     if transcript and transcript.r2_transcript_key:
@@ -599,15 +699,32 @@ def _write_artifact_to_r2(
     artifact: TranslationArtifact,
     *,
     source_blocks: list[dict[str, Any]] | None = None,
-) -> None:
-    blocks = _collect_all_translated_blocks(artifact)
-    article_content_repo.write_translation_content(
+    translated_blocks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    blocks = (
+        translated_blocks
+        if translated_blocks is not None
+        else _collect_all_translated_blocks(artifact)
+    )
+    written = article_content_repo.write_translation_content(
         artifact,
         translated_blocks=blocks,
         source_blocks=source_blocks,
         write_v1_fallback=True,
+        verify_readback=False,
         save_artifact=True,
     )
+    return {
+        "schema_version": 1,
+        "content_format": artifact.content_format or written.get("content_format") or "json_v1",
+        "translated_markdown": (
+            written.get("markdown_body")
+            if artifact.content_format == "markdown_v1"
+            else None
+        ),
+        "content_sha256": written.get("content_sha256"),
+        "blocks": written.get("translated_blocks") or blocks,
+    }
 
 
 def _serialize_job(job: TranslationJob, artifact: TranslationArtifact) -> dict[str, Any]:
@@ -631,15 +748,30 @@ def _serialize_artifact_response(
     cache_hit: bool,
     job: TranslationJob | None = None,
     after_segment_index: int | None = None,
+    preloaded_stored: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    blocks = _collect_all_translated_blocks(artifact, after_segment_index=after_segment_index)
     stored = (
-        article_content_repo.read_translation_content(artifact)
-        if after_segment_index is None
-        else None
+        preloaded_stored
+        if preloaded_stored is not None
+        else (
+            article_content_repo.read_translation_content(artifact)
+            if after_segment_index is None
+            else None
+        )
     )
-    if not blocks and stored and stored.get("blocks"):
+    if (
+        after_segment_index is None
+        and stored is not None
+        and stored.get("blocks")
+        and artifact.status == TranslationArtifact.Status.COMPLETED
+    ):
         blocks = list(stored["blocks"])
+    else:
+        blocks = _collect_all_translated_blocks(
+            artifact, after_segment_index=after_segment_index
+        )
+        if not blocks and stored and stored.get("blocks"):
+            blocks = list(stored["blocks"])
     return {
         "article_id": artifact.article_id,
         "content_version": artifact.content_version,
@@ -681,6 +813,7 @@ def request_article_translation(
     client: TranslationClient | None = None,
     segment_size: int = DEFAULT_SEGMENT_SIZE,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    max_concurrency: int = DEFAULT_MAX_SEGMENT_CONCURRENCY,
 ) -> tuple[dict[str, Any], bool]:
     """
     Start, resume, or retry segmented full-text translation.
@@ -707,7 +840,7 @@ def request_article_translation(
         owner_user_id=owner.id if owner else None,
     )
 
-    # 1. Check permission-scoped cache first (0 provider calls on full cache hit)
+    # 1. Fast lock-free cache check (single R2 read, 0 provider calls on full cache hit)
     existing_artifact = TranslationArtifact.objects.filter(
         article=article,
         content_version=article.content_version,
@@ -720,192 +853,249 @@ def request_article_translation(
     if (
         existing_artifact is not None
         and existing_artifact.status == TranslationArtifact.Status.COMPLETED
-        and article_content_repo.read_translation_content(existing_artifact) is not None
     ):
-        return _serialize_artifact_response(existing_artifact, cache_hit=True, job=None), True
-
-    # 2. Check idempotency key for existing job
-    existing_job = TranslationJob.objects.select_related("artifact").filter(
-        user=user, idempotency_key=idempotency_key
-    ).first()
-    if existing_job is not None:
-        return (
-            _serialize_artifact_response(
-                existing_job.artifact, cache_hit=False, job=existing_job
-            ),
-            False,
-        )
-
-    _check_and_record_quota(user)
-    provider = client or get_default_translation_client()
-
-    source_blocks = _load_source_blocks(article)
-    partitions = _partition_blocks(source_blocks, segment_size=segment_size)
-    total_segments = len(partitions)
-
-    with transaction.atomic():
-        if existing_artifact is None:
-            artifact = TranslationArtifact.objects.create(
-                article=article,
-                content_version=article.content_version,
-                source_lang=article.detected_language or "en",
-                target_lang=validated_lang,
-                visibility_zone=effective_zone,
-                owner_user=owner,
-                prompt_version=prompt_version,
-                status=TranslationArtifact.Status.IN_PROGRESS,
-                total_segments=total_segments,
-                completed_segments=0,
-                failed_segment_indices=[],
-                glossary_json={},
-                r2_translation_key=r2_key,
+        cached_content = article_content_repo.read_translation_content(existing_artifact)
+        if cached_content is not None:
+            return (
+                _serialize_artifact_response(
+                    existing_artifact,
+                    cache_hit=True,
+                    job=None,
+                    preloaded_stored=cached_content,
+                ),
+                True,
             )
-            for idx, seg_blocks in enumerate(partitions):
-                TranslationSegment.objects.create(
-                    artifact=artifact,
-                    segment_index=idx,
-                    locator_ids=[b["locator_id"] for b in seg_blocks],
-                    status=TranslationSegment.Status.PENDING,
-                    translated_blocks=[
-                        {
-                            "locator_id": b["locator_id"],
-                            "segment_index": idx,
-                            "status": "pending",
-                            "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
-                            "translated_text": None,
-                            "translated_rich_spans": [],
-                        }
-                        for b in seg_blocks
-                    ],
-                )
-        else:
-            artifact = existing_artifact
-            artifact.status = TranslationArtifact.Status.IN_PROGRESS
-            artifact.total_segments = total_segments
-            artifact.save(update_fields=["status", "total_segments", "updated_at"])
 
-        job = TranslationJob.objects.create(
-            idempotency_key=idempotency_key,
-            user=user,
+    # 2. Single-flight guard per (article, version, target_lang, prompt_version, zone, owner)
+    #    so concurrent duplicate requests coalesce instead of running duplicate LLM calls.
+    flight_key = (
+        str(article.id),
+        int(article.content_version),
+        validated_lang,
+        prompt_version,
+        effective_zone,
+        str(owner.id) if owner else None,
+    )
+    flight_lock = _get_article_translation_lock(flight_key)
+
+    with flight_lock:
+        # Re-check completed cache after acquiring single-flight lock (coalesced waiter hits cache!)
+        existing_artifact = TranslationArtifact.objects.filter(
             article=article,
-            artifact=artifact,
+            content_version=article.content_version,
             target_lang=validated_lang,
-            priority_locator_id=priority_locator_id,
-            status=TranslationArtifact.Status.IN_PROGRESS,
-        )
+            prompt_version=prompt_version,
+            visibility_zone=effective_zone,
+            owner_user=owner,
+        ).first()
+        if (
+            existing_artifact is not None
+            and existing_artifact.status == TranslationArtifact.Status.COMPLETED
+        ):
+            cached_content = article_content_repo.read_translation_content(existing_artifact)
+            if cached_content is not None:
+                return (
+                    _serialize_artifact_response(
+                        existing_artifact,
+                        cache_hit=True,
+                        job=None,
+                        preloaded_stored=cached_content,
+                    ),
+                    True,
+                )
 
-    # Determine which segment indices to process
-    existing_segments = {
-        seg.segment_index: seg for seg in artifact.segments.all().order_by("segment_index")
-    }
-    if retry_failed_only:
-        target_indices = [
-            idx
-            for idx in range(total_segments)
-            if existing_segments[idx].status == TranslationSegment.Status.FAILED
-        ]
-    else:
-        target_indices = [
-            idx
-            for idx in range(total_segments)
-            if existing_segments[idx].status
-            not in {
-                TranslationSegment.Status.COMPLETED,
-                TranslationSegment.Status.SKIPPED_PASSTHROUGH,
-            }
-        ]
-
-    # Prioritize the segment containing priority_locator_id if specified
-    if priority_locator_id:
-        for idx in list(target_indices):
-            if priority_locator_id in (existing_segments[idx].locator_ids or []):
-                target_indices.remove(idx)
-                target_indices.insert(0, idx)
-                break
-
-    glossary = dict(artifact.glossary_json or {})
-    total_start = time.monotonic()
-    first_seg_latency: int | None = None
-    last_error_category: str | None = None
-
-    for seg_idx in target_indices:
-        seg = existing_segments[seg_idx]
-        raw_blocks = partitions[seg_idx]
-        translatable = [
-            b for b in raw_blocks if b.get("block_type") not in PASSTHROUGH_BLOCK_TYPES
-        ]
-
-        seg_start = time.monotonic()
-        if not translatable:
-            # All blocks in this segment are passthrough (code/formula/divider/image)
-            out_blocks = [
-                {
-                    "locator_id": b["locator_id"],
-                    "segment_index": seg_idx,
-                    "status": "skipped_passthrough",
-                    "is_passthrough": True,
-                    "translated_text": b.get("plain_text", ""),
-                    "translated_rich_spans": [],
-                }
-                for b in raw_blocks
-            ]
-            seg.status = TranslationSegment.Status.SKIPPED_PASSTHROUGH
-            seg.translated_blocks = out_blocks
-            seg.error_category = None
-            seg.latency_ms = int((time.monotonic() - seg_start) * 1000)
-            seg.save(
-                update_fields=["status", "translated_blocks", "error_category", "latency_ms", "updated_at"]
+        # 3. Check idempotency key for existing job
+        existing_job = TranslationJob.objects.select_related("artifact").filter(
+            user=user, idempotency_key=idempotency_key
+        ).first()
+        if existing_job is not None:
+            return (
+                _serialize_artifact_response(
+                    existing_job.artifact, cache_hit=False, job=existing_job
+                ),
+                False,
             )
-            if first_seg_latency is None:
-                first_seg_latency = seg.latency_ms
-            continue
 
-        try:
-            res = provider.translate_blocks(
-                blocks=translatable,
-                source_lang=artifact.source_lang,
+        _check_and_record_quota(user)
+        provider = client or get_default_translation_client()
+
+        source_blocks = _load_source_blocks(article)
+        partitions = _partition_blocks(source_blocks, segment_size=segment_size)
+        total_segments = len(partitions)
+
+        with transaction.atomic():
+            if existing_artifact is None:
+                artifact = TranslationArtifact.objects.create(
+                    article=article,
+                    content_version=article.content_version,
+                    source_lang=article.detected_language or "en",
+                    target_lang=validated_lang,
+                    visibility_zone=effective_zone,
+                    owner_user=owner,
+                    prompt_version=prompt_version,
+                    status=TranslationArtifact.Status.IN_PROGRESS,
+                    total_segments=total_segments,
+                    completed_segments=0,
+                    failed_segment_indices=[],
+                    glossary_json={},
+                    r2_translation_key=r2_key,
+                )
+                TranslationSegment.objects.bulk_create(
+                    [
+                        TranslationSegment(
+                            artifact=artifact,
+                            segment_index=idx,
+                            locator_ids=[b["locator_id"] for b in seg_blocks],
+                            status=TranslationSegment.Status.PENDING,
+                            translated_blocks=[
+                                {
+                                    "locator_id": b["locator_id"],
+                                    "segment_index": idx,
+                                    "status": "pending",
+                                    "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
+                                    "translated_text": None,
+                                    "translated_rich_spans": [],
+                                }
+                                for b in seg_blocks
+                            ],
+                        )
+                        for idx, seg_blocks in enumerate(partitions)
+                    ]
+                )
+            else:
+                artifact = existing_artifact
+                artifact.status = TranslationArtifact.Status.IN_PROGRESS
+                artifact.total_segments = total_segments
+                artifact.save(update_fields=["status", "total_segments", "updated_at"])
+
+            job = TranslationJob.objects.create(
+                idempotency_key=idempotency_key,
+                user=user,
+                article=article,
+                artifact=artifact,
                 target_lang=validated_lang,
-                glossary=glossary,
-                segment_index=seg_idx,
+                priority_locator_id=priority_locator_id,
+                status=TranslationArtifact.Status.IN_PROGRESS,
             )
-            elapsed_ms = int((time.monotonic() - seg_start) * 1000)
+
+        # Determine which segment indices to process
+        existing_segments = {
+            seg.segment_index: seg for seg in artifact.segments.all().order_by("segment_index")
+        }
+        if retry_failed_only:
+            target_indices = [
+                idx
+                for idx in range(total_segments)
+                if existing_segments[idx].status == TranslationSegment.Status.FAILED
+            ]
+        else:
+            target_indices = [
+                idx
+                for idx in range(total_segments)
+                if existing_segments[idx].status
+                not in {
+                    TranslationSegment.Status.COMPLETED,
+                    TranslationSegment.Status.SKIPPED_PASSTHROUGH,
+                }
+            ]
+
+        # Prioritize the segment containing priority_locator_id if specified
+        if priority_locator_id:
+            for idx in list(target_indices):
+                if priority_locator_id in (existing_segments[idx].locator_ids or []):
+                    target_indices.remove(idx)
+                    target_indices.insert(0, idx)
+                    break
+
+        glossary = dict(artifact.glossary_json or {})
+        total_start = time.monotonic()
+        first_seg_latency: int | None = None
+        last_error_category: str | None = None
+        total_added_input_tokens = 0
+        total_added_output_tokens = 0
+        modified_segments: list[TranslationSegment] = []
+
+        def _apply_segment_outcome(
+            seg_idx: int,
+            res: SegmentTranslationResult | None,
+            err: TranslationProviderError | None,
+            elapsed_ms: int,
+        ) -> None:
+            nonlocal first_seg_latency, last_error_category
+            nonlocal total_added_input_tokens, total_added_output_tokens
+            seg = existing_segments[seg_idx]
+            raw_blocks = partitions[seg_idx]
+
+            if err is not None:
+                last_error_category = err.error_category
+                seg.status = TranslationSegment.Status.FAILED
+                seg.error_category = err.error_category
+                seg.translated_blocks = [
+                    {
+                        "locator_id": b["locator_id"],
+                        "segment_index": seg_idx,
+                        "status": (
+                            "skipped_passthrough"
+                            if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
+                            else "failed"
+                        ),
+                        "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
+                        "translated_text": (
+                            b.get("plain_text", "")
+                            if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
+                            else None
+                        ),
+                        "translated_rich_spans": [],
+                    }
+                    for b in raw_blocks
+                ]
+                modified_segments.append(seg)
+                return
+
+            assert res is not None
             if first_seg_latency is None:
                 first_seg_latency = elapsed_ms
-
             if res.glossary_updates:
                 glossary.update(res.glossary_updates)
 
-            # Verify 1:1 locator_id preservation for every translatable block
-            out_blocks = []
-            for b in raw_blocks:
-                loc_id = b["locator_id"]
-                if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES:
-                    out_blocks.append(
-                        {
-                            "locator_id": loc_id,
-                            "segment_index": seg_idx,
-                            "status": "skipped_passthrough",
-                            "is_passthrough": True,
-                            "translated_text": b.get("plain_text", ""),
-                            "translated_rich_spans": [],
-                        }
-                    )
-                else:
-                    if loc_id not in res.translations_by_locator:
-                        raise TranslationProviderError(
-                            f"Provider omitted locator_id {loc_id}",
-                            error_category="validation_failed",
+            # Verify 1:1 locator_id preservation & preserve Markdown links/tables
+            out_blocks: list[dict[str, Any]] = []
+            try:
+                for b in raw_blocks:
+                    loc_id = b["locator_id"]
+                    if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES:
+                        out_blocks.append(
+                            {
+                                "locator_id": loc_id,
+                                "segment_index": seg_idx,
+                                "status": "skipped_passthrough",
+                                "is_passthrough": True,
+                                "translated_text": b.get("plain_text", ""),
+                                "translated_rich_spans": [],
+                            }
                         )
-                    out_blocks.append(
-                        {
-                            "locator_id": loc_id,
-                            "segment_index": seg_idx,
-                            "status": "completed",
-                            "is_passthrough": False,
-                            "translated_text": res.translations_by_locator[loc_id],
-                            "translated_rich_spans": [],
-                        }
-                    )
+                    else:
+                        if loc_id not in res.translations_by_locator:
+                            raise TranslationProviderError(
+                                f"Provider omitted locator_id {loc_id}",
+                                error_category="validation_failed",
+                            )
+                        norm_text, norm_spans = _normalize_translated_block_content(
+                            b, res.translations_by_locator[loc_id]
+                        )
+                        out_blocks.append(
+                            {
+                                "locator_id": loc_id,
+                                "segment_index": seg_idx,
+                                "status": "completed",
+                                "is_passthrough": False,
+                                "translated_text": norm_text,
+                                "translated_rich_spans": norm_spans,
+                            }
+                        )
+            except TranslationProviderError as val_exc:
+                _apply_segment_outcome(seg_idx, None, val_exc, elapsed_ms)
+                return
 
             seg.status = TranslationSegment.Status.COMPLETED
             seg.translated_blocks = out_blocks
@@ -913,8 +1103,116 @@ def request_article_translation(
             seg.latency_ms = elapsed_ms
             seg.input_tokens = res.input_tokens
             seg.output_tokens = res.output_tokens
-            seg.save(
-                update_fields=[
+            modified_segments.append(seg)
+
+            artifact.provider_model = res.provider_model
+            job.input_tokens += res.input_tokens
+            job.output_tokens += res.output_tokens
+            job.estimated_cost_microusd += int((res.input_tokens * 0.3) + (res.output_tokens * 1.2))
+            total_added_input_tokens += res.input_tokens
+            total_added_output_tokens += res.output_tokens
+
+        def _invoke_provider_for_segment(
+            seg_idx: int,
+            translatable_blocks: list[dict[str, Any]],
+            glossary_snapshot: dict[str, str],
+        ) -> tuple[int, SegmentTranslationResult | None, TranslationProviderError | None, int]:
+            seg_start = time.monotonic()
+            try:
+                res = provider.translate_blocks(
+                    blocks=translatable_blocks,
+                    source_lang=artifact.source_lang,
+                    target_lang=validated_lang,
+                    glossary=glossary_snapshot,
+                    segment_index=seg_idx,
+                )
+                return seg_idx, res, None, int((time.monotonic() - seg_start) * 1000)
+            except TranslationProviderError as exc:
+                return seg_idx, None, exc, int((time.monotonic() - seg_start) * 1000)
+
+        # Partition passthrough-only segments vs provider segments while preserving priority order
+        provider_queue: list[tuple[int, list[dict[str, Any]]]] = []
+        for seg_idx in target_indices:
+            seg = existing_segments[seg_idx]
+            raw_blocks = partitions[seg_idx]
+            translatable = [
+                b for b in raw_blocks if b.get("block_type") not in PASSTHROUGH_BLOCK_TYPES
+            ]
+            if not translatable:
+                seg_start = time.monotonic()
+                seg.status = TranslationSegment.Status.SKIPPED_PASSTHROUGH
+                seg.translated_blocks = [
+                    {
+                        "locator_id": b["locator_id"],
+                        "segment_index": seg_idx,
+                        "status": "skipped_passthrough",
+                        "is_passthrough": True,
+                        "translated_text": b.get("plain_text", ""),
+                        "translated_rich_spans": [],
+                    }
+                    for b in raw_blocks
+                ]
+                seg.error_category = None
+                seg.latency_ms = int((time.monotonic() - seg_start) * 1000)
+                modified_segments.append(seg)
+                if first_seg_latency is None:
+                    first_seg_latency = seg.latency_ms
+            else:
+                provider_queue.append((seg_idx, translatable))
+
+        # 1) Translate priority / first segment synchronously to minimize TTFT & seed glossary
+        if provider_queue:
+            first_idx, first_blocks = provider_queue[0]
+            _, first_res, first_err, first_ms = _invoke_provider_for_segment(
+                first_idx, first_blocks, dict(glossary)
+            )
+            _apply_segment_outcome(first_idx, first_res, first_err, first_ms)
+
+            # 2) Translate remaining segments with bounded concurrency (pure HTTP/LLM in threads;
+            #    all Django ORM writes stay safely on the main thread)
+            remaining = provider_queue[1:]
+            effective_workers = max(1, min(int(max_concurrency), len(remaining)))
+            if remaining:
+                glossary_snapshot = dict(glossary)
+                if effective_workers == 1:
+                    for seg_idx, seg_blocks in remaining:
+                        _, res, err, elapsed = _invoke_provider_for_segment(
+                            seg_idx, seg_blocks, dict(glossary)
+                        )
+                        _apply_segment_outcome(seg_idx, res, err, elapsed)
+                else:
+                    outcomes_by_idx: dict[
+                        int,
+                        tuple[
+                            SegmentTranslationResult | None,
+                            TranslationProviderError | None,
+                            int,
+                        ],
+                    ] = {}
+                    with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                        futures = [
+                            executor.submit(
+                                _invoke_provider_for_segment,
+                                seg_idx,
+                                seg_blocks,
+                                glossary_snapshot,
+                            )
+                            for seg_idx, seg_blocks in remaining
+                        ]
+                        for fut in as_completed(futures):
+                            r_idx, r_res, r_err, r_ms = fut.result()
+                            outcomes_by_idx[r_idx] = (r_res, r_err, r_ms)
+                    for seg_idx, _ in remaining:
+                        r_res, r_err, r_ms = outcomes_by_idx[seg_idx]
+                        _apply_segment_outcome(seg_idx, r_res, r_err, r_ms)
+
+        if modified_segments:
+            now_ts = timezone.now()
+            for seg in modified_segments:
+                seg.updated_at = now_ts
+            TranslationSegment.objects.bulk_update(
+                modified_segments,
+                [
                     "status",
                     "translated_blocks",
                     "error_category",
@@ -922,95 +1220,87 @@ def request_article_translation(
                     "input_tokens",
                     "output_tokens",
                     "updated_at",
-                ]
+                ],
             )
-            artifact.provider_model = res.provider_model
-            job.input_tokens += res.input_tokens
-            job.output_tokens += res.output_tokens
-            job.estimated_cost_microusd += int((res.input_tokens * 0.3) + (res.output_tokens * 1.2))
+
+        if total_added_input_tokens or total_added_output_tokens:
             _check_and_record_quota(
                 user,
-                add_input_tokens=res.input_tokens,
-                add_output_tokens=res.output_tokens,
+                add_input_tokens=total_added_input_tokens,
+                add_output_tokens=total_added_output_tokens,
             )
-        except TranslationProviderError as exc:
-            last_error_category = exc.error_category
-            seg.status = TranslationSegment.Status.FAILED
-            seg.error_category = exc.error_category
-            seg.translated_blocks = [
-                {
-                    "locator_id": b["locator_id"],
-                    "segment_index": seg_idx,
-                    "status": (
-                        "skipped_passthrough"
-                        if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
-                        else "failed"
-                    ),
-                    "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
-                    "translated_text": (
-                        b.get("plain_text", "")
-                        if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
-                        else None
-                    ),
-                    "translated_rich_spans": [],
-                }
-                for b in raw_blocks
+
+        # Summarize final artifact & job state directly from in-memory segments
+        all_segs = [existing_segments[i] for i in sorted(existing_segments)]
+        completed_count = sum(
+            1
+            for s in all_segs
+            if s.status
+            in {TranslationSegment.Status.COMPLETED, TranslationSegment.Status.SKIPPED_PASSTHROUGH}
+        )
+        failed_indices = [
+            s.segment_index for s in all_segs if s.status == TranslationSegment.Status.FAILED
+        ]
+
+        if failed_indices and completed_count > 0:
+            final_status = TranslationArtifact.Status.PARTIAL_FAILED
+        elif failed_indices and completed_count == 0:
+            final_status = TranslationArtifact.Status.FAILED
+        else:
+            final_status = TranslationArtifact.Status.COMPLETED
+
+        artifact.status = final_status
+        artifact.completed_segments = completed_count
+        artifact.failed_segment_indices = failed_indices
+        artifact.glossary_json = glossary
+        artifact.save(
+            update_fields=[
+                "status",
+                "completed_segments",
+                "failed_segment_indices",
+                "glossary_json",
+                "provider_model",
+                "updated_at",
             ]
-            seg.save(update_fields=["status", "error_category", "translated_blocks", "updated_at"])
+        )
 
-    # Summarize final artifact & job state
-    all_segs = list(artifact.segments.all().order_by("segment_index"))
-    completed_count = sum(
-        1
-        for s in all_segs
-        if s.status
-        in {TranslationSegment.Status.COMPLETED, TranslationSegment.Status.SKIPPED_PASSTHROUGH}
-    )
-    failed_indices = [s.segment_index for s in all_segs if s.status == TranslationSegment.Status.FAILED]
+        all_translated_blocks: list[dict[str, Any]] = []
+        for s in all_segs:
+            all_translated_blocks.extend(s.translated_blocks or [])
 
-    if failed_indices and completed_count > 0:
-        final_status = TranslationArtifact.Status.PARTIAL_FAILED
-    elif failed_indices and completed_count == 0:
-        final_status = TranslationArtifact.Status.FAILED
-    else:
-        final_status = TranslationArtifact.Status.COMPLETED
+        written_stored = _write_artifact_to_r2(
+            artifact,
+            source_blocks=source_blocks,
+            translated_blocks=all_translated_blocks,
+        )
 
-    artifact.status = final_status
-    artifact.completed_segments = completed_count
-    artifact.failed_segment_indices = failed_indices
-    artifact.glossary_json = glossary
-    artifact.save(
-        update_fields=[
-            "status",
-            "completed_segments",
-            "failed_segment_indices",
-            "glossary_json",
-            "provider_model",
-            "updated_at",
-        ]
-    )
+        job.status = final_status
+        job.first_segment_latency_ms = first_seg_latency
+        job.total_latency_ms = int((time.monotonic() - total_start) * 1000)
+        job.error_category = last_error_category if failed_indices else None
+        job.completed_at = timezone.now()
+        job.save(
+            update_fields=[
+                "status",
+                "first_segment_latency_ms",
+                "total_latency_ms",
+                "input_tokens",
+                "output_tokens",
+                "estimated_cost_microusd",
+                "error_category",
+                "completed_at",
+            ]
+        )
 
-    _write_artifact_to_r2(artifact, source_blocks=source_blocks)
-
-    job.status = final_status
-    job.first_segment_latency_ms = first_seg_latency
-    job.total_latency_ms = int((time.monotonic() - total_start) * 1000)
-    job.error_category = last_error_category if failed_indices else None
-    job.completed_at = timezone.now()
-    job.save(
-        update_fields=[
-            "status",
-            "first_segment_latency_ms",
-            "total_latency_ms",
-            "input_tokens",
-            "output_tokens",
-            "estimated_cost_microusd",
-            "error_category",
-            "completed_at",
-        ]
-    )
-
-    return _serialize_artifact_response(artifact, cache_hit=False, job=job), False
+        return (
+            _serialize_artifact_response(
+                artifact,
+                cache_hit=False,
+                job=job,
+                preloaded_stored=written_stored,
+            ),
+            False,
+        )
 
 
 def get_article_translation(

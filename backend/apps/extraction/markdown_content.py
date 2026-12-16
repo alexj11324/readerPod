@@ -1173,7 +1173,138 @@ def _make_code_fence(text: str, lang: str = "") -> str:
     return f"{fence}{lang}\n{body}{fence}"
 
 
+def extract_block_markdown_fragment(
+    markdown_body: str | None,
+    md_start: int | None,
+    md_end: int | None,
+) -> str | None:
+    """Slice exact UTF-16 `[md_start, md_end]` Markdown fragment from `markdown_body`."""
+    if not markdown_body or md_start is None or md_end is None:
+        return None
+    if md_start < 0 or md_end <= md_start:
+        return None
+    raw_u16 = markdown_body.encode("utf-16-le")
+    total_units = len(raw_u16) // 2
+    if md_end > total_units:
+        return None
+    try:
+        return raw_u16[md_start * 2 : md_end * 2].decode("utf-16-le").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+def extract_translated_inline_markdown(
+    markdown_text: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Parse translated inline Markdown via `markdown-it-py` into clean plain_text + sanitized UTF-16 spans."""
+    if not markdown_text:
+        return "", []
+    normalized = markdown_text.replace("\r\n", "\n").replace("\r", "\n")
+    tokens = _MD_PARSER.parseInline(normalized, {})
+    if not tokens:
+        return normalized, []
+    inline_tok = tokens[0]
+    return _extract_inline(inline_tok.children)
+
+
+def parse_gfm_table_markdown(
+    markdown_text: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """If `markdown_text` is a valid GFM Markdown table, return sanitized canonical Markdown + table meta."""
+    stripped = (markdown_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if "|" not in stripped or "\n" not in stripped:
+        return None
+    tokens = _MD_PARSER.parse(stripped)
+    if not tokens or tokens[0].type != "table_open":
+        return None
+
+    headers_plain: list[str] = []
+    headers_md: list[str] = []
+    rows_plain: list[list[str]] = []
+    rows_md: list[list[str]] = []
+    alignments: list[str] = []
+    in_thead = False
+    cur_plain: list[str] = []
+    cur_md: list[str] = []
+    idx = 1
+    table_closed_at: int | None = None
+
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.type == "table_close":
+            table_closed_at = idx
+            break
+        if tok.type == "thead_open":
+            in_thead = True
+        elif tok.type == "thead_close":
+            in_thead = False
+        elif tok.type == "tr_open":
+            cur_plain = []
+            cur_md = []
+        elif tok.type == "tr_close":
+            if in_thead and not headers_plain:
+                headers_plain = cur_plain
+                headers_md = cur_md
+            else:
+                rows_plain.append(cur_plain)
+                rows_md.append(cur_md)
+            cur_plain = []
+            cur_md = []
+        elif tok.type in {"th_open", "td_open"}:
+            if in_thead:
+                alignments.append(_parse_alignment(tok.attrGet("style")))
+        elif tok.type == "inline":
+            cell_plain, cell_spans = _extract_inline(tok.children)
+            cell_plain_clean = cell_plain.strip()
+            if cell_spans:
+                # Re-slice spans if leading whitespace was trimmed
+                lead_trim = utf16_len(cell_plain) - utf16_len(cell_plain.lstrip())
+                max_u16 = utf16_len(cell_plain_clean)
+                shifted_spans = []
+                for sp in cell_spans:
+                    ns = max(0, sp["start"] - lead_trim)
+                    ne = min(max_u16, sp["end"] - lead_trim)
+                    if ne > ns:
+                        shifted_spans.append({**sp, "start": ns, "end": ne})
+                cell_rendered = _render_inline_with_rich_spans(cell_plain_clean, shifted_spans)
+            else:
+                cell_rendered = _escape_md_inline(cell_plain_clean) if cell_plain_clean else ""
+            cur_plain.append(cell_plain_clean)
+            cur_md.append(cell_rendered.replace("\n", " "))
+        idx += 1
+
+    if table_closed_at is None or table_closed_at != len(tokens) - 1 or not headers_plain:
+        return None
+
+    col_count = max(len(headers_plain), *(len(r) for r in rows_plain), 1)
+    align_norm = (alignments + ["left"] * col_count)[:col_count]
+
+    def _align_sep(align: str) -> str:
+        if align == "center":
+            return ":---:"
+        if align == "right":
+            return "---:"
+        return "---"
+
+    def _pad_row(cells: list[str]) -> list[str]:
+        return (cells + [""] * col_count)[:col_count]
+
+    md_lines = [
+        "| " + " | ".join(_pad_row(headers_md)) + " |",
+        "| " + " | ".join(_align_sep(a) for a in align_norm) + " |",
+        *("| " + " | ".join(_pad_row(r)) + " |" for r in rows_md),
+    ]
+    return "\n".join(md_lines), {
+        "headers": _pad_row(headers_plain),
+        "rows": [_pad_row(r) for r in rows_plain],
+        "alignments": align_norm,
+    }
+
+
 def _serialize_table_block(plain_text: str) -> tuple[str, dict[str, Any]]:
+    gfm_parsed = parse_gfm_table_markdown(plain_text)
+    if gfm_parsed is not None:
+        return gfm_parsed
     raw_rows = [r for r in (plain_text or "").splitlines() if r.strip()]
     if not raw_rows:
         return "| |\n| --- |", {"headers": [""], "rows": [], "alignments": ["left"]}
@@ -1247,7 +1378,12 @@ def convert_v1_blocks_to_markdown(blocks: list[dict[str, Any]]) -> dict[str, Any
             sb["level"] = lvl
             clean_heading = plain_text.replace("\r\n", "\n").replace("\n", " ").strip()
             if clean_heading:
-                md_seg = f"{'#' * lvl} {_escape_md_inline(clean_heading)}"
+                heading_inline = (
+                    _render_inline_with_rich_spans(clean_heading, rich_spans)
+                    if rich_spans
+                    else _escape_md_inline(clean_heading)
+                )
+                md_seg = f"{'#' * lvl} {heading_inline}"
             else:
                 md_seg = f"{'#' * lvl} {_ZWSP_PLACEHOLDER}"
                 media_meta["empty_plain_text"] = True
@@ -1310,12 +1446,15 @@ def convert_v1_blocks_to_markdown(blocks: list[dict[str, Any]]) -> dict[str, Any
             prev_was_list = False
         elif block_type == "blockquote":
             if plain_text:
-                quoted_lines = [
-                    f"> {_escape_md_inline(line)}"
-                    for line in plain_text.replace("\r\n", "\n").split("\n")
-                    if line != ""
-                ]
-                md_seg = "\n".join(quoted_lines) if quoted_lines else f"> {_ZWSP_PLACEHOLDER}"
+                if rich_spans and "\n" not in plain_text:
+                    md_seg = f"> {_render_inline_with_rich_spans(plain_text, rich_spans)}"
+                else:
+                    quoted_lines = [
+                        f"> {_escape_md_inline(line)}"
+                        for line in plain_text.replace("\r\n", "\n").split("\n")
+                        if line != ""
+                    ]
+                    md_seg = "\n".join(quoted_lines) if quoted_lines else f"> {_ZWSP_PLACEHOLDER}"
             else:
                 md_seg = f"> {_ZWSP_PLACEHOLDER}"
                 media_meta["empty_plain_text"] = True
@@ -1370,71 +1509,9 @@ def convert_v1_blocks_to_markdown(blocks: list[dict[str, Any]]) -> dict[str, Any
     return parse_markdown_to_canonical_document(markdown_body, sidecar=seed_sidecar)
 
 
-def convert_v1_translation_to_markdown(
-    translated_blocks: list[dict[str, Any]],
-    source_blocks: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Deterministically convert v1 `translated_blocks[]` -> `markdown_v1` + minimal sidecar.
-
-    Zero network, zero AI, preserves 100% of `locator_id`, `segment_index`, `status`,
-    `is_passthrough`, and `translated_rich_spans` without duplicating prose in `sidecar.json`.
-    """
-    source_by_locator: dict[str, dict[str, Any]] = {}
-    if source_blocks:
-        for sb in source_blocks:
-            loc = sb.get("locator_id")
-            if loc:
-                source_by_locator[str(loc)] = sb
-
-    v1_like_blocks: list[dict[str, Any]] = []
-    for idx, tb in enumerate(translated_blocks):
-        loc_id = str(tb.get("locator_id") or "").strip()
-        src = source_by_locator.get(loc_id, {})
-        block_type = str(src.get("block_type") or "paragraph")
-        if block_type not in ALLOWED_BLOCK_TYPES:
-            block_type = "paragraph"
-
-        raw_text = tb.get("translated_text")
-        is_null_text = raw_text is None
-        plain_text = "" if is_null_text else str(raw_text)
-
-        meta: dict[str, Any] = {
-            "segment_index": int(tb.get("segment_index", 0)),
-            "translation_status": str(tb.get("status") or "completed"),
-            "is_passthrough": bool(tb.get("is_passthrough", False)),
-            "translation_text_is_null": is_null_text,
-        }
-        tr_spans = tb.get("translated_rich_spans")
-        if isinstance(tr_spans, list) and tr_spans:
-            meta["translated_rich_spans"] = tr_spans
-
-        v1_like_blocks.append(
-            {
-                "locator_id": loc_id or make_block_locator(idx, plain_text or block_type),
-                "position": idx,
-                "block_type": block_type,
-                "level": src.get("level"),
-                "plain_text": plain_text,
-                "media_ref": src.get("media_ref"),
-                "rich_spans": [],
-                "media_meta": meta,
-            }
-        )
-
-    doc = convert_v1_blocks_to_markdown(v1_like_blocks)
-    # Also attach reconstructed translated blocks view for convenience
-    doc["translated_blocks"] = parse_translated_markdown_document(
-        doc["markdown_body"], doc["sidecar"]
-    )["blocks"]
-    return doc
-
-
-def parse_translated_markdown_document(
-    markdown_body: str,
-    sidecar: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Reconstruct v1-compatible `TranslatedBlock` list from translated Markdown + sidecar."""
-    parsed = parse_markdown_to_canonical_document(markdown_body, sidecar=sidecar)
+def _reconstruct_translated_blocks_from_parsed(
+    parsed: dict[str, Any],
+) -> list[dict[str, Any]]:
     sb_by_pos: dict[int, dict[str, Any]] = {}
     if isinstance(parsed.get("sidecar"), dict):
         for sb in parsed["sidecar"].get("blocks") or []:
@@ -1462,7 +1539,75 @@ def parse_translated_markdown_document(
                 "block_type": blk["block_type"],
             }
         )
+    return translated_blocks
 
+
+def convert_v1_translation_to_markdown(
+    translated_blocks: list[dict[str, Any]],
+    source_blocks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically convert v1 `translated_blocks[]` -> `markdown_v1` + minimal sidecar.
+
+    Zero network, zero AI, preserves 100% of `locator_id`, `segment_index`, `status`,
+    `is_passthrough`, `translated_rich_spans`, clickable Markdown links, and GFM tables
+    without duplicating prose in `sidecar.json`.
+    """
+    source_by_locator: dict[str, dict[str, Any]] = {}
+    if source_blocks:
+        for sb in source_blocks:
+            loc = sb.get("locator_id")
+            if loc:
+                source_by_locator[str(loc)] = sb
+
+    v1_like_blocks: list[dict[str, Any]] = []
+    for idx, tb in enumerate(translated_blocks):
+        loc_id = str(tb.get("locator_id") or "").strip()
+        src = source_by_locator.get(loc_id, {})
+        block_type = str(src.get("block_type") or "paragraph")
+        if block_type not in ALLOWED_BLOCK_TYPES:
+            block_type = "paragraph"
+
+        raw_text = tb.get("translated_text")
+        is_null_text = raw_text is None
+        plain_text = "" if is_null_text else str(raw_text)
+
+        meta: dict[str, Any] = {
+            "segment_index": int(tb.get("segment_index", 0)),
+            "translation_status": str(tb.get("status") or "completed"),
+            "is_passthrough": bool(tb.get("is_passthrough", False)),
+            "translation_text_is_null": is_null_text,
+        }
+        tr_spans = tb.get("translated_rich_spans")
+        normalized_spans = list(tr_spans) if isinstance(tr_spans, list) and tr_spans else []
+        if normalized_spans:
+            meta["translated_rich_spans"] = normalized_spans
+
+        v1_like_blocks.append(
+            {
+                "locator_id": loc_id or make_block_locator(idx, plain_text or block_type),
+                "position": idx,
+                "block_type": block_type,
+                "level": src.get("level"),
+                "plain_text": plain_text,
+                "media_ref": src.get("media_ref"),
+                "rich_spans": normalized_spans,
+                "media_meta": meta,
+            }
+        )
+
+    doc = convert_v1_blocks_to_markdown(v1_like_blocks)
+    # Reconstruct translated blocks directly from the already-parsed document (no duplicate parse)
+    doc["translated_blocks"] = _reconstruct_translated_blocks_from_parsed(doc)
+    return doc
+
+
+def parse_translated_markdown_document(
+    markdown_body: str,
+    sidecar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reconstruct v1-compatible `TranslatedBlock` list from translated Markdown + sidecar."""
+    parsed = parse_markdown_to_canonical_document(markdown_body, sidecar=sidecar)
+    translated_blocks = _reconstruct_translated_blocks_from_parsed(parsed)
     return {
         "schema_version": 1,
         "content_format": CONTENT_FORMAT_MARKDOWN_V1,

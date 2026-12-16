@@ -139,6 +139,7 @@ import {
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import {
+  hasMarkdownTranslationSyntax,
   parseMarkdownToCanonicalDocument,
   verifyMarkdownMarkerIntegrity,
   type MarkdownSidecar,
@@ -253,7 +254,7 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_KEYS = 2_000;
 const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   extract: 30,
-  translation: 40,
+  translation: 120,
   coreader: 25,
   entities: 40,
   classify: 40,
@@ -1076,6 +1077,46 @@ export function checkEdgeRateLimit(
 }
 
 const VERTEX_MODEL = "gemini-3.8-flash";
+const MAX_TRANSLATION_BLOCKS_PER_REQUEST = 64;
+const SINGLE_CALL_MAX_BLOCKS = 6;
+const SINGLE_CALL_MAX_CHARS = 3200;
+const FIRST_CHUNK_MAX_BLOCKS = 4;
+const FIRST_CHUNK_MAX_CHARS = 1600;
+const REMAINING_CHUNK_MAX_BLOCKS = 8;
+const REMAINING_CHUNK_MAX_CHARS = 3600;
+const TRANSLATION_MAX_CONCURRENT_CHUNKS = 3;
+
+interface TranslationBlockInput {
+  locator_id: string;
+  text: string;
+}
+
+interface DeferredTranslationEntry {
+  promise: Promise<string | null>;
+  settle: (value: string | null) => void;
+}
+
+const inFlightBlockTranslations = new Map<string, Promise<string | null>>();
+
+export function resetInFlightTranslationsForTests(): void {
+  inFlightBlockTranslations.clear();
+}
+
+function createDeferredTranslation(): DeferredTranslationEntry {
+  let resolved = false;
+  let resolveFn: ((value: string | null) => void) | null = null;
+  const promise = new Promise<string | null>((resolve) => {
+    resolveFn = resolve;
+  });
+  return {
+    promise,
+    settle(value: string | null) {
+      if (resolved) return;
+      resolved = true;
+      resolveFn?.(value);
+    },
+  };
+}
 
 function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
   return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
@@ -1083,6 +1124,42 @@ function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
 
 function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boolean {
   return translationModelId(env) === normalizeAIGatewayModelId();
+}
+
+function stripNonProseForQualityCheck(text: string): string {
+  // Remove inline code spans so code identifiers do not distort target-script checks.
+  const withoutCode = text.replace(/`+[^`\n]+`+/g, " ");
+  // Unwrap Markdown links `[label](url)` -> `label` (handling balanced parentheses in URLs).
+  let unwrapped = "";
+  let i = 0;
+  while (i < withoutCode.length) {
+    if (withoutCode[i] === "]" && withoutCode[i + 1] === "(") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < withoutCode.length && depth > 0 && withoutCode[j] !== "\n") {
+        if (withoutCode[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (withoutCode[j] === "(") depth += 1;
+        else if (withoutCode[j] === ")") depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        i = j;
+        continue;
+      }
+    }
+    unwrapped += withoutCode[i];
+    i += 1;
+  }
+  return unwrapped
+    .replace(/\[([^\]]+)\]/g, "$1")
+    .replace(/(?:https?:\/\/|mailto:)[^\s)>\]]+/gi, " ")
+    .replace(/^\s*\|[\s:|-]+\|\s*$/gm, " ")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function isTranslationQualityValid(
@@ -1094,27 +1171,26 @@ export function isTranslationQualityValid(
   const dst = translatedText.trim();
   if (!dst) return false;
 
-  const srcVisible = src
-    .replace(/`+[^`\n]+`+/g, "")
-    .replace(/\]\((?:[^()\s]+|\([^()\s]*\))+\)/g, "]");
-  const latinCount = (srcVisible.match(/[A-Za-z]/g) || []).length;
+  const srcProse = stripNonProseForQualityCheck(src);
+  const dstProse = stripNonProseForQualityCheck(dst);
+  const latinCount = (srcProse.match(/[A-Za-z]/g) || []).length;
   // 1. Target script check (prevent returning untranslated English when translating to CJK/JA/KO)
   if (latinCount >= 12) {
     if (targetLang.startsWith("zh")) {
-      const hanCount = (dst.match(/[\u4e00-\u9fff]/g) || []).length;
+      const hanCount = (dstProse.match(/[\u4e00-\u9fff]/g) || []).length;
       if (hanCount < 2) return false;
     } else if (targetLang === "ja") {
-      const jpCount = (dst.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length;
+      const jpCount = (dstProse.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length;
       if (jpCount < 2) return false;
     } else if (targetLang === "ko") {
-      const koCount = (dst.match(/[\uac00-\ud7af]/g) || []).length;
+      const koCount = (dstProse.match(/[\uac00-\ud7af]/g) || []).length;
       if (koCount < 2) return false;
     }
   }
 
-  // 2. Anti-summarization & anti-bloat length ratio check for non-trivial paragraphs
-  if (src.length >= 120) {
-    const ratio = dst.length / src.length;
+  // 2. Anti-summarization & anti-bloat length ratio check for non-trivial prose paragraphs
+  if (srcProse.length >= 120) {
+    const ratio = dstProse.length / srcProse.length;
     if (targetLang.startsWith("zh") || targetLang === "ja" || targetLang === "ko") {
       // English -> CJK typically compresses to ~0.25x-0.55x chars; reject <0.12x (summarized/omitted) or >1.4x (hallucinated bloat)
       if (ratio < 0.12 || ratio > 1.4) return false;
@@ -1126,12 +1202,24 @@ export function isTranslationQualityValid(
   return true;
 }
 
+async function computeTranslationContextDigest(
+  articleTitle?: string,
+  articleContext?: string
+): Promise<string> {
+  const titleNorm = normalizeCacheText(articleTitle || "");
+  const contextNorm = normalizeCacheText((articleContext || "").slice(0, 2000));
+  return titleNorm || contextNorm
+    ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
+    : "none";
+}
+
 export async function computeTranslationCacheKeys(params: {
   targetLang: string;
   text: string;
   contentFormat?: TranslationContentFormat;
   articleTitle?: string;
   articleContext?: string;
+  contextDigest?: string;
   promptVersion?: string;
   model?: string;
 }): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
@@ -1140,12 +1228,10 @@ export async function computeTranslationCacheKeys(params: {
   const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
   const model = params.model || normalizeAIGatewayModelId();
   const normalizedText = normalizeCacheText(params.text);
-  const titleNorm = normalizeCacheText(params.articleTitle || "");
-  const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
   const contextDigest =
-    titleNorm || contextNorm
-      ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
-      : "none";
+    params.contextDigest !== undefined
+      ? params.contextDigest
+      : await computeTranslationContextDigest(params.articleTitle, params.articleContext);
 
   const v2Hash = await sha256Hex(
     `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
@@ -1183,8 +1269,6 @@ function resolveValidatedTranslation(
     return { ok: false, text: "", reason: markerCheck.reason || "marker_integrity_failed" };
   }
 
-  // In plain mode, verifyMarkdownMarkerIntegrity already protects against broken Markdown markers
-  // without false positives on plain prose; in markdown_v1 mode it enforces full link/code/math/emphasis parity.
   void contentFormat;
   return { ok: true, text: effectiveText };
 }
@@ -1192,7 +1276,7 @@ function resolveValidatedTranslation(
 async function lookupTranslationCacheWithFallback(params: {
   bucket: R2Bucket;
   ctx?: Pick<ExecutionContext, "waitUntil">;
-  block: { locator_id: string; text: string };
+  block: TranslationBlockInput;
   targetLang: string;
   contentFormat: TranslationContentFormat;
   v2Key: string;
@@ -1218,8 +1302,12 @@ async function lookupTranslationCacheWithFallback(params: {
     // Fall through cleanly on transient R2 read error
   }
 
-  // 2. Read-only v1 fallback (only for the legacy Gemini model that historically wrote those entries)
+  // 2. Read-only v1 fallback (only for the legacy Gemini model and only when legacy plain text
+  //    can plausibly satisfy the request — skip guaranteed-miss v1 GETs for Markdown-formatted blocks)
   if (!allowV1Fallback) return null;
+  if (contentFormat === "markdown_v1" && hasMarkdownTranslationSyntax(block.text)) {
+    return null;
+  }
   try {
     const cachedV1 = await bucket.get(v1Key);
     if (cachedV1) {
@@ -1247,10 +1335,200 @@ async function lookupTranslationCacheWithFallback(params: {
   return null;
 }
 
+export function partitionTranslationChunks(
+  blocks: TranslationBlockInput[]
+): TranslationBlockInput[][] {
+  if (blocks.length === 0) return [];
+  const totalChars = blocks.reduce((acc, b) => acc + b.text.length, 0);
+  if (blocks.length <= SINGLE_CALL_MAX_BLOCKS && totalChars <= SINGLE_CALL_MAX_CHARS) {
+    return [blocks];
+  }
+
+  const chunks: TranslationBlockInput[][] = [];
+  let current: TranslationBlockInput[] = [];
+  let currentChars = 0;
+
+  for (const block of blocks) {
+    const isFirstChunk = chunks.length === 0;
+    const maxBlocks = isFirstChunk ? FIRST_CHUNK_MAX_BLOCKS : REMAINING_CHUNK_MAX_BLOCKS;
+    const maxChars = isFirstChunk ? FIRST_CHUNK_MAX_CHARS : REMAINING_CHUNK_MAX_CHARS;
+    if (current.length > 0 && (current.length >= maxBlocks || currentChars + block.text.length > maxChars)) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(block);
+    currentChars += block.text.length;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+async function runWithBoundedConcurrency<T>(
+  items: T[],
+  maxConcurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(maxConcurrency, items.length));
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        await worker(items[idx], idx);
+      }
+    })
+  );
+}
+
+function persistVerifiedBlockToR2(params: {
+  bucket: R2Bucket | undefined;
+  ctx?: Pick<ExecutionContext, "waitUntil">;
+  r2Key: string | undefined;
+  translatedText: string;
+  targetLang: string;
+  contentFormat: TranslationContentFormat;
+  providerModel: string;
+}): Promise<void> | null {
+  const { bucket, ctx, r2Key, translatedText, targetLang, contentFormat, providerModel } = params;
+  if (!bucket || !r2Key) return null;
+  return scheduleR2Write(
+    ctx,
+    bucket.put(
+      r2Key,
+      JSON.stringify({
+        translated_text: translatedText,
+        target_lang: targetLang,
+        content_format: contentFormat,
+        prompt_version: TRANSLATION_PROMPT_VERSION,
+        provider_model: providerModel,
+        cached_at: new Date().toISOString(),
+      }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    )
+  );
+}
+
+interface TranslationCachePlan {
+  blockWriteKeys: Map<string, string>;
+  verified: Map<string, string>;
+  r2HitLocators: string[];
+  coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }>;
+  missBlocks: TranslationBlockInput[];
+  ownedInFlight: Map<string, DeferredTranslationEntry>;
+  cacheLookupMs: number;
+}
+
+async function resolveTranslationCacheAndSingleFlight(params: {
+  blocks: TranslationBlockInput[];
+  env: Env;
+  ctx?: Pick<ExecutionContext, "waitUntil">;
+  targetLang: string;
+  articleTitle: string;
+  articleContext: string;
+  contentFormat: TranslationContentFormat;
+}): Promise<TranslationCachePlan> {
+  const { blocks, env, ctx, targetLang, articleTitle, articleContext, contentFormat } = params;
+  const startedAt = Date.now();
+  const bucket = env.CONTENT_BUCKET;
+  const model = translationModelId(env);
+  const allowV1Fallback = canUseLegacyTranslationV1Cache(env);
+  const contextDigest = await computeTranslationContextDigest(articleTitle, articleContext);
+
+  const blockWriteKeys = new Map<string, string>();
+  const verified = new Map<string, string>();
+  const r2HitLocators: string[] = [];
+  const coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }> = [];
+  const missBlocks: TranslationBlockInput[] = [];
+  const ownedInFlight = new Map<string, DeferredTranslationEntry>();
+
+  const lookups = await Promise.all(
+    blocks.map(async (block) => {
+      const keys = await computeTranslationCacheKeys({
+        targetLang,
+        text: block.text,
+        contentFormat,
+        contextDigest,
+        model,
+      });
+      blockWriteKeys.set(block.locator_id, keys.v2Key);
+      const cachedText = bucket
+        ? await lookupTranslationCacheWithFallback({
+            bucket,
+            ctx,
+            block,
+            targetLang,
+            contentFormat,
+            v2Key: keys.v2Key,
+            v1Key: keys.v1Key,
+            allowV1Fallback,
+          })
+        : null;
+      return { block, v2Key: keys.v2Key, cachedText };
+    })
+  );
+
+  for (const entry of lookups) {
+    if (entry.cachedText) {
+      verified.set(entry.block.locator_id, entry.cachedText);
+      r2HitLocators.push(entry.block.locator_id);
+      continue;
+    }
+    const existingFlight = inFlightBlockTranslations.get(entry.v2Key);
+    if (existingFlight) {
+      coalescedWaiters.push({ block: entry.block, promise: existingFlight });
+      continue;
+    }
+    const deferred = createDeferredTranslation();
+    inFlightBlockTranslations.set(entry.v2Key, deferred.promise);
+    ownedInFlight.set(entry.v2Key, deferred);
+    missBlocks.push(entry.block);
+  }
+
+  return {
+    blockWriteKeys,
+    verified,
+    r2HitLocators,
+    coalescedWaiters,
+    missBlocks,
+    ownedInFlight,
+    cacheLookupMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+function settleOwnedInFlight(
+  ownedInFlight: Map<string, DeferredTranslationEntry>,
+  r2Key: string | undefined,
+  value: string | null
+): void {
+  if (!r2Key) return;
+  const entry = ownedInFlight.get(r2Key);
+  if (!entry) return;
+  ownedInFlight.delete(r2Key);
+  if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
+    inFlightBlockTranslations.delete(r2Key);
+  }
+  entry.settle(value);
+}
+
+function releaseRemainingOwnedInFlight(ownedInFlight: Map<string, DeferredTranslationEntry>): void {
+  for (const [r2Key, entry] of ownedInFlight.entries()) {
+    if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
+      inFlightBlockTranslations.delete(r2Key);
+    }
+    entry.settle(null);
+  }
+  ownedInFlight.clear();
+}
+
 async function translateBlocksOnce(
   env: Env,
   targetLang: string,
-  blocks: Array<{ locator_id: string; text: string }>,
+  blocks: TranslationBlockInput[],
   articleTitle: string,
   articleContext: string,
   strictSingleRetry: boolean = false,
@@ -1284,7 +1562,6 @@ async function translateBlocksOnce(
   return result;
 }
 
-
 export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
@@ -1295,7 +1572,7 @@ export async function handleLiveBlockTranslationStream(
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
-    blocks?: Array<{ locator_id: string; text: string }>;
+    blocks?: TranslationBlockInput[];
   };
   try {
     body = (await request.json()) as typeof body;
@@ -1311,14 +1588,60 @@ export async function handleLiveBlockTranslationStream(
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
   const contentFormat: TranslationContentFormat =
     body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-  const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
+  const blocks = (body.blocks || [])
+    .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
+    .filter((b) => b.locator_id && b.text?.trim());
 
   const encoder = new TextEncoder();
-  const upstreamAbort = new AbortController();
-  let closed = false;
-
   const sseLine = (payload: Record<string, unknown>): Uint8Array =>
     encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+
+  if (blocks.length === 0) {
+    const emptyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          sseLine({
+            type: "done",
+            validated_count: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+          })
+        );
+        controller.close();
+      },
+    });
+    return new Response(emptyStream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "X-ReaderPod-Cache": "HIT",
+      },
+    });
+  }
+
+  const plan = await resolveTranslationCacheAndSingleFlight({
+    blocks,
+    env,
+    ctx,
+    targetLang,
+    articleTitle,
+    articleContext,
+    contentFormat,
+  });
+
+  const bucket = env.CONTENT_BUCKET;
+  const providerModel = translationModelId(env);
+  const initialCacheHeader =
+    plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
+      ? "HIT"
+      : plan.r2HitLocators.length > 0 || plan.coalescedWaiters.length > 0
+        ? "PARTIAL"
+        : "MISS";
+
+  const upstreamAbort = new AbortController();
+  let closed = false;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -1342,195 +1665,184 @@ export async function handleLiveBlockTranslationStream(
       };
 
       try {
-        if (blocks.length === 0) {
+        let cacheHits = 0;
+        const verified = plan.verified;
+        for (const locatorId of plan.r2HitLocators) {
+          const text = verified.get(locatorId);
+          if (!text) continue;
+          cacheHits += 1;
           safeEnqueue(
             sseLine({
-              type: "done",
-              validated_count: 0,
-              cache_hits: 0,
-              cache_misses: 0,
+              type: "block",
+              locator_id: locatorId,
+              translated_text: text,
+              cached: true,
             })
           );
-          safeClose();
-          return;
         }
 
-        const bucket = env.CONTENT_BUCKET;
-        const blockWriteKeys = new Map<string, string>();
-        const verified = new Map<string, string>();
-        const missBlocks: Array<{ locator_id: string; text: string }> = [];
-        let cacheHits = 0;
+        const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
 
-        if (bucket) {
-          const lookups = await Promise.all(
-            blocks.map(async (block) => {
-              const keys = await computeTranslationCacheKeys({
-                targetLang,
-                text: block.text,
-                contentFormat,
-                articleTitle,
-                articleContext,
-                model: translationModelId(env),
-              });
-              blockWriteKeys.set(block.locator_id, keys.v2Key);
-              const cachedText = await lookupTranslationCacheWithFallback({
-                bucket,
-                ctx,
-                block,
-                targetLang,
-                contentFormat,
-                v2Key: keys.v2Key,
-                v1Key: keys.v1Key,
-                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-              });
-              return { block, cachedText };
-            })
+        // Resolve any concurrent single-flight coalesced blocks (0 duplicate LLM calls!)
+        if (plan.coalescedWaiters.length > 0 && !closed) {
+          const settled = await Promise.all(
+            plan.coalescedWaiters.map(async (waiter) => ({
+              block: waiter.block,
+              text: await waiter.promise,
+            }))
           );
-
-          for (const entry of lookups) {
-            if (entry.cachedText) {
-              verified.set(entry.block.locator_id, entry.cachedText);
-              cacheHits += 1;
-              safeEnqueue(
-                sseLine({
-                  type: "block",
-                  locator_id: entry.block.locator_id,
-                  translated_text: entry.cachedText,
-                  cached: true,
-                })
+          for (const item of settled) {
+            if (closed) break;
+            if (item.text) {
+              const validated = resolveValidatedTranslation(
+                item.block.text,
+                item.text,
+                targetLang,
+                contentFormat
               );
-            } else {
-              missBlocks.push(entry.block);
+              if (validated.ok) {
+                verified.set(item.block.locator_id, validated.text);
+                cacheHits += 1;
+                safeEnqueue(
+                  sseLine({
+                    type: "block",
+                    locator_id: item.block.locator_id,
+                    translated_text: validated.text,
+                    cached: true,
+                  })
+                );
+                continue;
+              }
             }
+            // Leader failed or cancelled before producing this block: fall back cleanly to translating it here.
+            const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
+            if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
+              const deferred = createDeferredTranslation();
+              inFlightBlockTranslations.set(r2Key, deferred.promise);
+              plan.ownedInFlight.set(r2Key, deferred);
+            }
+            pendingMissBlocks.push(item.block);
           }
-        } else {
-          missBlocks.push(...blocks);
         }
 
-        const cacheMisses = missBlocks.length;
-        const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
+        const cacheMisses = pendingMissBlocks.length;
+        const pendingR2Writes: Promise<unknown>[] = [];
 
-        if (missBlocks.length > 0 && !closed) {
+        const commitAndPersistBlock = (
+          block: TranslationBlockInput,
+          rawTranslatedText: string
+        ): boolean => {
+          if (verified.has(block.locator_id)) return false;
+          const validated = resolveValidatedTranslation(
+            block.text,
+            rawTranslatedText.trim(),
+            targetLang,
+            contentFormat
+          );
+          if (!validated.ok) return false;
+          verified.set(block.locator_id, validated.text);
+          const r2Key = plan.blockWriteKeys.get(block.locator_id);
+          settleOwnedInFlight(plan.ownedInFlight, r2Key, validated.text);
+          safeEnqueue(
+            sseLine({
+              type: "block",
+              locator_id: block.locator_id,
+              translated_text: validated.text,
+              cached: false,
+            })
+          );
+          const writePromise = persistVerifiedBlockToR2({
+            bucket,
+            ctx,
+            r2Key,
+            translatedText: validated.text,
+            targetLang,
+            contentFormat,
+            providerModel,
+          });
+          if (writePromise) pendingR2Writes.push(writePromise);
+          return true;
+        };
+
+        if (pendingMissBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
             targetLang,
             articleTitle,
             articleContext,
             contentFormat,
           });
-          const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
-          const missBlockById = new Map(missBlocks.map((block) => [block.locator_id, block]));
-          const seenStreamIds = new Set<string>();
+          const chunks = partitionTranslationChunks(pendingMissBlocks);
 
-          const commitTranslatedItem = (locatorId: string, rawTranslatedText: string) => {
-            const block = missBlockById.get(locatorId);
-            if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) return;
-            seenStreamIds.add(locatorId);
-            const validated = resolveValidatedTranslation(
-              block.text,
-              rawTranslatedText.trim(),
-              targetLang,
-              contentFormat
-            );
-            if (!validated.ok) return;
-            verified.set(locatorId, validated.text);
-            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
-            safeEnqueue(
-              sseLine({
-                type: "block",
-                locator_id: locatorId,
-                translated_text: validated.text,
-                cached: false,
-              })
-            );
-          };
+          await runWithBoundedConcurrency(
+            chunks,
+            TRANSLATION_MAX_CONCURRENT_CHUNKS,
+            async (chunkBlocks) => {
+              if (closed) return;
+              const chunkBlockById = new Map(chunkBlocks.map((b) => [b.locator_id, b]));
+              const seenStreamIds = new Set<string>();
+              const userPrompt = buildStreamTranslationUserPrompt(chunkBlocks);
 
-          try {
-            const result = streamBlockTranslationsStructured({
-              env,
-              instructions: systemInstruction,
-              userPrompt,
-              blockCount: missBlocks.length,
-              abortSignal: upstreamAbort.signal,
-            });
-            for await (const item of result.elementStream) {
-              if (closed) break;
-              commitTranslatedItem(item.locator_id.trim(), item.translated_text);
-            }
+              try {
+                const result = streamBlockTranslationsStructured({
+                  env,
+                  instructions: systemInstruction,
+                  userPrompt,
+                  blockCount: chunkBlocks.length,
+                  abortSignal: upstreamAbort.signal,
+                });
+                for await (const item of result.elementStream) {
+                  if (closed) break;
+                  const locatorId = item.locator_id.trim();
+                  const block = chunkBlockById.get(locatorId);
+                  if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) continue;
+                  seenStreamIds.add(locatorId);
+                  commitAndPersistBlock(block, item.translated_text);
+                }
 
-            if (!closed) {
-              const finishReason = await result.finishReason;
-              if (finishReason !== "stop") {
-                throw new Error(`AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`);
-              }
-            }
-          } catch (err) {
-            if (err instanceof EdgeBudgetAdmissionError) throw err;
-            // Fall through to bounded individual retries for blocks that remain unverified.
-          }
-
-          // Bounded individual fallback for any blocks missed or failing quality/marker validation
-          const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
-          if (!closed && failedBlocks.length > 0) {
-            const retryTargets = failedBlocks.slice(0, 4);
-            await Promise.all(
-              retryTargets.map(async (block) => {
-                if (closed) return;
-                try {
-                  const singleMap = await translateBlocksOnce(
-                    env,
-                    targetLang,
-                    [block],
-                    articleTitle,
-                    articleContext,
-                    true,
-                    contentFormat
-                  );
-                  const rawCandidate = singleMap.get(block.locator_id) || "";
-                  const validated = resolveValidatedTranslation(
-                    block.text,
-                    rawCandidate,
-                    targetLang,
-                    contentFormat
-                  );
-                  if (validated.ok) {
-                    verified.set(block.locator_id, validated.text);
-                    newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
-                    safeEnqueue(
-                      sseLine({
-                        type: "block",
-                        locator_id: block.locator_id,
-                        translated_text: validated.text,
-                        cached: false,
-                      })
+                if (!closed) {
+                  const finishReason = await result.finishReason;
+                  if (finishReason !== "stop") {
+                    throw new Error(
+                      `AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`
                     );
                   }
-                } catch (err) {
-                  if (err instanceof EdgeBudgetAdmissionError) throw err;
-                  // Ignore single-block retry error
                 }
-              })
-            );
-          }
+              } catch (err) {
+                if (err instanceof EdgeBudgetAdmissionError) throw err;
+                // Fall through to bounded individual retries for blocks that remain unverified.
+              }
 
-          if (bucket && newlyVerified.length > 0) {
-            const cachedAt = new Date().toISOString();
-            const writes = newlyVerified.map((item) => {
-              const r2Key = blockWriteKeys.get(item.locator_id);
-              if (!r2Key) return Promise.resolve();
-              return bucket.put(
-                r2Key,
-                JSON.stringify({
-                  translated_text: item.translated_text,
-                  target_lang: targetLang,
-                  content_format: contentFormat,
-                  prompt_version: TRANSLATION_PROMPT_VERSION,
-                  provider_model: translationModelId(env),
-                  cached_at: cachedAt,
-                }),
-                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-              );
-            });
-            await scheduleR2Write(ctx, Promise.all(writes));
+              // Bounded individual fallback for any blocks missed or failing quality/marker validation
+              const failedBlocks = chunkBlocks.filter((b) => !verified.has(b.locator_id));
+              if (!closed && failedBlocks.length > 0) {
+                const retryTargets = failedBlocks.slice(0, 4);
+                await Promise.all(
+                  retryTargets.map(async (block) => {
+                    if (closed) return;
+                    try {
+                      const singleMap = await translateBlocksOnce(
+                        env,
+                        targetLang,
+                        [block],
+                        articleTitle,
+                        articleContext,
+                        true,
+                        contentFormat
+                      );
+                      const rawCandidate = singleMap.get(block.locator_id) || "";
+                      commitAndPersistBlock(block, rawCandidate);
+                    } catch (err) {
+                      if (err instanceof EdgeBudgetAdmissionError) throw err;
+                      // Ignore single-block retry error
+                    }
+                  })
+                );
+              }
+            }
+          );
+
+          if (pendingR2Writes.length > 0) {
+            await Promise.all(pendingR2Writes);
           }
         }
 
@@ -1551,11 +1863,14 @@ export async function handleLiveBlockTranslationStream(
           })
         );
         safeClose();
+      } finally {
+        releaseRemainingOwnedInFlight(plan.ownedInFlight);
       }
     },
     cancel() {
       closed = true;
       upstreamAbort.abort();
+      releaseRemainingOwnedInFlight(plan.ownedInFlight);
     },
   });
 
@@ -1565,6 +1880,8 @@ export async function handleLiveBlockTranslationStream(
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       "X-Accel-Buffering": "no",
+      "X-ReaderPod-Cache": initialCacheHeader,
+      "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
     },
   });
 }
@@ -1574,24 +1891,29 @@ export async function handleLiveBlockTranslation(
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">
 ): Promise<Response> {
+  const startedAt = Date.now();
   try {
     const body = (await request.json()) as {
       target_lang?: string;
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
-      blocks?: Array<{ locator_id: string; text: string }>;
+      blocks?: TranslationBlockInput[];
     };
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
     const contentFormat: TranslationContentFormat =
       body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-    const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
+    const blocks = (body.blocks || [])
+      .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
+      .filter((b) => b.locator_id && b.text?.trim());
+    const providerModel = translationModelId(env);
+
     if (blocks.length === 0) {
       return Response.json({
         target_lang: targetLang,
-        provider_model: translationModelId(env),
+        provider_model: providerModel,
         validated_count: 0,
         retried_count: 0,
         cache_hits: 0,
@@ -1600,174 +1922,188 @@ export async function handleLiveBlockTranslation(
       });
     }
 
+    const plan = await resolveTranslationCacheAndSingleFlight({
+      blocks,
+      env,
+      ctx,
+      targetLang,
+      articleTitle,
+      articleContext,
+      contentFormat,
+    });
+
     const bucket = env.CONTENT_BUCKET;
-    const blockWriteKeys = new Map<string, string>();
-    const verified = new Map<string, string>();
-    const missBlocks: Array<{ locator_id: string; text: string }> = [];
-    let cacheHits = 0;
-
-    if (bucket) {
-      const lookups = await Promise.all(
-        blocks.map(async (block) => {
-          const keys = await computeTranslationCacheKeys({
-            targetLang,
-            text: block.text,
-            contentFormat,
-            articleTitle,
-            articleContext,
-            model: translationModelId(env),
-          });
-          blockWriteKeys.set(block.locator_id, keys.v2Key);
-          const cachedText = await lookupTranslationCacheWithFallback({
-            bucket,
-            ctx,
-            block,
-            targetLang,
-            contentFormat,
-            v2Key: keys.v2Key,
-            v1Key: keys.v1Key,
-            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-          });
-          return { block, cachedText };
-        })
-      );
-
-      for (const entry of lookups) {
-        if (entry.cachedText) {
-          verified.set(entry.block.locator_id, entry.cachedText);
-          cacheHits += 1;
-        } else {
-          missBlocks.push(entry.block);
-        }
-      }
-    } else {
-      missBlocks.push(...blocks);
-    }
-
-    const cacheMisses = missBlocks.length;
+    const verified = plan.verified;
+    let cacheHits = plan.r2HitLocators.length;
+    const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
     let retriedCount = 0;
 
-    if (missBlocks.length > 0) {
-      let batchMap = new Map<string, string>();
-      try {
-        batchMap = await translateBlocksOnce(
-          env,
-          targetLang,
-          missBlocks,
-          articleTitle,
-          articleContext,
-          false,
-          contentFormat
+    try {
+      // Wait for any single-flight coalesced blocks first (0 duplicate LLM calls!)
+      if (plan.coalescedWaiters.length > 0) {
+        const settled = await Promise.all(
+          plan.coalescedWaiters.map(async (waiter) => ({
+            block: waiter.block,
+            text: await waiter.promise,
+          }))
         );
-      } catch (err) {
-        if (err instanceof EdgeBudgetAdmissionError) throw err;
-        // Structured batch generation can fail as a whole; bounded single-block retries below
-        // still give independent paragraphs a chance without caching malformed output.
-      }
-      const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
-      const failedBlocks: Array<{ locator_id: string; text: string }> = [];
-
-      for (const b of missBlocks) {
-        const rawCandidate = batchMap.get(b.locator_id) || "";
-        const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
-        if (validated.ok) {
-          verified.set(b.locator_id, validated.text);
-          newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
-        } else {
-          failedBlocks.push(b);
+        for (const item of settled) {
+          if (item.text) {
+            const validated = resolveValidatedTranslation(
+              item.block.text,
+              item.text,
+              targetLang,
+              contentFormat
+            );
+            if (validated.ok) {
+              verified.set(item.block.locator_id, validated.text);
+              cacheHits += 1;
+              continue;
+            }
+          }
+          const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
+          if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
+            const deferred = createDeferredTranslation();
+            inFlightBlockTranslations.set(r2Key, deferred.promise);
+            plan.ownedInFlight.set(r2Key, deferred);
+          }
+          pendingMissBlocks.push(item.block);
         }
       }
 
-      // Batch-split fallback: retry failed/missing paragraphs individually (up to 4)
-      if (failedBlocks.length > 0) {
-        const retryTargets = failedBlocks.slice(0, 4);
-        retriedCount = retryTargets.length;
-        const retryResults = await Promise.all(
-          retryTargets.map(async (block) => {
+      const cacheMisses = pendingMissBlocks.length;
+      const pendingR2Writes: Promise<unknown>[] = [];
+
+      const recordVerified = (block: TranslationBlockInput, text: string): void => {
+        verified.set(block.locator_id, text);
+        const r2Key = plan.blockWriteKeys.get(block.locator_id);
+        settleOwnedInFlight(plan.ownedInFlight, r2Key, text);
+        const writePromise = persistVerifiedBlockToR2({
+          bucket,
+          ctx,
+          r2Key,
+          translatedText: text,
+          targetLang,
+          contentFormat,
+          providerModel,
+        });
+        if (writePromise) pendingR2Writes.push(writePromise);
+      };
+
+      if (pendingMissBlocks.length > 0) {
+        const chunks = partitionTranslationChunks(pendingMissBlocks);
+        await runWithBoundedConcurrency(
+          chunks,
+          TRANSLATION_MAX_CONCURRENT_CHUNKS,
+          async (chunkBlocks) => {
+            let batchMap = new Map<string, string>();
             try {
-              const singleMap = await translateBlocksOnce(
+              batchMap = await translateBlocksOnce(
                 env,
                 targetLang,
-                [block],
+                chunkBlocks,
                 articleTitle,
                 articleContext,
-                true,
+                false,
                 contentFormat
               );
-              const rawCandidate = singleMap.get(block.locator_id) || "";
-              const validated = resolveValidatedTranslation(
-                block.text,
-                rawCandidate,
-                targetLang,
-                contentFormat
-              );
-              if (validated.ok) {
-                return { locator_id: block.locator_id, translated_text: validated.text };
-              }
             } catch (err) {
               if (err instanceof EdgeBudgetAdmissionError) throw err;
-              // Leave out invalid translation rather than returning garbage
+              // Structured batch generation can fail as a whole; bounded single-block retries below
+              // still give independent paragraphs a chance without caching malformed output.
             }
-            return null;
-          })
-        );
-        for (const r of retryResults) {
-          if (r) {
-            verified.set(r.locator_id, r.translated_text);
-            newlyVerified.push(r);
+
+            const failedBlocks: TranslationBlockInput[] = [];
+            for (const b of chunkBlocks) {
+              const rawCandidate = batchMap.get(b.locator_id) || "";
+              const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
+              if (validated.ok) {
+                recordVerified(b, validated.text);
+              } else {
+                failedBlocks.push(b);
+              }
+            }
+
+            // Batch-split fallback: retry failed/missing paragraphs individually (up to 4 per chunk)
+            if (failedBlocks.length > 0) {
+              const retryTargets = failedBlocks.slice(0, 4);
+              retriedCount += retryTargets.length;
+              const retryResults = await Promise.all(
+                retryTargets.map(async (block) => {
+                  try {
+                    const singleMap = await translateBlocksOnce(
+                      env,
+                      targetLang,
+                      [block],
+                      articleTitle,
+                      articleContext,
+                      true,
+                      contentFormat
+                    );
+                    const rawCandidate = singleMap.get(block.locator_id) || "";
+                    const validated = resolveValidatedTranslation(
+                      block.text,
+                      rawCandidate,
+                      targetLang,
+                      contentFormat
+                    );
+                    if (validated.ok) {
+                      return { block, translatedText: validated.text };
+                    }
+                  } catch (err) {
+                    if (err instanceof EdgeBudgetAdmissionError) throw err;
+                    // Leave out invalid translation rather than returning garbage
+                  }
+                  return null;
+                })
+              );
+              for (const r of retryResults) {
+                if (r) {
+                  recordVerified(r.block, r.translatedText);
+                }
+              }
+            }
           }
+        );
+
+        if (pendingR2Writes.length > 0) {
+          await Promise.all(pendingR2Writes);
         }
       }
 
-      if (bucket && newlyVerified.length > 0) {
-        const cachedAt = new Date().toISOString();
-        const writes = newlyVerified.map((item) => {
-          const r2Key = blockWriteKeys.get(item.locator_id);
-          if (!r2Key) return Promise.resolve();
-          return bucket.put(
-            r2Key,
-            JSON.stringify({
-              translated_text: item.translated_text,
-              target_lang: targetLang,
-              content_format: contentFormat,
-              prompt_version: TRANSLATION_PROMPT_VERSION,
-              provider_model: translationModelId(env),
-              cached_at: cachedAt,
-            }),
-            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-          );
-        });
-        await scheduleR2Write(ctx, Promise.all(writes));
+      const orderedOutput = blocks
+        .filter((b) => verified.has(b.locator_id))
+        .map((b) => ({
+          locator_id: b.locator_id,
+          translated_text: verified.get(b.locator_id)!,
+        }));
+
+      if (orderedOutput.length === 0 && cacheMisses > 0) {
+        throw new Error("Translation upstream failed for every requested block");
       }
-    }
 
-    const orderedOutput = blocks
-      .filter((b) => verified.has(b.locator_id))
-      .map((b) => ({
-        locator_id: b.locator_id,
-        translated_text: verified.get(b.locator_id)!,
-      }));
-
-    if (orderedOutput.length === 0 && cacheMisses > 0) {
-      throw new Error("Translation upstream failed for every requested block");
-    }
-
-    return Response.json(
-      {
-        target_lang: targetLang,
-        provider_model: translationModelId(env),
-        validated_count: orderedOutput.length,
-        retried_count: retriedCount,
-        cache_hits: cacheHits,
-        cache_misses: cacheMisses,
-        blocks: orderedOutput,
-      },
-      {
-        headers: {
-          "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+      const totalMs = Math.max(0, Date.now() - startedAt);
+      return Response.json(
+        {
+          target_lang: targetLang,
+          provider_model: providerModel,
+          validated_count: orderedOutput.length,
+          retried_count: retriedCount,
+          cache_hits: cacheHits,
+          cache_misses: cacheMisses,
+          blocks: orderedOutput,
         },
-      }
-    );
+        {
+          headers: {
+            "X-ReaderPod-Cache":
+              cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+            "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+          },
+        }
+      );
+    } finally {
+      releaseRemainingOwnedInFlight(plan.ownedInFlight);
+    }
   } catch (err) {
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
