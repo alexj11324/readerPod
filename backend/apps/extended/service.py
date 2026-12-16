@@ -13,9 +13,6 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
-import boto3
-from botocore.exceptions import ClientError
-from bs4 import BeautifulSoup
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -63,6 +60,8 @@ class DocumentBinaryStore:
         )
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -86,6 +85,8 @@ class DocumentBinaryStore:
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read()
@@ -588,6 +589,8 @@ def _parse_epub_bytes(raw_bytes: bytes) -> dict[str, Any]:
         toc: list[dict[str, Any]] = []
         global_pos = 0
 
+        from bs4 import BeautifulSoup
+
         for spine_idx, href in enumerate(spine_hrefs):
             if href not in zf.namelist():
                 continue
@@ -895,7 +898,7 @@ def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Pluggable Export Formatters (Markdown, Obsidian, Notion, Readwise, Quote Card, Kindle)
+# 4. Pluggable Export Formatters (Markdown, Obsidian, Readwise, Quote Card)
 # ---------------------------------------------------------------------------
 
 
@@ -960,48 +963,6 @@ def format_obsidian_export(bundle: dict[str, Any]) -> dict[str, Any]:
     return {"format": "obsidian", "content": "\n".join(lines).strip() + "\n"}
 
 
-def format_notion_export(bundle: dict[str, Any], database_id: str = "") -> dict[str, Any]:
-    children: list[dict[str, Any]] = [
-        {
-            "object": "block",
-            "type": "heading_2",
-            "heading_2": {
-                "rich_text": [{"type": "text", "text": {"content": "Highlights & Notes"}}]
-            },
-        }
-    ]
-    for hl in bundle.get("highlights", []):
-        children.append(
-            {
-                "object": "block",
-                "type": "quote",
-                "quote": {
-                    "rich_text": [{"type": "text", "text": {"content": hl["quoted_text"]}}]
-                },
-            }
-        )
-    for n in bundle.get("notes", []):
-        children.append(
-            {
-                "object": "block",
-                "type": "paragraph",
-                "paragraph": {
-                    "rich_text": [{"type": "text", "text": {"content": n["body"]}}]
-                },
-            }
-        )
-    return {
-        "format": "notion",
-        "parent": {"database_id": database_id},
-        "properties": {
-            "Title": {"title": [{"text": {"content": bundle["title"]}}]},
-            "URL": {"url": bundle["url"]},
-            "Tags": {"multi_select": [{"name": t} for t in bundle.get("tags", [])]},
-        },
-        "children": children,
-    }
-
-
 def format_readwise_export(bundle: dict[str, Any]) -> dict[str, Any]:
     authors = ", ".join(bundle.get("authors", [])) or None
     payload_highlights = []
@@ -1039,26 +1000,6 @@ def format_quote_card_export(
         "locator_id": locator_id,
         "theme": theme,
         "aspect_ratio": aspect_ratio,
-    }
-
-
-def format_kindle_export(bundle: dict[str, Any], kindle_email: str = "") -> dict[str, Any]:
-    safe_slug = re.sub(r"[^a-z0-9]+", "-", bundle["title"].lower()).strip("-")[:50] or "article"
-    body_paragraphs = "".join(
-        f"<p>{hl['quoted_text']}</p>" for hl in bundle.get("highlights", [])
-    ) or f"<p>{bundle['title']}</p>"
-    html_doc = (
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        f"<title>{bundle['title']}</title></head>"
-        f"<body><h1>{bundle['title']}</h1>{body_paragraphs}</body></html>"
-    )
-    return {
-        "format": "kindle",
-        "to_email": kindle_email,
-        "subject": f"ReaderPod: {bundle['title']}",
-        "filename": f"{safe_slug}.html",
-        "content_type": "text/html",
-        "html_document": html_doc,
     }
 
 
@@ -1151,12 +1092,7 @@ def trigger_export_sync(
             "highlights": [],
             "notes": [{"body": item.note}] if item.note else [],
         }
-        kwargs: dict[str, Any] = {}
-        if provider == "notion":
-            kwargs["database_id"] = str((integration.config_json or {}).get("database_id", ""))
-        elif provider == "kindle":
-            kwargs["kindle_email"] = str((integration.config_json or {}).get("email", ""))
-        formatted = format_export_payload(provider, bundle, **kwargs)
+        formatted = format_export_payload(provider, bundle)
         content_hash = hashlib.sha256(
             json.dumps(formatted, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()

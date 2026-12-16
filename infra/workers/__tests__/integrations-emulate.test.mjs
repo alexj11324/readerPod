@@ -3,7 +3,6 @@ import http from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 
 import {
-  extractNotionDatabaseId,
   resetClerkJwksCacheForTests,
   resolveAuthenticatedTokenOwner,
   sanitizeReadwiseSourceUrl,
@@ -113,9 +112,7 @@ async function readRequestBody(req) {
 
 function startLocalIntegrationsEmulator(jwksKeys = []) {
   const recorded = {
-    kindle: [],
     gmail: [],
-    notion: [],
     readwise: [],
     jwks: [],
   };
@@ -260,19 +257,6 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
       return sendJson(200, { keys: jwksKeys });
     }
 
-    // 1. Kindle SMTP/HTTP Relay Emulator
-    if (method === "POST" && pathname === "/kindle/relay") {
-      const auth = req.headers["authorization"] || "";
-      if (auth === "Bearer bad-relay-token") {
-        return sendJson(401, { error: "invalid_relay_token" });
-      }
-      if (jsonBody?.to === "rate-limited@kindle.com") {
-        return sendJson(429, { error: "too_many_requests" }, { "Retry-After": "45" });
-      }
-      recorded.kindle.push({ headers: req.headers, body: jsonBody });
-      return sendJson(202, { delivery_id: `emu_kdl_${recorded.kindle.length}`, status: "queued" });
-    }
-
     // 2. Gmail OAuth2 Token Exchange & Refresh + REST API Emulator
     if (method === "POST" && pathname === "/gmail/v1/oauth2/v4/token") {
       const form = new URLSearchParams(rawBody);
@@ -390,106 +374,6 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
       return sendJson(200, found);
     }
 
-    // 3. Notion Databases & Pages API Emulator
-    if (method === "GET" && pathname.startsWith("/v1/databases/") && !pathname.endsWith("/query")) {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      const dbId = decodeURIComponent(pathname.slice("/v1/databases/".length));
-      if (dbId === "db_cjk_title") {
-        return sendJson(200, {
-          object: "database",
-          id: dbId,
-          properties: {
-            "标题": { id: "title", type: "title", title: {} },
-            "URL": { id: "url", type: "url", url: {} },
-          },
-        });
-      }
-      if (dbId === "db_readerpod_articles" || dbId === "83a1b2c3-d4e5-4f67-8901-23456789abcd") {
-        return sendJson(200, {
-          object: "database",
-          id: dbId,
-          properties: {
-            Title: { id: "title", type: "title", title: {} },
-            Source: { id: "url", type: "url", url: {} },
-          },
-        });
-      }
-      return sendJson(404, { object: "error", code: "object_not_found", message: "Database not found" });
-    }
-
-    if (method === "POST" && pathname.startsWith("/v1/databases/") && pathname.endsWith("/query")) {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      if (auth === "Bearer throttled-notion-key") {
-        return sendJson(429, { object: "error", code: "rate_limited", message: "Rate limited" }, { "Retry-After": "12" });
-      }
-      recorded.notion.push({ path: pathname, headers: req.headers, body: jsonBody });
-      return sendJson(200, {
-        object: "list",
-        has_more: false,
-        next_cursor: null,
-        results: [
-          {
-            id: "notion-import-1",
-            url: "https://www.notion.so/notion-import-1",
-            created_time: "2026-12-01T10:00:00.000Z",
-            last_edited_time: "2026-12-05T12:30:00.000Z",
-            properties: {
-              "标题": {
-                type: "title",
-                title: [{ plain_text: "Local-First Software Architecture" }],
-              },
-              Source: {
-                type: "url",
-                url: "https://www.inkandswitch.com/local-first/",
-              },
-              Tags: {
-                type: "multi_select",
-                multi_select: [{ name: "architecture" }, { name: "local-first" }],
-              },
-              Notes: {
-                type: "rich_text",
-                rich_text: [{ plain_text: "Seven ideals for local-first software." }],
-              },
-            },
-          },
-        ],
-      });
-    }
-
-    if (method === "POST" && pathname === "/v1/pages") {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      if (auth === "Bearer throttled-notion-key") {
-        return sendJson(429, { object: "error", code: "rate_limited", message: "Rate limited" }, { "Retry-After": "15" });
-      }
-      recorded.notion.push({ headers: req.headers, body: jsonBody });
-      return sendJson(200, {
-        object: "page",
-        id: `notion-page-${recorded.notion.length}`,
-        url: `https://www.notion.so/readerpod-page-${recorded.notion.length}`,
-      });
-    }
-
     // 4. Readwise Highlights v2 API Emulator
     if (method === "POST" && pathname === "/api/v2/highlights/") {
       const auth = req.headers["authorization"] || "";
@@ -532,9 +416,7 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
         baseUrl,
         recorded,
         reset() {
-          recorded.kindle.length = 0;
           recorded.gmail.length = 0;
-          recorded.notion.length = 0;
           recorded.readwise.length = 0;
           recorded.jwks.length = 0;
         },
@@ -575,10 +457,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       CLERK_ISSUER: emulator.baseUrl,
       CLERK_JWKS_URL: `${emulator.baseUrl}/.well-known/jwks.json`,
       WORKER_SHARED_SECRET: "test-worker-shared-secret",
-      KINDLE_SMTP_RELAY_URL: `${emulator.baseUrl}/kindle/relay`,
-      KINDLE_SMTP_RELAY_TOKEN: "valid-relay-token",
       GMAIL_API_BASE_URL: `${emulator.baseUrl}/gmail/v1`,
-      NOTION_API_BASE_URL: emulator.baseUrl,
       READWISE_API_BASE_URL: emulator.baseUrl,
       ...overrides,
     };

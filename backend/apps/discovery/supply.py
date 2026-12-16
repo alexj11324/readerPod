@@ -25,17 +25,18 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import feedparser
 import httpx
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.metadata_policy import discover_owner_paywall_held
+
+if TYPE_CHECKING:
+    from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
@@ -514,6 +515,8 @@ def _unwrap_techmeme_link(link: str, raw_desc: str) -> str | None:
 
 def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) -> list[RawCandidateItem]:
     """Parse RSS/Atom XML into honest RawCandidateItems (missing pubDate -> None, never now())."""
+    import feedparser
+
     parsed = feedparser.parse(raw_xml)
     candidates: list[RawCandidateItem] = []
     for idx, entry in enumerate((parsed.entries or [])[:max_items], start=1):
@@ -998,7 +1001,12 @@ def run_daily_discover_pipeline(
         for src in (list(sources) if sources is not None else list(DiscoverySource.objects.all()))
         if src.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
     ]
-    client = jev_client or JevDecisionClient()
+    if jev_client is not None:
+        client = jev_client
+    else:
+        from apps.discovery.jev.client import JevDecisionClient
+
+        client = JevDecisionClient()
 
     sources_eligible = 0
     sources_synced = 0

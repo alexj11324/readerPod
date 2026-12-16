@@ -634,6 +634,24 @@ interface ParsedIntermediateBlock {
   md_fragment?: string;
 }
 
+interface CanonicalTableLinkCell {
+  row: number;
+  column: number;
+  links: Array<{ id: string; start: number; end: number; href: string }>;
+}
+
+function safeTableCellHttpHref(href: string | null): string | null {
+  if (!href || href.length > 2_048) return null;
+  try {
+    const url = new URL(href);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname ||
+        url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 function parseTableTokens(
   tokens: Token[],
   startIndex: number,
@@ -645,6 +663,7 @@ function parseTableTokens(
   const headers: string[] = [];
   const rows: string[][] = [];
   const alignments: Array<"left" | "center" | "right" | null> = [];
+  const linkCells: CanonicalTableLinkCell[] = [];
 
   let inHead = false;
   let currentRow: string[] = [];
@@ -679,8 +698,23 @@ function parseTableTokens(
       }
       const next = tokens[idx + 1];
       if (next && next.type === "inline") {
-        const cellText = renderInlineChildren(next.children, baseUrl, false).plainText.trim();
-        currentRow.push(cellText);
+        const cell = renderInlineChildren(next.children, baseUrl, false);
+        const text = cell.plainText.trim();
+        const startTrim = cell.plainText.length - cell.plainText.trimStart().length;
+        const row = inHead && headers.length === 0 ? 0 : rows.length + (headers.length === 0 ? 0 : 1);
+        const column = currentRow.length;
+        const links: CanonicalTableLinkCell["links"] = [];
+        for (const span of cell.richSpans) {
+          if (span.kind !== "link") continue;
+          const href = safeTableCellHttpHref(span.href);
+          const start = Math.max(0, span.start - startTrim);
+          const end = Math.min(text.length, span.end - startTrim);
+          if (!href || end <= start || !text.slice(start, end).trim() ||
+              start < (links.at(-1)?.end ?? 0)) continue;
+          links.push({ id: `r${row}c${column}a${links.length}`, start, end, href });
+        }
+        if (links.length > 0) linkCells.push({ row, column, links });
+        currentRow.push(text);
         idx += 1;
       } else {
         currentRow.push("");
@@ -704,6 +738,7 @@ function parseTableTokens(
         headers,
         rows,
         alignments,
+        ...(linkCells.length > 0 ? { cell_links_v1: linkCells } : {}),
       },
       ...range,
     },
@@ -827,14 +862,94 @@ export function parseMarkdownToCanonicalDocument(
       }
     }
 
-    // Optional inline image splitting (for legacy third-party Markdown where images appear inline with prose)
+    // Optional inline image splitting (for HTML/Markdown where images appear inline with prose or side-by-side)
     if (
       splitInlineImages &&
       inlineToken.children &&
       inlineToken.children.some((c) => c.type === "image")
     ) {
+      const serializeSegmentMarkdown = (segTokens: Token[]): string => {
+        const stack: Array<{ type: string; href: string | null }> = [];
+        let md = "";
+        for (const tok of segTokens) {
+          switch (tok.type) {
+            case "text":
+            case "text_special":
+              md += tok.content.replace(/([\\`*_{}[\]()~|<>])/g, "\\$1");
+              break;
+            case "code_inline": {
+              const runs = tok.content.match(/`+/g);
+              const ticks = "`".repeat((runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1);
+              const pad = tok.content.startsWith("`") || tok.content.endsWith("`") ? " " : "";
+              md += `${ticks}${pad}${tok.content}${pad}${ticks}`;
+              break;
+            }
+            case "softbreak":
+              md += " ";
+              break;
+            case "hardbreak":
+              md += "\\\n";
+              break;
+            case "strong_open":
+              stack.push({ type: "strong", href: null });
+              md += "**";
+              break;
+            case "strong_close":
+              if (stack.at(-1)?.type === "strong") {
+                stack.pop();
+                md += "**";
+              }
+              break;
+            case "em_open":
+              stack.push({ type: "em", href: null });
+              md += "*";
+              break;
+            case "em_close":
+              if (stack.at(-1)?.type === "em") {
+                stack.pop();
+                md += "*";
+              }
+              break;
+            case "s_open":
+              stack.push({ type: "s", href: null });
+              md += "~~";
+              break;
+            case "s_close":
+              if (stack.at(-1)?.type === "s") {
+                stack.pop();
+                md += "~~";
+              }
+              break;
+            case "link_open": {
+              const safeHref = sanitizeLinkHref(getTokenAttrString(tok, "href"), baseUrl);
+              stack.push({ type: "link", href: safeHref });
+              if (safeHref) md += "[";
+              break;
+            }
+            case "link_close": {
+              const top = stack.at(-1);
+              if (top?.type === "link") {
+                stack.pop();
+                if (top.href) md += `](${top.href})`;
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+        return md.trim();
+      };
+
       let segmentTokens: Token[] = [];
       const flushSegment = (): void => {
+        // Trim dangling open/close link wrappers left around a linked image
+        while (segmentTokens.length > 0 && segmentTokens[segmentTokens.length - 1].type === "link_open") {
+          segmentTokens.pop();
+        }
+        while (segmentTokens.length > 0 && segmentTokens[0].type === "link_close") {
+          segmentTokens.shift();
+        }
         if (segmentTokens.length === 0) return;
         const rendered = renderInlineChildren(segmentTokens, baseUrl, tightenCjk);
         const trimmed = rendered.plainText.trim();
@@ -847,13 +962,16 @@ export function parseMarkdownToCanonicalDocument(
               end: Math.min(trimmed.length, s.end - leadingDelta),
             }))
             .filter((s) => s.end > s.start);
+          const segMd = serializeSegmentMarkdown(segmentTokens);
           intermediate.push({
             block_type: targetType,
             level,
             plain_text: trimmed,
             media_ref: null,
             rich_spans: sortRichSpans(shiftedSpans),
-            ...range,
+            md_start: range.md_start,
+            md_end: range.md_end,
+            ...(segMd ? { md_fragment: targetType === "list_item" ? formatListItemMarkdown(level ?? 1, segMd) : segMd } : {}),
           });
         }
         segmentTokens = [];
@@ -871,7 +989,8 @@ export function parseMarkdownToCanonicalDocument(
               plain_text: alt,
               media_ref: safeSrc,
               rich_spans: [],
-              ...range,
+              md_start: range.md_start,
+              md_end: range.md_end,
               md_fragment: `![${escapeMdAltText(alt)}](${safeSrc})`,
             });
           }
@@ -1259,13 +1378,26 @@ export function parseMarkdownToCanonicalDocument(
 
     if (overlay) {
       const overlayType = normalizeBlockType(overlay.block_type);
-      if (overlayType === "cover" || overlayType === "video" || overlayType === "tweet") {
+      const canPromoteType =
+        (overlayType === "cover" && (raw.block_type === "image" || raw.block_type === "paragraph")) ||
+        (overlayType === "video" &&
+          (raw.block_type === "image" || raw.block_type === "paragraph" || raw.block_type === "blockquote")) ||
+        (overlayType === "tweet" && (raw.block_type === "blockquote" || raw.block_type === "paragraph"));
+      if (canPromoteType) {
         blockType = overlayType;
       }
-      if (overlay.level !== undefined && overlay.level !== null) {
+      if (
+        (blockType === "heading" || blockType === "list_item") &&
+        overlay.level !== undefined &&
+        overlay.level !== null
+      ) {
         level = overlay.level;
       }
-      if (typeof overlay.media_ref === "string" && overlay.media_ref.length > 0) {
+      if (
+        (blockType === "image" || blockType === "cover" || blockType === "video" || blockType === "tweet") &&
+        typeof overlay.media_ref === "string" &&
+        overlay.media_ref.length > 0
+      ) {
         mediaRef = overlay.media_ref;
       }
       if (
@@ -1279,14 +1411,21 @@ export function parseMarkdownToCanonicalDocument(
       if (typeof overlay.alt === "string") {
         altFromSidecar = overlay.alt;
       }
-      if (overlay.media_meta && typeof overlay.media_meta === "object") {
-        mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
-      }
-      if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
-        plainText = "";
-        richSpans = [];
-      } else if (richSpans.length === 0 && Array.isArray(overlay.rich_spans) && overlay.rich_spans.length > 0) {
-        richSpans = overlay.rich_spans;
+      // Canonical Markdown AST owns table structure and cell links; sidecar only preserves locators.
+      if (blockType !== "table") {
+        if (overlay.media_meta && typeof overlay.media_meta === "object") {
+          mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
+        }
+        if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
+          plainText = "";
+          richSpans = [];
+        } else if (
+          richSpans.length === 0 &&
+          Array.isArray(overlay.rich_spans) &&
+          overlay.rich_spans.length > 0
+        ) {
+          richSpans = overlay.rich_spans;
+        }
       }
       if (typeof overlay.legacy_v1_locator_id === "string" && overlay.legacy_v1_locator_id.trim()) {
         legacyLocatorId = overlay.legacy_v1_locator_id.trim();
@@ -1418,25 +1557,40 @@ function pickBestSrcsetCandidate(srcset: string | null | undefined, baseUrl: str
 }
 
 function resolveDomImageUrl(img: Element, baseUrl: string): string | null {
-  const parent = img.parentElement;
-  if (parent && parent.tagName.toLowerCase() === "picture") {
-    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
-      const srcset =
-        sourceEl.getAttribute("srcset") ||
-        sourceEl.getAttribute("srcSet") ||
-        sourceEl.getAttribute("data-srcset") ||
-        sourceEl.getAttribute("data-srcSet");
-      const best = pickBestSrcsetCandidate(srcset, baseUrl);
-      if (best) return best;
-    }
-  }
-  for (const attr of ["data-src", "data-original", "data-lazy-src", "src"]) {
+  for (const attr of ["data-src", "data-original", "data-lazy-src", "data-actualsrc", "data-url"]) {
     const val = img.getAttribute(attr);
     const resolved = sanitizeMediaUrl(val, baseUrl);
     if (resolved) return resolved;
   }
-  const imgSrcset = img.getAttribute("srcset") || img.getAttribute("srcSet");
-  return pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  const parent = img.closest("picture");
+  if (parent) {
+    let bestNonAvif: string | null = null;
+    let fallbackAvif: string | null = null;
+    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
+      const typeAttr = (sourceEl.getAttribute("type") || "").toLowerCase();
+      const srcset =
+        sourceEl.getAttribute("data-srcset") ||
+        sourceEl.getAttribute("data-srcSet") ||
+        sourceEl.getAttribute("srcset") ||
+        sourceEl.getAttribute("srcSet");
+      const best = pickBestSrcsetCandidate(srcset, baseUrl);
+      if (!best) continue;
+      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(best)) {
+        bestNonAvif = bestNonAvif ?? best;
+      } else if (!fallbackAvif) {
+        fallbackAvif = best;
+      }
+    }
+    if (bestNonAvif || fallbackAvif) return bestNonAvif ?? fallbackAvif;
+  }
+  const imgSrcset =
+    img.getAttribute("data-srcset") ||
+    img.getAttribute("data-srcSet") ||
+    img.getAttribute("srcset") ||
+    img.getAttribute("srcSet");
+  const fromSrcset = pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  if (fromSrcset) return fromSrcset;
+  return sanitizeMediaUrl(img.getAttribute("src"), baseUrl);
 }
 
 /**
@@ -1567,6 +1721,14 @@ export function htmlToCanonicalMarkdown(
     const resolved = resolveDomImageUrl(img, baseUrl);
     if (resolved) {
       img.setAttribute("src", resolved);
+      img.removeAttribute("srcset");
+      img.removeAttribute("srcSet");
+      const picture = img.closest("picture");
+      if (picture) {
+        for (const sourceEl of Array.from(picture.querySelectorAll("source"))) {
+          sourceEl.remove();
+        }
+      }
     }
   }
 
@@ -1625,6 +1787,7 @@ export function htmlToCanonicalMarkdown(
 
   const parsed = parseMarkdownToCanonicalDocument(markdownBody, null, {
     baseUrl,
+    splitInlineImages: true,
     tightenCjkSpacing: options?.tightenCjkSpacing,
   });
 
@@ -1757,17 +1920,26 @@ function serializeLegacyTableMarkdown(
   const padRow = (cells: string[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < colCount; i += 1) {
-      const val = (cells[i] ?? "")
-        .replace(/\\/g, "\\\\")
-        .replace(/\|/g, "\\|")
-        .replace(/\r?\n/g, " ");
+      // Legacy cells are plain strings, not publisher Markdown. Escaping all
+      // inline syntax prevents converting a visible [label](url) into a link.
+      const val = escapeLegacyInlineMarkdown((cells[i] ?? "").replace(/\r?\n/g, " "))
+        .replace(/&/g, "\\&");
       out.push(val);
     }
     return out;
   };
 
   const headerLine = `| ${padRow(headers).join(" | ")} |`;
-  const sepLine = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const rawAlignments = Array.isArray(mediaMeta?.alignments) ? mediaMeta.alignments : [];
+  const alignments = Array.from({ length: colCount }, (_, i) => {
+    switch (rawAlignments[i]) {
+      case "left": return ":---";
+      case "center": return ":---:";
+      case "right": return "---:";
+      default: return "---";
+    }
+  });
+  const sepLine = `| ${alignments.join(" | ")} |`;
   const bodyLines = rows.map((r) => `| ${padRow(r).join(" | ")} |`);
   return [headerLine, sepLine, ...bodyLines].join("\n");
 }
@@ -1976,9 +2148,83 @@ export function convertLegacyBlocksToMarkdown(
   return parseMarkdownToCanonicalDocument(markdownBody, draftSidecar);
 }
 
+interface ParsedMarkdownIntegritySignals {
+  links: string[];
+  tables: Array<{ headerCols: number; bodyRows: number }>;
+  proseText: string;
+}
+
+function inspectMarkdownIntegrityAst(text: string): ParsedMarkdownIntegritySignals {
+  const tokens = CANONICAL_MD_PARSER.parse(text, {});
+  const links: string[] = [];
+  const tables: Array<{ headerCols: number; bodyRows: number }> = [];
+  const proseParts: string[] = [];
+
+  let inTable = false;
+  let inHead = false;
+  let currentHeaderCols = 0;
+  let currentBodyRows = 0;
+
+  const collectInline = (children: Token[] | null | undefined) => {
+    if (!children) return;
+    for (const child of children) {
+      if (child.type === "link_open") {
+        const href = getTokenAttrString(child, "href");
+        if (href !== null) {
+          links.push(href.trim());
+        }
+      } else if (child.type === "code_inline") {
+        // Inline code spans are validated separately and excluded from prose emphasis/math scans.
+      } else if (child.content) {
+        proseParts.push(child.content);
+      }
+    }
+  };
+
+  for (const tok of tokens) {
+    if (tok.type === "table_open") {
+      inTable = true;
+      inHead = false;
+      currentHeaderCols = 0;
+      currentBodyRows = 0;
+    } else if (tok.type === "table_close") {
+      if (inTable) {
+        tables.push({ headerCols: currentHeaderCols, bodyRows: currentBodyRows });
+      }
+      inTable = false;
+      inHead = false;
+    } else if (inTable && tok.type === "thead_open") {
+      inHead = true;
+    } else if (inTable && tok.type === "thead_close") {
+      inHead = false;
+    } else if (inTable && inHead && tok.type === "th_open") {
+      currentHeaderCols += 1;
+    } else if (inTable && !inHead && tok.type === "tr_open") {
+      currentBodyRows += 1;
+    } else if (tok.type === "inline") {
+      collectInline(tok.children);
+    }
+  }
+
+  return { links, tables, proseText: proseParts.join("\n") };
+}
+
 /**
- * Validates inline Markdown structural integrity on translated text (links, inline code,
- * math delimiters, and emphasis/strikethrough balance) before emitting or writing to R2 cache.
+ * Fast predicate detecting whether a source block contains inline Markdown markers or GFM table
+ * syntax that legacy plain-text `v1` translation cache entries cannot satisfy.
+ */
+export function hasMarkdownTranslationSyntax(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("](") || text.includes("`") || text.includes("**") || text.includes("~~") || text.includes("$$")) {
+    return true;
+  }
+  return /^\s*\|.+\|\s*\n\s*\|[\s:|-]+\|\s*$/m.test(text);
+}
+
+/**
+ * Validates Markdown structural integrity on translated text (links including nested parentheses
+ * and table cell links, GFM tables, inline code, math delimiters, and emphasis/strikethrough
+ * balance) using the canonical `markdown-it` AST before emitting or writing to R2 cache.
  */
 export function verifyMarkdownMarkerIntegrity(
   sourceText: string,
@@ -2007,47 +2253,93 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_code" };
   }
 
-  // Strip inline code spans before inspecting links, math, and emphasis markers
+  // Strip inline code spans before inspecting unclosed links, math, and emphasis markers
   const srcNoCode = src.replace(/`+[^`\n]+`+/g, "");
   const dstNoCode = dst.replace(/`+[^`\n]+`+/g, "");
 
-  // 2. Markdown link URL preservation & safety (reject broken links or unsafe schemes)
+  // 2. AST-based Markdown link URL & GFM table structural verification (markdown-it)
   if (/\]\([^)\n]*$/.test(dstNoCode)) {
     return { ok: false, reason: "unclosed_markdown_link" };
   }
-  const extractLinks = (text: string): string[] => {
-    const urls: string[] = [];
-    const linkRe = /(?<!!)\[[^\]]+\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = linkRe.exec(text)) !== null) {
-      urls.push(m[1].trim());
-    }
-    return urls;
-  };
 
-  const srcLinks = extractLinks(srcNoCode);
-  const dstLinks = extractLinks(dstNoCode);
-  for (const dstHref of dstLinks) {
+  const srcAst = inspectMarkdownIntegrityAst(src);
+  const dstAst = inspectMarkdownIntegrityAst(dst);
+
+  for (const dstHref of dstAst.links) {
     const lower = dstHref.replace(/\s+/g, "").toLowerCase();
     if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
       return { ok: false, reason: "unsafe_link_scheme" };
     }
   }
-  const safeSrcLinks = srcLinks.filter((u) => sanitizeLinkHref(u) !== null);
+
+  const safeSrcLinks = srcAst.links
+    .map((raw) => sanitizeLinkHref(raw))
+    .filter((href): href is string => href !== null);
   if (safeSrcLinks.length > 0) {
-    const dstLinkSet = new Set(dstLinks);
+    const dstSafeCounts = new Map<string, number>();
+    for (const rawDst of dstAst.links) {
+      const normalized = sanitizeLinkHref(rawDst);
+      if (normalized !== null) {
+        dstSafeCounts.set(normalized, (dstSafeCounts.get(normalized) ?? 0) + 1);
+      }
+    }
+    const srcSafeCounts = new Map<string, number>();
     for (const reqHref of safeSrcLinks) {
-      if (!dstLinkSet.has(reqHref)) {
+      srcSafeCounts.set(reqHref, (srcSafeCounts.get(reqHref) ?? 0) + 1);
+    }
+    for (const [reqHref, needed] of srcSafeCounts.entries()) {
+      if ((dstSafeCounts.get(reqHref) ?? 0) < needed) {
         return { ok: false, reason: "missing_or_corrupted_link_url" };
       }
     }
   }
 
-  // Strip link URL destinations before checking emphasis/math markers inside prose
-  const srcProse = srcNoCode.replace(/\]\([^)]*\)/g, "]");
-  const dstProse = dstNoCode.replace(/\]\([^)]*\)/g, "]");
+  // 3. GFM Markdown table preservation (table count, header column count, body row count)
+  if (srcAst.tables.length > 0) {
+    if (dstAst.tables.length !== srcAst.tables.length) {
+      return { ok: false, reason: "broken_markdown_table" };
+    }
+    for (let idx = 0; idx < srcAst.tables.length; idx += 1) {
+      const sTbl = srcAst.tables[idx];
+      const dTbl = dstAst.tables[idx];
+      if (dTbl.headerCols !== sTbl.headerCols || dTbl.bodyRows !== sTbl.bodyRows) {
+        return { ok: false, reason: "broken_markdown_table" };
+      }
+    }
+  }
 
-  // 3. Display & inline math delimiter balance
+  // Strip Markdown link destinations cleanly before checking emphasis/math markers inside prose
+  const stripLinkDestinations = (text: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+      if (text[i] === "]" && text[i + 1] === "(") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < text.length && depth > 0 && text[j] !== "\n") {
+          if (text[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (text[j] === "(") depth += 1;
+          else if (text[j] === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth === 0) {
+          out += "]";
+          i = j;
+          continue;
+        }
+      }
+      out += text[i];
+      i += 1;
+    }
+    return out;
+  };
+  const srcProse = stripLinkDestinations(srcNoCode);
+  const dstProse = stripLinkDestinations(dstNoCode);
+
+  // 4. Display & inline math delimiter balance
   const srcDisplayMath = (srcProse.match(/\$\$/g) || []).length;
   const dstDisplayMath = (dstProse.match(/\$\$/g) || []).length;
   if (srcDisplayMath % 2 === 0 && dstDisplayMath % 2 !== 0) {
@@ -2068,7 +2360,7 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_math" };
   }
 
-  // 4. Bold (`**`) and Strikethrough (`~~`) balance & preservation
+  // 5. Bold (`**`) and Strikethrough (`~~`) balance & preservation
   const srcBold = (srcProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   const dstBold = (dstProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   if (srcBold % 2 === 0 && dstBold % 2 !== 0) {

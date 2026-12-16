@@ -22,8 +22,8 @@ export function discoverOwnerPaywallHeld(host: string, policy: ReadonlySet<strin
   return [...policy].some(domain => normalized === domain || normalized.endsWith("." + domain));
 }
 
-export function discoverOwnerPaywallUrl(url: string): boolean {
-  try { return discoverOwnerPaywallHeld(new URL(url).hostname); } catch { return false; }
+export function discoverOwnerPaywallUrl(url: string, policy: ReadonlySet<string> = domains): boolean {
+  try { return discoverOwnerPaywallHeld(new URL(url).hostname, policy); } catch { return false; }
 }
 
 export function firstOwnerPaywallDomain(): string | null {

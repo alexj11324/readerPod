@@ -1,12 +1,11 @@
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 
 from apps.extraction.markdown_content import (
@@ -143,6 +142,9 @@ class ContentStore:
     def __init__(self) -> None:
         self._memory: dict[str, str] = {}
         self._memory_content_types: dict[str, str] = {}
+        self._client_lock = threading.Lock()
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[str, str, str] | None = None
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -166,13 +168,27 @@ class ContentStore:
         return "memory"
 
     def _client(self) -> Any:
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
-            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
-            region_name="auto",
+        key = (
+            str(settings.CLOUDFLARE_R2_ENDPOINT or ""),
+            str(settings.CLOUDFLARE_R2_ACCESS_KEY_ID or ""),
+            str(settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY or ""),
         )
+        if self._cached_client is not None and self._cached_client_key == key:
+            return self._cached_client
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_client_key == key:
+                return self._cached_client
+            import boto3
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=key[0],
+                aws_access_key_id=key[1],
+                aws_secret_access_key=key[2],
+                region_name="auto",
+            )
+            self._cached_client_key = key
+            return self._cached_client
 
     def _local_dir(self) -> Path | None:
         raw = os.environ.get("LOCAL_R2_DIR", "").strip()
@@ -213,6 +229,8 @@ class ContentStore:
 
     def get_text(self, key: str) -> str | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read().decode("utf-8")
@@ -231,6 +249,8 @@ class ContentStore:
 
     def head_object(self, key: str) -> dict[str, Any] | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().head_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return {
@@ -613,7 +633,7 @@ class ArticleContentRepository:
         translated_blocks: list[dict[str, Any]],
         source_blocks: list[dict[str, Any]] | None = None,
         write_v1_fallback: bool = True,
-        verify_readback: bool = True,
+        verify_readback: bool = False,
         save_artifact: bool = True,
     ) -> dict[str, Any]:
         """Persist translated content as Markdown + sidecar (plus optional v1 JSON fallback)."""

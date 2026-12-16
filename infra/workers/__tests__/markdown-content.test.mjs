@@ -27,10 +27,12 @@ import worker, {
   handleLiveBlockTranslation,
   handleLiveBlockTranslationStream,
   handleLiveCoReaderAsk,
+  isTranslationQualityValid,
   setContainerFetchForTests,
 } from "../index.ts";
 import {
   buildBlockTranslationSystemInstruction,
+  buildBlockTranslationUserPrompt,
   NO_TRANSLATION_NEEDED_SENTINEL,
 } from "../prompts/translation.ts";
 import { normalizeCacheText, sha256Hex } from "../r2-cache.ts";
@@ -1065,6 +1067,110 @@ Done</code></pre>
       .filter((b) => b.block_type === "list_item")
       .map((b) => b.level);
     assert.ok(listLevels.includes(2) && listLevels.includes(3), `Expected nested list levels [2,3] in reparsed markdown_body, got ${JSON.stringify(listLevels)}`);
+  });
+
+  it("preserves Markdown links with nested parentheses, GFM tables with cell links, skips redundant v1 R2 GETs on formatted blocks, and does not truncate >2400-char blocks", async () => {
+    // 1. Nested-parenthesis Wikipedia URL: intact passes; corrupted suffix AFTER ')' MUST be rejected
+    assert.equal(
+      verifyMarkdownMarkerIntegrity(
+        "Read [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) now.",
+        "阅读 [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) 现在。"
+      ).ok,
+      true
+    );
+    assert.equal(
+      verifyMarkdownMarkerIntegrity(
+        "Read [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) now.",
+        "阅读 [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_BROKEN) 现在。"
+      ).ok,
+      false
+    );
+
+    // 2. GFM Markdown table structure + cell link verification
+    const srcTable =
+      "| Runtime | Parser | License |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n" +
+      "| Django Backend | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+    const validTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n" +
+      "| Django 后端 | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+    const brokenSeparatorTable = "| 运行时 | 解析器 | 协议 |\n| Cloudflare Workers 仅一行 |";
+    const brokenRowCountTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |";
+    const corruptedCellLinkTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://evil.example/hijacked) | MIT |\n" +
+      "| Django 后端 | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, validTable).ok, true);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, brokenSeparatorTable).ok, false);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, brokenRowCountTable).ok, false);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, corruptedCellLinkTable).ok, false);
+
+    // 3. Short link-heavy prose must NOT false-reject because of Latin URL characters
+    assert.equal(
+      isTranslationQualityValid(
+        "See [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)",
+        "见 [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)",
+        "zh-Hans"
+      ),
+      true
+    );
+
+    // 4. Long block (>2400 chars) with trailing Markdown link must NOT be truncated mid-link by prompt builder
+    const longBlock = `${"Long technical prose covering distributed systems. ".repeat(60)}See [spec](https://example.org/tail-link).`;
+    assert.ok(longBlock.length > 2600);
+    const userPrompt = buildBlockTranslationUserPrompt([{ locator_id: "b_long", text: longBlock }]);
+    assert.ok(userPrompt.includes("https://example.org/tail-link"), "Prompt must not truncate blocks at 2400 chars");
+
+    // 5. Cold markdown_v1 formatted block (with links/table) skips guaranteed-miss legacy v1 R2 GET (1 GET, not 2!)
+    const baseBucket = createInMemoryR2Bucket();
+    const readKeys = [];
+    const trackedBucket = {
+      ...baseBucket,
+      async get(key) {
+        readKeys.push(key);
+        return baseBucket.get(key);
+      },
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "t_tbl", translated_text: validTable }],
+      });
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Table Cache Check",
+          blocks: [{ locator_id: "t_tbl", text: srcTable }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: trackedBucket,
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.blocks[0].translated_text, validTable);
+      assert.equal(
+        readKeys.length,
+        1,
+        `Formatted markdown_v1 block must skip guaranteed-miss v1 R2 GET (saw ${JSON.stringify(readKeys)})`
+      );
+      assert.ok(readKeys[0].startsWith("cache/translations/v2/"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

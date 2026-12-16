@@ -725,9 +725,10 @@ export function isOriginRestrictionStatus(status: number): boolean {
   return status === 401 || status === 402 || status === 403 || status === 429 || status === 451;
 }
 
-export function isOriginRestrictionReason(reason: string | null | undefined): boolean {
+export function originRestrictionStatusFromReason(reason: string | null | undefined): number | null {
   const match = /^(?:google_news_decode_)?http_(\d{3})$/.exec(reason || "");
-  return match !== null && isOriginRestrictionStatus(Number(match[1]));
+  const status = Number(match?.[1]);
+  return isOriginRestrictionStatus(status) ? status : null;
 }
 
 export async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
@@ -1203,7 +1204,7 @@ export async function resolveCanonicalUrl(
   const firecrawlFallbackEligible =
     (status === "unresolved" || status === "failed") &&
     Boolean(activeAdapter) &&
-    !isOriginRestrictionReason(fallbackReason) &&
+    originRestrictionStatusFromReason(fallbackReason) === null &&
     !isDiscoverContext &&
     allowPaidFallback;
   const firecrawlGate =

@@ -865,7 +865,8 @@ public actor CoreSpotlightIndexService {
             summary: accessibleBody ? item.summary : "",
             snippet: accessibleBody ? fallbackSnippet : "",
             accessState: item.accessState,
-            importStatus: accessibleBody ? resolvedImportStatus : .failed,
+            // Keep ready metadata searchable while leaving unverified Web text out.
+            importStatus: resolvedImportStatus,
             savedVia: .manual,
             publishedAt: item.publishedAt,
             savedAt: item.savedAt,

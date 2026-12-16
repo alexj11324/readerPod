@@ -317,7 +317,7 @@ public struct ArticleReaderView: View {
                                     && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
                                 if showsAccessBanner {
                                     AccessStateBannerView(
-                                        accessState: currentItem.accessState,
+                                        accessState: currentItem.readerPresentationAccess,
                                         fallbackReason: currentItem.fallbackReason,
                                         surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
                                         onOpenOriginal: { presentWebView() },

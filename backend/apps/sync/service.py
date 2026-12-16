@@ -10,8 +10,6 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 from xml.sax.saxutils import escape as xml_escape
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
@@ -61,6 +59,8 @@ class ExportArchiveStore:
         )
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -84,6 +84,8 @@ class ExportArchiveStore:
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read()

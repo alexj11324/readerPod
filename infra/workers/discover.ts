@@ -4083,6 +4083,24 @@ function discoverDirectoryCategory(raw: string | undefined): DiscoverSourceDef["
     : undefined;
 }
 
+type SourcePollingDisposition = "active" | "withdrawn" | "paused" | "unverified" | "policy_hold";
+
+// Use the same read-only decision for origin attempts and their receipts.
+// Removing list membership may undo only this overlay, never durable lifecycle.
+export function sourcePollingDisposition(
+  source: Pick<DiscoverSourceDef, "domain" | "feedUrl" | "isActive">,
+  lifecycle: { is_active: boolean; is_withdrawn: boolean } | undefined,
+  hasCurrentAuthority: boolean,
+  policy?: ReadonlySet<string>,
+): SourcePollingDisposition {
+  if (lifecycle?.is_withdrawn === true) return "withdrawn";
+  if (lifecycle?.is_active === false) return "paused";
+  if (!hasCurrentAuthority) return "unverified";
+  if (source.isActive === false) return "paused";
+  if (discoverOwnerPaywallHeld(source.domain, policy) || discoverOwnerPaywallUrl(source.feedUrl, policy)) return "policy_hold";
+  return "active";
+}
+
 /**
  * PostgreSQL is the runtime source-directory authority: its rows add/retire operator-controlled
  * sources and carry lifecycle state. The embedded list remains only a cold-start/offline fallback
@@ -4484,10 +4502,11 @@ export async function refreshDiscoverCatalog(
       }
     }
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
-    const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated) && shouldReadPostgresDirectory;
+    const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated === true) && shouldReadPostgresDirectory;
+    const current = scheduled && requiresDirectoryAuthority ? "current" : undefined;
     const [lifecycleStates, postgresDirectory] = await Promise.all([
-      fetchDiscoverCatalogSourceStates(env),
-      shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
+      fetchDiscoverCatalogSourceStates(env, current),
+      shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env, current) : Promise.resolve([]),
     ]);
     if ((options?.isolated || requiresDirectoryAuthority) && (!lifecycleStates.size || !postgresDirectory.length)) {
       throw new Error("free_refresh_directory_unavailable");
@@ -4495,15 +4514,20 @@ export async function refreshDiscoverCatalog(
     const directorySources = shouldReadPostgresDirectory
       ? mergeDiscoverSourceDirectories(sources, postgresDirectory)
       : sources;
+    const exactDirectoryFeeds = new Set(postgresDirectory.map(row => directoryFeedKey(row.feed_url)));
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
+    const dispositions = new Map<DiscoverSourceDef, SourcePollingDisposition>();
     for (const src of directorySources) {
       if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
       if (options?.isolated && options.indexedOnly && src.validationProvenance !== INDEX_AUDIT) continue;
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
-      const lifecycle = lifecycleStates.get(directoryFeedKey(src.feedUrl));
-      const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
-      if (src.isActive !== false && !lifecycleInactive && !discoverOwnerPaywallHeld(src.domain) && (!requiresDirectoryAuthority || !!lifecycle)) {
+      const feed = directoryFeedKey(src.feedUrl);
+      const lifecycle = lifecycleStates.get(feed);
+      const hasCurrentAuthority = !requiresDirectoryAuthority || (!!lifecycle && exactDirectoryFeeds.has(feed));
+      const disposition = sourcePollingDisposition(src, lifecycle, hasCurrentAuthority);
+      dispositions.set(src, disposition);
+      if (disposition === "active") {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);
@@ -5179,11 +5203,8 @@ export async function refreshDiscoverCatalog(
         const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
           const reference = sourceStateDigest(source);
           const result = settledBySource.get(reference);
-          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
-          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
-            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
-            : requiresDirectoryAuthority && !lifecycle ? "unverified"
-            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+          const disposition = dispositions.get(source);
+          const notAttempted = result ? undefined : disposition && disposition !== "active" ? disposition
             : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
           return {
             source: reference, feedRef: readingDigest(source.feedUrl), publisher: publisherHost(source.domain),
