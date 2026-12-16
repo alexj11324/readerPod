@@ -65,7 +65,11 @@ from apps.discovery.service import (
     normalize_topics,
 )
 from apps.discovery.slugs import author_slug
-from apps.discovery.source_capture_review import SourceCaptureEvidence, discover_polling_source_rows, preserve_source_reviews
+from apps.discovery.source_capture_review import (
+    SourceCaptureEvidence,
+    discover_polling_source_rows,
+    preserve_source_reviews,
+)
 from apps.discovery.viewport_history_api import router as viewport_history_router
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
