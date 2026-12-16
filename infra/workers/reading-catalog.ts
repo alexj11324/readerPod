@@ -338,7 +338,7 @@ async function verifyArticles(
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
     const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
-    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", facts, purpose)) : directory;
+    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", undefined, purpose)) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {
