@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resetClerkJwksCacheForTests } from "../integrations.ts";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 
 test("native setup is bearer-only and trusts the exact paired artifact and receipt", async t => {
@@ -74,4 +77,56 @@ test("native setup is bearer-only and trusts the exact paired artifact and recei
   assert.equal((await send(bearer,{bindings:{},headers:{"X-ReaderPod-Native-Setup":protocol}})).status,503);
   marker=protocol;responseCache="public, no-store";
   assert.equal((await send(bearer,{bindings:{}})).status,503);
+});
+
+test("the ordinary production native setup uses only the pinned production Clerk instance", async t => {
+  const { vars: env } = JSON.parse(readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8"));
+  const issuer = "https://clerk.getreaderpod.app", jwks = issuer + "/.well-known/jwks.json";
+  assert.equal(env.CLERK_ISSUER, issuer);
+  assert.equal(env.CLERK_JWKS_URL, jwks);
+
+  const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const fixtureJwk = { ...keys.publicKey.export({ format: "jwk" }), kid: "readerpod-fixture", alg: "RS256", use: "sig" };
+  const base64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  function bearer(iss) {
+    const claims = { iss, sub: "fixture-readerpod-owner", sid: "fixture-readerpod-session",
+      exp: Math.floor(Date.now() / 1000) + 60 };
+    const signed = base64({ alg: "RS256", kid: fixtureJwk.kid }) + "." + base64(claims);
+    return "Bearer " + signed + "." + sign("RSA-SHA256", Buffer.from(signed), keys.privateKey).toString("base64url");
+  }
+  let fetches = 0, forwarded = 0, forwardedBearer;
+  resetClerkJwksCacheForTests();
+  t.mock.method(globalThis, "fetch", async url => {
+    ++fetches;
+    assert.equal(String(url), jwks, "All network I/O must be intercepted at the pinned public-key location");
+    return Response.json({ keys: [fixtureJwk] });
+  });
+  setContainerFetchForTests(async request => {
+    ++forwarded;
+    forwardedBearer = request.headers.get("Authorization");
+    assert.equal(new URL(request.url).pathname, "/v1/users/session/initialize");
+    assert.equal(request.headers.get("X-ReaderPod-Expected-Django-Artifact"), null);
+    return Response.json({ policy: "readerpod-account-v1", ready: true }, { headers: {
+      "Cache-Control": "private, no-store", "X-ReaderPod-Native-Setup": "readerpod-native-setup-v1",
+    } });
+  });
+  t.after(() => { resetClerkJwksCacheForTests(); setContainerFetchForTests(null); });
+
+  const initialize = authorization => worker.fetch(new Request("https://readerpod.invalid/v1/users/session/initialize", {
+    method: "POST", headers: { Authorization: authorization, "Content-Type": "application/json" }, body: "{}",
+  }), env, { waitUntil() {} });
+
+  for (const development of ["https://relaxed-oriole-2742.clerk.accounts.dev", "https://other.clerk.accounts.dev"]) {
+    const denied = await initialize(bearer(development));
+    assert.equal(denied.status, 401);
+    assert.equal(denied.headers.get("Cache-Control"), "private, no-store");
+  }
+  assert.deepEqual({ fetches, forwarded }, { fetches: 0, forwarded: 0 });
+
+  const signedFixture = bearer(issuer);
+  const ready = await initialize(signedFixture);
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { policy: "readerpod-account-v1", ready: true });
+  assert.equal(forwardedBearer, signedFixture);
+  assert.deepEqual({ fetches, forwarded }, { fetches: 1, forwarded: 1 });
 });
