@@ -50,6 +50,8 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     // MARK: - Long-Form Reader Scroll & Deceleration Hitch Performance
 
+    private enum ReaderBenchmarkGesture: String { case slow, fast }
+
     @MainActor
     func testReaderScrollAndDecelerationPerformance() throws {
         // The Release app ignores DEBUG acceptance routes.
@@ -57,6 +59,12 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         guard let title = environment["READERPOD_PERF_QUEUE_TITLE"], !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let bodyMarker = environment["READERPOD_PERF_BODY"], !bodyMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             XCTFail("Provision the synthetic Release Reader fixture before launch.")
+            return
+        }
+
+        guard let gestureName = environment["READERPOD_PERF_GESTURE"],
+              let gesture = ReaderBenchmarkGesture(rawValue: gestureName) else {
+            XCTFail("Select an explicit slow or fast Reader gesture before launch.")
             return
         }
 
@@ -92,7 +100,8 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         let textMarker = reader.textViews.matching(prose).firstMatch
         let window = app.frame
         let viewport = reader.frame.intersection(window.insetBy(dx: 4, dy: 88))
-        guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty else {
+        guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty,
+              viewport.width >= 80, viewport.height >= 120 else {
             XCTFail("Expected a finite Reader viewport.")
             return
         }
@@ -119,15 +128,34 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             return
         }
 
+        @MainActor func scrollReader(up: Bool) {
+            switch gesture {
+            case .fast:
+                if up { reader.swipeUp(velocity: .fast) } else { reader.swipeDown(velocity: .fast) }
+            case .slow:
+                // The two endpoints stay inside the proven Reader viewport.
+                // This drives the finger-down phase, not a custom scroll jump.
+                let offset = viewport.height * 0.22
+                let startY = viewport.midY + (up ? offset : -offset)
+                let endY = viewport.midY + (up ? -offset : offset)
+                let origin = app.coordinate(withNormalizedOffset: .zero)
+                let x = viewport.midX - window.minX
+                let originPoint = origin.withOffset(CGVector(dx: x, dy: startY - window.minY))
+                let destination = origin.withOffset(CGVector(dx: x, dy: endY - window.minY))
+                originPoint.press(forDuration: 0.05, thenDragTo: destination,
+                                  withVelocity: .slow, thenHoldForDuration: 0.08)
+            }
+        }
+
         // Selectable prose need not have a native tap target. Establish its
         // actual movement before recording hitch metrics, not inside them.
-        reader.swipeUp(velocity: .fast)
+        scrollReader(up: true)
         let moved = visibleFrame(marker).map { initial.midY - $0.midY > 24 } ?? true
         guard moved else {
             XCTFail("The rendered article did not move enough to benchmark scrolling.")
             return
         }
-        reader.swipeDown(velocity: .fast)
+        scrollReader(up: false)
         guard marker.waitForExistence(timeout: 8), visibleFrame(marker) != nil else {
             XCTFail("The synthetic fixture could not return to the measurement start.")
             return
@@ -138,8 +166,8 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                reader.swipeUp(velocity: .fast)
-                reader.swipeDown(velocity: .fast)
+                scrollReader(up: true)
+                scrollReader(up: false)
             }
         }
     }
