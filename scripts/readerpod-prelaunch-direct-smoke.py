@@ -32,6 +32,42 @@ STARTUP_FAILURES = {
     "startup_budget": "proof_deadline_exhausted",
 }
 
+def incumbent_clerk_pair_controls():
+    stock_config = json.loads((path.parent.parent / "infra" / "wrangler.jsonc").read_text())
+    production = "https://clerk.getreaderpod.app"
+    development = "https://relaxed-oriole-2742.clerk.accounts.dev"
+
+    def configured(issuer):
+        return {
+            **stock_config,
+            "vars": {**stock_config["vars"], "CLERK_ISSUER": issuer,
+                     "CLERK_JWKS_URL": issuer + "/.well-known/jwks.json"},
+        }
+
+    def rejects(fn, *args):
+        try:
+            fn(*args)
+        except RuntimeError:
+            return
+        raise AssertionError("unbound issuer or issuer transition was accepted")
+
+    prod, dev = configured(production), configured(development)
+    for same in (prod, dev):
+        current.check_config(same, same)
+        m.require_incumbent_clerk_pair(same["vars"])
+    for prior, target in ((dev, prod), (prod, dev)):
+        rejects(current.check_config, prior, target)
+        rejects(m.require_incumbent_clerk_pair, {
+            **prior["vars"], "CLERK_JWKS_URL": target["vars"]["CLERK_JWKS_URL"],
+        })
+    for invalid in ("http://clerk.getreaderpod.app", production + "/", production + "?alternate=1",
+                    "https://clerk.getreaderpod.app@alternate.invalid", ""):
+        rejects(m.require_incumbent_clerk_pair, configured(invalid)["vars"])
+
+
+incumbent_clerk_pair_controls()
+
+
 def trial(fault=None,override=None,*,race=False,cold=False,fleet_case=None):
     state=dict(worker=old,do_worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
     receipt_reads, startup_reads, fleet_reads = [], [], []
