@@ -16,7 +16,7 @@ for (const [label, mutate, expected] of [
   ["exact canonical pair", ()=>{}, green],
   ["duplicate delivery has same plan", ()=>{}, green],
   ["prior completion observer does not emit", a=>{a.event.workflow_run={...pair[0]};}, "held"],
-  ["stale main", a=>{a.main="b".repeat(40);}, "held"],
+  ["stale runtime is pending but never the next release", a=>{a.main="b".repeat(40);}, "pending_superseded_runtime"],
   ["fork head", a=>{a.event.workflow_run.head_repository={full_name:"other/readerPod"};}, "held"],
   ["pull request source", a=>{a.event.workflow_run.event="pull_request";}, "held"],
   ["wrong workflow identity", a=>{a.event.workflow_run.path=".github/workflows/untrusted.yml";}, "held"],
@@ -73,7 +73,10 @@ test("adapter reads exact allowlisted metadata and treats rename away from runti
 });
 test("adapter rechecks current main after exact gate reads",()=>{
   const a=input(), mock=fakeGithub(a,true);
-  assert.deepEqual(observe(a.event,mock.read),{state:"held",reason:"superseded_main"});
+  const result=observe(a.event,mock.read);
+  assert.equal(result.state,"pending_superseded_runtime");
+  assert.equal(result.source,sha);
+  assert.equal(result.observed_main,"b".repeat(40));
 });
 test("adapter ignores pull requests before issuing any API read",()=>{
   const a=input(), mock=fakeGithub(a,false);
@@ -95,3 +98,37 @@ for (const path of [
     assert.equal(result.scope,"mixed_or_unclassified");
   });
 }
+
+test("docs-only successor with no canonical gates cannot erase exact previous runtime debt",()=>{
+  const old=input();
+  const successor="b".repeat(40);
+  old.main=successor;
+  const pending=plan(old);
+  assert.equal(pending.state,"pending_superseded_runtime");
+  assert.equal(pending.source,sha);
+  assert.equal(pending.observed_main,successor);
+  assert.equal(pending.plan_key,`readerpod-release:${sha}`);
+  assert.equal(pending.reason,"successor_needs_exact_main_gates_and_serving_diff");
+  // A redelivered later gate yields the same ledger record. An earlier gate
+  // delivered afterwards cannot emit a second plan or erase the debt.
+  assert.deepEqual(plan(old),pending);
+  old.event.workflow_run={...pair[0]};
+  assert.deepEqual(plan(old),{state:"held",reason:"observe_other_terminal_gate"});
+  const docs=input();
+  docs.main=successor;
+  docs.event.workflow_run.head_sha=successor;
+  docs.paths=["docs/readme.md"];
+  docs.runLists={};
+  assert.deepEqual(plan(docs),{state:"held",reason:"exact_gate_missing_or_ambiguous"});
+  for(const r of pair) docs.runLists[r.workflow_id]={total_count:1,workflow_runs:[{...r,head_sha:successor}]};
+  const observedDocs=plan(docs);
+  assert.equal(observedDocs.state,"skipped");
+  assert.equal(observedDocs.prior_runtime_backlog,"not_evaluated_or_cleared");
+});
+test("adapter sees newer main before gate reads and keeps stale runtime pending without dispatch",()=>{
+  const a=input(), now="b".repeat(40), mock=fakeGithub(a,false);
+  const result=observe(a.event,path=>path.endsWith("/git/ref/heads/main")?{object:{sha:now}}:mock.read(path));
+  assert.equal(result.state,"pending_superseded_runtime");
+  assert.equal(result.observed_main,now);
+  assert.equal(mock.gets.every(path=>path.includes(sha)),true);
+});

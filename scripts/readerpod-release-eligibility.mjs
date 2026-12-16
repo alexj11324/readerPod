@@ -34,7 +34,7 @@ export function plan({ event, main, runLists, paths }) {
   const sha = t?.head_sha;
   if (event?.action !== "completed" || event?.repository?.full_name !== REPO ||
       !SHA.test(sha ?? "") || !trusted(t, t?.workflow_id, sha) || !green(t)) return held("untrusted_trigger");
-  if (main !== sha) return held("superseded_main");
+  if (!SHA.test(main ?? "")) return held("canonical_main_unverified");
   const pair = [];
   for (const id of Object.keys(gates)) {
     const list = runLists?.[id];
@@ -58,7 +58,17 @@ export function plan({ event, main, runLists, paths }) {
   const scope = paths.map(pathClass);
   const evidence = { source:sha, plan_key:`readerpod-release:${sha}`,
     checks:pair.map(run => ({ workflow_id:run.workflow_id, run_id:run.id, attempt:run.run_attempt })) };
-  if (!scope.length || scope.every(v => v === "non_release")) return { state:"skipped", reason:"no_backend_change_in_commit", ...evidence };
+  if (!scope.length || scope.every(v => v === "non_release")) {
+    return { state:"skipped", reason:"no_backend_change_in_commit",
+      prior_runtime_backlog:"not_evaluated_or_cleared", observed_main:main, ...evidence };
+  }
+  if (main !== sha) {
+    // An exact green runtime candidate superseded by any later main remains
+    // recorded, not deployable. Its successor needs its own exact gates and
+    // a live signed predecessor runtime comparison in the protected flow.
+    return { state:"pending_superseded_runtime", reason:"successor_needs_exact_main_gates_and_serving_diff",
+      observed_main:main, ...evidence };
+  }
   // A commit path is only a hint. Exact semantic review and comparison from
   // the actual serving predecessor remain private producer responsibilities.
   return { state:"checks_green_owner_custody_required",
@@ -76,7 +86,7 @@ export function observe(event, read = get) {
   if (event?.action !== "completed" || event?.repository?.full_name !== REPO ||
       !SHA.test(sha ?? "") || !trusted(t,t?.workflow_id,sha) || !green(t)) return held("untrusted_trigger");
   const main = read(`repos/${REPO}/git/ref/heads/main`)?.object?.sha;
-  if (main !== sha) return held("superseded_main");
+  if (!SHA.test(main ?? "")) return held("canonical_main_unverified");
   const runLists = Object.fromEntries(Object.keys(gates).map(id => [id, read(
     `repos/${REPO}/actions/workflows/${id}/runs?head_sha=${sha}&branch=main&event=push&per_page=2`)]));
   const preliminary = plan({event,main,runLists,paths:[]});
