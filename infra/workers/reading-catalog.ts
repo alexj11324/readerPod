@@ -57,9 +57,20 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 
 // Daily feeds can have different database aliases. An inactive directory row
 // always wins. A curator cannot authorize a new host by describing it as its own.
-export async function activeReadingSources(env: DiscoverEnv) {
+export async function activeReadingSources(env: DiscoverEnv, mode: "active" | "withdrawn" = "active") {
   const rows = await fetchDiscoverCatalogSourceDirectory(env, "current");
   if (!rows.length) return null;
+  // The exact existing transport digest, not a folded alias or hostname,
+  // is authoritative for destructive removal from the published edition.
+  if (mode === "withdrawn") {
+    const explicit = new Set(rows.filter(row => row.is_withdrawn === true)
+      .map(row => normalizeDiscoverDirectoryFeedKey(row.feed_url)));
+    const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
+      .filter(s => explicit.has(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
+    return (item: DiscoverCatalogArticle, _directOnly = false) => !item.catalog_source_id && sources.some(s =>
+      s.slug === item.source_slug && sourceStateDigest(s) === item.daily_feed_key &&
+      s.domain === item.source_domain);
+  }
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const current = new Map<string, boolean>();
   for (const row of rows) {
@@ -105,7 +116,7 @@ export async function postReadingCatalog(
 
 async function readPage(env: DiscoverEnv, request:
   { lane: CatalogLane; cursor: string; limit: number; purpose?: "metadata" }
-  | { lane: "verify"; ids: string[]; purpose?: "metadata" },
+  | { lane: "verify"; ids: string[]; purpose?: "metadata" | "revocations" },
   facts: ReadonlySet<string>, traceServingVerify = false): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
@@ -113,7 +124,14 @@ async function readPage(env: DiscoverEnv, request:
   const response = await postReadingCatalog(
     env, "reading-candidates", { ...request, exclude_domains }, request.lane === "verify" && traceServingVerify,
   );
+  if (request.purpose === "revocations" &&
+      response.headers.get("X-ReaderPod-Reading-Revocations") !== "v1") {
+    if (response.ok || response.status === 422) return {items: [], next_cursor: "", scanned: 0};
+  }
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
+  if (request.purpose === "revocations" && response.headers.get("Cache-Control") !== "private, no-store") {
+    throw new Error("invalid_reading_catalog_verification");
+  }
   if (request.lane === "verify") {
     // Never use stale or redirected verification as a current receipt.
     const status = response.headers.get("CF-Cache-Status")?.trim().toUpperCase();
@@ -251,6 +269,24 @@ async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogP
 
 // Verify the particular source and article at the point of use. Unrelated cover
 // edits can change the whole catalog's ETag without invalidating this decision.
+// This is not a grant. The old Django runtime rejects this narrow purpose;
+// keep the pointer unchanged until its paired successor can affirm a removal.
+export async function explicitlyRevokedArticles(env: DiscoverEnv, items: DiscoverCatalogArticle[]) {
+  const revoked = new Set<DiscoverCatalogArticle>();
+  const imported = items.filter(item => item.catalog_source_id && UUID.test(item.id));
+  for (let i = 0; i < imported.length; i += 200) {
+    const group = imported.slice(i, i + 200);
+    const page = await readPage(env, { lane:"verify", ids:group.map(item => item.id), purpose:"revocations" }, new Set());
+    const byId = new Map(page.items.map(row => [row.id, row]));
+    for (const item of group) {
+      const row = byId.get(item.id);
+      if (row && row.source_id === item.catalog_source_id && row.canonical_url === item.canonical_url &&
+          row.source_domain === item.source_domain) revoked.add(item);
+    }
+  }
+  return revoked;
+}
+
 export async function revalidateArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
   directory?: Awaited<ReturnType<typeof activeReadingSources>>, traceServingVerify = false,

@@ -14,6 +14,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
 from ninja import Router, Schema, Status
@@ -714,8 +715,12 @@ def append_public_author_arrivals(request: Any, payload: AuthorArrivalBatch):
     response=ReadingCandidatePage,
     operation_id="getPublicReadingCandidates",
 )
-def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest):
+def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest, response: HttpResponse):
     """Read Zone A article metadata for scheduled acquisition or revalidate a selection."""
+    if payload.purpose == "revocations":
+        response.headers["X-ReaderPod-Reading-Revocations"] = "v1"
+        response.headers["Cache-Control"] = "private, no-store"
+        return reading_candidate_page(payload)
     trace = request.headers.get("X-ReaderPod-Reading-Verify-Trace", "")
     if payload.lane != "verify" or payload.purpose != "reading" or not re.fullmatch(r"[0-9a-f]{32}", trace):
         return reading_candidate_page(payload)

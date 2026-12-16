@@ -516,6 +516,7 @@ test("withdrawal checks cannot backdate, renew or keep serving withdrawn public 
   const entry=f.bucket.store.get(readingKey(f.items[0].canonical_url));
   const etag=entry.etag;
   f.directory.is_active=false;
+  f.directory.is_withdrawn=true;
   await scheduleDailyReading(f.env,clock("06:00"));
   assert.equal((await readingFilter(f.env))(f.items[0]),false);
   assert.equal(entry.etag,etag);
@@ -1568,7 +1569,7 @@ async function podcastEdition(t) {
     )).json();
     await Promise.all(pending);
     const current=await f.read(PUBLISHED_READING_KEY);
-    return [current.items.length,out.cards.length];
+    return [current.items.length,out.cards?.length ?? null];
   };
   return { f, save, peek, episode:episodes[0] };
 }
@@ -1610,7 +1611,7 @@ test("D-A05 episode age and the current canonical edition apply equally to serve
   assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
 });
 
-test("D-A05 disabled, missing or conflicting authorities and invalid episode identity cannot survive recheck",async t=>{
+test("D-A05 disabled, missing or conflicting authorities and invalid episode identity cannot appear after recheck",async t=>{
   const {f,save,peek,episode}=await podcastEdition(t);
   const disabled={...f.directory,is_active:false};
   const missing={...f.directory,slug:"other",feed_url:"https://other.invalid/feed"};
@@ -1619,7 +1620,7 @@ test("D-A05 disabled, missing or conflicting authorities and invalid episode ide
     f.directoryRows=entries;
     await save();
     await scheduleDailyReading(f.env,clock("06:00"));
-    assert.deepEqual(await peek(),[0,0]);
+    assert.deepEqual(await peek(),[entries.some(row => row.is_withdrawn) ? 0 : 1,0]);
   }
   f.directoryRows=[f.directory];
   for(const fields of [
@@ -1629,7 +1630,7 @@ test("D-A05 disabled, missing or conflicting authorities and invalid episode ide
   ]){
     await save([{...episode,...fields}]);
     await scheduleDailyReading(f.env,clock("06:00"));
-    assert.deepEqual(await peek(),[0,0]);
+    assert.deepEqual(await peek(),[1,0]);
   }
   assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
 });
@@ -1661,7 +1662,7 @@ test("D-A05 absent authority cannot refresh a podcast-only snapshot",async t=>{
   const {f,peek}=await podcastEdition(t);
   f.unavailable=true;
   await scheduleDailyReading(f.env,clock("06:00"));
-  assert.deepEqual(await peek(),[0,0]);
+  assert.deepEqual(await peek(),[1,null]);
   assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
 });
 
@@ -1986,7 +1987,11 @@ test("the paid handoff does not inherit a replaced feed's same domain and slug",
   await f.execute(cycle);
   assert.equal(f.calls.length,before);
   assert.equal(f.posts.length,0);
-  assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,0);
+  const oldApproval=(await f.read(PUBLISHED_READING_KEY)).items;
+  assert.equal(oldApproval.length,1); // a replacement is not explicit withdrawal of the old enrollment
+  const read=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",
+    body:JSON.stringify({context:"discover",url:oldApproval[0].canonical_url})}),f.env);
+  assert.equal(read.status,404);
   assert.equal((await f.read(base+"complete.json")).recovery.eligibility_changed,1);
 });
 
@@ -2924,4 +2929,35 @@ test("Related never reports a partial authority check as complete: signed=" + si
     setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
   }
+});
+
+test("temporary source pause passing the hourly sweep restores exact prior edition when resumed",async t=>{
+  const f=await setup(t,["free","render"]);
+  const measured=measuredRawCatalog(f);
+  await f.start();await f.drain();
+  assert.ok(measured.metadata>0);
+  async function result(){
+    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
+    const home=await req("feed"), top=await req("sections/top_picks?limit=4");
+    const link=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",body:JSON.stringify({
+      context:"discover",url:f.items[0].canonical_url})}),f.env);
+    return [home.status,(await home.json()).item_count,top.status,(await top.json()).cards.length,link.status];
+  }
+  assert.deepEqual(await result(),[200,2,200,2,200]);
+  const before=[f.calls.length,f.posts.length];
+  f.directory.is_active=false;
+  assert.deepEqual(await result(),[200,0,200,0,404]);
+  f.directory.is_active=true;
+  assert.deepEqual(await result(),[200,2,200,2,200]);
+  f.directory.is_active=false;
+  await scheduleDailyReading(f.env,clock("06:00"));
+  assert.deepEqual(await result(),[200,0,200,0,404]);
+  f.directory.is_active=true;
+  assert.deepEqual(await result(),[200,2,200,2,200]);
+  f.directory.is_withdrawn=true;
+  await scheduleDailyReading(f.env,clock("07:00"));
+  assert.deepEqual(await result(),[200,0,200,0,404]);
+  f.directory.is_withdrawn=false;
+  assert.deepEqual(await result(),[200,0,200,0,404], "verified withdrawal actually removes old approval");
+  assert.deepEqual([f.calls.length,f.posts.length],before);
 });
