@@ -1832,29 +1832,33 @@ extension ReaderPodIsolatedJourneyUITests {
     @MainActor private func nativeNoteEditAction(_ title: String, editor: XCUIElement,
                                                 in app: XCUIApplication) -> XCUIElement? {
         let menuItems = app.menuItems
-        guard menuItems.firstMatch.waitForExistence(timeout: 8) else {
-            XCTFail("Native edit menu did not appear for \(title)")
+        @MainActor func fail(_ message: String) -> XCUIElement? {
+            let attachment = XCTAttachment(string: app.debugDescription)
+            attachment.name = "Native edit menu AX hierarchy · \(title)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTFail(message)
             return nil
+        }
+        guard menuItems.firstMatch.waitForExistence(timeout: 8) else {
+            return fail("Native edit menu did not appear for \(title)")
         }
 
         var visitedPages = Set<[String]>()
         for page in 0...3 {
             guard app.navigationBars["Edit Note"].firstMatch.exists, editor.exists,
                   (editor.value as? String) == "Fixture replacement target" else {
-                XCTFail("The original seeded note editor is no longer available for \(title)")
-                return nil
+                return fail("The original seeded note editor is no longer available for \(title)")
             }
 
             let visible = menuItems.allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
             let labels = visible.map(\.label).sorted()
             guard !labels.isEmpty, visitedPages.insert(labels).inserted else {
-                XCTFail("Native edit menu is missing or did not advance while looking for \(title)")
-                return nil
+                return fail("Native edit menu is missing or did not advance while looking for \(title)")
             }
             let matching = visible.filter { $0.label == title }
             guard matching.count <= 1 else {
-                XCTFail("Native edit menu has multiple visible \(title) actions")
-                return nil
+                return fail("Native edit menu has multiple visible \(title) actions")
             }
             if let first = matching.first { return first }
             guard page < 3, let current = visible.max(by: { $0.frame.maxX < $1.frame.maxX }) else { break }
@@ -1862,8 +1866,7 @@ extension ReaderPodIsolatedJourneyUITests {
             let paging = app.buttons.matching(NSPredicate(format: "label == %@", "Next Page"))
                 .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
             guard paging.count == 1, let next = paging.first else {
-                XCTFail("Expected one visible native Next Page control while looking for \(title)")
-                return nil
+                return fail("Expected one visible native Next Page control while looking for \(title)")
             }
             let currentFrame = current.frame
             let nextFrame = next.frame
@@ -1876,24 +1879,30 @@ extension ReaderPodIsolatedJourneyUITests {
                   nextFrame.minX >= currentFrame.midX,
                   abs(nextFrame.minX - currentFrame.maxX) <= 12,
                   abs(nextFrame.midY - currentFrame.midY) <= 8 else {
-                XCTFail("Next Page is not adjacent to the active native edit menu")
-                return nil
+                return fail("Next Page is not adjacent to the active native edit menu")
             }
 
-            let currentLabel = current.label
-            let prior = menuItems.matching(NSPredicate(format: "label == %@", currentLabel)).firstMatch
             next.tap()
-            let advanced = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "exists == false OR hittable == false"), object: prior
+            // An old item can disappear before the expanded menu is ready,
+            // or persist on the expanded page. Prefer positive readiness of
+            // the requested native item within the existing transition bound.
+            let requested = menuItems.matching(NSPredicate(format: "label == %@", title)).firstMatch
+            let ready = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND hittable == true"), object: requested
             )
-            guard XCTWaiter().wait(for: [advanced], timeout: 2) == .completed else {
-                XCTFail("Native edit menu stayed on the previous page while looking for \(title)")
-                return nil
+            if XCTWaiter().wait(for: [ready], timeout: 2) != .completed {
+                let settled = menuItems.allElementsBoundByIndex
+                    .filter { $0.exists && $0.isHittable }
+                    .map(\.label).sorted()
+                guard !settled.isEmpty, settled != labels, !visitedPages.contains(settled) else {
+                    return fail("No hittable native \(title) or changed menu page after Next Page")
+                }
             }
+            // The next loop resamples the live editor and proves uniqueness
+            // before returning a tappable action or permitting another page.
         }
 
-        XCTFail("Did not find native \(title) within four edit-menu pages")
-        return nil
+        return fail("Did not find native \(title) within four edit-menu pages")
     }
 
     @MainActor private func verifyWideReferenceTable(ax5: Bool) throws {
