@@ -549,7 +549,6 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                     current_rollout(w1)
                     custody.require_current_main(reader, plan["source"])
                     await_django_http(gate, convergence, signer, w1)
-                    load_resume_probe().require_running(gate, plan, w1)
                     current_rollout(w1)
                     custody.require_current_main(reader, plan["source"])
                     convergence.remaining()
