@@ -89,7 +89,7 @@ class ClerkBearerAuth(HttpBearer):
         )
         return user
 
-    def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
+    def _verified_worker_subject(self, request: Any) -> str | None:
         expected_secret = _get_worker_shared_secret()
         if not expected_secret:
             return None
@@ -104,18 +104,18 @@ class ClerkBearerAuth(HttpBearer):
         if not api_user_id or len(api_user_id) > 128:
             return None
 
-        return self._resolve_profile(api_user_id, "")
+        return api_user_id
 
     def __call__(self, request: Any) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            return self._resolve_profile(worker_subject, "")
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            return self._resolve_profile(worker_subject, "")
 
         identity = _clerk_identity(token)
         if identity is None:
