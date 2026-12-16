@@ -687,15 +687,15 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
 
 
 def test_seed_inherits_exact_feed_lifecycle_not_personal_extraction_policy():
-    restricted = [s for s in CURATED_SOURCES if s.paywall_tier != "open"]
-    assert {"nytimes.com", "newyorker.com"} <= {s.domain for s in restricted}
-    seed_curated_sources(sources=restricted)
-    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in restricted])
-    assert rows.count() == len(restricted)
-    assert rows.filter(is_active=True).count() == len(restricted)
+    fixtures = [s for s in CURATED_SOURCES if s.domain in {"nytimes.com", "newyorker.com"}]
+    assert {s.domain for s in fixtures} == {"nytimes.com", "newyorker.com"}
+    seed_curated_sources(sources=fixtures)
+    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in fixtures])
+    assert rows.count() == len(fixtures)
+    assert rows.filter(is_active=True).count() == len(fixtures)
     paused = rows.order_by("pk").first()
     rows.filter(pk=paused.pk).update(is_active=False)
-    seed_curated_sources(sources=restricted)
+    seed_curated_sources(sources=fixtures)
     assert list(rows.filter(is_active=False).values_list("pk", flat=True)) == [paused.pk]
 
 

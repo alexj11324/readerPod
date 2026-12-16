@@ -963,6 +963,7 @@ class ParsedDocument:
     jsonld_accessible_for_free: bool | None = None
     duration_seconds: int | None = None
     conflicting_canonical: bool = False
+    password_wall: bool | None = None
 
 
 def clean_wechat_html(raw_html: str) -> str:
@@ -1240,6 +1241,12 @@ class SemanticHTMLParser:
             html = clean_wechat_html(html)
 
         soup = BeautifulSoup(html or "", "html.parser")
+        has_article = soup.find("article") is not None
+        password_wall = any(
+            not has_article or control.find_parent(("article", "main")) is not None
+            or control.find_parent(("header", "nav", "footer")) is None
+            for control in soup.select('input[type="password" i]')
+        )
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)
         title, authors, published_at, html_lang = self._extract_meta(soup, meta)
         conflicting_canonical = False
@@ -1431,6 +1438,7 @@ class SemanticHTMLParser:
             jsonld_accessible_for_free=jsonld_free,
             duration_seconds=duration_seconds,
             conflicting_canonical=conflicting_canonical,
+            password_wall=password_wall,
         )
 
 
@@ -1505,9 +1513,14 @@ def classify_access_state(
 
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
-    hard_wall = re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b|<[^>]+data-paywall\s*=\s*["']?true\b""",
-                          fetched.html, re.IGNORECASE)
-    if not fetched.authorized and (parsed.jsonld_accessible_for_free is False or hard_wall or (
+    password_wall = parsed.password_wall
+    if password_wall is None:
+        password_wall = bool(re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b""", fetched.html, re.I))
+    hard_wall = password_wall or re.search(r"""<[^>]+data-paywall\s*=\s*["']?true\b""", fetched.html, re.I)
+    reading_gate = re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b""", fetched.html, re.I) and re.search(
+        r"(?:sign in|log in|subscribe) to (?:continue|keep|finish) reading", combined_text
+    )
+    if not fetched.authorized and (parsed.jsonld_accessible_for_free is False or hard_wall or reading_gate or (
         has_paywall_marker and parsed.word_count < 180
     )):
         return "paywall_preview", "publisher_restricted"

@@ -601,7 +601,7 @@ def test_channel_evidence_can_only_tighten_the_author_feed(client):
 
 
 @pytest.mark.parametrize("domain", ["nytimes.com", "wired.com"])
-def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, domain):
+def test_trusted_former_roster_author_feed_is_eligible_for_ordinary_body_acquisition(client, domain):
     profile = author(domain, feed=f"https://{domain}/rss")
     source = provenance(profile)
     assert [row["source_id"] for row in feeds(client)] == [str(source.pk)]
@@ -609,7 +609,9 @@ def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, doma
     assert receive(client, payload(profile, source, item(canonical_url=url))) == {
         "accepted": 1, "skipped": 0,
     }
-    assert client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"] == []
+    readback = client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"]
+    assert [row["canonical_url"] for row in readback] == [url]
+    assert not readback[0].get("markdown_body"), "eligibility must not fabricate an acquired body"
     rows = client.post(
         READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
     ).json()["items"]

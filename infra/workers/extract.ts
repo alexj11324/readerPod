@@ -2629,6 +2629,10 @@ export async function extractArticleFromHtml(
     isAccessibleForFree: jsonLd.isAccessibleForFree,
     articleAccess: articleAccessMeta,
     articleTemplate: articleTemplateMeta,
+    // Account controls in site chrome are not part of the article.
+    passwordWall: Array.from(origDoc.querySelectorAll('input[type="password" i]')).some(input =>
+      !origDoc.querySelector("article") || input.closest("article, main") !== null ||
+      input.closest("header, nav, footer") === null),
   });
 
   if (publicOnly && jsonLd.declaredWordCount) {
@@ -2835,6 +2839,7 @@ export function classifyExtractedAccessState(params: {
   isAccessibleForFree?: boolean | null;
   articleAccess?: string | null;
   articleTemplate?: string | null;
+  passwordWall?: boolean;
 }): {
   accessState: "public_full" | "paywall_preview" | "partial_extraction" | "fetch_failed";
   fallbackReason: string | null;
@@ -2858,8 +2863,10 @@ export function classifyExtractedAccessState(params: {
     /^(?:paid|premium|subscriber(?:s|_only)?|metered)$/i.test(params.articleAccess || "") ||
     /(?:^|[^a-z])(?:paid|premium|subscriber(?:s)?|metered)(?:[^a-z]|$)/i.test(params.articleTemplate || "");
   const visibleRestriction = params.rawHtml &&
-    (/<input\b[^>]*type\s*=\s*["']?password/i.test(params.rawHtml) ||
-      /<[^>]+data-paywall\s*=\s*["']?true/i.test(params.rawHtml));
+    ((params.passwordWall ?? /<input\b[^>]*type\s*=\s*["']?password/i.test(params.rawHtml)) ||
+      /<[^>]+data-paywall\s*=\s*["']?true/i.test(params.rawHtml) ||
+      (/<input\b[^>]*type\s*=\s*["']?password/i.test(params.rawHtml) &&
+        /(?:sign in|log in|subscribe) to (?:continue|keep|finish) reading/i.test(params.blocks.map(b => b.plain_text).join(" "))));
   if (declaredRestricted || visibleRestriction) {
     return { accessState: "paywall_preview", fallbackReason: "publisher_restricted" };
   }

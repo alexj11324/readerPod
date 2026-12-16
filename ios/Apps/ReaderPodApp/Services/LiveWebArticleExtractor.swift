@@ -312,8 +312,8 @@ public enum LiveWebArticleExtractor {
                 }
                 return .success(edgeFromCapture)
             }
-            if !containsPublisherAccessWall(capturedHTML),
-               let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
+            if containsPublisherAccessWall(capturedHTML) { return .failure(.publisherRestricted) }
+            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
                fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
                 return .success(fromCapture)
             }
@@ -382,9 +382,23 @@ public enum LiveWebArticleExtractor {
         return .failure(.unreadableContent)
     }
 
-    private static func containsPublisherAccessWall(_ html: String) -> Bool {
-        let hardSignals = #"<input\b[^>]*type\s*=\s*["']?password\b|<[^>]+data-paywall\s*=\s*["']?true\b|"isAccessibleForFree"\s*:\s*"?false\b"#
-        return html.range(of: hardSignals, options: [.regularExpression, .caseInsensitive]) != nil
+    static func containsPublisherAccessWall(_ html: String) -> Bool {
+        let hardSignals = #"<[^>]+data-paywall\s*=\s*["']?true\b|"isAccessibleForFree"\s*:\s*"?false\b"#
+        let passwordInput = #"<input\b[^>]*type\s*=\s*["']?password\b"#
+        let patternOptions: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        if html.range(of: hardSignals, options: patternOptions) != nil { return true }
+        guard html.range(of: passwordInput, options: patternOptions) != nil else { return false }
+        let visible = stripHTMLTags(html)
+        if visible.range(of: #"(?:sign in|log in|subscribe) to (?:continue|keep|finish) reading"#,
+                         options: patternOptions) != nil { return true }
+        guard let article = html.range(of: #"<article\b[^>]*>[\s\S]*?</article\s*>"#, options: patternOptions),
+              String(html[article]).range(of: passwordInput, options: patternOptions) == nil else { return true }
+        // Only narrowly ignore standalone account inputs outside the article, in site chrome.
+        let outsideArticle = String(html[..<article.lowerBound]) + String(html[article.upperBound...])
+        let outsideChrome = outsideArticle.replacingOccurrences(
+            of: #"<(header|nav|footer)\b[^>]*>[\s\S]*?</\1\s*>"#, with: "", options: patternOptions
+        )
+        return outsideChrome.range(of: passwordInput, options: patternOptions) != nil
     }
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).

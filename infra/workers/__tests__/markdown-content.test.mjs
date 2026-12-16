@@ -1067,3 +1067,23 @@ Done</code></pre>
   });
 });
 
+
+it("separates an unrelated account form from a restriction on the article itself", async () => {
+  const url = "https://example.org/articles/public-report";
+  const account = '<form><label>Account password <input type="password"></label></form>';
+  const prose = '<p>A substantial first paragraph reports how a local library expanded its opening hours to serve new readers after receiving a community grant.</p>' +
+    '<p>The council agreed to measure attendance over the next year and share the results in a public report reviewed by the community committee.</p>';
+  const doc = (body) => '<html><head><title>Library opening hours</title></head><body>' + body + '</body></html>';
+  const article = '<article><h1>Library opening hours</h1>' + prose + '</article>';
+  const ordinary = await extractArticleFromHtml(doc('<header>' + account + '</header>' + article), url);
+  assert.equal(ordinary.access_state, "public_full");
+  assert.ok(ordinary.blocks.some(block => block.plain_text.includes("community grant")));
+  for (const body of [
+    '<main>' + account + '<p>Sign in to continue reading</p></main>',
+    article.replace('</article>', account + '</article>'),
+    article.replace('<article>', '<article data-paywall="true">'),
+  ]) {
+    const restricted = await extractArticleFromHtml(doc(body), url);
+    assert.notEqual(restricted.access_state, "public_full");
+  }
+});

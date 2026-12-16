@@ -819,6 +819,17 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
     // MARK: - Paywall HIG, Publisher Identity & Preview Contract Regressions
 
+    func testLocalArticleAccessWallIgnoresOnlyUnrelatedSiteChrome() {
+        let account = #"<form><input type="password"></form>"#
+        let prose = "A public report documents the recent community grant and new library opening hours."
+        let article = "<article><p>\(prose)</p><p>More reporting appears in the original article.</p></article>"
+        XCTAssertFalse(LiveWebArticleExtractor.containsPublisherAccessWall("<header>\(account)</header>\(article)"))
+        XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<main>\(account)</main>"))
+        XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<article><p>\(prose)</p>\(account)</article>"))
+        XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall(#"<article data-paywall="true"><p>Unavailable.</p></article>"#))
+        XCTAssertTrue(LiveWebArticleExtractor.containsPublisherAccessWall("<header>\(account)</header><article><p>Sign in to continue reading</p></article>"))
+    }
+
     func testAppleNewsWSJResolvesRealPublisherAndFiltersInterstitialBoilerplate() throws {
         let legacyAppleNewsWSJ = LibraryItemViewModel(
             id: "legacy-apple-news-wsj",

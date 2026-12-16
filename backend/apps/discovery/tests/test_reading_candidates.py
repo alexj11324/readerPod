@@ -407,10 +407,11 @@ def test_source_exclusions_are_additive_and_apply_to_subdomains(client):
     make_articles(1, "blog.retired.example", start=2)
     make_articles(1, "wired.com", start=3)
     make_articles(1, "independent.example", start=4)
-    requested = [str(UUID(int=i)) for i in range(1, 5)]
-    assert ids(page(client, "verify", ids=requested)) == [1, 2, 4]
-    assert ids(page(client, exclude_domains=["WWW.Retired.Example"])) == [4]
-    assert ids(page(client, "verify", ids=requested, exclude_domains=["retired.example"])) == [4]
+    make_articles(1, "ft.com", start=5)
+    requested = [str(UUID(int=i)) for i in range(1, 6)]
+    assert ids(page(client, "verify", ids=requested)) == [1, 2, 3, 4]
+    assert ids(page(client, exclude_domains=["WWW.Retired.Example"])) == [3, 4]
+    assert ids(page(client, "verify", ids=requested, exclude_domains=["retired.example"])) == [3, 4]
 
 
 def test_d_a01_non_author_recent_not_selected_in_any_supplemental_lane(client):
