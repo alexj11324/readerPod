@@ -1,0 +1,26 @@
+# Ordinary Discover capture and continuation (#291)
+
+Normal scheduled RSS/Atom collection does not use preview allocation as an
+inventory or publisher limit. Keep every complete canonical eligible entry
+returned by the bounded transport, and preserve historical entries for the
+same editorial policy. Keep the existing paid review budget as a work pace,
+with fresh and already-waiting work interleaved. Never publish unassessed
+metadata from this path.
+
+A conditional response is usable only for the exact source and committed raw
+catalog coverage. An explicitly paginated feed checkpoints its next same-origin
+cursor in the existing source state after durable capture. The next scheduled
+collection resumes it; no unrelated origin request or page validator may stand
+in for the original head validator. Bytes lost to the wire limit, malformed
+structure, a blocked continuation and an interrupted fetch are incomplete, not
+proof of source totals. Reuse only the proven complete prefix, never a cut-off
+entry. No additional subscription, crawler, or recommendation pool is added.
+
+The existing daily reading work namespace keeps one active ordinary-capture
+checkpoint. Known input and a before-dispatch receipt survive uncertain
+acknowledgments. Reuse only a matching completed assessment. An ambiguous paid
+result remains item-scoped pending rather than silently billing that same
+evidence again, including across UTC rollover. Retain private work for a paused
+source without granting authority; do not restore work on a confirmed
+withdrawal. Compact only after the existing raw catalog, source state and
+catalog handoff contain the exact materialization.
