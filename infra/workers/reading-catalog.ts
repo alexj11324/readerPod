@@ -259,14 +259,18 @@ async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogP
       prior.etag === object.etag && prior.size === object.size) {
     snapshot = prior.snapshot;
   }
-  const age = Date.now() - Date.parse(snapshot?.run_completed_at || "");
-  if (!snapshot?.items?.length || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
-    throw new Error("reading_catalog_not_current");
-  }
+  assertCurrentCatalog(snapshot, day);
   if (pin && object && strongCatalogObject(object)) {
     pin.prior = { version: object.version, etag: object.etag, size: object.size, snapshot };
   }
   return snapshot;
+}
+
+function assertCurrentCatalog(snapshot: DiscoverCatalogSnapshot | undefined, day: string): asserts snapshot is DiscoverCatalogSnapshot {
+  const age = Date.now() - Date.parse(snapshot?.run_completed_at || "");
+  if (!snapshot?.items?.length || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
+    throw new Error("reading_catalog_not_current");
+  }
 }
 
 // Verify the particular source and article at the point of use. Unrelated cover
@@ -304,7 +308,12 @@ export function publicationReadingEvidence(env: DiscoverEnv, day: string, snapsh
   let currentDirectory: ReturnType<typeof activeReadingSources> | undefined;
   const facts = () => currentFacts ??= rssOnlyOrigins(env.CONTENT_BUCKET);
   const directory = () => currentDirectory ??= facts().then(facts => activeReadingSources(env, "active", facts));
-  const evidence = { snapshot, facts, directory };
+  let byUrl: Map<string, DiscoverCatalogArticle> | undefined;
+  const current = () => {
+    assertCurrentCatalog(snapshot, day);
+    return byUrl ??= new Map(snapshot.items.map(item => [item.canonical_url, item]));
+  };
+  const evidence = { current, facts, directory };
   return {
     directory, verify: (items: DiscoverCatalogArticle[]) =>
       verifyArticles(env, day, items, undefined, undefined, false, evidence),
@@ -315,7 +324,7 @@ async function verifyArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
   directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false,
   publication?: {
-    snapshot: DiscoverCatalogSnapshot;
+    current: () => ReadonlyMap<string, DiscoverCatalogArticle>;
     facts: () => ReturnType<typeof rssOnlyOrigins>;
     directory: () => ReturnType<typeof activeReadingSources>;
   },
@@ -326,10 +335,10 @@ async function verifyArticles(
   const candidates = articles.filter(i => !rssOnlyItem(i, facts));
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
-    const snapshot = publication?.snapshot ?? await readCatalogEvidence(env, day, pin);
+    const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
     const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env)) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
-    const current = new Map(snapshot.items.map(i => [i.canonical_url, i]));
+    const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {
       if (item.catalog_source_id || !canReadLink(item, env) || !active(item)) continue;
       const latest = current.get(item.canonical_url);

@@ -3159,3 +3159,30 @@ test("a competing publication during the single raw read still wins the pointer 
   assert.equal(replaced,true);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),winning);
 });
+
+test("the one publication snapshot cannot outlive its lease during a slow directory read",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  const started=Date.now();
+  let mockNow=started;
+  t.mock.method(Date,"now",()=>mockNow);
+  // Valid when read, stale by the time the current source directory returns.
+  f.snapshot.run_completed_at=new Date(started-26*3600_000+1).toISOString();
+  await f.save();
+  const existing=await f.bucket.get(PUBLISHED_READING_KEY);
+  const fetch1=globalThis.fetch;
+  let directoryReads=0;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/source-directory")||url.endsWith("/source-states")){
+      directoryReads++;
+      mockNow+=5;
+    }
+    return fetch1(input,init);
+  });
+  await assert.rejects(()=>f.execute(projection),/reading_catalog_not_current/);
+  assert.equal(directoryReads,1);
+  assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),existing);
+});
