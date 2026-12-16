@@ -767,6 +767,13 @@ def complete_document_upload(
     doc = ExtendedDocument.objects.filter(id=document_id, user=user).first()
     if doc is None:
         return None
+    if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+        return doc
+    if doc.article_id is not None and doc.status in {
+        ExtendedDocument.Status.READY,
+        ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+    }:
+        return doc
 
     data = raw_bytes if raw_bytes is not None else document_binary_store.get_bytes(doc.r2_binary_key)
     if data is None:

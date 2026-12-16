@@ -326,11 +326,23 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     assert resolve_locator_to_cfi(mappings, first["locator_id"]) == first["cfi"]
     assert content_store.get_json(doc.r2_locator_map_key) is not None
 
-    # Strict Zone C tenant isolation: Bob gets 404 on Alice's document
+    # Strict Zone C tenant isolation: Bob gets 404 on Alice's document metadata & download
     bob_get = ext_client.get(f"/documents/{doc_id}", headers=_auth("tok-bob"))
     assert bob_get.status_code == 404
+    assert ext_client.get(f"/documents/{doc_id}/download", headers=_auth("tok-bob")).status_code == 404
+    assert ext_client.get(f"/documents/{doc_id}/download").status_code == 401
+    alice_dl = ext_client.get(f"/documents/{doc_id}/download", headers=_auth("tok-alice"))
+    assert alice_dl.status_code == 200
+    assert alice_dl.content == epub_bytes
+    assert alice_dl.headers["Content-Type"] == "application/epub+zip"
+    assert "no-store" in alice_dl.headers["Cache-Control"]
 
-    # 3. DRM-encrypted EPUB -> cleanly rejected & binary deleted
+    # Idempotent retry of /complete on an already-ready EPUB succeeds without duplicate article errors
+    comp_retry = ext_client.post(f"/documents/{doc_id}/complete", headers=_auth("tok-alice"))
+    assert comp_retry.status_code == 202
+    assert comp_retry.json()["article_id"] == status_body["article_id"]
+
+    # 3. DRM-encrypted EPUB -> cleanly rejected & binary deleted (and retry stays drm_rejected)
     drm_epub = _build_sample_epub(encrypted=True)
     drm_sha = hashlib.sha256(drm_epub).hexdigest()
     up_drm = ext_client.post(
@@ -352,6 +364,11 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     assert comp_drm.json()["status"] == "failed"
     assert comp_drm.json()["error_code"] == "drm_encrypted_rejected"
     assert document_binary_store.get_bytes(drm_doc.r2_binary_key) is None
+    assert ext_client.get(f"/documents/{drm_doc_id}/download", headers=_auth("tok-alice")).status_code == 404
+    comp_drm_retry = ext_client.post(f"/documents/{drm_doc_id}/complete", headers=_auth("tok-alice"))
+    assert comp_drm_retry.status_code == 202
+    assert comp_drm_retry.json()["drm_status"] == "drm_rejected"
+    assert comp_drm_retry.json()["error_code"] == "drm_encrypted_rejected"
 
     # 4. DRM-free text PDF vs scanned PDF vs encrypted PDF
     text_pdf = _build_sample_pdf(has_text=True, encrypted=False)
@@ -370,6 +387,11 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     comp_pdf = ext_client.post(f"/documents/{pdf_doc.id}/complete", headers=_auth("tok-alice"))
     assert comp_pdf.json()["status"] == "ready"
     assert comp_pdf.json()["has_text_layer"] is True
+    pdf_dl = ext_client.get(f"/documents/{pdf_doc.id}/download", headers=_auth("tok-alice"))
+    assert pdf_dl.status_code == 200
+    assert pdf_dl.content == text_pdf
+    assert pdf_dl.headers["Content-Type"] == "application/pdf"
+    assert ext_client.get(f"/documents/{pdf_doc.id}/download", headers=_auth("tok-bob")).status_code == 404
 
     scanned_pdf = _build_sample_pdf(has_text=False, encrypted=False)
     up_scan = ext_client.post(
@@ -404,6 +426,7 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     comp_enc = ext_client.post(f"/documents/{enc_doc.id}/complete", headers=_auth("tok-alice"))
     assert comp_enc.json()["drm_status"] == "drm_rejected"
     assert comp_enc.json()["status"] == "failed"
+    assert ext_client.get(f"/documents/{enc_doc.id}/download", headers=_auth("tok-alice")).status_code == 404
     assert alice.id == enc_doc.user_id
 
 
