@@ -80,6 +80,13 @@ export async function activeReadingSources(
   const feedFamily = (value: string) => normalizeDiscoverDirectoryFeedKey(value).toLowerCase();
   const families = acquisitionSourceDomain ? new Set(rows.filter(row =>
     row.domain.trim().toLowerCase() === acquisitionSourceDomain).map(row => feedFamily(row.feed_url))) : null;
+  // The exact embedded index keeps its own domain in the merge, even
+  // when the PostgreSQL row accompanying its feed has a different label.
+  if (families) for (const source of CURATED_DISCOVER_SOURCES) {
+    if (source.adapter === "publication_index" && source.domain === acquisitionSourceDomain) {
+      families.add(feedFamily(source.feedUrl));
+    }
+  }
   const sourceRows = families ? rows.filter(row => families.has(feedFamily(row.feed_url))) : rows;
   const curated = families ? CURATED_DISCOVER_SOURCES.filter(row => families.has(feedFamily(row.feedUrl)))
     : CURATED_DISCOVER_SOURCES;

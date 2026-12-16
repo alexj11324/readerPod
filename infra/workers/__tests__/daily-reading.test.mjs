@@ -4071,3 +4071,40 @@ test("30 registered first-party queue jobs preserve all current authority checks
   const published = await f.read(PUBLISHED_READING_KEY);
   assert.deepEqual(new Set(published.items.map(i => i.canonical_url)), new Set(f.items.map(i => i.canonical_url)));
 });
+
+test("captured embedded publication-index source retains exact cross-labelled active peer", async t => {
+  const f = await setup(t, []);
+  const { PUBLICATION_INDEXES } = await import("../publication-index.ts");
+  const { sourceStateDigest } = await import("../discover.ts");
+  const source = PUBLICATION_INDEXES[0];
+  const peer = {...f.directory, feed_url: source.feedUrl, domain: "legacy-directory-label.example.org"};
+  const item = article("cross-label", {
+    canonical_url: "https://" + source.domain + "/world/example-analysis-2026-12-16/",
+    source_domain: source.domain, source_slug: source.slug, daily_feed_key: sourceStateDigest(source),
+  });
+  f.directoryRows = [peer];
+  const compare = async expected => {
+    const unscoped = await activeReadingSources(f.env, "active", undefined, "acquisition");
+    const scoped = await activeReadingSources(f.env, "active", undefined, "acquisition", source.domain);
+    assert.equal(unscoped(item, true), expected);
+    assert.equal(scoped(item, true), expected);
+  };
+  await compare(true);
+  f.directoryRows.push({...peer, feed_url: peer.feed_url + "#alias", slug:"inactive", is_active:false, is_withdrawn:true});
+  await compare(false);
+  // Mixed case in a path is folded only to keep its negative peer in the group,
+  // never to substitute that peer for an exact approved URL.
+  const scoped = {...peer, feed_url: "https://registered.example.org/Feed", domain: "registered.example.org"};
+  const mixedItem = article("path-case", {
+    canonical_url: "https://registered.example.org/articles/analysis",
+    source_domain: scoped.domain,
+    source_slug: scoped.slug + "-" + readingDigest(scoped.feed_url).slice(0, 16),
+    daily_feed_key: readingDigest(JSON.stringify([scoped.feed_url, scoped.domain, "rss"])),
+  });
+  f.directoryRows = [scoped, {...scoped, feed_url: "https://registered.example.org/feed",
+    slug: "inactive", domain: peer.domain, is_active:false,is_withdrawn:true}];
+  const all = await activeReadingSources(f.env, "active", undefined, "acquisition");
+  const relevant = await activeReadingSources(f.env, "active", undefined, "acquisition", scoped.domain);
+  assert.equal(all(mixedItem, true), true);
+  assert.equal(relevant(mixedItem, true), true);
+});
