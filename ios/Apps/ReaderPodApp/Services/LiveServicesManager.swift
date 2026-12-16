@@ -492,8 +492,10 @@ public enum LiveServicesManager {
             try Task.checkCancellation()
             let createdSessionID: String?
             switch result {
-            case .signIn(let signIn): createdSessionID = signIn.createdSessionId
-            case .signUp(let signUp): createdSessionID = signUp.createdSessionId
+            case .signIn(let signIn):
+                createdSessionID = signIn.status == .complete ? signIn.createdSessionId : nil
+            case .signUp(let signUp):
+                createdSessionID = signUp.status == .complete ? signUp.createdSessionId : nil
             }
             guard let receipt = activeGoogleSignInReceipt, receipt.confirms(createdSessionID: createdSessionID)
             else { throw AccountActionError.googleSignInIncomplete }
