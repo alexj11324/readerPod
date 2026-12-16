@@ -518,8 +518,22 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["is_withdrawn"] is True
 
 
-def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client, record_property):
+def _record_postgres_plan(query, name, record_property):
     import json
+
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return
+    plan = json.loads(query.explain(format="json", analyze=True))[0]
+    node = plan["Plan"]
+    record_property(name, {
+        "node": node["Node Type"], "index": node.get("Index Name"),
+        "rows": node["Actual Rows"], "milliseconds": plan["Execution Time"],
+    })
+
+
+def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_vetoes(catalog_sync_client, record_property):
     from time import perf_counter
 
     from django.db import connection
@@ -589,15 +603,10 @@ def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_v
         "acquisition_aliases": AuthorIdentity.objects.filter(platform="substack"),
     }
     for mode, query in aliases.items():
-        plan = json.loads(query.values_list("domain", "feed_url").explain(format="json", analyze=True))[0]
-        record_property(mode + "_existing_index", {
-            "node": plan["Plan"]["Node Type"], "index": plan["Plan"].get("Index Name"),
-            "rows": plan["Plan"]["Actual Rows"], "milliseconds": plan["Execution Time"],
-        })
+        _record_postgres_plan(query.values_list("domain", "feed_url"), mode + "_existing_index", record_property)
 
 
 def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client, record_property):
-    import json
 
     from apps.discovery.public_metadata import directory_feed_key
 
@@ -616,11 +625,7 @@ def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative
     for lookup, qs in probes.items():
         ids = qs.values_list("pk", flat=True)
         assert list(ids) == [left.pk]
-        plan = json.loads(ids.explain(format="json", analyze=True))[0]
-        record_property(lookup + "_existing_pgspec", {
-            "plan": plan["Plan"]["Node Type"], "rows": plan["Plan"]["Actual Rows"],
-            "milliseconds": plan["Execution Time"],
-        })
+        _record_postgres_plan(ids, lookup + "_existing_pgspec", record_property)
     scoped = catalog_sync_client.get(root, headers=_AUTH)
     assert scoped.status_code == 200 and scoped.json()["purpose"] == "acquisition"
     rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
