@@ -34,6 +34,11 @@ Related Issue: `#`
 
 ---
 
+## Replacing a Live Path? (Otherwise N/A)
+
+- **Cutover and retirement:** Name the one live path and the old routes, writers, jobs, or flags this change disables/removes. If a verified caller forces a temporary exception, link the cleanup issue and name its owner and removal date.
+- **Post-deploy evidence:** State how to confirm the new path serves requests and the old path no longer serves or writes. This evidence is collected after normal deployment, not a merge/deploy gate. Keep any destructive data cleanup separate.
+
 ## Regression Guard Added
 
 <!-- Mandatory for bugfix, incident, or reliability PRs. Every production incident must permanently eliminate its bug class. -->
