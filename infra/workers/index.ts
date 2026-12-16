@@ -89,6 +89,7 @@ import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
+import { finalDiscoverRecommendations, type ExposureCard } from "./discover-exposure";
 import {
   publishedReadingEventKey,
   handleDiscoverFeed,
@@ -3655,10 +3656,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
-              const filter = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
-              if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              const selection = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
+              if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
-              const payload = normalizeBackendDiscoverSectionPayload(raw, filter);
+              const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
+              if (selection.recommendationKeys && Array.isArray(payload.cards)) {
+                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], selection.recommendationKeys);
+                payload.items = payload.cards;
+              }
               // A backend continuation promises another candidate window, not
               // another public, undisputed article. Never turn a short page
               // into an implicit end or advertise an unverified aggregate.
