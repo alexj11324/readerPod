@@ -1770,24 +1770,40 @@ extension ReaderPodIsolatedJourneyUITests {
             XCTAssertTrue(app.staticTexts["Code copied"].firstMatch.waitForExistence(timeout: 3))
             XCTAssertEqual(button.frame.minY, before.minY, accuracy: 2, "Copy moved the reading position")
             if index == 0 { evidence(app, ax5 ? "Copy confirmation · AX5" : "Copy confirmation · Large") }
-            // A sliver at the bottom can be reported hittable while its tap is
-            // outside the usable reading viewport. Move the whole pin clear of
-            // the toolbar and confirmation overlay before opening the sheet.
-            let viewport = app.frame.insetBy(dx: 0, dy: app.frame.height * 0.23)
+            // Keep the pin vertically clear of the toolbar and toast. Its
+            // accessibility frame can extend slightly past the trailing edge.
+            @MainActor func noteHitPoint() -> XCUICoordinate? {
+                guard note.exists, note.isHittable else { return nil }
+                let pin = note.frame
+                let screen = app.frame
+                guard [pin, screen].allSatisfy({ frame in
+                    !frame.isEmpty && [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
+                }) else { return nil }
+                let viewport = screen.insetBy(dx: 2, dy: screen.height * 0.23)
+                guard pin.height >= 44, viewport.minY <= pin.minY, pin.maxY <= viewport.maxY else { return nil }
+                let visible = pin.intersection(viewport)
+                guard !visible.isNull, visible.width >= 44 else { return nil }
+                return note.coordinate(withNormalizedOffset: CGVector(
+                    dx: (visible.midX - pin.minX) / pin.width,
+                    dy: (visible.midY - pin.minY) / pin.height
+                ))
+            }
             for _ in 0..<7 {
-                if note.exists && note.isHittable && viewport.contains(note.frame) { break }
+                if noteHitPoint() != nil { break }
+                let screen = app.frame
+                let viewport = screen.insetBy(dx: 2, dy: screen.height * 0.23)
                 let direction: CGFloat = note.exists && note.frame.midY < viewport.minY ? 1 : -1
                 let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.51))
-                let end = start.withOffset(CGVector(dx: 0, dy: direction * app.frame.height * 0.24))
+                let end = start.withOffset(CGVector(dx: 0, dy: direction * screen.height * 0.24))
                 start.press(forDuration: 0.05, thenDragTo: end,
                             withVelocity: .slow, thenHoldForDuration: 0)
             }
             try require(note, "The fixture note pin must be reachable")
-            guard note.isHittable && viewport.contains(note.frame) else {
-                XCTFail("The whole note pin must be visible before tapping")
+            guard let hitPoint = noteHitPoint() else {
+                XCTFail("The fixture note pin must have a visible 44-point hit target before tapping; pin: \(note.frame), screen: \(app.frame)")
                 return
             }
-            note.tap()
+            hitPoint.tap()
             guard app.navigationBars["Edit Note"].firstMatch.waitForExistence(timeout: 8) else {
                 XCTFail("The note pin must open the Edit Note sheet")
                 return
