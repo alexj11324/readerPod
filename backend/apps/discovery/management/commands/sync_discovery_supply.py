@@ -483,7 +483,7 @@ def ingest_curated_feed(
 
     # The ordinary approved feed provides metadata, never generic reader access.
     if any(discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
-           for value in (curated.domain, discovery_source.feed_url)):
+           for value in (curated.domain, discovery_source.site_domain, discovery_source.feed_url)):
         stats.feeds_skipped_policy += 1
         return []
 
