@@ -1220,7 +1220,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(bareRes.hit, false, "Bare domain lookup MUST fail closed for multi-author publications");
   });
 
-  it("serves <100ms fresh Registry HIT with 0 fetches, and SWR STALE hit immediately while enqueueing author_enrich on IMPORT_QUEUE", async () => {
+  it("serves old complete author views with no enrichment and queues an incomplete author only once", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
     const ctx = createWaitUntilCtx();
@@ -1236,7 +1236,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       isPersonalSite: false,
     });
 
-    const freshIso = new Date().toISOString();
+    const freshIso = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
     const staleIso = new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString(); // 30h old (>= 24h)
 
     await saveAuthorRegistryRecord(
@@ -1319,7 +1319,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
 
       const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
 
-      // 1. Fresh hit via GET /v1/authors/resolve
+      // Old complete hit via GET /v1/authors/resolve
       const freshResp = await worker.fetch(
         new Request(
           "https://api.readerpod.app/v1/authors/resolve?domain=writer-cache.example&author=Ada%20Lovelace"
@@ -1327,6 +1327,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         env,
         ctx
       );
+      await ctx.flush();
+      assert.equal(queue.sent.length, 0);
       assert.equal(freshResp.status, 200);
       assert.equal(freshResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
       const freshData = await freshResp.json();
@@ -1338,28 +1340,77 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(freshData.author_id, freshId);
       assert.equal(queue.sent.length, 0);
 
-      // 2. Stale hit via GET /v1/authors/:authorId returns immediately with SWR + enqueues author_enrich
-      const staleResp = await worker.fetch(
-        new Request(`https://api.readerpod.app/v1/authors/${staleId}`),
-        env,
-        ctx
+      const byId = await worker.fetch(
+        new Request(`https://api.readerpod.app/v1/authors/${freshId}`), env, ctx
       );
       await ctx.flush();
-      assert.equal(staleResp.status, 200);
-      assert.equal(staleResp.headers.get("X-ReaderPod-Author-Cache"), "STALE");
-      const staleData = await staleResp.json();
-      assert.equal(staleData.author_id, staleId);
-      assert.equal(staleData.enrichment_layer, "registry_cache");
-      assert.equal(staleData.enrichment_status, "stale_refreshing");
-      assert.equal(staleData.stale_while_revalidate, true);
+      assert.equal(byId.status, 200);
+      assert.equal((await byId.json()).enrichment_status, "completed");
+      assert.equal(queue.sent.length, 0);
+
+      for (const route of [
+        `/v1/authors/${staleId}`,
+        "/v1/authors/resolve?domain=writer-cache.example&author=Grace%20Hopper",
+        `/v1/authors/${staleId}`,
+      ]) {
+        const response = await worker.fetch(new Request("https://api.readerpod.app" + route), env, ctx);
+        await ctx.flush();
+        assert.equal(response.status, 200);
+        const payload = await response.json();
+        assert.equal(payload.author_id, staleId);
+        assert.equal(payload.enrichment_layer, "registry_cache");
+        assert.equal(payload.stale_while_revalidate, false);
+      }
       assert.equal(queue.sent.length, 1);
       assert.equal(queue.sent[0].kind, "author_enrich");
       assert.equal(queue.sent[0].authorId, staleId);
-      assert.equal(queue.sent[0].trigger, "stale_revalidate");
+      assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
       assert.equal(externalFetchCount, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("continues delayed recovery for a failed cold-start stub without forcing enrichment", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const domain = "cold-start-writer.example";
+    const author = "Synthetic Writer";
+    const authorId = await computeDeterministicAuthorId({ domain, authorName: author, isPersonalSite: false });
+    const record = {
+      schema_version: 2,
+      author_id: authorId,
+      domain,
+      display_name: author,
+      normalized_name: "synthetic writer",
+      articles: [],
+      article_count: 0,
+      source: "cold_start_zero_verification",
+      enrichment_layer: "none",
+      enrichment_status: "failed",
+      bibliography_exhausted: false,
+    };
+    const poll = async () => {
+      const response = await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
+      await ctx.flush();
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).enrichment_status, "failed");
+    };
+
+    const now = new Date().toISOString();
+    await saveAuthorRegistryRecord(env, { ...record, cached_at: now, updated_at: now });
+    await poll();
+    assert.equal(queue.sent.length, 0);
+
+    const old = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
+    await saveAuthorRegistryRecord(env, { ...record, cached_at: old, updated_at: old });
+    await poll();
+    await poll();
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].forceRefresh, undefined);
   });
 
   it("fresh partial cache HIT schedules bounded incomplete bibliography revalidation with dedup cooldown and exhausts cleanly", async () => {
@@ -1460,10 +1511,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         "automatic forceRefresh must still respect dedup cooldown instead of repeatedly burning paid discovery"
       );
 
+      const oldDate = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
       await saveAuthorRegistryRecord(
         { CONTENT_BUCKET: bucket },
         {
           ...baseRecord,
+          cached_at: oldDate,
+          updated_at: oldDate,
           bibliography_exhausted: true,
           bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
         }
@@ -1472,6 +1526,9 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       await ctx.flush();
       const exhaustedData = await exhaustedResp.json();
       assert.equal(exhaustedData.bibliography_exhausted, true);
+      const byId = await worker.fetch(new Request(`https://api.readerpod.app/v1/authors/${authorId}`), env, ctx);
+      await ctx.flush();
+      assert.equal((await byId.json()).bibliography_exhausted, true);
       assert.equal(queue.sent.length, 2, "current-version legitimately exhausted sparse bibliographies must terminate without requeueing");
       assert.equal(externalFetchCount, 0);
     } finally {
@@ -4982,7 +5039,9 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+        bibliography_exhausted: true,
         author_id: knownAuthorId,
         domain: "essay-pub.example",
         display_name: "Clara Bell",
@@ -5004,8 +5063,8 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
         enrichment_layer: "native_signals",
         enrichment_status: "completed",
         identity_conflict: false,
-        cached_at: nowIso,
-        updated_at: nowIso,
+        cached_at: new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString(),
+        updated_at: new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString(),
       }
     );
 
@@ -5100,6 +5159,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     );
     assert.ok(davidEnrichMsg, "Discover feed must enqueue async author_enrich for unenriched visible author");
     assert.equal(davidEnrichMsg.trigger, "discover_feed");
+    assert.equal(queue.sent.filter((m) => m.kind === "author_enrich").length, 1);
   });
 
   it("refreshDiscoverCatalog enqueues author_enrich while keeping all zero_background_ai counters at 0", async () => {
@@ -5107,6 +5167,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     const queue = createMemoryQueue();
     const ctx = createWaitUntilCtx();
     const originalFetch = globalThis.fetch;
+    let newer = false;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
@@ -5115,8 +5176,8 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
             `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
               <title>Test Editorial</title>
               <item>
-                <title>Long-form Essay on Distributed Caches</title>
-                <link>https://test-feed.example/2026/caches</link>
+                <title>${newer ? "A Practical Guide to Fresh Cache Reads" : "Long-form Essay on Distributed Caches"}</title>
+                <link>https://test-feed.example/2026/${newer ? "fresh-reads" : "caches"}</link>
                 <dc:creator>Lina Morales</dc:creator>
                 <pubDate>Tue, 08 Dec 2026 09:00:00 GMT</pubDate>
                 <description>A detailed look at Cloudflare R2 read-through patterns.</description>
@@ -5128,7 +5189,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
         return new Response("Not Found", { status: 404 });
       };
 
-      const snap = await refreshDiscoverCatalog(
+      const refresh = (dailyRunDate) => refreshDiscoverCatalog(
         { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
         ctx,
         [
@@ -5144,8 +5205,9 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
             isActive: true,
           },
         ],
-        { force: true, dailyRunDate: "2026-12-09", enrichCovers: false }
+        { force: true, dailyRunDate, enrichCovers: false }
       );
+      const snap = await refresh("2026-12-09");
       await ctx.flush();
 
       assert.equal(snap.item_count, 1);
@@ -5162,6 +5224,38 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       assert.equal(marker.zero_background_ai.tts_calls, 0);
       assert.equal(marker.zero_background_ai.stt_calls, 0);
       assert.equal(marker.zero_background_ai.paid_search_calls, 0);
+
+      // A fresh work from the registered source is still collected even when
+      // the already-resolved author profile and archive need no repair.
+      const oldDate = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
+      await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, {
+        schema_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+        bibliography_exhausted: true,
+        author_id: await computeDeterministicAuthorId({ domain: "test-feed.example", authorName: "Lina Morales", isPersonalSite: false }),
+        domain: "test-feed.example",
+        display_name: "Lina Morales",
+        normalized_name: "lina morales",
+        is_personal_site: false,
+        avatar_source_url: "https://test-feed.example/lina.jpg",
+        avatar_source: "json_ld_author_image",
+        avatar_license: "first_party",
+        articles: [{ title: "Long-form Essay on Distributed Caches", url: "https://test-feed.example/2026/caches" }],
+        article_count: 1,
+        enrichment_status: "completed",
+        cached_at: oldDate,
+        updated_at: oldDate,
+      });
+      for (const key of bucket.store.keys()) {
+        if (key.startsWith("authors/enqueue-dedup/")) bucket.store.delete(key);
+      }
+      newer = true;
+      const incremental = await refresh("2026-12-10");
+      await ctx.flush();
+      assert.ok(incremental.items.some((item) => item.canonical_url === "https://test-feed.example/2026/fresh-reads"));
+      assert.equal(queue.sent.length, 1, "a new work is not evidence that the author needs re-enrichment");
+
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -5183,11 +5277,9 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       isPersonalSite: false,
     });
     const nowIso = new Date().toISOString();
-    await saveAuthorRegistryRecord(
-      { CONTENT_BUCKET: bucket },
-      {
+    const record = {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         author_id: authorId,
         domain: "longform-demo.example",
         display_name: "Elena Vance",
@@ -5211,8 +5303,8 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
         identity_conflict: false,
         cached_at: nowIso,
         updated_at: nowIso,
-      }
-    );
+    };
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, record);
 
     const html = `<!doctype html><html><head>
       <title>Durable Systems</title>
@@ -5224,18 +5316,19 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       <p>When author metadata is persisted in a shared registry, clients avoid redundant scrapes and render portraits on frame zero.</p>
     </article></body></html>`;
 
-    const resp = await handleWebExtract(
+    const extract = (slug) => handleWebExtract(
       new Request("https://api.readerpod.app/v1/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: "https://longform-demo.example/2026/durable-systems",
+          url: "https://longform-demo.example/2026/" + slug,
           html,
         }),
       }),
       { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
       ctx
     );
+    const resp = await extract("durable-systems");
     await ctx.flush();
 
     assert.equal(resp.status, 200);
@@ -5247,6 +5340,25 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     assert.equal(queue.sent[0].kind, "author_enrich");
     assert.equal(queue.sent[0].trigger, "extract");
     assert.equal(queue.sent[0].authorName, "Elena Vance");
+
+    for (const key of bucket.store.keys()) {
+      if (key.startsWith("authors/enqueue-dedup/")) bucket.store.delete(key);
+    }
+    const oldDate = new Date(Date.now() - 31 * 60 * 60 * 1000).toISOString();
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, {
+      ...record,
+      cached_at: oldDate,
+      updated_at: oldDate,
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+    });
+    const next = await extract("a-new-work-with-the-same-author");
+    await ctx.flush();
+    assert.equal(next.status, 200);
+    assert.equal((await next.json()).author_id, authorId);
+    assert.equal(queue.sent.length, 1, "an ordinary article view does not restart a complete author");
+
   });
 
   it("canonical dedupe strips pagination state only when the path already identifies the work", () => {

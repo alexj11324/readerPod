@@ -5789,8 +5789,11 @@ function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boo
   return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
 }
 
-function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
+export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord, isStale = false): boolean {
   if (rssOnlyPublication(record)) return false;
+  // A failed cold-start stub has a verified missing record, not a complete author.
+  // Preserve delayed recovery without forcing any ordinary warm-profile refresh.
+  if (record.enrichment_status === "failed") return isStale && record.source === "cold_start_zero_verification";
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
   // Precision healing is independent of the textual-count target: a registry can be inflated
   // to 20+ by false positives and still require one bounded attribution-verification pass.
@@ -5925,9 +5928,9 @@ async function enqueueIncompleteAuthorRevalidation(
   record: AuthorRegistryRecord,
   env: AuthorResolveEnv | undefined,
   ctx: ExecutionContext | undefined,
-  params?: { articleUrl?: string | null; handle?: string | null }
+  params?: { articleUrl?: string | null; handle?: string | null; isStale?: boolean }
 ): Promise<void> {
-  if (!shouldRevalidateIncompleteAuthorRecord(record)) return;
+  if (!shouldRevalidateIncompleteAuthorRecord(record, params?.isStale)) return;
   const legacyExhaustedStrategy =
     record.bibliography_exhausted === true &&
     (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
@@ -5944,7 +5947,7 @@ async function enqueueIncompleteAuthorRevalidation(
       // Strategy-upgrade revalidation uses a forced refresh when it runs, but still respects
       // the incomplete-revalidation negative cache. Automatic paid discovery must never bypass
       // cost dedup; only an explicit user-initiated refresh may do that.
-      forceRefresh: legacyExhaustedStrategy || precisionHealRequired,
+      forceRefresh: record.enrichment_status !== "failed" && (legacyExhaustedStrategy || precisionHealRequired),
       dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
     },
     ctx
@@ -11487,7 +11490,7 @@ export async function enrichAuthorAndPersist(
 // ============================================================================
 
 /**
- * `GET /v1/authors/:authorId` — O(1) <100ms Author Registry read with Stale-While-Revalidate.
+ * `GET /v1/authors/:authorId` — Author Registry read with bounded repair for incomplete records.
  */
 export async function handleAuthorById(
   request: Request,
@@ -11515,33 +11518,7 @@ export async function handleAuthorById(
     lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
   }
 
-  if (lookup.isStale) {
-    const enqueuePromise = enqueueAuthorEnrichJob(
-      env,
-      {
-        authorId: lookup.record.author_id,
-        domain: lookup.record.domain,
-        authorName: lookup.record.display_name,
-        trigger: "stale_revalidate",
-        forceRefresh: true,
-      },
-      ctx
-    ).catch(() => {});
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(enqueuePromise);
-    } else {
-      await enqueuePromise;
-    }
-    const stalePayload = formatRegistryRecordAsPayload(lookup.record, {
-      requestUrl: request.url,
-      env,
-      fromCache: true,
-      staleWhileRevalidate: true,
-    });
-    return buildAuthorJsonResponse(stalePayload, "STALE");
-  }
-
-  await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx);
+  await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx, { isStale: lookup.isStale });
 
   const freshPayload = formatRegistryRecordAsPayload(lookup.record, {
     requestUrl: request.url,
@@ -12607,7 +12584,7 @@ export async function handleAuthorArticlesPage(
 
 /**
  * `GET /v1/authors/resolve?domain=&author=&author_id=&handle=&url=&refresh=`
- * Registry-first (<100ms) read-through with 24h SWR, falling back on cold miss to
+ * Registry-first read-through, falling back on cold miss to
  * Layer 1 (RSSHub/Native RSS) -> Layer 2 (Firecrawl Cloud) -> Layer 3 (Registry + R2 Avatar CDN).
  */
 export async function handleAuthorResolve(
@@ -12651,37 +12628,10 @@ export async function handleAuthorResolve(
       if (lookup.didAutoHeal) {
         lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
       }
-      if (lookup.isStale) {
-        const enqueuePromise = enqueueAuthorEnrichJob(
-          env,
-          {
-            authorId: lookup.record.author_id,
-            domain: lookup.record.domain,
-            authorName: rawAuthor || lookup.record.display_name,
-            articleUrl: rawArticleUrl,
-            handle: rawHandle,
-            trigger: "stale_revalidate",
-            forceRefresh: true,
-          },
-          ctx
-        ).catch(() => {});
-        if (ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(enqueuePromise);
-        } else {
-          await enqueuePromise;
-        }
-        const stalePayload = formatRegistryRecordAsPayload(lookup.record, {
-          requestUrl: request.url,
-          env,
-          fromCache: true,
-          staleWhileRevalidate: true,
-        });
-        return buildAuthorJsonResponse(stalePayload, "STALE");
-      }
-
       await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx, {
         articleUrl: rawArticleUrl,
         handle: rawHandle,
+        isStale: lookup.isStale,
       });
 
       const freshPayload = formatRegistryRecordAsPayload(lookup.record, {

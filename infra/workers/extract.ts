@@ -4,7 +4,7 @@ import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
 import { parseHTML } from "linkedom/worker";
-import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { capturePostHogEvent, shouldRevalidateIncompleteAuthorRecord, type PostHogEnv } from "./authors";
 import {
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
@@ -4471,10 +4471,7 @@ async function hydrateExtractAuthorMetadata(
   // Enqueue async Layer 1 -> Layer 2 -> Layer 3 author enrichment via ctx.waitUntil (non-blocking!)
   const shouldEnqueue =
     Boolean(env?.IMPORT_QUEUE) &&
-    (!lookup.hit ||
-      lookup.isStale ||
-      !lookup.record?.avatar_r2_key ||
-      (lookup.record?.articles?.length || 0) < 3);
+    (!lookup.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record, lookup.isStale));
 
   if (shouldEnqueue && env?.IMPORT_QUEUE) {
     const enqueuePromise = enqueueAuthorEnrichJob(

@@ -1,7 +1,7 @@
 import { bodyAuthority, canCheckTogether, servingAuthority, wholeWindowAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain, type IndexCaptureContinuation } from "./publication-index";
-import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { capturePostHogEvent, shouldRevalidateIncompleteAuthorRecord, type PostHogEnv } from "./authors";
 import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
 import {
   computeCompositeAuthorId,
@@ -5022,11 +5022,7 @@ export async function refreshDiscoverCatalog(
           .filter((entry) => {
             if (isFeedOnlyPublisher(entry.domain)) return false;
             const hit = registryBatch.get(entry.mapKey);
-            return (
-              !hit?.hit ||
-              hit.isStale ||
-              !hit.record?.avatar_source_url
-            );
+            return !hit?.hit || !hit.record || shouldRevalidateIncompleteAuthorRecord(hit.record, hit.isStale);
           })
           .slice(0, 40);
 
@@ -5557,7 +5553,7 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
       !seenPending.has(mapKey) &&
       !isFeedOnlyPublisher(dom) &&
       isEnrichableDiscoverAuthor(authorName, dom) &&
-      (!lookup?.hit || lookup.isStale || !lookup.record?.avatar_source_url)
+      (!lookup?.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record, lookup.isStale))
     ) {
       seenPending.add(mapKey);
       pendingEnrichJobs.push({
