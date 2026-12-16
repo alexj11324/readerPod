@@ -668,25 +668,34 @@ public struct DiscoverDarkToastBar: View {
     public let undoTitle: String?
     public let onUndo: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(systemImage: String? = "checkmark.circle.fill", message: String, undoTitle: String? = nil, onUndo: (() -> Void)? = nil) {
         self.systemImage = systemImage; self.message = message; self.undoTitle = undoTitle; self.onUndo = onUndo
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
-            if let systemImage {
-                Image(systemName: systemImage)
-                    .font(.subheadline.weight(.semibold))
+        let accessibilitySize = dynamicTypeSize.isAccessibilitySize
+        let layout = accessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            HStack(alignment: accessibilitySize ? .firstTextBaseline : .center, spacing: 10) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+
+                Text(message)
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
+                    .lineLimit(accessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: accessibilitySize)
+                    .layoutPriority(accessibilitySize ? 1 : 0)
+
+                Spacer(minLength: accessibilitySize ? 0 : 8)
             }
-
-            Text(message)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
 
             if let undoTitle, let onUndo {
                 Button(action: onUndo) {
@@ -697,7 +706,7 @@ public struct DiscoverDarkToastBar: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.vertical, -10)
+                .padding(.vertical, accessibilitySize ? 0 : -10)
             }
         }
         .padding(.horizontal, 16)
