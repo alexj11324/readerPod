@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from botocore.exceptions import BotoCoreError, ClientError
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.extraction.models import ImportJob
@@ -57,14 +60,52 @@ def unreadable_web_import_status(
     return None
 
 
+def record_bodyless_web_verdict(article: CanonicalArticle, access_state: str, reason: str) -> None:
+    """Record a failed first capture without touching a populated or restricted article."""
+    if article.access_state not in {
+        CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.METADATA_ONLY,
+    }:
+        return
+    state = (
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
+        if access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
+        else CanonicalArticle.AccessState.METADATA_ONLY
+    )
+    if CanonicalArticle.objects.filter(
+        Q(r2_content_key__isnull=True) | Q(r2_content_key=""),
+        pk=article.pk,
+        access_state=article.access_state,
+        content_version=article.content_version,
+        r2_markdown_key="",
+        r2_sidecar_key="",
+        content_json__isnull=True,
+    ).update(access_state=state, fallback_reason=reason, updated_at=timezone.now()):
+        article.access_state = state
+        article.fallback_reason = reason
+
+
+@transaction.atomic
 def finish_unreadable_web_import(
-    item: LibraryItem, job: ImportJob, outcome: tuple[str, str, str], *, provider: str,
+    item: LibraryItem,
+    job: ImportJob,
+    outcome: tuple[str, str, str],
+    *,
+    provider: str,
+    latency_ms: int | None = None,
+    cost_units: float | None = None,
 ) -> ImportJob:
     item.import_status, job.status, job.error_category = outcome
     item.save(update_fields=["import_status"])
     job.provider_used = provider[:64]
     job.completed_at = job.completed_at or timezone.now()
-    job.save(update_fields=["status", "error_category", "provider_used", "completed_at"])
+    fields = ["status", "error_category", "provider_used", "completed_at"]
+    if latency_ms is not None:
+        job.latency_ms = max(0, int(latency_ms))
+        fields.append("latency_ms")
+    if cost_units is not None:
+        job.cost_units = max(0.0, float(cost_units))
+        fields.append("cost_units")
+    job.save(update_fields=fields)
     return job
 
 
@@ -87,6 +128,18 @@ def mark_import_job_extracted(
                     body = article_content_repo.read_article_content(article, requesting_user_id=item.user_id)
                 except TenantIsolationError:
                     body = None
+                except (BotoCoreError, ClientError, OSError, ValueError, TypeError, AttributeError):
+                    return finish_unreadable_web_import(
+                        item,
+                        job,
+                        (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, "stored_content_unavailable"),
+                        provider=job.provider_used or "stored_body",
+                    )
+            if body is not None and (
+                body.get("article_id") != str(article.id)
+                or body.get("content_version") != article.content_version
+            ):
+                body = None
             outcome = unreadable_web_import_status(
                 article.source_type, article.access_state, (body or {}).get("blocks") or [],
             )
@@ -125,9 +178,15 @@ def mark_import_job_extracted(
     )
     blocks = list(content_payload.get("blocks") or [])
     outcome = unreadable_web_import_status(article.source_type, extracted.access_state, blocks)
-    if outcome is not None and extracted.access_state != CanonicalArticle.AccessState.UNSUPPORTED_FORMAT:
+    if outcome is not None:
+        record_bodyless_web_verdict(article, extracted.access_state, outcome[2])
         return finish_unreadable_web_import(
-            item, job, outcome, provider=extracted.provider_used or "content_extraction",
+            item,
+            job,
+            outcome,
+            provider=extracted.provider_used or "content_extraction",
+            latency_ms=extracted.latency_ms,
+            cost_units=extracted.cost_units,
         )
     article_content_repo.write_article_content(
         article,

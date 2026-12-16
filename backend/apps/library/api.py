@@ -38,6 +38,7 @@ from apps.extraction.security import (
 from apps.library.import_processing import (
     article_has_stored_content,
     finish_unreadable_web_import,
+    record_bodyless_web_verdict,
     mark_import_job_extracted,
     unreadable_web_import_status,
 )
@@ -365,6 +366,7 @@ def _apply_preextracted_content(
         outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
         if outcome is None:
             return False
+        record_bodyless_web_verdict(article, preextracted.access_state, outcome[2])
         finish_unreadable_web_import(
             item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
         )
@@ -904,10 +906,12 @@ def import_content_url(
         try:
             mark_import_job_extracted(article=article, item=item, job=job)
         except Exception as exc:
-            job.status = ImportJob.Status.FAILED
-            job.error_category = type(exc).__name__[:64]
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "error_category", "completed_at"])
+            finish_unreadable_web_import(
+                item,
+                job,
+                (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, type(exc).__name__[:64]),
+                provider=job.provider_used or "",
+            )
 
     return Status(
         201,

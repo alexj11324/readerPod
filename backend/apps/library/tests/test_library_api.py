@@ -697,13 +697,17 @@ def test_import_does_not_confirm_unreadable_web_article(auth_client, monkeypatch
     job = ImportJob.objects.get(id=payload["import_job_id"])
     assert job.status == (ImportJob.Status.FAILED if unsupported else ImportJob.Status.FALLBACK)
     assert job.error_category == ("unsupported_format" if unsupported else "content_not_ready")
+    article = LibraryItem.objects.select_related("article").get(id=payload["library_item"]["id"]).article
+    assert article.access_state == ("unsupported_format" if unsupported else "metadata_only")
+    assert article.fallback_reason == job.error_category
     body = auth_client.get(f"/v1/library/items/{payload['library_item']['id']}/content", **headers)
     assert body.status_code == 404
     assert body.json()["code"] == "content_not_ready"
 
 
 @pytest.mark.django_db
-def test_first_web_save_reopens_existing_public_body_before_ready(auth_client):
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_first_web_save_reopens_existing_public_body_before_ready(auth_client, monkeypatch, read_fails):
     from apps.extraction.security import canonicalize_url
     from apps.library.storage import article_content_repo
 
@@ -719,12 +723,26 @@ def test_first_web_save_reopens_existing_public_body_before_ready(auth_client):
         "block_type": "paragraph", "plain_text": text,
     }])
     headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="idem-existing-body-first-save")
+    if read_fails:
+        def unavailable(*args, **kwargs):
+            raise OSError("synthetic stored body unavailable")
+
+        monkeypatch.setattr(article_content_repo, "read_article_content", unavailable)
+    initial = CanonicalArticle.objects.filter(pk=article.pk).values().get()
     resp = auth_client.post(
         "/v1/library/imports", data=json.dumps({"url": url, "saved_via": "manual"}),
         content_type="application/json", **headers,
     )
     assert resp.status_code == 201
     row = resp.json()["library_item"]
+    if read_fails:
+        assert row["import_status"] == "failed"
+        job = ImportJob.objects.get(id=resp.json()["import_job_id"])
+        assert job.status == ImportJob.Status.FAILED
+        assert job.error_category == "stored_content_unavailable"
+        assert job.completed_at is not None
+        assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == initial
+        return
     assert row["import_status"] == "ready"
     content = auth_client.get(f"/v1/library/items/{row['id']}/content", **headers)
     assert content.status_code == 200

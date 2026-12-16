@@ -127,4 +127,4 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 - [x] Reproduce and correct false READY results in trusted and queued web imports; verify complete Library API and import-processing suites on isolated PostgreSQL 17.
 - [ ] Verify the exact protected backend PR on ordinary existing CI. Record production publication separately when it occurs; do not gate the merge on a production receipt.
-- [ ] Verify the actual signed Discover, Reader, and Share/paste journeys on an eligible native candidate: owner-only body reopen, no success on pending/denial/storage failure and no new bookmark downgrade. Preserve historical data and verify offline first-open caching only where already authorized.
+- [ ] Verify the actual signed Discover, Reader, and Share/paste journeys on an eligible native candidate: owner-only body reopen, no success on pending/denial/storage failure and no new `LINK_ONLY` row on a failed full-text save. Preserve existing row state, tags, notes, and reading progress and verify offline first-open caching only where already authorized.
