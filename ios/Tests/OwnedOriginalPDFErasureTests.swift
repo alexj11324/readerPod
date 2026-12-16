@@ -1,0 +1,74 @@
+import Foundation
+import ReaderPodCore
+@testable import ReaderPod
+import XCTest
+
+final class OwnedOriginalPDFErasureTests: XCTestCase {
+    enum FixtureFailure: Error { case storageUnavailable }
+
+    func testVerifiedErasureRemovesOnlyTheCurrentOwnersOriginalPDF() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let a = String(repeating: "a", count: 64)
+        let b = String(repeating: "b", count: 64)
+        let source = "readerpod://local-pdf/same-file.pdf"
+        let contents = Data("%PDF-1.4 synthetic owner fixture".utf8)
+        let legacy = root.appendingPathComponent("same-file.pdf")
+        try contents.write(to: legacy)
+        try LocalPDFOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: a, root: root)
+        try LocalPDFOriginal(contents, temporaryDirectory: root).commit(canonicalURL: source, owner: b, root: root)
+        let aURL = try LocalPDFOriginal.url(for: source, owner: a, root: root)
+        let bURL = try LocalPDFOriginal.url(for: source, owner: b, root: root)
+        XCTAssertNotEqual(aURL, bURL)
+        XCTAssertEqual(try Data(contentsOf: aURL), contents)
+        XCTAssertEqual(try Data(contentsOf: bURL), contents)
+
+        let db = try ReaderPodDatabase.inMemory()
+        try db.setShareRecipient(a)
+        let job = UUID()
+        let response = Data("""
+        {"policy":"readerpod-erasure-v1","job_id":"\(job.uuidString)","status":"completed","apple_revocation":"revoked"}
+        """.utf8)
+        // Even a success-looking payload is not a terminal receipt on a 503.
+        XCTAssertThrowsError(try ErasureResponse.validated(response, statusCode: 503, expectedJob: job))
+        XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: b) {
+            XCTFail("A's active lease must not authorize B's PDF removal")
+            try LocalPDFOriginal.erase(owner: b, root: root)
+        })
+        XCTAssertThrowsError(try db.eraseVerifiedLibrary(owner: a) {
+            throw FixtureFailure.storageUnavailable
+        })
+        XCTAssertNoThrow(try db.scopedLibrary(.account(a)))
+        XCTAssertTrue(files.fileExists(atPath: aURL.path))
+        XCTAssertTrue(files.fileExists(atPath: bURL.path))
+
+        // Synthetic terminal receipt only; this test never contacts a real issuer.
+        let receipt = try ErasureResponse.validated(response, statusCode: 200, expectedJob: job)
+        XCTAssertEqual(receipt.status, .completed)
+        try db.eraseVerifiedLibrary(owner: a) {
+            try LocalPDFOriginal.erase(owner: a, root: root)
+        }
+        XCTAssertFalse(files.fileExists(atPath: aURL.path))
+        XCTAssertEqual(try Data(contentsOf: bURL), contents)
+        XCTAssertEqual(try Data(contentsOf: legacy), contents)
+        XCTAssertNoThrow(try LocalPDFOriginal.erase(owner: a, root: root))
+        XCTAssertThrowsError(try LocalPDFOriginal.erase(owner: "../invalid", root: root))
+        XCTAssertEqual(try Data(contentsOf: bURL), contents)
+    }
+
+    func testAbandonedFilesSelectionDoesNotKeepAStagedOriginal() throws {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: dir) }
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            let selection = try LocalPDFOriginal(Data("synthetic abandoned PDF".utf8), temporaryDirectory: dir)
+            try withExtendedLifetime(selection) {
+                XCTAssertEqual(try files.contentsOfDirectory(atPath: dir.path).count, 1)
+            }
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: dir.path), [])
+    }
+}

@@ -44,6 +44,7 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
     public let canonicalMarkdown: String?
     public let epubLocatorBridge: EPUBLocatorBridge?
     public let pdfOCRReport: PDFOCRDocumentReport?
+    var stagedPDFOriginal: LocalPDFOriginal? = nil
 
     public init(
         id: String = UUID().uuidString,
@@ -1585,18 +1586,10 @@ public enum LocalDocumentParser {
             .appendingPathComponent("PDFs", isDirectory: true)
     }
 
-    /// Resolves a preserved local PDF file URL from its canonical `readerpod://local-pdf/<id>.pdf` URL.
-    public static func localPDFURL(forCanonicalURL canonicalURL: String) -> URL? {
-        guard let url = URL(string: canonicalURL),
-              url.scheme?.lowercased() == "readerpod",
-              url.host?.lowercased() == "local-pdf" else {
-            return nil
-        }
-        let fileName = url.lastPathComponent
-        guard !fileName.isEmpty, fileName.lowercased().hasSuffix(".pdf") else {
-            return nil
-        }
-        return storedPDFDirectory()?.appendingPathComponent(fileName)
+    /// Resolves the archived original only for the explicitly supplied signed owner.
+    public static func localPDFURL(forCanonicalURL canonicalURL: String, owner: String) -> URL? {
+        guard let root = storedPDFDirectory() else { return nil }
+        return try? LocalPDFOriginal.url(for: canonicalURL, owner: owner, root: root)
     }
 
     /// Extracts selectable text from a local PDF via `PDFKit.PDFDocument` + `PDFTextLayerPolicy`
@@ -1658,9 +1651,9 @@ public enum LocalDocumentParser {
             pages: pages,
             report: report
         )
-        let storedFilename = archiveLocalPDFBinary(rawData, filename: filename)
+        let storedFilename = localPDFName(rawData, filename: filename)
 
-        return ImportedLibraryEntry(
+        var entry = ImportedLibraryEntry(
             title: title,
             author: author,
             domain: "local.pdf",
@@ -1673,6 +1666,8 @@ public enum LocalDocumentParser {
             canonicalMarkdown: assembled.markdown,
             pdfOCRReport: report
         )
+        entry.stagedPDFOriginal = try rawData.map { try LocalPDFOriginal($0) }
+        return entry
     }
 
     /// Hybrid Apple `PDFKit` + on-device `Vision` (`VNRecognizeTextRequest`) PDF importer.
@@ -1713,8 +1708,8 @@ public enum LocalDocumentParser {
             }
         }
 
-        let storedFilename = archiveLocalPDFBinary(rawData, filename: filename)
-        return ImportedLibraryEntry(
+        let storedFilename = localPDFName(rawData, filename: filename)
+        var entry = ImportedLibraryEntry(
             title: extracted.title,
             author: extracted.author,
             domain: "local.pdf",
@@ -1727,9 +1722,11 @@ public enum LocalDocumentParser {
             canonicalMarkdown: extracted.canonicalMarkdown,
             pdfOCRReport: extracted.report
         )
+        entry.stagedPDFOriginal = try LocalPDFOriginal(rawData)
+        return entry
     }
 
-    private static func archiveLocalPDFBinary(_ rawData: Data?, filename: String) -> String {
+    private static func localPDFName(_ rawData: Data?, filename: String) -> String {
         let slug = makeSlug(from: filename)
         let shortHash: String = {
             if let rawData, !rawData.isEmpty {
@@ -1738,20 +1735,7 @@ public enum LocalDocumentParser {
             }
             return String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
         }()
-        let storedFilename = "\(slug)-\(shortHash).pdf"
-        if let pdfData = rawData, !pdfData.isEmpty, let pdfDir = storedPDFDirectory() {
-            do {
-                try FileManager.default.createDirectory(at: pdfDir, withIntermediateDirectories: true)
-                let destination = pdfDir.appendingPathComponent(storedFilename)
-                if !FileManager.default.fileExists(atPath: destination.path) {
-                    try pdfData.write(to: destination, options: .atomic)
-                }
-            } catch {
-                // Keep text import working even if local binary archival encounters a filesystem error.
-                _ = error
-            }
-        }
-        return storedFilename
+        return "\(slug)-\(shortHash).pdf"
     }
 
     /// Parses plain text into paragraph `ContentBlock`s.
@@ -2529,6 +2513,16 @@ public extension ReaderPodAppStore {
                     itemsNotSaved += 1
                     highlightsNotSaved += entry.highlights.count
                     continue
+                }
+                if let original = entry.stagedPDFOriginal, let owner = scope.owner {
+                    do {
+                        guard let root = LocalDocumentParser.storedPDFDirectory() else {
+                            throw LocalPDFOriginal.Failure.invalidLocation
+                        }
+                        try original.commit(canonicalURL: source.key, owner: owner, root: root)
+                    } catch {
+                        detailsNotSaved += 1
+                    }
                 }
                 items.insert(created, at: 0)
                 savedBySource[source.key] = [created.toLocalRecord]

@@ -494,7 +494,8 @@ struct AccountSettingsView: View {
                     return
                 }
                 // Polling after sign-out is receipt-only. Never wipe a subsequent account.
-                if LiveServicesManager.currentUserID != nil {
+                let hasLocalOwner = LiveServicesManager.currentUserID != nil
+                if hasLocalOwner {
                     let owner = try LiveServicesManager.localErasureOwner(ticket)
                     try store.deleteAccountAndWipeLocalData(owner: owner)
                     userEmail = ""
@@ -505,12 +506,15 @@ struct AccountSettingsView: View {
                 }
                 try await ErasureTicketStore.shared.forget(ticket)
                 receiptLookup = .guest
-                activeInfoAlert = .message(
-                    title: "ReaderPod Account Deleted",
-                    message: result == .manual
-                        ? "Remove ReaderPod’s Apple access in Settings › your name › Sign in with Apple › ReaderPod. Any App Store subscription must be canceled separately."
-                        : "Your account and data were deleted. Any App Store subscription must be canceled separately."
-                )
+                let message: String
+                if result == .manual {
+                    message = "Remove ReaderPod’s Apple access in Settings › your name › Sign in with Apple › ReaderPod. Any App Store subscription must be canceled separately."
+                } else if hasLocalOwner {
+                    message = "Your account and data were deleted. Any App Store subscription must be canceled separately."
+                } else {
+                    message = "Your account deletion was confirmed. This signed-out check did not clear local files. Any App Store subscription must be canceled separately."
+                }
+                activeInfoAlert = .message(title: "ReaderPod Account Deleted", message: message)
             } catch {
                 activeInfoAlert = .message(
                     title: "Unable to Confirm Deletion",

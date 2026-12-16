@@ -147,6 +147,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - **SC-004 (Entitlement Integrity & Zero Data Loss)**: 100% of Pro-gated backend requests enforce PlanetScale Postgres RevenueCat state (0 client-flag bypasses); 100% of user library items, highlights, notes, tags, history, and export capabilities remain intact across Airplane Mode, expiration, cancellation, and refund transitions.
 - **SC-005 (Complete Open Data Export)**: Exported ZIP archives pass schema and SHA-256 validation, contain 100% of the user's Zone B library items, highlights, notes (`locator_id` preserved), reading/listening progress, and RSS OPML, and expire automatically from R2 within 24 hours.
 - **SC-006 (Verifiable Complete Erasure)**: Post-erasure audit checks confirm 0 remaining PostgreSQL rows across all Zone B/Zone C user tables, 0 remaining R2 objects under `private/<user_id>/` and `exports/<user_id>/`, Clerk user deletion confirmed, Zone A public catalog intact, and local iOS/iPadOS `GRDB.swift` + `CoreSpotlight` wiped clean.
+  - Newly archived original PDFs belong only to the verified signed holder's local account directory. Delete that exact directory only after the terminal receipt with the same owner. Never infer ownership or purge the shared historic original folder.
 
 ## Assumptions
 

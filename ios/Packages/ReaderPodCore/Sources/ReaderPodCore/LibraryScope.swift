@@ -149,13 +149,14 @@ extension ReaderPodDatabase {
     /// The app calls this ONLY on verified terminal deletion, with the
     /// exact digest captured from the original signed identity. A device
     /// transition, including a guest receipt check, is never erasure.
-    public func eraseVerifiedLibrary(owner: String) throws {
+    public func eraseVerifiedLibrary(owner: String, eraseOwnedOriginals: () throws -> Void = {}) throws {
         guard owner.utf8.count == 64, owner.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw LibrarySyncError.staleCommit }
         try dbWriter.write { db in
             guard try LibraryScope.recipient(db) == owner else {
                 throw LibrarySyncError.staleCommit
             }
+            try eraseOwnedOriginals()
             let records = try LocalLibraryRecord.fetchAll(db, sql: """
                 SELECT * FROM local_library_items WHERE readOwnerKey=?
                 """, arguments: [owner])
