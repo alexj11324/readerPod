@@ -250,6 +250,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
   it("Fixture 1b (NYT markdown fallback via Exa/Firecrawl/Apify): promotes hero_image_url to cover block with zero duplication", async () => {
     const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
     const originalFetch = globalThis.fetch;
+    let returnedUrl = url;
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (target.includes("nytimes.com")) {
@@ -259,7 +260,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
         return Response.json({
           results: [
             {
-              url,
+              url: returnedUrl,
               title: "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
               author: "Shane Goldmacher",
               publishedDate: "2026-04-05T09:00:00Z",
@@ -307,6 +308,12 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
       assert.equal(data.quality_signals.has_cover_image, true);
       assert.equal(data.quality_signals.extracted_image_count, 2);
+      returnedUrl = "https://www.nytimes.com/2026/04/05/us/politics/different.html";
+      const different = await (await handleWebExtract(makeExtractRequest({ url }), {
+        EXA_API_KEY: "test-exa-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      })).json();
+      assert.equal(different.fallback_reason, "article_identity_conflict");
+      assert.deepEqual(different.blocks, []);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -743,6 +750,32 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(lateRepoint.access_state, "fetch_failed");
       assert.equal(lateRepoint.fallback_reason, "publisher_redirect_unverified");
       assert.deepEqual(lateRepoint.blocks, []);
+      globalThis.fetch = async () => assert.fail("supplied HTML must not contact a provider");
+      const foreign = publicHtml.replace(
+        "</head>", '<link rel="canonical" href="https://different.example/articles/other"></head>',
+      );
+      const wrong = await (await handleWebExtract(makeExtractRequest({ url, html: foreign }))).json();
+      assert.equal(wrong.access_state, "fetch_failed");
+      assert.equal(wrong.fallback_reason, "article_identity_conflict");
+      assert.deepEqual(wrong.blocks, []);
+      const foreignOG = publicHtml.replace(
+        "</head>", '<meta property="og:url" content="https://different.example/articles/other"></head>',
+      );
+      const wrongOG = await (await handleWebExtract(makeExtractRequest({ url, html: foreignOG }))).json();
+      assert.equal(wrongOG.fallback_reason, "article_identity_conflict");
+      assert.deepEqual(wrongOG.blocks, []);
+      const otherArticle = publicHtml.replace(
+        "</head>", '<link rel="canonical" href="/news/world/article/1000003/different"></head>',
+      );
+      const wrongSameSite = await (await handleWebExtract(makeExtractRequest({ url, html: otherArticle }))).json();
+      assert.equal(wrongSameSite.fallback_reason, "article_identity_conflict");
+      assert.deepEqual(wrongSameSite.blocks, []);
+      const sameIdentity = publicHtml.replace(
+        "</head>", '<link rel="canonical" href="https://scmp.com/news/world/article/1000002/synthetic-restricted/?utm_source=fixture#part"></head>',
+      );
+      const ordinaryAlias = await (await handleWebExtract(makeExtractRequest({ url, html: sameIdentity }))).json();
+      assert.equal(ordinaryAlias.access_state, "public_full");
+      assert.ok(ordinaryAlias.blocks.length > 0);
     } finally { globalThis.fetch = oldFetch; }
   });
 

@@ -226,7 +226,7 @@ def test_extraction_service_respects_explicit_admin_blocklist_without_http_fetch
 
 
 @pytest.mark.parametrize("host", ["www.scmp.com", "www.wsj.com", "www.nytimes.com"])
-@pytest.mark.parametrize("kind", ["open", "paid", "http401", "http403"])
+@pytest.mark.parametrize("kind", ["open", "paid", "http401", "http403", "foreign", "foreign_og", "other_article", "alias"])
 def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
     fetcher = _RecordingArticleFetcher()
     original = fetcher.fetch
@@ -241,6 +241,17 @@ def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
             )
         elif kind.startswith("http"):
             result.status_code = int(kind[4:])
+        elif kind == "foreign_og":
+            result.html = result.html.replace(
+                "</head>", '<meta property="og:url" content="https://different.example/articles/other"></head>',
+            )
+        elif kind in {"foreign", "other_article", "alias"}:
+            href = {
+                "foreign": "https://different.example/articles/other",
+                "other_article": "/article/different",
+                "alias": f"https://{host.removeprefix('www.')}/article/example/?utm_source=test#part",
+            }[kind]
+            result.html = result.html.replace("</head>", f'<link rel="canonical" href="{href}"></head>')
         return result
 
     fetcher.fetch = fetch
@@ -251,10 +262,42 @@ def test_actual_publisher_restriction_is_not_a_readerpod_paywall(host, kind):
     result = service.extract(f"https://{host}/article/example")
     assert result.paywall_policy == "open_web"
     assert len(fetcher.calls) == 1 and firecrawl.calls == []
-    if kind == "open":
+    if kind in {"open", "alias"}:
         assert result.access_state == "public_full"
         assert result.blocks
     else:
         assert result.access_state == "fetch_failed"
-        assert result.fallback_reason == "publisher_restricted"
+        assert result.fallback_reason == (
+            "article_identity_conflict" if kind in {"foreign", "foreign_og", "other_article"} else "publisher_restricted"
+        )
         assert result.blocks == []
+
+
+def test_fallback_cannot_substitute_a_different_article():
+    target = "https://scmp.com/article/expected"
+    primary = _RecordingArticleFetcher()
+    primary_ok = primary.fetch
+
+    def temporarily_unavailable(url, *, timeout_seconds=15.0):
+        result = primary_ok(url, timeout_seconds=timeout_seconds)
+        result.status_code = 503
+        return result
+
+    primary.fetch = temporarily_unavailable
+    fallback = _RecordingArticleFetcher()
+    fallback.provider_name = "firecrawl_local"
+    fallback_ok = fallback.fetch
+
+    def other_article(url, *, timeout_seconds=15.0):
+        result = fallback_ok(url, timeout_seconds=timeout_seconds)
+        result.canonical_url = "https://scmp.com/article/unrelated"
+        return result
+
+    fallback.fetch = other_article
+    service = ContentExtractionService(primary_fetcher=primary, firecrawl_local_provider=fallback)
+    result = service.extract(target)
+    assert primary.calls == [target]
+    assert fallback.calls == [target]
+    assert result.access_state == "fetch_failed"
+    assert result.canonical_url == target
+    assert result.blocks == []

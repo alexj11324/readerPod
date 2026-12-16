@@ -1,4 +1,5 @@
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
+import { canonicalizeUrl } from "./article-identity";
 import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
@@ -288,10 +289,13 @@ function parsePositiveInt(raw: string | null | undefined): number | null {
   return value > 0 ? value : null;
 }
 
+function documentCanonicalClaim(doc: Document): string | null {
+  return doc.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim() ||
+    getMetaContent(doc, ["og:url", "twitter:url"]) || null;
+}
+
 function canonicalDocumentUrl(doc: Document, effectiveUrl: string): string {
-  const canonicalLink = doc.querySelector('link[rel="canonical"]')?.getAttribute("href") || null;
-  const ogUrl = getMetaContent(doc, ["og:url", "twitter:url"]);
-  const resolved = resolveHttpUrl(canonicalLink || ogUrl || effectiveUrl, effectiveUrl);
+  const resolved = resolveHttpUrl(documentCanonicalClaim(doc) || effectiveUrl, effectiveUrl);
   if (!resolved) return effectiveUrl;
   const safe = validateSafePublicHttpUrl(resolved, effectiveUrl);
   if (!safe.ok) return effectiveUrl;
@@ -2218,12 +2222,31 @@ export class PublicArticleShortfall extends Error {
   }
 }
 
-export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string, publicOnly = false): Promise<WebExtractResponse> {
+class ConflictingArticleIdentityError extends Error {}
+
+function readingArticleIdentity(url: string): string | null {
+  const canonical = canonicalizeUrl(url);
+  if (!canonical) return null;
+  const normalized = new URL(canonical);
+  normalized.hostname = normalized.hostname.replace(/^www\./, "");
+  return normalized.href;
+}
+
+export async function extractArticleFromHtml(
+  rawHtml: string, effectiveUrl: string, publicOnly = false, enforceOriginIdentity = false,
+): Promise<WebExtractResponse> {
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
   const isWeChat = cleanHost.includes("weixin.qq.com");
 
   const { document: origDoc } = parseHTML(rawHtml);
+  const canonicalClaim = documentCanonicalClaim(origDoc);
+  if (enforceOriginIdentity && canonicalClaim) {
+    const claimed = validateSafePublicHttpUrl(canonicalClaim, effectiveUrl);
+    if (!claimed.ok || readingArticleIdentity(claimed.url.href) !== readingArticleIdentity(effectiveUrl)) {
+      throw new ConflictingArticleIdentityError("article_identity_conflict");
+    }
+  }
   const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
 
   // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
@@ -3272,6 +3295,7 @@ async function buildExtractResponseFromMarkdown(params: {
     sidecar,
     blocks,
     quality_signals: qualitySignals,
+    canonical_url: params.effectiveUrl,
     extractor_provider: params.provider,
   };
 }
@@ -3833,9 +3857,10 @@ async function fetchFirecrawlLocalFallback(
     let best: WebExtractResponse | null = null;
     if (data.html?.trim()) {
       try {
-        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl, false, true);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl_local");
-      } catch {
+      } catch (error) {
+        if (error instanceof ConflictingArticleIdentityError) return null;
         // Fall through to markdown formatter
       }
     }
@@ -3890,7 +3915,7 @@ async function fetchCfBrowserRunFallback(
       html = await resp.text();
     }
     if (!html.trim()) return null;
-    const extracted = await extractArticleFromHtml(html, targetUrl);
+    const extracted = await extractArticleFromHtml(html, targetUrl, false, true);
     return {
       ...extracted,
       extractor_provider: "cf_browser_run",
@@ -4015,9 +4040,10 @@ async function fetchFirecrawlFallback(
     let best: WebExtractResponse | null = null;
     if (data.html?.trim()) {
       try {
-        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl, false, true);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl");
-      } catch {
+      } catch (error) {
+        if (error instanceof ConflictingArticleIdentityError) return null;
         // Fall through to markdown formatter
       }
     }
@@ -4061,9 +4087,10 @@ async function fetchApifyCrawlerFallback(
   let best: WebExtractResponse | null = null;
   if (crawled.html?.trim()) {
     try {
-      const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl);
+      const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl, false, true);
       best = mergeFallbackMetadata(fromHtml, meta, "apify_crawler");
-    } catch {
+    } catch (error) {
+      if (error instanceof ConflictingArticleIdentityError) return null;
       // Fall through to markdown formatter
     }
   }
@@ -4748,7 +4775,7 @@ export async function handleWebExtract(
           );
         }
 
-        const domExtracted = await extractArticleFromHtml(html, effectiveUrl);
+        const domExtracted = await extractArticleFromHtml(html, effectiveUrl, false, true);
         stage1Result = {
           ...domExtracted,
           extractor_provider: domExtracted.extractor_provider ?? "dom_readability",
@@ -4772,6 +4799,9 @@ export async function handleWebExtract(
 
     // The approved resolver owns redirect following. If a subsequent
     // direct read now redirects, do not grant a broader second route.
+    if (stage1Error instanceof ConflictingArticleIdentityError) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "article_identity_conflict");
+    }
     if (stage1Error instanceof HttpStatusError && stage1Error.status >= 300 && stage1Error.status < 400) {
       return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "publisher_redirect_unverified");
     }
@@ -4903,6 +4933,10 @@ export async function handleWebExtract(
       throw stage1Error ?? new Error("Extraction failed across all configured providers");
     }
 
+    // A renderer or text provider cannot silently substitute another article.
+    if (bestResult.canonical_url && readingArticleIdentity(bestResult.canonical_url) !== readingArticleIdentity(effectiveUrl)) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "article_identity_conflict");
+    }
     // Provider output never grants access that the actual article has denied.
     if (bestResult.access_state === "paywall_preview" || bestResult.access_state === "paywall_direct") {
       return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined);
