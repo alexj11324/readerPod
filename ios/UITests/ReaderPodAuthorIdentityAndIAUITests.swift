@@ -21,6 +21,20 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         }
     }
 
+    /// Optional screenshot for issue #342; never changes the required AX lookup below.
+    @MainActor
+    private func captureAddSourcesContext(route: String) {
+        guard ProcessInfo.processInfo.environment["READERPOD_ADD_SOURCES_AX_DIAGNOSTIC"] == "screenshot" else {
+            return
+        }
+        XCTContext.runActivity(named: "#342 Add Sources diagnostic: \(route)") { activity in
+            let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            screenshot.name = "#342 \(route) before picker lookup"
+            screenshot.lifetime = .keepAlways
+            activity.add(screenshot)
+        }
+    }
+
     @MainActor
     func testInboxDirectOneTapAddSources_AndTabSeparation_AndCleanDismiss() throws {
         app.launchArguments = ["--acceptance-screen", "inbox"]
@@ -33,6 +47,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
         // 1-tap + directly enters unified Add Sources without forcing detour through Following
         addBtn.tap()
+        captureAddSourcesContext(route: "inbox")
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
@@ -71,6 +86,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
         // Following + opens the EXACT SAME unified Add Sources sheet
         followingAddBtn.tap()
+        captureAddSourcesContext(route: "following")
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
         XCTAssertTrue(tabPicker.waitForExistence(timeout: 6), "Following + must open the unified Add Sources sheet")
@@ -83,6 +99,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     func testAddSourcesWriterSelectionOpensAuthorDetail_AndPassesAccessibilityAudit() throws {
         app.launchArguments = ["--acceptance-screen", "add_sources"]
         app.launch()
+        captureAddSourcesContext(route: "direct")
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         XCTAssertTrue(tabPicker.waitForExistence(timeout: 8))
