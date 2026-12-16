@@ -38,3 +38,7 @@ Populate during `T026` before locking hard production SLAs:
 ## Joined reading lifecycle
 
 Run the [joint scenarios](../002-discover-and-cold-start/verification-plan.md) against saved, offline and unsaved paths. Verify actual second-device readback, not just optimistic state.
+
+## Reuse of an existing readable save (#9)
+
+Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ordinary Clerk import replay must return the exact saved receipt with no origin request, provider call or new Library/job row; an internal miss preserves normal extraction. Verify empty body, wrong owner, private capture and unsupported backend have no new positive path. These tests do not authorize a live import or provider replay.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import worker, { setContainerFetchForTests } from "../index.ts";
+import worker, { handleLibraryImportWithEdgeSSOT, setContainerFetchForTests } from "../index.ts";
 
 describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports)", () => {
   it("enriches public POST /v1/library/imports with Defuddle preextracted_content + X-Worker-Secret and strips untrusted client preextracted_content", async () => {
@@ -46,6 +46,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       const bodyText = await req.text();
       capturedContainerCalls.push({
         url: req.url,
@@ -116,6 +117,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -159,6 +161,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -193,6 +196,94 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     } finally {
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+
+describe("same-owner readable replay before origin", () => {
+  it("keeps the internal lookup off the public route and uses no origin on an exact hit", async () => {
+    const origin = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async () => { calls.push("origin"); throw new Error("unexpected origin"); };
+    setContainerFetchForTests(async (req) => {
+      calls.push(new URL(req.url).pathname);
+      assert.equal(req.headers.get("X-ReaderPod-Api-User-Id"), null);
+      assert.equal(req.headers.get("Authorization"), "Bearer fixture-clerk");
+      assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
+      assert.equal(req.headers.get("X-Worker-Secret"), "fixture-import-secret");
+      assert.equal((await req.json()).preextracted_content, undefined);
+      return Response.json({ deduplicated: true }, { status: 200 });
+    });
+    const request = (suffix = "") => new Request("https://api.getreaderpod.app/v1/library/imports" + suffix, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "same-owner-001", "Authorization": "Bearer fixture-clerk" },
+      body: JSON.stringify({ url: "https://example-journal.org/essays/cached", saved_via: "manual" }),
+    });
+    const env = { WORKER_SHARED_SECRET: "fixture-import-secret" };
+    try {
+      assert.equal((await worker.fetch(request("/existing-readable"), env, { waitUntil() {} })).status, 404);
+      assert.deepEqual(calls, []);
+      const hit = await handleLibraryImportWithEdgeSSOT(request(), env, { waitUntil() {} });
+      assert.equal(hit.status, 200);
+      assert.deepEqual(await hit.json(), { deduplicated: true });
+      assert.deepEqual(calls, ["/v1/library/imports/existing-readable"]);
+    } finally {
+      setContainerFetchForTests(null);
+      globalThis.fetch = origin;
+    }
+  });
+
+  it("does not begin origin after a late lookup misses and normal fallback was forwarded", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalSetTimeout = globalThis.setTimeout;
+    let cutoff;
+    let releaseLookup;
+    let enteredLookup;
+    const held = new Promise((resolve) => { releaseLookup = resolve; });
+    const entered = new Promise((resolve) => { enteredLookup = resolve; });
+    const calls = [];
+    globalThis.fetch = async () => { calls.push("origin"); throw new Error("unexpected origin"); };
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+      if (ms !== 8_000) return originalSetTimeout(fn, ms, ...rest);
+      cutoff = fn;
+      return originalSetTimeout(() => {}, 60_000);
+    };
+    setContainerFetchForTests(async (req) => {
+      const path = new URL(req.url).pathname;
+      calls.push(path);
+      if (path.endsWith("/existing-readable")) {
+        enteredLookup();
+        await held;
+        return new Response(null, { status: 404 });
+      }
+      return Response.json({ deduplicated: false }, { status: 201 });
+    });
+    try {
+      const pending = handleLibraryImportWithEdgeSSOT(new Request("https://api.getreaderpod.app/v1/library/imports", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer fixture-clerk" },
+        body: JSON.stringify({ url: "https://example-journal.org/essays/slow", saved_via: "manual" }),
+      }), { WORKER_SHARED_SECRET: "fixture-import-secret" }, { waitUntil() {} });
+      let harnessTimeout;
+      try {
+        await Promise.race([entered, new Promise((_, reject) => {
+          harnessTimeout = originalSetTimeout(() => reject(new Error("lookup not reached")), 2_000);
+        })]);
+      } finally {
+        clearTimeout(harnessTimeout);
+      }
+      assert.equal(typeof cutoff, "function");
+      cutoff();
+      assert.equal((await pending).status, 201);
+      releaseLookup();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(calls, ["/v1/library/imports/existing-readable", "/v1/library/imports"]);
+    } finally {
+      releaseLookup();
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+      globalThis.setTimeout = originalSetTimeout;
     }
   });
 });

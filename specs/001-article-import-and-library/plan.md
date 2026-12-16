@@ -97,3 +97,7 @@ No Constitution violations requiring exception justification. All P0 technology 
 ## Joined reading lifecycle
 
 Resolve actual operation receipts before reconciliation. Use the existing account-scoped save, article and sync stream. One transition applies to direct PATCH and sync. Position, status, history and Queue are distinct. Test both app and share-extension ingress against the [joined contract](../002-discover-and-cold-start/contracts/reading-lifecycle.md).
+
+## Reuse of an existing readable save (#9)
+
+After existing URL and extraction access checks, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss or an older backend without this internal lookup continues the existing extraction/import path. No new cache, public endpoint or migration.

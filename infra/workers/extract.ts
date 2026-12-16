@@ -4539,7 +4539,8 @@ export function withheldReading(allowed: false | null) {
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  existingImport?: () => Promise<Response | null>
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4613,6 +4614,11 @@ export async function handleWebExtract(
         if (automatic && stored) return withheldReading(false);
       }
       if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
+    }
+
+    if (existingImport && body.context === "import" && activePolicy.decision === "open") {
+      const prior = await existingImport();
+      if (prior) return prior;
     }
 
     // Unified URL Resolution Stage (Issue #37):
