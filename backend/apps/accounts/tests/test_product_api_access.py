@@ -120,3 +120,45 @@ def test_first_login_is_explicit_idempotent_and_cannot_resurrect_a_fenced_owner(
     }, key, algorithm="RS256")
     assert enroll({"Authorization": f"Bearer {possible_legacy_token}"}).status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id=possibly_erased_subject).exists()
+
+
+@pytest.mark.django_db
+def test_issued_product_receipts_require_and_report_the_actual_paired_artifact(client, settings, monkeypatch):
+    settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
+    settings.CLERK_ISSUER = "https://fixture.invalid"
+    settings.CLERK_AUDIENCE = "readerpod-fixture"
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
+    artifact = "a" * 64
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: artifact)
+    subject = "fixture-pair-first-login"
+    token = jwt.encode({
+        "sub": subject, "iss": settings.CLERK_ISSUER, "aud": settings.CLERK_AUDIENCE,
+        "exp": int(timezone.now().timestamp()) + 300,
+    }, key, algorithm="RS256")
+    auth = {"Authorization": f"Bearer {token}"}
+    expected = "X-ReaderPod-Expected-Django-Artifact"
+    observed = "X-ReaderPod-Django-Artifact"
+    begin = "/v1/users/session/initialize"
+    probe = "/v1/internal/accounts/product-session"
+
+    for supplied in (auth, auth | {expected: "b" * 64}):
+        denied = client.post(begin, "{}", content_type="application/json", headers=supplied)
+        assert denied.status_code == 503
+        assert denied["Cache-Control"] == "private, no-store"
+        assert observed not in denied.headers
+    assert not UserProfile.objects.filter(clerk_user_id=subject).exists()
+    assert client.get(probe, headers=auth | {expected: artifact}).status_code == 401
+
+    exact = auth | {expected: artifact}
+    initialized = client.post(begin, "{}", content_type="application/json", headers=exact)
+    assert initialized.status_code == 200 and initialized[observed] == artifact
+    assert initialized.json() == {"policy": "readerpod-account-v1", "ready": True}
+    for supplied in (auth, auth | {expected: "b" * 64}):
+        mismatch = client.get(probe, headers=supplied)
+        assert mismatch.status_code == 503 and observed not in mismatch.headers
+    confirmed = client.get(probe, headers=exact)
+    assert confirmed.status_code == 204 and confirmed[observed] == artifact
+    assert confirmed["Cache-Control"] == "private, no-store"
+    assert confirmed["Vary"] == "Authorization"

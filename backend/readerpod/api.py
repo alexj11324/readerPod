@@ -41,13 +41,35 @@ def reject_fenced_owner(_request, _exc):
     return response
 
 
-def _private_product_session_receipt():
-    return HttpResponse(status=204, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
+_PRODUCT_RECEIPT_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
+_EXPECTED_PRODUCT_ARTIFACT = "X-ReaderPod-Expected-Django-Artifact"
+_PRODUCT_ARTIFACT = "X-ReaderPod-Django-Artifact"
+
+
+def _mounted_product_artifact(request):
+    from readerpod.release_readiness import mounted_artifact_id
+
+    mounted = mounted_artifact_id()
+    return mounted, mounted == request.headers.get(_EXPECTED_PRODUCT_ARTIFACT)
+
+
+def _private_product_session_receipt(request, payload, status, *, mounted=None):
+    result = api.create_response(request, payload, status=status)
+    for name, value in _PRODUCT_RECEIPT_HEADERS.items():
+        result[name] = value
+    if mounted and 200 <= status < 300:
+        result[_PRODUCT_ARTIFACT] = mounted
+    if status == 401:
+        result["WWW-Authenticate"] = "Bearer"
+    return result
 
 
 @api.post("/users/session/initialize", auth=ClerkSessionIdentityAuth(), include_in_schema=False)
 def initialize_account(request):
     """Enroll a verified Clerk identity only on the native no-data POST."""
+    mounted, matches = _mounted_product_artifact(request)
+    if not matches:
+        return _private_product_session_receipt(request, {"code": "account_initialization_unavailable"}, 503)
     status = 400
     payload = {"code": "invalid_account_initialization"}
     supplied = request.headers.get("Content-Length", "")
@@ -65,12 +87,7 @@ def initialize_account(request):
                 status, payload = 200, {"policy": "readerpod-account-v1", "ready": True}
             else:
                 status, payload = 401, {"code": "sign_in_required"}
-    result = api.create_response(request, payload, status=status)
-    result["Cache-Control"] = "private, no-store"
-    result["Vary"] = "Authorization"
-    if status == 401:
-        result["WWW-Authenticate"] = "Bearer"
-    return result
+    return _private_product_session_receipt(request, payload, status, mounted=mounted)
 
 
 @api.get(
@@ -81,7 +98,13 @@ def initialize_account(request):
 )
 def verify_existing_product_account(request):
     """Read-only companion to the shared owner fence for Edge-only routes."""
-    return _private_product_session_receipt()
+    mounted, matches = _mounted_product_artifact(request)
+    if not matches:
+        return _private_product_session_receipt(request, {"code": "account_access_unavailable"}, 503)
+    headers = dict(_PRODUCT_RECEIPT_HEADERS)
+    if mounted:
+        headers[_PRODUCT_ARTIFACT] = mounted
+    return HttpResponse(status=204, headers=headers)
 
 
 api.add_router("/library", library_router, tags=["library"])
