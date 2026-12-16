@@ -24,7 +24,7 @@ import {
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
-  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
@@ -230,7 +230,21 @@ function samePublishedApproval(item: Item, approved: Item | undefined) {
     !!item.jev_evidence_hash && item.jev_evidence_hash === approved.jev_evidence_hash;
 }
 
-async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
+async function dailyPublicationInput(env: DailyEnv, day: string) {
+  // Pin the CAS parent before the catalog or source evidence. A competing
+  // publication wins; neither a new approval nor a carry can overwrite it.
+  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
+  if (current && !current.etag) throw new Error("missing_publication_etag");
+  const catalog = await readDailyCatalog(env, day);
+  let parsed: Promise<DiscoverCatalogSnapshot> | undefined;
+  return {
+    current, catalog, previous: () => current && (parsed ??= current.json<DiscoverCatalogSnapshot>()),
+  };
+}
+type DailyPublicationInput = Awaited<ReturnType<typeof dailyPublicationInput>>;
+
+async function select(env: DailyEnv, day: string, input: DailyPublicationInput): Promise<Selection> {
+  const { catalog } = input;
   const started = stamp();
   const previous = await read<Progress>(env, PROGRESS);
   const independent = await read<Ledger>(env, QUALIFICATION);
@@ -394,8 +408,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   // One read of the existing publication pins reuse for this selection only.
   // A pin avoids origin work, but never grants serving rights. The final
   // publication still verifies exact current article and source authority.
-  const published = bodyEligible.some(isAcceptedReading)
-    ? await read<DiscoverCatalogSnapshot>(env, PUBLISHED_READING_KEY) : undefined;
+  const published = bodyEligible.some(isAcceptedReading) ? await input.previous() : undefined;
   const approvals = new Map(published?.automated && Array.isArray(published.items)
     ? published.items.map(item => [item.canonical_url, item]) : []);
   const acquisition = bodyEligible.map(item => {
@@ -560,15 +573,12 @@ function totals(receipts: Map<string, R2Object>) {
 }
 
 async function publish(
-  env: DailyEnv, catalog: DiscoverCatalogSnapshot, selection: Selection,
+  env: DailyEnv, input: DailyPublicationInput, selection: Selection,
   free: Map<string, R2Object>, paid: Map<string, R2Object>,
 ) {
   const { day, items } = selection;
-  // One authority: read its CAS parent BEFORE collecting evidence. A slower
-  // reconciliation must never erase another worker's newly admitted items.
-  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
-  if (current && !current.etag) throw new Error("missing_publication_etag");
-  const previous = await current?.json<DiscoverCatalogSnapshot>();
+  const { current, catalog } = input;
+  const previous = await input.previous();
   if (previous && (!previous.automated || !Array.isArray(previous.items))) throw Error("invalid_reading_publication");
   if (previous?.daily_run_date && previous.daily_run_date > day) throw Error("cycle_expired");
   const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
@@ -617,9 +627,10 @@ async function publish(
   // approval must never authorize a different retained row by URL alone.
   const media = candidates.filter(item => !item.catalog_source_id);
   const episodes = catalog.items.filter(i => i.content_kind === "podcast_episode");
-  const directory = episodes.length ? await activeReadingSources(env) : undefined;
-  const approved = await revalidateArticles(env, day, media, directory);
-  const supplemental = await revalidateArticles(env, day, candidates.filter(item => item.catalog_source_id))
+  const evidence = publicationReadingEvidence(env, day, catalog);
+  const directory = episodes.length ? await evidence.directory() : undefined;
+  const approved = await evidence.verify(media);
+  const supplemental = await evidence.verify(candidates.filter(item => item.catalog_source_id))
     .catch(() => null);
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
@@ -634,7 +645,7 @@ async function publish(
     return { ...item, approval_proof_cutoff_at: sameApproval ? cutoff : effectiveAt };
   });
   const carry = retained.filter(i => !approved.has(i.canonical_url));
-  const valid = await revalidateArticles(env, day, carry, directory).catch(() => null);
+  const valid = await evidence.verify(carry).catch(() => null);
   const pool = new Map<string, Item>(articles.map(i => [i.canonical_url, i]));
   for (const item of carry) if (valid?.has(item.canonical_url)) pool.set(item.canonical_url, item);
   const suppressions = new Map(catalog.items.filter(item => item.jev_triage_action === "suppress_from_discover")
@@ -811,8 +822,8 @@ async function publicationFinished(env: DailyEnv, day: string) {
 
 async function advance(env: DailyEnv, day: string) {
   if (await publicationFinished(env, day)) return;
-  const catalog = await readDailyCatalog(env, day);
-  if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
+  const input = await dailyPublicationInput(env, day);
+  if (classificationUnavailable(input.catalog)) throw new Error("daily_classifier_unavailable");
   const key = prefix(day) + "selection.json";
   let selection = await read<Selection>(env, key);
   if (!selection) {
@@ -822,7 +833,7 @@ async function advance(env: DailyEnv, day: string) {
     // provisional input is never accepted by an acquisition job.
     const provisional = prefix(day) + "review-selection.json";
     const staged = await read<Selection>(env, provisional);
-    selection = staged || await select(env, day, catalog);
+    selection = staged || await select(env, day, input);
     if (selection.day !== day) throw Error("cycle_expired");
     if (selection.qualification?.pending.length) {
       if (!staged && !await env.CONTENT_BUCKET.put(provisional, JSON.stringify(selection), createOnce)) return;
@@ -834,7 +845,7 @@ async function advance(env: DailyEnv, day: string) {
   const pending = selection.items.filter(i => !free.has(digestOf(i)));
   if (pending.length) {
     await fanOut(env, selection, "free", pending);
-    if (free.size) await publishApproved(env, catalog, selection, free);
+    if (free.size) await publishApproved(env, input, selection, free);
     return;
   }
 
@@ -848,20 +859,20 @@ async function advance(env: DailyEnv, day: string) {
   const remaining = new Set(plan.selected.filter(digest => !paid.has(digest)));
   if (remaining.size) {
     if (!await env.CONTENT_BUCKET.get(prefix(day) + "free-release.json")) {
-      const initial = await publish(env, catalog, selection, free, paid);
+      const initial = await publish(env, input, selection, free, paid);
       await env.CONTENT_BUCKET.put(prefix(day) + "free-release.json", JSON.stringify(initial), createOnce);
     }
     return fanOut(env, selection, "recovery", selection.items.filter(i => remaining.has(digestOf(i))));
   }
   if (!await claim(env, day, "publish", 180)) return;
-  const released = await publish(env, catalog, selection, free, paid);
+  const released = await publish(env, input, selection, free, paid);
   await finish(env, selection, free, plan, paid, released);
 }
 
 // This route has no selector, feed fetch, classifier, allowance or paid
 // recovery side effects. A wake is not a grant; trust only stored work.
 async function publishApproved(
-  env: DailyEnv, catalog: DiscoverCatalogSnapshot, selection: Selection, free: Map<string, R2Object>,
+  env: DailyEnv, input: DailyPublicationInput, selection: Selection, free: Map<string, R2Object>,
 ) {
   const day = selection.day;
   const plan = await read<RecoveryPlan>(env, prefix(day) + "recovery.json");
@@ -869,7 +880,7 @@ async function publishApproved(
   const authorized = new Set(plan?.selected || []);
   for (const key of paid.keys()) if (!authorized.has(key)) paid.delete(key);
   if (![...free.values(), ...paid.values()].some(r => ["saved", "cached"].includes(outcome(r)))) return;
-  await publish(env, catalog, selection, free, paid);
+  await publish(env, input, selection, free, paid);
 }
 
 async function reconcileApproved(env: DailyEnv, day: string) {
@@ -877,9 +888,9 @@ async function reconcileApproved(env: DailyEnv, day: string) {
   if (await publicationFinished(env, day)) return;
   const selection = await read<Selection>(env, prefix(day) + "selection.json");
   if (selection?.day !== day) return;
-  const catalog = await readDailyCatalog(env, day);
+  const input = await dailyPublicationInput(env, day);
   const free = await objects(env.CONTENT_BUCKET, receiptKey(day, "free"));
-  await publishApproved(env, catalog, selection, free);
+  await publishApproved(env, input, selection, free);
 }
 
 export async function runDailyReading(env: RecoveryEnv, job: DailyReadingJob, attempt = 1) {

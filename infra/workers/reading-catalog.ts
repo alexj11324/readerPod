@@ -57,7 +57,9 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 
 // Daily feeds can have different database aliases. An inactive directory row
 // always wins. A curator cannot authorize a new host by describing it as its own.
-export async function activeReadingSources(env: DiscoverEnv, mode: "active" | "withdrawn" = "active") {
+export async function activeReadingSources(
+  env: DiscoverEnv, mode: "active" | "withdrawn" = "active", publicationFacts?: ReadonlySet<string>,
+) {
   const rows = await fetchDiscoverCatalogSourceDirectory(env, "current");
   if (!rows.length) return null;
   // The exact existing transport digest, not a folded alias or hostname,
@@ -71,7 +73,7 @@ export async function activeReadingSources(env: DiscoverEnv, mode: "active" | "w
       s.slug === item.source_slug && sourceStateDigest(s) === item.daily_feed_key &&
       s.domain === item.source_domain);
   }
-  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const facts = publicationFacts ?? await rssOnlyOrigins(env.CONTENT_BUCKET);
   const current = new Map<string, boolean>();
   for (const row of rows) {
     const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
@@ -294,18 +296,38 @@ export async function revalidateArticles(
   return verifyArticles(env, day, articles, directory, undefined, traceServingVerify);
 }
 
+// The caller already read and validated this day's snapshot in this Worker
+// invocation. Reuse read inputs, not decisions. Candidate and carried tuples
+// are still evaluated independently and withdrawal remains a separate check.
+export function publicationReadingEvidence(env: DiscoverEnv, day: string, snapshot: DiscoverCatalogSnapshot) {
+  let currentFacts: ReturnType<typeof rssOnlyOrigins> | undefined;
+  let currentDirectory: ReturnType<typeof activeReadingSources> | undefined;
+  const facts = () => currentFacts ??= rssOnlyOrigins(env.CONTENT_BUCKET);
+  const directory = () => currentDirectory ??= facts().then(facts => activeReadingSources(env, "active", facts));
+  const evidence = { snapshot, facts, directory };
+  return {
+    directory, verify: (items: DiscoverCatalogArticle[]) =>
+      verifyArticles(env, day, items, undefined, undefined, false, evidence),
+  };
+}
+
 async function verifyArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
   directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false,
+  publication?: {
+    snapshot: DiscoverCatalogSnapshot;
+    facts: () => ReturnType<typeof rssOnlyOrigins>;
+    directory: () => ReturnType<typeof activeReadingSources>;
+  },
 ) {
   const valid = new Set<string>();
   if (!articles.length) return valid;
-  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const facts = await (publication?.facts() ?? rssOnlyOrigins(env.CONTENT_BUCKET));
   const candidates = articles.filter(i => !rssOnlyItem(i, facts));
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
-    const snapshot = await readCatalogEvidence(env, day, pin);
-    const active = directory === undefined ? await activeReadingSources(env) : directory;
+    const snapshot = publication?.snapshot ?? await readCatalogEvidence(env, day, pin);
+    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env)) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = new Map(snapshot.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {

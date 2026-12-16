@@ -3115,3 +3115,47 @@ for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection
     }
   });
 }
+
+test("one publication invocation shares its verified raw catalog and ordinary source directory",async t=>{
+  const from=await priorPool(t,3);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  let rawReads=0,directoryReads=0;
+  const r2=f.bucket.get.bind(f.bucket);
+  f.bucket.get=async(k,...rest)=>{
+    if(k===DISCOVER_CATALOG_R2_KEY)rawReads++;
+    return r2(k,...rest);
+  };
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/source-directory")||url.endsWith("/source-states"))directoryReads++;
+    return fetch1(input,init);
+  });
+  await f.execute(projection);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,4);
+  assert.equal(rawReads,1);
+  assert.equal(directoryReads,1);
+});
+
+test("a competing publication during the single raw read still wins the pointer CAS",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,1);
+  const [stage]=await startFree(f);
+  await f.execute(stage.body);
+  const r2=f.bucket.get.bind(f.bucket);
+  const winning={...await f.read(PUBLISHED_READING_KEY),competing_publication:true};
+  let replaced=false;
+  f.bucket.get=async(k,...rest)=>{
+    const value=await r2(k,...rest);
+    if(k===DISCOVER_CATALOG_R2_KEY&&!replaced){
+      replaced=true;
+      await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(winning));
+    }
+    return value;
+  };
+  await assert.rejects(()=>f.execute(projection),/publication_changed/);
+  assert.equal(replaced,true);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),winning);
+});
