@@ -292,6 +292,7 @@ def get_discover_feed(
 ):
     user = _get_optional_user(request)
     projected = user is not None and request.headers.get("X-ReaderPod-Discover-Projection") == "personalized"
+    verified_trending_projection = False
     if user is not None:
         response["Cache-Control"] = "private, no-store"
         patch_vary_headers(response, ("Authorization",))
@@ -303,6 +304,8 @@ def get_discover_feed(
                 positions = completed_window_positions(user, window or "")
                 if positions is not None:
                     response["X-ReaderPod-Discover-Completed-V3"] = positions or "-"
+                    verified_trending_projection = True
+                    response["X-ReaderPod-Discover-Trending"] = "verified-reads-v1"
             elif version is not None or window is not None:
                 return HttpResponse(status=503, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
             # Stock predecessor Worker: authenticated as before, no version or window.
@@ -316,6 +319,7 @@ def get_discover_feed(
         query_topics=[part for part in (topics or "").split(",") if part.strip()],
         # A projection can omit rails, never bypass auth or select another reader.
         personalized_only=projected,
+        verified_trending_projection=verified_trending_projection,
     )
     return Status(200, DiscoverFeedResponseSchema(**payload))
 
@@ -374,6 +378,10 @@ def get_discover_section_detail(
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
     if user is not None:
         _confirm_private_discovery_policy(response)
+    if section_key == "trending" and user is not None:
+        response["Cache-Control"] = "private, no-store"
+        patch_vary_headers(response, ("Authorization",))
+        response["X-ReaderPod-Discover-Trending"] = "verified-reads-v1"
     return Status(200, DiscoverSectionPageResponseSchema(**payload))
 
 
