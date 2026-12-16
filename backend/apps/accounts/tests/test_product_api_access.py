@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from uuid import uuid4
 
 import jwt
 import pytest
@@ -74,17 +75,22 @@ def test_first_login_is_explicit_idempotent_and_cannot_resurrect_a_fenced_owner(
         "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
         "X-ReaderPod-Api-User-Id": subject,
     }
-    begin = "/v1/account/bootstrap"
+    begin = "/v1/users/session/initialize"
     authority = "/v1/internal/accounts/product-session"
+    def enroll(headers, body="{}"):
+        return client.post(begin, body, headers=headers, content_type="application/json")
+
     for headers in ({}, service_header):
-        assert client.post(begin, headers=headers).status_code == 401
+        assert enroll(headers).status_code == 401
+    assert enroll(jwt_header, '{"owner":"fixture-other"}').status_code == 400
     assert client.get("/v1/library/items", headers=jwt_header).status_code == 401
     assert client.get(authority, headers=jwt_header).status_code == 401
     assert not UserProfile.objects.exists()
 
     for _ in range(2):
-        accepted = client.post(begin, headers=jwt_header)
-        assert accepted.status_code == 204
+        accepted = enroll(jwt_header)
+        assert accepted.status_code == 200
+        assert accepted.json() == {"policy": "readerpod-account-v1", "ready": True}
         assert accepted["Cache-Control"] == "private, no-store"
     owner = UserProfile.objects.get(clerk_user_id=subject)
     assert UserProfile.objects.count() == 1
@@ -95,9 +101,22 @@ def test_first_login_is_explicit_idempotent_and_cannot_resurrect_a_fenced_owner(
     assert freeze_admitted_erasure_owner(job_id=pending.id, owner_id=owner.id, verified_subject=subject)
     assert client.get(authority, headers=jwt_header).status_code == 401
     assert client.get(authority, headers=service_header).status_code == 401
-    assert client.post(begin, headers=jwt_header).status_code == 401
+    assert enroll(jwt_header).status_code == 401
     # Drop only a disposable fixture row. Never call a deletion route or issuer.
     UserProfile.objects.filter(pk=owner.pk).delete()
-    assert client.post(begin, headers=jwt_header).status_code == 401
+    assert enroll(jwt_header).status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id=subject).exists()
     assert not ErasureAuditReceipt.objects.exists()
+
+
+    possibly_erased_subject = "fixture-prior-unscoped-erasure"
+    ErasureRequest.objects.create(
+        user_id=uuid4(), clerk_user_id=possibly_erased_subject,
+        status=ErasureRequest.Status.COMPLETED,
+    )
+    possible_legacy_token = jwt.encode({
+        "sub": possibly_erased_subject, "iss": settings.CLERK_ISSUER, "aud": settings.CLERK_AUDIENCE,
+        "exp": int(timezone.now().timestamp()) + 300,
+    }, key, algorithm="RS256")
+    assert enroll({"Authorization": f"Bearer {possible_legacy_token}"}).status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id=possibly_erased_subject).exists()

@@ -51,10 +51,14 @@ test("product routes reach work only after sign-in; public and service entry rul
     }
     forwarded.push(path);
     if (path === "/v1/health") return Response.json({ status: "ok" });
-    if (path === "/v1/account/bootstrap") {
+    if (path === "/v1/users/session/initialize") {
       assert.equal(request.method, "POST");
-      assert.equal(request.headers.get("Authorization"), "Bearer " + token);
-      return new Response(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
+      const authorization = request.headers.get("Authorization");
+      assert.deepEqual(await request.json(),{});
+      if (authorization==="Bearer "+frozen) return new Response(null,{status:401});
+      assert.equal(authorization, "Bearer " + token);
+      return Response.json({policy:"readerpod-account-v1",ready:true},
+        { headers: { "Cache-Control": "private, no-store" } });
     }
     assert.equal(request.headers.get("Authorization"), "Bearer " + token);
     if (path === "/v1/library/items") return Response.json({ items: [] });
@@ -109,7 +113,14 @@ test("product routes reach work only after sign-in; public and service entry rul
     assert.deepEqual(ownerChecks, ["Bearer " + frozen, "Bearer " + frozen, "Bearer " + unverified]);
     assert.deepEqual(cached, []);
     assert.deepEqual(forwarded, []);
-    assert.equal((await dispatch("POST", "/v1/account/bootstrap", token)).status, 204);
+    const initialized = await dispatch("POST", "/v1/users/session/initialize", token);
+    assert.equal(initialized.status,200);
+    assert.deepEqual(await initialized.json(),{policy:"readerpod-account-v1",ready:true});
+    const deniedInitialization = await dispatch("POST","/v1/users/session/initialize",frozen);
+    assert.equal(deniedInitialization.status,401);
+    assert.equal(await deniedInitialization.text(),'{"code":"sign_in_required"}');
+    assert.equal(deniedInitialization.headers.get("WWW-Authenticate"),"Bearer");
+    assert.equal((await dispatch("POST","/v1/users/session/initialize?owner=ignored",token)).status,400);
     assert.equal(ownerChecks.length, 3);
 
     const publicSupport = await dispatch("GET", "/support");
@@ -150,7 +161,8 @@ test("product routes reach work only after sign-in; public and service entry rul
     assert.equal(synth.status, 200);
     assert.equal(await synth.text(), "synthetic audio");
     await Promise.all(tasks);
-    assert.deepEqual(forwarded, ["/v1/account/bootstrap", "/v1/health", "/v1/library/items", "/v1/reader-audio/audio/synthesize"]);
+    assert.deepEqual(forwarded, ["/v1/users/session/initialize", "/v1/users/session/initialize",
+      "/v1/health", "/v1/library/items", "/v1/reader-audio/audio/synthesize"]);
     assert.deepEqual(ownerChecks.slice(3), Array(4).fill("Bearer " + token));
     assert.deepEqual(upstream, ["/support"]);
   } finally {

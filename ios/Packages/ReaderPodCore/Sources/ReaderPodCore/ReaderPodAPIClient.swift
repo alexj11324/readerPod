@@ -270,9 +270,42 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         self.requireAuthToken = requireAuthToken
     }
 
-    /// Explicit normal sign-in enrollment; ordinary reads never provision an account.
+    /// Deliberate first-use setup after a verified Clerk activation. This
+    /// sends no proposed actor, session identifier, device name or billing identity.
     public func initializeProductAccount() async throws {
-        try await sendEmpty(method: "POST", path: "/account/bootstrap", expectedStatuses: [204])
+        struct Receipt: Decodable {
+            let policy: String
+            let ready: Bool
+        }
+        var request = try await buildRequest(
+            method: "POST", path: "/users/session/initialize", body: Data("{}".utf8)
+        )
+        guard request.value(forHTTPHeaderField: "Authorization") != nil else {
+            throw ReaderPodAPIError.missingAuthToken
+        }
+        request.timeoutInterval = 8
+        try Task.checkCancellation()
+        let (data, response) = try await transport.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              Self.headerContains(http, "Cache-Control", "private"),
+              Self.headerContains(http, "Cache-Control", "no-store"),
+              !Self.headerContains(http, "Cache-Control", "public"),
+              Self.headerContains(http, "Vary", "Authorization"),
+              data.count <= 1_024 else { throw ReaderPodAPIError.invalidHTTPResponse }
+        guard http.statusCode == 200 else {
+            throw ReaderPodAPIError.unexpectedStatusCode(statusCode: http.statusCode, body: "")
+        }
+        guard let value = try? Self.makeDecoder().decode(Receipt.self, from: data),
+              value.policy == "readerpod-account-v1", value.ready else {
+            throw ReaderPodAPIError.invalidHTTPResponse
+        }
+    }
+
+    private static func headerContains(_ response: HTTPURLResponse, _ field: String, _ expected: String) -> Bool {
+        response.value(forHTTPHeaderField: field)?.split(separator: ",").contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expected
+        } ?? false
     }
 
     // MARK: - Imports

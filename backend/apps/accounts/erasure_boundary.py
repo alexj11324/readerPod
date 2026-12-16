@@ -45,14 +45,19 @@ def owner_grant(subject: str) -> Iterator[None]:
 
 
 def profile_for_verified_subject(
-    subject: str, *, email: str = "", provision_profile: bool = True,
+    subject: str, *, email: str = "", provision_profile: bool = False,
 ) -> UserProfile | None:
     if not isinstance(subject, str) or not 1 <= len(subject) <= 128:
         return None
     try:
         with owner_grant(subject):
-            if not provision_profile:
-                return UserProfile.objects.filter(clerk_user_id=subject).first()
+            profile = UserProfile.objects.filter(clerk_user_id=subject).first()
+            if profile is not None or not provision_profile:
+                return profile
+            # An old erasure row is not a deletion receipt. It does, however,
+            # make recreating a missing owner unsafe until identity is resolved.
+            if ErasureRequest.objects.filter(clerk_user_id=subject).exists():
+                return None
             profile, _ = UserProfile.objects.get_or_create(
                 clerk_user_id=subject, defaults={"email": email},
             )

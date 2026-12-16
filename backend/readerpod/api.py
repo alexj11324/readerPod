@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Literal
 
@@ -5,8 +6,8 @@ from django.http import HttpResponse, StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth, existing_product_auth
-from apps.accounts.erasure_boundary import FrozenOwner
+from apps.accounts.auth import ClerkBearerAuth, ClerkSessionIdentityAuth, existing_product_auth
+from apps.accounts.erasure_boundary import FrozenOwner, profile_for_verified_subject
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -44,10 +45,32 @@ def _private_product_session_receipt():
     return HttpResponse(status=204, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
 
 
-@api.post("/account/bootstrap", auth=ClerkBearerAuth(provision_profile=True), response={204: None}, tags=["account"])
-def bootstrap_account(request):
-    """Idempotently grant a verified active sign-in its application owner."""
-    return _private_product_session_receipt()
+@api.post("/users/session/initialize", auth=ClerkSessionIdentityAuth(), include_in_schema=False)
+def initialize_account(request):
+    """Enroll a verified Clerk identity only on the native no-data POST."""
+    status = 400
+    payload = {"code": "invalid_account_initialization"}
+    supplied = request.headers.get("Content-Length", "")
+    if (
+        not request.GET and request.content_type == "application/json" and
+        supplied.isascii() and supplied.isdigit() and len(supplied) <= 2 and int(supplied) <= 64
+    ):
+        try:
+            empty = len(request.body) <= 64 and json.loads(request.body) == {}
+        except (ValueError, TypeError):
+            empty = False
+        if empty:
+            subject, email = request.auth
+            if profile_for_verified_subject(subject, email=email, provision_profile=True) is not None:
+                status, payload = 200, {"policy": "readerpod-account-v1", "ready": True}
+            else:
+                status, payload = 401, {"code": "sign_in_required"}
+    result = api.create_response(request, payload, status=status)
+    result["Cache-Control"] = "private, no-store"
+    result["Vary"] = "Authorization"
+    if status == 401:
+        result["WWW-Authenticate"] = "Bearer"
+    return result
 
 
 @api.get(

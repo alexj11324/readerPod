@@ -131,7 +131,9 @@ def test_held_django_erasure_never_provisions_a_verified_subject(client, setting
     ordinary_subject = "fixture_ordinary_library_access"
     assert client.get(LIBRARY, headers=bearer(ordinary_subject)).status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id=ordinary_subject).exists()
-    assert client.post("/v1/account/bootstrap", headers=bearer(ordinary_subject)).status_code == 204
+    assert client.post(
+        "/v1/users/session/initialize", "{}", content_type="application/json", headers=bearer(ordinary_subject),
+    ).status_code == 200
     assert client.get(LIBRARY, headers=bearer(ordinary_subject)).status_code == 200
 
 

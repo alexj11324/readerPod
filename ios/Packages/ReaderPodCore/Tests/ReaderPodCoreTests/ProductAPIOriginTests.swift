@@ -48,36 +48,39 @@ struct ProductAPIOriginTests {
 
 
 private actor BootstrapRequestFixture: HTTPTransport {
-    nonisolated let status: Int
+    private let status: Int
+    private let ready: Bool
     private(set) var requests: [URLRequest] = []
 
-    init(status: Int) { self.status = status }
+    init(status: Int, ready: Bool = true) { self.status = status; self.ready = ready }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         requests.append(request)
         let destination = try #require(request.url)
         let response = try #require(HTTPURLResponse(url: destination, statusCode: status,
-            httpVersion: nil, headerFields: nil))
-        return (Data(), response)
+            httpVersion: nil, headerFields: ["Cache-Control": "private, no-store", "Vary": "Authorization"]))
+        let body = ready ? #"{"policy":"readerpod-account-v1","ready":true}"# :
+            #"{"policy":"readerpod-account-v1","ready":false}"#
+        return (Data(body.utf8), response)
     }
 }
 
 struct ProductAccountBootstrapTests {
-    @Test func enrollingUsesExplicitAuthenticatedPostAndOnlyAccepts204() async throws {
+    @Test func enrollingUsesAuthenticatedNativePostAndRequiresTheExactReadyReceipt() async throws {
         let base = try #require(URL(string: "https://readerpod.example/v1"))
-        let transport = BootstrapRequestFixture(status: 204)
+        let transport = BootstrapRequestFixture(status: 200)
         let client = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "synthetic-session"),
                                         transport: transport)
         try await client.initializeProductAccount()
         let requests = await transport.requests
         let request = try #require(requests.first)
         #expect(requests.count == 1)
-        #expect(request.url?.path == "/v1/account/bootstrap")
+        #expect(request.url?.path == "/v1/users/session/initialize")
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-session")
-        #expect(request.httpBody == nil)
+        #expect(request.httpBody == Data("{}".utf8))
 
-        let guestTransport = BootstrapRequestFixture(status: 204)
+        let guestTransport = BootstrapRequestFixture(status: 200)
         let guest = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: nil),
                                        transport: guestTransport)
         await #expect(throws: ReaderPodAPIError.missingAuthToken) {
@@ -86,8 +89,8 @@ struct ProductAccountBootstrapTests {
         #expect(await guestTransport.requests.isEmpty)
 
         let unexpected = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "synthetic-session"),
-                                            transport: BootstrapRequestFixture(status: 200))
-        await #expect(throws: ReaderPodAPIError.unexpectedStatusCode(statusCode: 200, body: "")) {
+                                            transport: BootstrapRequestFixture(status: 200, ready: false))
+        await #expect(throws: ReaderPodAPIError.invalidHTTPResponse) {
             try await unexpected.initializeProductAccount()
         }
     }

@@ -440,7 +440,7 @@ function hasIndependentProductAccessBoundary(method: string, path: string): bool
 }
 
 const OWNER_SESSION_PROBE = "/v1/internal/accounts/product-session";
-const OWNER_BOOTSTRAP = "/v1/account/bootstrap";
+const OWNER_BOOTSTRAP = "/v1/users/session/initialize";
 
 function isInternalTokenAdministration(method: string, path: string): boolean {
   return ((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") ||
@@ -488,6 +488,44 @@ async function checkProductOwner(
     // No paired owner receipt means no product cache hit or provider dispatch.
   }
   return "unavailable";
+}
+
+async function initializeProductOwner(request: Request, env: Env, url: URL): Promise<Response> {
+  const headers = {"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+  if (request.method !== "POST") {
+    return Response.json({code:"method_not_allowed"},{status:405,headers:{...headers,Allow:"POST"}});
+  }
+  const invalid = () => Response.json({code:"invalid_account_initialization"},{status:400,headers});
+  const unavailable = () => Response.json({code:"account_initialization_unavailable"},{status:503,headers});
+  if (url.search || request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return invalid();
+  }
+  try {
+    const body = await readBoundedBytes(new Response(request.body),65,8000);
+    if (!body.length || body.length > 64 ||
+        !/^\s*\{\s*\}\s*$/.test(new TextDecoder("utf-8",{fatal:true}).decode(body))) return invalid();
+  } catch {
+    return invalid();
+  }
+  const authorization = request.headers.get("Authorization");
+  if (!authorization) return unavailable();
+  const result = await fetchPairedDiscoverBackend(env,new Request(new URL(OWNER_BOOTSTRAP,url),{
+    method:"POST",headers:{"Authorization":authorization,"Content-Type":"application/json","Content-Length":"2"},
+    body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+  })).catch(()=>null);
+  if (result?.status === 401) return Response.json({code:"sign_in_required"},{status:401,
+    headers:{...headers,"WWW-Authenticate":"Bearer"}});
+  if (!result || result.status !== 200 || !result.headers.get("Cache-Control")?.includes("no-store")) return unavailable();
+  try {
+    const bytes = await readBoundedBytes(result,129,8000);
+    if (bytes.length > 128) return unavailable();
+    const receipt = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if (receipt?.policy !== "readerpod-account-v1" || receipt.ready !== true ||
+        Object.keys(receipt).length !== 2) return unavailable();
+    return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+  } catch {
+    return unavailable();
+  }
 }
 
 export async function verifyOptionalEdgeAuth(
@@ -3234,9 +3272,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         } });
       }
       productSubject = access.userId;
+      if (url.pathname === OWNER_BOOTSTRAP) {
+        if (access.authType !== "bearer") return Response.json({code:"sign_in_required"}, {
+          status:401,headers:{"WWW-Authenticate":"Bearer","Cache-Control":"private, no-store",Vary:"Authorization"},
+        });
+        return initializeProductOwner(request, env, url);
+      }
       // A static decommissioning response carries no product data and must
       // not contact even the previous Django implementation.
-      if (!isRetiredIntegration && (request.method !== "POST" || url.pathname !== OWNER_BOOTSTRAP)) {
+      if (!isRetiredIntegration) {
         const owner = await checkProductOwner(request, env, verifiedApiUserId);
         if (owner !== "active") {
           const denied = owner === "denied";

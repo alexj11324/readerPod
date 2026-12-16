@@ -23,6 +23,6 @@ The policy applies to the applicable features after its exact implementation is 
 
 ### Application owner after sign-in
 
-A valid Clerk session proves identity, not an existing ReaderPod owner. The app explicitly enrolls that identity through `POST /v1/account/bootstrap`. This operation is idempotent and uses the same PostgreSQL owner fence as account erasure. No ordinary view or operator/service credential creates an owner. If the shared fence has frozen a subject, bootstrap and existing-owner checks deny the old session even if its JWT has not expired.
+A valid Clerk session proves identity, not an existing ReaderPod owner. The app explicitly enrolls that identity through `POST /v1/users/session/initialize`. This operation is idempotent and uses the same PostgreSQL owner fence as account erasure. No ordinary view or operator/service credential creates an owner. If the shared fence has frozen a subject, bootstrap and existing-owner checks deny the old session even if its JWT has not expired.
 
 The Worker confirms the existing owner through the established private Django binding before serving a protected cache entry or invoking a content provider. It does not keep a separate revocation/profile cache or expose the check as a product endpoint. Public help, auth entry, health, and independently authenticated services keep their previous boundaries. A live owner proof and end-to-end signed-client check are release acceptance, not a status-only CI result.
