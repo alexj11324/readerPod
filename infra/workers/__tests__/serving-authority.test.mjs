@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import worker, { DjangoBackendContainer, buildContainerForwardRequest, setClerkJwtVerifierForTests,
+  setContainerFetchForTests } from "../index.ts";
+import { Container } from "@cloudflare/containers";
+import { revalidateArticles } from "../reading-catalog.ts";
+import { READING_VERIFY_TRACE } from "../reading-verify-observation.ts";
 import { PUBLISHED_READING_KEY, readingDigest, readingKey } from "../public-reading.ts";
 import { servingFixture } from "./fixtures/serving-authority.mjs";
 
@@ -202,4 +206,92 @@ test("a revoked first cohort advances by examined candidates, checks bounded aut
   assert.ok(urls(next.data).length > 0);
   for (const url of [...urls(next.data),...next.data.top_pick_refill.order]) assert.ok(!initial.has(readingDigest(url)));
   assert.deepEqual(f.grant.calls,[96,96,96],"never verify the full 213-item inventory for one signed window");
+});
+
+test("foreground verification traces one primary RPC without accepting a caller marker or changing authority", async t => {
+  const f = mounted(t, 2);
+  delete f.env.BACKEND_ORIGIN;
+  const events = t.mock.method(console, "info", () => {});
+  const forged = "12345678901234567890123456789012";
+  const observed = [];
+  const fixed = new DjangoBackendContainer({}, f.env);
+  // The shared test loader supplies a lightweight Container. Simulate its
+  // existing one start hook and one target request, not a second transport.
+  const prototype = Container.prototype;
+  const restore = (name, previous) => previous
+    ? Object.defineProperty(prototype, name, previous) : delete prototype[name];
+  const previousFetch = Object.getOwnPropertyDescriptor(prototype, "fetch");
+  const previousStart = Object.getOwnPropertyDescriptor(prototype, "onStart");
+  t.after(() => { restore("fetch", previousFetch); restore("onStart", previousStart); });
+  prototype.onStart = function() {};
+  prototype.fetch = async function(req) {
+    const body = await req.text();
+    observed.push({ marker: req.headers.get(READING_VERIFY_TRACE), body: JSON.parse(body) });
+    if (observed.length === 1) await this.onStart();
+    return f.check(f.grant.env.BACKEND_ORIGIN + new URL(req.url).pathname, {
+      method: req.method, redirect: req.redirect, headers:{"X-Worker-Secret": req.headers.get("X-Worker-Secret")}, body,
+    });
+  };
+  f.env.DJANGO_BACKEND = { __fetch:req => fixed.fetch(req) };
+  const header = { [READING_VERIFY_TRACE]: forged, [READING_VERIFY_TRACE.replaceAll("-", "_")]: forged };
+  const forwarded = buildContainerForwardRequest(new Request("https://reader.invalid/health", {headers:header}));
+  for (const name of Object.keys(header)) assert.equal(forwarded.headers.get(name),null);
+  assert.equal((await f.request(home,header)).data.item_count, 2);
+  assert.equal(observed.length,1);
+  assert.notEqual(observed[0].marker,forged);
+  assert.match(observed[0].marker,/^[0-9a-f]{32}$/);
+  assert.deepEqual(observed[0].body.ids,f.items.map(row => row.id));
+  const taken = events.mock.calls.map(call => call.arguments[0]);
+  assert.deepEqual(taken.map(e => [e.stage,e.outcome]),[
+    ["worker","enter"],["container","enter"],["container","port_ready"],["container","reply"],["worker","reply"],
+  ]);
+  for (const e of taken) {
+    assert.equal(e.event,"readerpod_reading_verify");
+    assert.equal(e.trace,observed[0].marker);
+    assert.ok(e.elapsed_ms >= 0);
+    assert.deepEqual(Object.keys(e).sort(),["elapsed_ms","event","outcome","stage","trace",
+      ...(e.outcome === "reply" ? ["status"] : [])].sort());
+  }
+  assert.ok(!JSON.stringify(taken).includes(f.items[0].id));
+  assert.ok(!JSON.stringify(taken).includes(f.items[0].canonical_url));
+
+  // Scheduled verification uses the same RPC but does not add diagnostics.
+  assert.equal((await revalidateArticles(f.env, f.snapshot.daily_run_date, f.items)).size,2);
+  assert.equal(observed.length,2);
+  assert.equal(observed[1].marker,null);
+  assert.equal(events.mock.calls.length,5);
+  f.grant.rows.length = 0;
+  const revoked = await f.request(home);
+  assert.equal(revoked.status,200);
+  assert.equal(revoked.data.item_count,0);
+  assert.notEqual(observed[2].marker,observed[0].marker);
+  assert.equal(revoked.headers.get(READING_VERIFY_TRACE),null);
+
+  f.env.DJANGO_BACKEND = { __fetch:() => Promise.reject(Error("private fixture error text")) };
+  const unavailable = await f.request(home);
+  assert.equal(unavailable.status,503);
+  const last = events.mock.calls.at(-1).arguments[0];
+  assert.deepEqual([last.stage,last.outcome],["worker","failed"]);
+  assert.ok(!JSON.stringify(last).includes("private fixture error text"));
+});
+
+
+test("physical retraction requires a typed current exact source+article revocation, not a normal omission", async t => {
+  const { explicitlyRevokedArticles } = await import("../reading-catalog.ts");
+  const f = mounted(t, 3);
+  const [a,b,c] = f.grant.rows;
+  const page = items => ({items, scanned:items.length, next_cursor:""});
+  f.check = () => Response.json(page([a])); // older/unnegotiated service
+  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
+  f.check = () => new Response("unsupported", {status:422});
+  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
+  const headers = {"X-ReaderPod-Reading-Revocations":"v1","Cache-Control":"private, no-store"};
+  f.check = (_,init) => {
+    assert.equal(JSON.parse(init.body).purpose,"revocations");
+    return Response.json(page([a,{...b,source_id:c.source_id},{...c,canonical_url:a.canonical_url}]),{headers});
+  };
+  const revoked = await explicitlyRevokedArticles(f.env,f.items);
+  assert.deepEqual([...revoked],[f.items[0]]);
+  f.check = () => Response.json(page([a]),{headers:{...headers,Age:"10"}});
+  await assert.rejects(() => explicitlyRevokedArticles(f.env,f.items), /invalid_reading_catalog_verification/);
 });

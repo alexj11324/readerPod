@@ -9,6 +9,9 @@ import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registr
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
+import {
+  READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
+} from "./reading-verify-observation";
 import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe } from "./release-readiness";
 import {
   handleIngestionQueue,
@@ -51,6 +54,7 @@ import {
   extractPersonalApiToken,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
+  retiredIntegration,
   hasValidInternalWorkerSecret,
   isPersonalApiTokenValue,
   resetClerkJwksCacheForTests,
@@ -365,6 +369,54 @@ function hasValidWorkerSecret(request: Request, env: Env): boolean {
   return hasValidInternalWorkerSecret(request, env);
 }
 
+const EXPORT_DIRECTORY = "/v1/extended/exports/integrations";
+const RETIRED_EXPORT = /^\/v1\/extended\/exports\/integrations\/(?:notion|kindle)(?:\/trigger)?$/;
+
+// The gateway must not advertise old configured connectors, even while a
+// prior Django image can still list them. Never reuse its ETag or a 304.
+async function activeExportDirectory(request: Request, env: Env, verifiedApiUserId?: string): Promise<Response> {
+  const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
+  const unavailable = () => Response.json({error_code: "export_directory_unavailable"}, {status:503, headers});
+  if (request.method !== "GET") {
+    return Response.json({error_code: "method_not_allowed"}, {status:405, headers:{...headers, Allow:"GET"}});
+  }
+  const forwarded = buildContainerForwardRequest(request, {
+    pathname: EXPORT_DIRECTORY, verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+  });
+  forwarded.headers.delete("If-None-Match");
+  forwarded.headers.delete("If-Modified-Since");
+  try {
+    const result = await fetchDjangoContainer(env, forwarded);
+    if (result.status !== 200) {
+      result.body?.cancel().catch(() => {});
+      if (result.status === 401 || result.status === 403) {
+        return Response.json({error_code:"unauthorized"}, {status:result.status, headers:{
+          ...headers, ...(result.status === 401 ? {"WWW-Authenticate":"Bearer"} : {}),
+        }});
+      }
+      return unavailable();
+    }
+    const max = 1024 * 1024;
+    const bytes = await readBoundedBytes(result, max + 1, 5000);
+    if (bytes.length > max) return unavailable();
+    const data: unknown = JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(bytes));
+    if (!data || typeof data !== "object" || !("integrations" in data) || !Array.isArray(data.integrations)) {
+      return unavailable();
+    }
+    const integrations: unknown[] = [];
+    for (const entry of data.integrations) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.provider !== "string") {
+        return unavailable();
+      }
+      if (entry.provider === "readwise" || entry.provider === "obsidian") integrations.push(entry);
+      else if (entry.provider !== "notion" && entry.provider !== "kindle") return unavailable();
+    }
+    return Response.json({integrations}, {headers});
+  } catch {
+    return unavailable();
+  }
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
@@ -493,6 +545,9 @@ export function buildContainerForwardRequest(
     targetUrl.pathname = options.pathname;
   }
   const headers = new Headers(request.headers);
+  for (const key of [...headers.keys()]) {
+    if (key.replaceAll("_", "-") === READING_VERIFY_TRACE) headers.delete(key);
+  }
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
   headers.delete("X-ReaderPod-Discover-Projection");
@@ -1921,10 +1976,6 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
   if (provided !== env.INTERNAL_WORKER_SECRET) {
     return Response.json({ code: "UNAUTHORIZED", message: "Invalid worker secret" }, { status: 401 });
   }
-  if (!env.EMAIL) {
-    return Response.json({ code: "EMAIL_BINDING_MISSING", message: "Cloudflare EMAIL binding is not configured" }, { status: 503 });
-  }
-
   try {
     const body = (await request.json()) as {
       to?: string;
@@ -1934,8 +1985,12 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
       from_name?: string;
       reply_to?: string;
     };
-    const to = (body.to || "").trim();
-    const template = body.template;
+    const template = body?.template;
+    if (template === "kindle_setup") return retiredIntegration();
+    if (!env.EMAIL) {
+      return Response.json({ code: "EMAIL_BINDING_MISSING", message: "Cloudflare EMAIL binding is not configured" }, { status: 503 });
+    }
+    const to = typeof body?.to === "string" ? body.to.trim() : "";
     if (!to || !template) {
       return Response.json({ code: "INVALID_REQUEST", message: "to and template are required" }, { status: 400 });
     }
@@ -1951,9 +2006,6 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
         break;
       case "support_receipt":
         rendered = renderEmailTemplate("support_receipt", rawData as EmailTemplatePayloads["support_receipt"]);
-        break;
-      case "kindle_setup":
-        rendered = renderEmailTemplate("kindle_setup", rawData as EmailTemplatePayloads["kindle_setup"]);
         break;
       case "reading_digest":
         rendered = renderEmailTemplate("reading_digest", rawData as EmailTemplatePayloads["reading_digest"]);
@@ -3010,6 +3062,18 @@ export class DjangoBackendContainer extends Container<Env> {
   defaultPort = 8000;
   sleepAfter = "10m";
 
+  override fetch(request: Request) {
+    const trace = readingVerifyTrace(request);
+    return trace
+      ? observeReadingVerify(trace, "container", request, () => super.fetch(request))
+      : super.fetch(request);
+  }
+
+  override onStart() {
+    observeReadingVerifyPortReady();
+    return super.onStart();
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const workerSharedSecret = getConfiguredWorkerSecret(env);
@@ -3172,8 +3236,22 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       verifiedApiUserId = verified.userId;
     }
 
+    if (RETIRED_EXPORT.test(endpointPath) ||
+        endpointPath === "/v1/integrations/kindle/send" ||
+        endpointPath === "/v1/integrations/sync/notion" ||
+        endpointPath === "/v1/integrations/sync/notion/import" ||
+        endpointPath === EXPORT_DIRECTORY) {
+      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
+      if (!auth.ok || !auth.userId) return auth.ok
+        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
+        : auth.response;
+      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
+      return retiredIntegration();
+    }
+
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
+      if (tpl === "kindle_setup") return retiredIntegration();
       const samplePayloads: EmailTemplatePayloads = {
         welcome: { userName: "Alex", appUrl: "https://getreaderpod.app" },
         verification_code: { code: "482910", expiresMinutes: 10 },

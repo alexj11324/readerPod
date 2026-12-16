@@ -78,26 +78,47 @@ jobs:
           test -n "$(git show "$W0:infra/workers/release-ticket.ts")"
           test "$(git rev-parse "$W0:infra/workers/release-ticket.ts")" = "$(git rev-parse "$GITHUB_SHA:infra/workers/release-ticket.ts")"
           if [[ "$PRELAUNCH_DIRECT" == true ]]; then
-            CURRENT=13712596d91f66f28e3ddab3b3b4bf6d8ee5cb26
+            # Only the previous independently bound successful protected pair.
+            CURRENT=6fa411fd9a79619598e3d30f80847e0feb04f32a
             test "$W0" = "$CURRENT"
-            test "$(git rev-parse "$CURRENT:infra")" = ee810373b8267d19e877d1e20aadcad0e4d4d4c7
-            test "$(jq -er '.original_worker' .readerpod-release/manifest.json)" = bc037095-0b54-4ef3-abe3-183ffde0f0e4
+            test "$(git rev-parse "$CURRENT:infra")" = 58abd2df8a65fcc22a9a810376344e388f736067
+            test "$(git rev-parse "$CURRENT:backend")" = 2ba34d43fe333905cb7e09c3233e0629f51aab9e
+            test "$(jq -er '.original_worker' .readerpod-release/manifest.json)" = e2b3d890-1f91-4b5a-b3ca-6dd5f80ba0e5
             [[ "$REVIEWED_TARGET" =~ ^[a-f0-9]{40}:[a-f0-9]{40}:[a-f0-9]{40}$ ]]
             test "$REVIEWED_TARGET" = "$GITHUB_SHA:$(git rev-parse "$GITHUB_SHA:backend"):$(git rev-parse "$GITHUB_SHA:infra")"
             git diff --quiet "$CURRENT" "$GITHUB_SHA" -- ':(glob)backend/**/migrations/**'
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49641333358" | jq -e --arg sha "$CURRENT" '
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49686823581" | jq -e --arg sha "$CURRENT" '
               .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
-              .path==".github/workflows/resume-readerpod-worker.yml" and .conclusion=="success"' >/dev/null
-            gh run download 49464130205 --name readerpod-paired-release-manifest --dir .readerpod-release/previous
-            jq -e --slurpfile target .readerpod-release/manifest.json '
-              .source=="d1448d53e4af99747726d2477418f61487f39610" and
-              .artifact_id=="330590852162d5b996d999b574c8698744c5ed164a77081cdd5f36dc40157516" and
-              .to_digest=="sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868" and
+              .run_attempt==1 and .path==".github/workflows/deploy-readerpod-paired-protected.yml" and
+              .status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153050171896" | jq -e '
+              .run_id==49686823581 and .name=="paired" and .status=="completed" and .conclusion=="success" and
+              any(.steps[]; .name=="Direct prelaunch replacement, no bridge and no migration authority" and
+                .conclusion=="success")' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49686315328" | jq -e --arg sha "$CURRENT" '
+              .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
+              .path==".github/workflows/build-readerpod-release.yml" and .status=="completed" and
+              .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16946574401" | jq -e --arg sha "$CURRENT" '
+              .name=="readerpod-paired-release-manifest" and .expired==false and
+              .digest=="sha256:09f478e6115eaaa6fc234ac2bb9e55f9910c0bbfdffe3857ed72893adf24e32c" and
+              .workflow_run.id==49686315328 and .workflow_run.head_sha==$sha' >/dev/null
+            gh run download 49686315328 --name readerpod-paired-release-manifest --dir .readerpod-release/previous
+            jq -e --arg sha "$CURRENT" --slurpfile target .readerpod-release/manifest.json '
+              .source==$sha and
+              .artifact_id=="ce4aae61d6d85575f83975d45234d91c48d2c1b33e8c0598c7e14843f8be39d4" and
+              .to_digest=="sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1e0aefe6d8258e7" and
+              .migration_leaf_digest=="sha256:283997a6e389345ea533405af4a1acc7daf131d959ff9cee8d507062fcf90e66" and
               .migration_leaf_digest==$target[0].migration_leaf_digest and
+              .app_path==$target[0].app_path and .account_id==$target[0].account_id and
+              .worker_name==$target[0].worker_name and
               .to_digest==$target[0].from_digest' .readerpod-release/previous/manifest.json >/dev/null
             for workflow in backend-ci.yml security-ci.yml; do
-              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
-                | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$sha and .conclusion=="success")' > /dev/null
+              # A server-side status filter can omit a known completed exact run.
+              # Get the SHA-bounded results and check every required fact locally.
+              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA" \
+                | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/$workflow" \
+                    -f scripts/readerpod-exact-main-ci.jq > /dev/null
             done
           else
             # Any other stock behavior, schedule, asset or provider delta before W0 needs a new release plan.

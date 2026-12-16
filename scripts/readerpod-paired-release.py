@@ -324,10 +324,12 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             else:
                 time.sleep(8)
 
-PRELAUNCH_INCUMBENT = "bc037095-0b54-4ef3-abe3-183ffde0f0e4"
-PRELAUNCH_SOURCE = "13712596d91f66f28e3ddab3b3b4bf6d8ee5cb26"
-PRELAUNCH_OLD_IMAGE = "sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"
-PRELAUNCH_PREVIOUS_TICKET_EXPIRY = 1797368210
+PRELAUNCH_INCUMBENT = "e2b3d890-1f91-4b5a-b3ca-6dd5f80ba0e5"
+PRELAUNCH_SOURCE = "6fa411fd9a79619598e3d30f80847e0feb04f32a"
+PRELAUNCH_OLD_IMAGE = "sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1e0aefe6d8258e7"
+# Exact immutable incumbent hard ticket expiry, plus a 30-second allowance.
+# Compared against the protected deploy and immutable build manifest custody.
+PRELAUNCH_PREVIOUS_TICKET_EXPIRY = 1797383360
 
 
 def wait_container(gate, plan, worker, image, rollout, seconds=210):

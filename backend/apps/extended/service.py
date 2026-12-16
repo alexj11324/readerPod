@@ -1065,10 +1065,8 @@ def format_kindle_export(bundle: dict[str, Any], kindle_email: str = "") -> dict
 EXPORT_FORMATTERS: dict[str, Callable[..., dict[str, Any]]] = {
     "markdown": format_markdown_export,
     "obsidian": format_obsidian_export,
-    "notion": format_notion_export,
     "readwise": format_readwise_export,
     "quote_card": format_quote_card_export,
-    "kindle": format_kindle_export,
 }
 
 
@@ -1077,6 +1075,15 @@ def format_export_payload(provider: str, bundle: dict[str, Any], **kwargs: Any) 
     if formatter is None:
         raise ValueError(f"Unsupported export formatter: {provider}")
     return formatter(bundle, **kwargs)
+
+
+# Preserve historical saved choices for erasure; only retained connectors execute.
+ACTIVE_EXPORT_PROVIDERS = frozenset({"readwise", "obsidian"})
+
+
+def _require_export_provider(provider: str) -> None:
+    if provider not in ACTIVE_EXPORT_PROVIDERS:
+        raise ValueError("Export integration unavailable.")
 
 
 def configure_export_integration(
@@ -1088,6 +1095,7 @@ def configure_export_integration(
     auto_sync_enabled: bool | None = None,
     config: dict[str, Any] | None = None,
 ) -> ExportIntegration:
+    _require_export_provider(provider)
     cred_source = oauth_code or api_token
     defaults: dict[str, Any] = {
         "status": ExportIntegration.Status.ACTIVE,
@@ -1109,6 +1117,7 @@ def configure_export_integration(
 
 
 def disconnect_export_integration(*, user: UserProfile, provider: str) -> None:
+    _require_export_provider(provider)
     integration = ExportIntegration.objects.filter(user=user, provider=provider).first()
     if integration is not None:
         integration.encrypted_credentials = None
@@ -1120,6 +1129,7 @@ def disconnect_export_integration(*, user: UserProfile, provider: str) -> None:
 def trigger_export_sync(
     *, user: UserProfile, provider: str, library_item_ids: list[UUID] | None = None
 ) -> dict[str, Any]:
+    _require_export_provider(provider)
     integration = ExportIntegration.objects.filter(
         user=user, provider=provider, status=ExportIntegration.Status.ACTIVE
     ).first()

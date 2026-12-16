@@ -24,7 +24,7 @@ import {
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
-  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
@@ -562,12 +562,26 @@ async function publish(
   // approvals, never raw catalog rows, receipts alone or inferred source IDs.
   // A pending new attempt cannot evict an independently current approval.
   const retained: Item[] = [];
+  const unproved = new Map(Object.entries(previous?.unproved_prior_approvals ?? {}));
+  const newlyUnproved = new Set<string>();
   for (const item of previous?.items ?? []) {
     if (!isAcceptedReading(item) || !canReadLink(item, env) ||
         (!item.catalog_source_id && !item.daily_feed_key) || !await reusable(item)) continue;
     const proof = proofs.get(digestOf(item));
-    if (!proof || !isFreshProof(proof.uploaded) || proof.uploaded.getTime() > Date.parse(previous!.generated_at)) continue;
-    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at });
+    if (!proof || !isFreshProof(proof.uploaded)) continue;
+    // A prior deferral clock is not a first-publish receipt. For legacy carried
+    // entries only an older matching proof is unambiguous. Leave unproved
+    // metadata/body in its existing stores, outside the serving pointer even
+    // for an older rollback reader.
+    const cutoff = item.approval_proof_cutoff_at === undefined
+      ? item.carried_from || previous!.generated_at : item.approval_proof_cutoff_at;
+    if (!(proof.uploaded.getTime() <= Date.parse(cutoff))) {
+      const digest = digestOf(item);
+      unproved.set(digest, { item_id: item.id, source_ref: (item.catalog_source_id || item.daily_feed_key)! });
+      newlyUnproved.add(digest);
+      continue;
+    }
+    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at, approval_proof_cutoff_at: cutoff });
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
@@ -582,26 +596,64 @@ async function publish(
     .catch(() => null);
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
-  const articles = candidates.filter(item => approved.has(item.canonical_url));
+  const effectiveAt = stamp();
+  const previousApprovals = new Map(previous?.items.map(item => [item.canonical_url, item]));
+  const articles = candidates.filter(item => approved.has(item.canonical_url)).map(item => {
+    const was = previousApprovals.get(item.canonical_url);
+    const cutoff = was?.approval_proof_cutoff_at;
+    const proof = proofs.get(digestOf(item));
+    const sameApproval = typeof cutoff === "string" && !!proof &&
+      proof.uploaded.getTime() <= Date.parse(cutoff) && was?.id === item.id &&
+      was.catalog_source_id === item.catalog_source_id && was.daily_feed_key === item.daily_feed_key &&
+      was.jev_evidence_hash === item.jev_evidence_hash;
+    return { ...item, approval_proof_cutoff_at: sameApproval ? cutoff : effectiveAt };
+  });
   const carry = retained.filter(i => !approved.has(i.canonical_url));
-  const valid = await revalidateArticles(env, day, carry, directory);
-  const pool = new Map(articles.map(i => [i.canonical_url, i]));
-  for (const item of carry) if (valid.has(item.canonical_url)) pool.set(item.canonical_url, item);
+  const valid = await revalidateArticles(env, day, carry, directory).catch(() => null);
+  const pool = new Map<string, Item>(articles.map(i => [i.canonical_url, i]));
+  for (const item of carry) if (valid?.has(item.canonical_url)) pool.set(item.canonical_url, item);
+  const suppressions = new Map(catalog.items.filter(item => item.jev_triage_action === "suppress_from_discover")
+    .map(item => [item.canonical_url, item]));
+  const unresolved = carry.filter(item => {
+    if (pool.has(item.canonical_url)) return false;
+    const suppressed = suppressions.get(item.canonical_url);
+    // A current affirmative withdrawal from Discover on the exact same
+    // daily source is different from a missing/temporarily paused row.
+    return item.catalog_source_id || !suppressed || suppressed.source_domain !== item.source_domain ||
+      suppressed.source_slug !== item.source_slug || suppressed.daily_feed_key !== item.daily_feed_key;
+  });
+  const preserved = await removeExplicitRevocations(env, unresolved).catch(() => unresolved);
   const podcasts = episodes.filter(i => directory?.(i) && !pool.has(i.canonical_url));
   const ready = [...pool.values(), ...podcasts];
+  // Preserve previously published exact approvals, never express an omitted
+  // recheck as a new grant. Current reader authority independently gates each
+  // preserved entry, and the verified-count receipt excludes these rows.
+  const stored = [...pool.values(), ...preserved, ...podcasts];
+  for (const item of stored) unproved.delete(digestOf(item));
+  const unprovedPrior = unproved.size ? Object.fromEntries(unproved) : undefined;
   // A model outage is not a withdrawal. If there is no new positive, do
   // not replace a current edition with an empty pointer or extend its TTL.
   // The separate hourly withdrawal pass remains active.
-  if (!ready.length && selection.qualification?.status === "pending") {
+  if (!ready.length && (selection.qualification?.status === "pending" || preserved.length)) {
+    if (newlyUnproved.size && previous && current?.etag) {
+      // Remove only newly disproved eligibility, retaining the old edition time
+      // and all underlying stores. An older reader also cannot serve this row.
+      if (day !== today()) throw new Error("cycle_expired");
+      const items = previous.items.filter(item => !newlyUnproved.has(digestOf(item)));
+      const held = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({
+        ...previous, items, item_count: items.length, unproved_prior_approvals: unprovedPrior,
+      }), { ...objectOptions, onlyIf: { etagMatches: current.etag } });
+      if (!held) throw new Error("publication_changed");
+    }
     return { articles: 0, podcasts: 0, new_articles: 0, archive_articles: 0,
       excluded_at_release: candidates.length, held: true };
   }
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
-    ...catalog, items: ready, item_count: ready.length, podcast_item_count: podcasts.length,
+    ...catalog, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
-    jev_last_error: selection.error, generated_at: stamp(),
+    jev_last_error: selection.error, generated_at: effectiveAt, unproved_prior_approvals: unprovedPrior,
   };
   const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
     ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
@@ -617,6 +669,19 @@ async function publish(
   };
 }
 
+async function removeExplicitRevocations(env: DailyEnv, candidates: Item[]) {
+  if (!candidates.length) return candidates;
+  const [sourceWithdrawn, revokedArticles] = await Promise.all([
+    candidates.some(item => !item.catalog_source_id)
+      ? activeReadingSources(env, "withdrawn") : null,
+    explicitlyRevokedArticles(env, candidates.filter(item => item.content_kind === "article")),
+  ]);
+  // Non-current is normally a display denial, not an irreversible edition
+  // mutation. Preserve paused/temporarily unavailable approvals in the pointer
+  // without surfacing them while the existing read-authority checks deny.
+  return candidates.filter(item => !sourceWithdrawn?.(item) && !revokedArticles.has(item));
+}
+
 // The hourly withdrawal check can only remove items. It never starts collection,
 // updates a proof timestamp or invokes a paid service.
 async function retractInactive(env: DailyEnv) {
@@ -625,13 +690,7 @@ async function retractInactive(env: DailyEnv) {
   const release = await current.json<DiscoverCatalogSnapshot>();
   const day = release.daily_run_date;
   if (!day || !isFreshProof(new Date(release.run_completed_at || ""))) return;
-  const articles = release.items.filter(i => i.content_kind === "article");
-  const directory = release.items.some(i => i.content_kind === "podcast_episode")
-    ? await activeReadingSources(env) : undefined;
-  const valid = await revalidateArticles(env, day, articles, directory);
-  const items = release.items.filter(i => i.content_kind === "podcast_episode"
-    ? directory?.(i) && !valid.has(i.canonical_url)
-    : i.content_kind === "article" && valid.has(i.canonical_url));
+  const items = await removeExplicitRevocations(env, release.items);
   const podcastCount = items.filter(i => i.content_kind === "podcast_episode").length;
   if (items.length !== release.items.length || (podcastCount && !release.podcast_sources_checked)) {
     await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,

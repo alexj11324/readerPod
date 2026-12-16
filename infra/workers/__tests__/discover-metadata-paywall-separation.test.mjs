@@ -19,13 +19,13 @@ const sample = (domain, host=domain) => ({
   content_kind: "article", rights_state: "metadata_only"
 });
 
-test("old extraction roster is unchanged; Discover metadata is not denied by that list", ()=>{
+test("old extraction roster is unchanged; Discover metadata honors only the separate FT hold", ()=>{
   assert.deepEqual([...KNOWN_PAYWALLED_DOMAINS],old);
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
-      assert.equal(discoverOwnerPaywallHeld(hostname),false,hostname);
-      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),true,hostname);
+      assert.equal(discoverOwnerPaywallHeld(hostname),host === "ft.com",hostname);
+      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),host !== "ft.com",hostname);
       assert.equal(canReadLink(item,policyEnv),false,hostname);
       assert.notEqual(evaluatePaywallPolicy(item.canonical_url).decision,"open",hostname);
     }
@@ -78,14 +78,14 @@ test("explicit current feed pauses preserve ordinary admission on neighboring en
       const item={...sample(row.domain),source_slug:row.slug,daily_feed_key:sourceStateDigest(row)};
       return admitted(item,true) && canConsiderDiscoverMetadata(item,env);
     };
-    for (const row of fresh) assert.equal(qualify(row.feed_url),true);
+    for (const row of fresh) assert.equal(qualify(row.feed_url),row.domain !== "ft.com");
     for (const row of [...legacy,...paused,...retired]) assert.equal(qualify(row.feed_url??row.feedUrl),false);
     const first=merged.find(x=>x.feedUrl===fresh[0].feed_url);
     assert.equal(admitted({...sample(first.domain),source_slug:first.slug,daily_feed_key:"old-unbound-feed"},true),false);
   } finally {globalThis.fetch=orig;}
 });
 
-test("real sweep and verify RPC give all formerly listed publishers ordinary metadata admission",async()=>{
+test("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
   const orig=globalThis.fetch;
   const calls=[];
   const expectedIDs=[16,2,4].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);
@@ -111,7 +111,7 @@ test("real sweep and verify RPC give all formerly listed publishers ordinary met
     const env={WORKER_SHARED_SECRET:"local-only",BACKEND_ORIGIN:"https://offline-backend.invalid"};
     const scanned=await scanCatalog(env,"archive",{priority:"",archive:""},17);
     assert.equal(scanned.scanned,17);
-    assert.deepEqual(scanned.items.map(it=>it.source_domain),old);
+    assert.deepEqual(scanned.items.map(it=>it.source_domain),old.filter(host=>host!=="ft.com"));
     const verify=await currentReviewRows(env,expectedIDs);
     assert.deepEqual(verify.map(it=>it.id),expectedIDs);
     wrongResponse=true;

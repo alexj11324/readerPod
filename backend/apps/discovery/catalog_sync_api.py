@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -12,6 +14,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
 from ninja import Router, Schema, Status
@@ -712,9 +715,30 @@ def append_public_author_arrivals(request: Any, payload: AuthorArrivalBatch):
     response=ReadingCandidatePage,
     operation_id="getPublicReadingCandidates",
 )
-def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest):
+def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest, response: HttpResponse):
     """Read Zone A article metadata for scheduled acquisition or revalidate a selection."""
-    return reading_candidate_page(payload)
+    if payload.purpose == "revocations":
+        response.headers["X-ReaderPod-Reading-Revocations"] = "v1"
+        response.headers["Cache-Control"] = "private, no-store"
+        return reading_candidate_page(payload)
+    trace = request.headers.get("X-ReaderPod-Reading-Verify-Trace", "")
+    if payload.lane != "verify" or payload.purpose != "reading" or not re.fullmatch(r"[0-9a-f]{32}", trace):
+        return reading_candidate_page(payload)
+
+    # The router has already authenticated the Worker. This marker correlates
+    # request stages; it does not authorize any additional work or data.
+    started = time.monotonic_ns()
+    logger.warning("readerpod_reading_verify trace=%s stage=django outcome=enter elapsed_ms=0", trace)
+    outcome = "failed"
+    try:
+        result = reading_candidate_page(payload)
+        outcome = "reply"
+        return result
+    finally:
+        logger.warning(
+            "readerpod_reading_verify trace=%s stage=django outcome=%s elapsed_ms=%d",
+            trace, outcome, (time.monotonic_ns() - started) // 1_000_000,
+        )
 
 
 class EditorialBackfillRequest(Schema):

@@ -10,6 +10,15 @@ on:
         description: Verified compatible Worker currently at 100%
         required: true
         type: string
+      ft_owned_forward:
+        description: Explicitly authorize the exact FT Worker-only forward recovery
+        default: false
+        required: false
+        type: boolean
+      reviewed_target:
+        description: Reviewed canonical-main SHA and backend/infra trees for FT forward recovery
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
@@ -18,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   resume:
-    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && !inputs.ft_owned_forward
     runs-on: ubuntu-latest
     timeout-minutes: 22
     environment: production
@@ -104,3 +113,86 @@ jobs:
           set -euo pipefail
           python scripts/readerpod-resume-worker.py --manifest .readerpod-resume/manifest.json \
             --current-worker "$CURRENT_WORKER" --w0-infra .readerpod-resume/w0/infra --w1-infra infra
+  ft-owned-forward:
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && inputs.ft_owned_forward
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Verify exact already-converged FT build, protected job, source and CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run_id }}
+          CURRENT_WORKER: ${{ inputs.current_worker }}
+          REVIEWED_TARGET: ${{ inputs.reviewed_target }}
+        run: |
+          set -euo pipefail
+          SRC=eab04f4c70e094b358ff047d99da47357fbd566c
+          W0=6fa411fd9a79619598e3d30f80847e0feb04f32a
+          D=c02545ba94c5f8c02a029ff11051c32b3a5a1bbb
+          W=a108d09ac239c9c5626c97c5a79e7be4639bd072
+          test "$BUILD_RUN" = 49691759413
+          test "$CURRENT_WORKER" = e2b3d890-1f91-4b5a-b3ca-6dd5f80ba0e5
+          test "$REVIEWED_TARGET" = "$GITHUB_SHA:$D:$W"
+          git merge-base --is-ancestor "$W0" "$SRC"
+          git merge-base --is-ancestor "$SRC" "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_SHA:backend")" = "$D"
+          test "$(git rev-parse "$GITHUB_SHA:infra")" = "$W"
+          git diff --quiet "$W0" "$GITHUB_SHA" -- ':(glob)backend/**/migrations/**' infra/wrangler.jsonc
+          for workflow in backend-ci.yml security-ci.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA" |
+              jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/$workflow"                 -f scripts/readerpod-exact-main-ci.jq >/dev/null
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" | jq -e --arg sha "$SRC" '
+            .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
+            .path==".github/workflows/build-readerpod-release.yml" and .status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16950941559" | jq -e --arg sha "$SRC" '
+            .name=="readerpod-paired-release-manifest" and .expired==false and
+            .digest=="sha256:1c0c46317fbd3bfd5930bc3d74a96e02293c658653e07c97be598bc49e7d762d" and
+            .workflow_run.id==49691759413 and .workflow_run.head_sha==$sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49692092013" | jq -e --arg sha "$SRC" '
+            .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
+            .path==".github/workflows/deploy-readerpod-paired-protected.yml" and .status=="completed" and .conclusion=="failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/153068100370" | jq -e '
+            .run_id==49692092013 and .name=="paired" and .conclusion=="failure" and
+            any(.steps[]; .name=="Validate predecessor custody and install locked isolated dependencies" and .conclusion=="success") and
+            any(.steps[]; .name=="Direct prelaunch replacement, no bridge and no migration authority" and .conclusion=="failure")' >/dev/null
+          mkdir -m 700 .readerpod-ft-resume
+          gh run download "$BUILD_RUN" --name readerpod-paired-release-manifest --dir .readerpod-ft-resume
+          jq -e --arg source "$SRC" --arg w0 "$W0" --arg worker "$CURRENT_WORKER" '
+            .source==$source and .w0_source==$w0 and .original_worker==$worker and
+            .change_id=="readerpod-ft-302-20261216" and
+            .artifact_id=="29f0f4f779d94536da20790a01bf99e09ca54545416dd981cef0b4c5a795bfdd" and
+            .from_digest=="sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1e0aefe6d8258e7" and
+            .to_digest=="sha256:07b1ccddace5782fba79246e8cf212f9f3abacbb40a6c3c3ae2a8a9c84087e25" and
+            .migration_leaf_digest=="sha256:283997a6e389345ea533405af4a1acc7daf131d959ff9cee8d507062fcf90e66"
+            ' .readerpod-ft-resume/manifest.json >/dev/null
+          git worktree add --detach .readerpod-ft-resume/w0 "$W0"
+      - name: Install locked Worker and release dependencies
+        run: |
+          set -euo pipefail
+          (cd .readerpod-ft-resume/w0/infra && npm ci --no-audit --no-fund)
+          (cd infra && npm ci --no-audit --no-fund)
+          python -m pip install -e backend
+      - name: Activate the exact signed FT Worker without a Container or schema mutation
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace
+          READERPOD_PROTECTED_RELEASE: production-approved
+          READERPOD_FT_OWNED_RESUME: explicitly-approved
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_WORKER: ${{ inputs.current_worker }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          git diff --exit-code "$GITHUB_SHA" -- backend infra scripts
+          python scripts/readerpod-resume-worker.py --manifest .readerpod-ft-resume/manifest.json             --current-worker "$CURRENT_WORKER" --w0-infra .readerpod-ft-resume/w0/infra --w1-infra infra             --ft-owned-forward
