@@ -1,0 +1,3 @@
+# ReaderPod isolated Cloudflare QA
+The Worker denies HTTP requests and is disabled by default. A deliberately activated, one-slot smoke proves only container start, one fixed Linux command, and verified stop. It has no production bindings or data, no public route and no Internet egress. It is not the paired Worker/Django/PostgreSQL result.
+Keep the Sandbox disposable. Verify exact source and image digest before real testing. Retain redacted receipts, not test-database state. Clear the dedicated smoke schedule on completion or ambiguity and separately verify that no instance remains. Never use production resources.
