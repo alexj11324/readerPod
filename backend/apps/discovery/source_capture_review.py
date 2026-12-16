@@ -93,14 +93,22 @@ class PublisherCaptureEvidence(Schema):
 
 
 class SourceCaptureEvidence(Schema):
+    completion: Literal["items", "verified_empty"]
     outbox_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     publishers: list[PublisherCaptureEvidence]
 
     @model_validator(mode="after")
     def check_exact_publishers(self):
         keys = {row.publisher for row in self.publishers}
-        if len(keys) != len(self.publishers):
-            raise ValueError("Duplicate publisher capture evidence.")
+        if not keys or len(keys) != len(self.publishers):
+            raise ValueError("Missing or duplicate publisher capture evidence.")
+        if self.completion == "verified_empty":
+            sources = [receipt for pub in self.publishers for receipt in pub.receipts]
+            if not any(row.disposition == "verified_empty_feed" for row in sources) or any(
+                row.disposition not in {"verified_empty_feed", "not_attempted"}
+                or row.durable_captured_distinct != 0 for row in sources
+            ):
+                raise ValueError("Verified empty intake must have complete known-empty source evidence.")
         return self
 
 

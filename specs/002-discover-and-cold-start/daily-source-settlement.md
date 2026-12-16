@@ -14,7 +14,11 @@ the actual producing source/publisher.
 
 The existing Edge outbox attaches the private aggregate evidence and exact
 fingerprint to the same authenticated run update. PostgreSQL stores it in the
-current daily ledger. A separately verified owner action can record one
+current daily ledger only after all item chunks are acknowledged and the
+final run-only response confirms that exact outbox. An explicit complete empty
+intake writes an empty outbox and a known-empty receipt without substituting
+the prior snapshot, deleting history, or starting publication. An interrupted,
+unobserved or unknown run does not use this empty path. A separately verified owner action can record one
 decision per exact publisher and UTC day against that evidence under the
 existing row lock. Exact replay returns the prior decision; a conflicting
 actor or reason cannot replace it, even if later intake evidence becomes

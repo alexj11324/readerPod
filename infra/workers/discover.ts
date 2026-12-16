@@ -250,6 +250,7 @@ export interface DiscoverCatalogArticle {
 }
 
 export interface DiscoverCatalogSnapshot {
+  collection_verified_empty?: true;
   version: 1;
   automated?: boolean;
   collection_only?: boolean;
@@ -3639,12 +3640,17 @@ function dailyRunMarkerKey(runDateUtc: string): string {
   return `discover/daily-run/v1/${runDateUtc}.json`;
 }
 
+export async function dailyDiscoverCollectionState(env: DiscoverEnv, day: string) {
+  const marker = await env.CONTENT_BUCKET?.get(dailyRunMarkerKey(day));
+  if (!marker) return "due";
+  return marker.customMetadata?.source_capture === "verified_empty" ? "verified_empty" : "collected";
+}
+
 export async function isDailyDiscoverRunDue(
   env: DiscoverEnv,
   runDateUtc: string = new Date().toISOString().slice(0, 10)
 ): Promise<boolean> {
-  if (!env.CONTENT_BUCKET) return true;
-  return (await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc))) === null;
+  return (await dailyDiscoverCollectionState(env, runDateUtc)) === "due";
 }
 
 interface HnStoryLike {
@@ -4662,9 +4668,12 @@ export async function refreshDiscoverCatalog(
     };
 
     if (options?.isolated) return snapshot;
-    if (items.length > 0) {
+    const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
+    const verifiedEmpty = scheduled && !items.length && activeSources.length > 0 &&
+      activeSources.every(source => settledBySource.get(sourceStateDigest(source))?.settlement === "verified_empty_feed");
+    if (verifiedEmpty) snapshot.collection_verified_empty = true;
+    if (items.length || (verifiedEmpty && isDiscoverCatalogPgSyncConfigured(env))) {
       if (env.CONTENT_BUCKET) {
-        const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
         const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
           const reference = sourceStateDigest(source);
           const result = settledBySource.get(reference);
@@ -4695,7 +4704,7 @@ export async function refreshDiscoverCatalog(
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
           run: { ...discoverCatalogRunPayload(snapshot), ...(publisherCapture ? {
-            source_capture: { publishers: publisherCapture.map(row => ({
+            source_capture: { completion: verifiedEmpty ? "verified_empty" : "items", publishers: publisherCapture.map(row => ({
               publisher: row.publisher, sources: row.sources, status: row.status,
               durable_captured_distinct: row.durableCapturedDistinct,
               incomplete_source_observations: row.incompleteSourceObservations, dispositions: row.dispositions,
@@ -4719,16 +4728,12 @@ export async function refreshDiscoverCatalog(
         // Publication order is deliberate. A source validator must never point
         // to an unpublished catalog. The completion marker is the last commit.
         const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
-        await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
+        if (!verifiedEmpty) await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
         await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), metadata);
         if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
         if (preparedMetadataTasks) await preparedMetadataTasks.send();
-        if (preparedPgSyncPayload) {
-          // The independent outbox reconciler republishes on a queue failure.
-          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
-        }
         const { items: _items, ...stats } = snapshot;
         await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
           ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at, sourceSettlement,
@@ -4741,9 +4746,14 @@ export async function refreshDiscoverCatalog(
             translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
             embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,
           },
-        }), metadata);
+        }), verifiedEmpty ? { ...metadata, customMetadata: { source_capture: "verified_empty" } } : metadata);
+        if (preparedPgSyncPayload) {
+          // The marker and outbox must both be durable before the PG consumer
+          // can use a completed source settlement. Existing outbox retry stays.
+          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
       }
-      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
+      if (!verifiedEmpty) inMemoryCatalog = { snapshot, loadedAt: Date.now() };
     }
 
     capturePostHogEvent(

@@ -54,8 +54,8 @@ def _replicate(char="a", minute=0, *, complete=True):
     _upsert_edge_daily_run_ledger(DAY, DiscoverCatalogSyncRunSchema(
         generated_at=datetime(2026, 12, 16, 5, minute, tzinfo=UTC),
         completion_time_source="daily_run_marker",
-        item_identity_fingerprint=char * 64,
-        source_capture={"outbox_fingerprint": char * 64, "publishers": rows},
+        item_identity_fingerprint=char * 64, item_count=1,
+        source_capture={"completion": "items", "outbox_fingerprint": char * 64, "publishers": rows},
     ))
 
 

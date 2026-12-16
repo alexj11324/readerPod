@@ -14,6 +14,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
 from ninja import Router, Schema, Status
@@ -964,7 +965,7 @@ def _refresh_existing_topics(
     response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema},
     operation_id="upsertDiscoverCatalogBatch",
 )
-def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema):
+def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema, response: HttpResponse):
     """Idempotently upsert Zone A public Edge catalog metadata into the authoritative PostgreSQL catalog.
 
     The Edge R2 snapshot remains a bounded serving cache; this endpoint is the expand-only
@@ -979,6 +980,17 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 message=f"Catalog sync batches are limited to {MAX_CATALOG_SYNC_BATCH} items.",
             ),
         )
+
+    source_capture = payload.run.source_capture if payload.run else None
+    if source_capture is not None and (
+        payload.sync_key != f"full:{payload.run_date}:run" or payload.items or payload.sources
+        or not payload.run
+        or _aware_datetime(payload.run.generated_at).astimezone(UTC).date().isoformat() != payload.run_date
+        or (source_capture.completion == "verified_empty") != (payload.run.item_count == 0)
+    ):
+        return Status(400, ErrorResponseSchema(
+            code="source_capture_not_final", message="Source capture evidence requires final intake settlement.",
+        ))
 
     jev_refresh = payload.sync_key.startswith("jev-refresh:")
     reading_refresh = payload.sync_key.startswith("jev-refresh:reading:")
@@ -1336,13 +1348,10 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         refresh_editorial_facets(facet_ids)
 
     if payload.run is not None and not selective_refresh:
-        run = payload.run
-        if run.source_capture is not None and (
-            not re.fullmatch(rf"full:{re.escape(payload.run_date)}(?::(?:run|chunk:[0-9]+))?", payload.sync_key)
-            or _aware_datetime(run.generated_at).astimezone(UTC).date().isoformat() != payload.run_date
-        ):
-            run = run.model_copy(update={"source_capture": None})
-        _upsert_edge_daily_run_ledger(payload.run_date, run)
+        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
+        if source_capture is not None:
+            response.headers["X-ReaderPod-Source-Capture-Final"] = source_capture.outbox_fingerprint
+            response.headers["Cache-Control"] = "private, no-store"
 
     return Status(
         200,

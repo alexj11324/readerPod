@@ -1834,7 +1834,7 @@ def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_
                        observed_distinct=1 if case == "truncated_parse" else None)
     data = {"sync_key": "full:2026-12-16:run", "run_date": "2026-12-16", "run": {
         "generated_at": "2026-12-16T05:02:00Z", "completion_time_source": "daily_run_marker",
-        "source_capture": {"outbox_fingerprint": "a" * 64, "publishers": [row]},
+        "source_capture": {"completion": "items", "outbox_fingerprint": "a" * 64, "publishers": [row]},
     }}
     denied = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
     assert denied.status_code == 422

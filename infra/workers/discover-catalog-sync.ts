@@ -69,6 +69,7 @@ interface DiscoverCatalogSyncSuccessRecord {
   run_generated_at?: string;
   run_completion_time_source?: string;
   run_item_identity_fingerprint?: string;
+  source_capture_digest?: string;
   synced_at: string;
 }
 
@@ -296,6 +297,10 @@ function isCatalogRunCovered(
   successRecord: DiscoverCatalogSyncSuccessRecord,
   run: Record<string, unknown> | null | undefined
 ): boolean {
+  if (run?.source_capture &&
+      (typeof run.source_capture_digest !== "string" || successRecord.source_capture_digest !== run.source_capture_digest)) {
+    return false;
+  }
   const runGeneratedAt = catalogRunGeneratedAt(run);
   if (!runGeneratedAt) return true;
   const incomingMs = Date.parse(runGeneratedAt);
@@ -319,7 +324,7 @@ function isCompletedCatalogSyncRedelivery(
   message: DiscoverCatalogPgSyncQueueMessage,
   successRecord: DiscoverCatalogSyncSuccessRecord | null
 ): boolean {
-  if (!successRecord) return false;
+  if (!successRecord || (message.run?.source_capture && !isCatalogRunCovered(successRecord, message.run))) return false;
   if (message.items_fingerprint && successRecord.items_fingerprint) {
     if (message.items_fingerprint !== successRecord.items_fingerprint) return false;
     return isCatalogRunCovered(successRecord, message.run);
@@ -376,6 +381,7 @@ async function writeCatalogSyncOutbox(
     if (payload.run && payload.sync_key === "full:" + payload.run_date && payload.run.source_capture &&
         typeof payload.run.source_capture === "object") {
       payload.run.source_capture = { ...payload.run.source_capture, outbox_fingerprint: payload.items_fingerprint };
+      payload.run.source_capture_digest = await sha256Hex(JSON.stringify(stableJsonValue([payload.run_date, payload.run.source_capture])));
     }
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
@@ -471,6 +477,7 @@ async function writeCatalogSyncSuccess(
     run_generated_at: catalogRunGeneratedAt(run) || undefined,
     run_completion_time_source: catalogRunCompletionTimeSource(run) || undefined,
     run_item_identity_fingerprint: catalogRunItemIdentityFingerprint(run) || undefined,
+    source_capture_digest: typeof run?.source_capture_digest === "string" ? run.source_capture_digest : undefined,
     synced_at: new Date().toISOString(),
   };
   await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
@@ -808,6 +815,11 @@ export async function postBatchToDjango(
     if (result.skipped_items > 0) {
       throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
     }
+    const final = payload.run as { source_capture?: { outbox_fingerprint?: string } } | undefined;
+    if (final?.source_capture &&
+        resp.headers.get("X-ReaderPod-Source-Capture-Final") !== final.source_capture.outbox_fingerprint) {
+      throw new Error("django_source_capture_final_unconfirmed");
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -847,19 +859,21 @@ async function syncCatalogItemsToPostgres(
     });
   };
 
+  const postFinalRun = async () => {
+    if (!run || runReplicated) return;
+    await postBatchToDjango(env, {
+      run_date: runDate,
+      sync_key: `${syncKey}:run`,
+      projection_version: options.projectionVersion,
+      sources: [],
+      items: [],
+      run,
+    });
+    runReplicated = true;
+    await writeProgress();
+  };
   if (items.length === 0) {
-    if (run && !runReplicated) {
-      await postBatchToDjango(env, {
-        run_date: runDate,
-        sync_key: `${syncKey}:run`,
-        projection_version: options.projectionVersion,
-        sources: [],
-        items: [],
-        run,
-      });
-      runReplicated = true;
-      await writeProgress();
-    }
+    await postFinalRun();
     return 0;
   }
 
@@ -873,7 +887,7 @@ async function syncCatalogItemsToPostgres(
       .map((slug) => sourceBySlug.get(slug))
       .filter((source): source is DiscoverSourceDef => Boolean(source))
       .map(source => sourcePayload(source, facts));
-    const includeRun = firstPostedChunk && !runReplicated && Boolean(run);
+    const includeRun = firstPostedChunk && !runReplicated && Boolean(run) && !run?.source_capture;
     await postBatchToDjango(env, {
       run_date: runDate,
       sync_key: `${syncKey}:chunk:${Math.floor((completedBeforeResume + offset) / DJANGO_SYNC_BATCH_SIZE)}`,
@@ -888,6 +902,7 @@ async function syncCatalogItemsToPostgres(
     await writeProgress();
     synced += chunk.length;
   }
+  if (run?.source_capture) await postFinalRun();
   return synced;
 }
 
@@ -1019,6 +1034,18 @@ export async function handleDiscoverCatalogPgSyncQueue(
         message.ack();
         continue;
       }
+      if (effectiveMessage.run?.source_capture) {
+        const markerObject = await env.CONTENT_BUCKET.get(`discover/daily-run/v1/${body.run_date}.json`);
+        const marker = await markerObject?.json<{
+          run_date?: string; completed_at?: string;
+          captureIntake?: { runDate?: string; syncKey?: string; outboxFingerprint?: string };
+        }>();
+        if (!outboxRecord || marker?.run_date !== body.run_date || marker.captureIntake?.runDate !== body.run_date ||
+            marker.captureIntake?.syncKey !== body.sync_key || marker.captureIntake?.outboxFingerprint !== outboxRecord.items_fingerprint ||
+            marker.completed_at !== effectiveMessage.run.generated_at) {
+          throw new Error("catalog_source_capture_uncommitted");
+        }
+      }
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
@@ -1028,13 +1055,15 @@ export async function handleDiscoverCatalogPgSyncQueue(
       // additionally guards against stale metadata replays. Fall back to the serving snapshot only for
       // legacy messages that predate captured outbox items.
       const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
-      const recoverableItems = capturedItems.length > 0 ? capturedItems : catalogItems;
+      const evidence = outboxRecord?.run?.source_capture as {completion?: unknown; outbox_fingerprint?: unknown} | undefined;
+      const explicitEmpty = Array.isArray(outboxRecord?.captured_items) && !capturedItems.length &&
+        body.sync_key === "full:" + body.run_date && evidence?.completion === "verified_empty" &&
+        typeof outboxRecord?.items_fingerprint === "string" && evidence.outbox_fingerprint === outboxRecord.items_fingerprint;
+      const recoverableItems = explicitEmpty || capturedItems.length > 0 ? capturedItems : catalogItems;
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
-      if (items.length === 0) {
-        throw new Error("catalog_sync_items_unavailable");
-      }
+      if (!items.length && !explicitEmpty) throw new Error("catalog_sync_items_unavailable");
       const itemsFingerprint = await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
       const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
