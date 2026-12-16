@@ -96,6 +96,31 @@ public final class LibraryStore: Sendable {
         try database.upsert(item)
     }
 
+    /// Read-only check for the already-rendered ordinary saved web article.
+    /// This suppresses a heuristic refetch; it never grants display or storage access.
+    public func hasVerifiedStoredWebMarkdown(
+        itemID: String, articleID: String, canonicalURL: String, contentVersion: Int
+    ) throws -> Bool {
+        try database.dbWriter.read { db in
+            guard contentVersion > 0,
+                  let item = try LocalLibraryRecord.fetchOne(db, key: itemID),
+                  item.articleID == articleID, item.canonicalURL == canonicalURL,
+                  item.contentVersion == contentVersion, item.sourceType == SourceType.web.rawValue,
+                  item.accessState == AccessState.publicFull.rawValue,
+                  item.importStatus == ImportStatus.ready.rawValue,
+                  item.bodyCompleteness == BodyCompleteness.full.rawValue,
+                  [SavedVia.manual.rawValue, SavedVia.shareExtension.rawValue].contains(item.savedVia),
+                  let doc = try LocalArticleDocumentRecord.fetchOne(db, key: articleID),
+                  doc.contentVersion == contentVersion,
+                  doc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
+                  let markdown = doc.markdownBody,
+                  !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let digest = doc.contentSha256, digest == LocatorBuilder.sha256Hex(markdown)
+            else { return false }
+            return true
+        }
+    }
+
     public func fetchItem(id: String) throws -> LocalLibraryRecord? {
         try database.fetchItem(id: id)
     }

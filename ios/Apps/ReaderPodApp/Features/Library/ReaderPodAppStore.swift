@@ -1902,7 +1902,21 @@ public final class ReaderPodAppStore {
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
         )
-        if needsExtraction,
+        // A bad title alone must not replace a complete persisted article.
+        // The independent author/media metadata paths below remain unchanged.
+        let keepVerifiedSavedBody = hasNumericFallbackTitle && openAction == .renderCachedFull
+            && refreshedItemForCheck.sourceType == .web
+            && refreshedItemForCheck.accessState == .publicFull
+            && refreshedItemForCheck.importStatus == ImportStatus.ready.rawValue
+            && !isLegacyXScrape && !isLegacyWeChatScrape && !isLegacyPaywallNeedingHeal
+            && !isXArticleMissingEmbeddedTweets && !hasNoiseAvatarBlock && !isVideoArticleMissingVideoBlock
+            && !LiveWebArticleExtractor.hasPlaceholderTweetBlocks(refreshedItemForCheck.blocks)
+            && (try? libraryStore?.hasVerifiedStoredWebMarkdown(
+                itemID: itemID, articleID: refreshedItemForCheck.articleID,
+                canonicalURL: refreshedItemForCheck.canonicalURL,
+                contentVersion: refreshedItemForCheck.contentVersion
+            )) == true
+        if needsExtraction, !keepVerifiedSavedBody,
            let targetURL = isLegacyPaywallNeedingHeal
             ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL))
             : URL(string: item.canonicalURL),

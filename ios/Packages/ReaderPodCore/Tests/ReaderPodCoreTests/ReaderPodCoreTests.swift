@@ -107,6 +107,49 @@ struct ReaderPodCoreTests {
 
     // MARK: - FTS5 Search Across Metadata, Blocks, and Transcripts
 
+    @Test("Verified ordinary web Markdown remains reusable after reopening the saved database")
+    func verifiedSavedMarkdownSurvivesStoreReopenWithoutChangingSave() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("cache.sqlite").path
+        let itemID = "saved"; let articleID = "article"
+        let url = "https://example.org/short"
+        let body = "This is the genuine article, not an extraction placeholder."
+        let item = LocalLibraryRecord(id: itemID, articleID: articleID, canonicalURL: url, title: "ID12345",
+                                      note: "Keep note", accessState: "public_full", importStatus: "ready",
+                                      contentVersion: 5, bodyCompleteness: "full")
+        do {
+            let store = LibraryStore(database: try ReaderPodDatabase.atPath(path))
+            try store.upsert(item)
+            #expect(try !store.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                           canonicalURL: url, contentVersion: 5))
+            try store.saveArticleDocument(LocalArticleDocumentRecord(
+                articleID: articleID, contentVersion: 5, contentFormat: "markdown_v1",
+                markdownBody: body, contentSha256: LocatorBuilder.sha256Hex(body)
+            ))
+        }
+        let reopened = LibraryStore(database: try ReaderPodDatabase.atPath(path))
+        #expect(try reopened.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                         canonicalURL: url, contentVersion: 5))
+        #expect(try !reopened.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                          canonicalURL: url, contentVersion: 4))
+        #expect(try !reopened.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                          canonicalURL: url + "/changed", contentVersion: 5))
+        var repairedMetadata = item
+        repairedMetadata.title = "Correct publisher title"
+        try reopened.upsert(repairedMetadata)
+        #expect(try reopened.fetchItem(id: itemID)?.title == "Correct publisher title")
+        #expect(try reopened.fetchItem(id: itemID)?.note == "Keep note")
+        #expect(try reopened.fetchArticleDocument(articleID: articleID)?.markdownBody == body)
+        #expect(try reopened.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                         canonicalURL: url, contentVersion: 5))
+        var restricted = repairedMetadata
+        restricted.accessState = "paywall_preview"
+        try reopened.upsert(restricted)
+        #expect(try !reopened.hasVerifiedStoredWebMarkdown(itemID: itemID, articleID: articleID,
+                                                          canonicalURL: url, contentVersion: 5))
+    }
+
     @Test("GRDB.swift offline FTS5 search matches title, authors, tags, note, cached blocks, and transcripts")
     func grdbOfflineFTS5SearchFullCorpus() throws {
         let db = try ReaderPodDatabase.inMemory()
