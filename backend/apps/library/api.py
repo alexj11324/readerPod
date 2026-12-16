@@ -354,6 +354,36 @@ def _apply_preextracted_content(
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
         CanonicalArticle.AccessState.FETCH_FAILED,
     )
+    # A trusted transport is not a proof of a readable article.
+    is_web_article = article.source_type == CanonicalArticle.SourceType.WEB
+
+    def retain_unreadable_attempt() -> bool:
+        item.import_status = LibraryItem.ImportStatus.FALLBACK
+        job.status = ImportJob.Status.FALLBACK
+        job.error_category = "content_not_ready"
+        job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
+        job.completed_at = timezone.now()
+        item.save(update_fields=["import_status"])
+        job.save(update_fields=["status", "error_category", "provider_used", "completed_at"])
+        return True  # Terminal evidence for this attempt; do not start a second extraction.
+
+    def is_textless_full_web_article(blocks: list[dict[str, Any]]) -> bool:
+        return (
+            is_web_article
+            and preextracted.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+            and not any(
+                block.get("block_type") not in {"image", "cover", "video", "divider"}
+                and any(character.isalnum() for character in str(block.get("plain_text") or ""))
+                for block in blocks
+            )
+        )
+
+    if is_web_article and preextracted.access_state in (
+        CanonicalArticle.AccessState.METADATA_ONLY,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+    ):
+        return retain_unreadable_attempt()
+
     use_markdown = (
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
         and preextracted.markdown_body is not None
@@ -372,6 +402,8 @@ def _apply_preextracted_content(
             preextracted.markdown_body or "",
             sidecar=preextracted.sidecar,
         )
+        if is_textless_full_web_article(parsed_doc["blocks"]):
+            return retain_unreadable_attempt()
         if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
             return False
         detected_lang_pre = (
@@ -427,6 +459,8 @@ def _apply_preextracted_content(
                     block_dict[meta_key] = raw_blocks[idx][meta_key]
             serialized_blocks.append(block_dict)
 
+        if is_textless_full_web_article(serialized_blocks):
+            return retain_unreadable_attempt()
         detected_lang_pre = (
             preextracted.detected_language.strip()
             if preextracted.detected_language and preextracted.detected_language.strip()

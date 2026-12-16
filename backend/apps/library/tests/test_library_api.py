@@ -653,6 +653,55 @@ def test_import_with_edge_preextracted_content_persists_cover_and_skips_scraper(
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["metadata_only", "unsupported_format", "image_blocks", "image_markdown"])
+def test_import_does_not_confirm_unreadable_web_article(auth_client, monkeypatch, kind):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-test")
+    preextracted = {
+        "title": "A synthetic web article",
+        "access_state": kind if kind in ("metadata_only", "unsupported_format") else "public_full",
+        "word_count": 420,
+        "blocks": [
+            {
+                "locator_id": "blk_v1_0000_1111aaaa",
+                "position": 0,
+                "block_type": "image",
+                "plain_text": "A caption is not a saved article",
+                "media_ref": "https://media.example.org/illustration.jpg",
+            },
+        ],
+    }
+    if kind == "image_markdown":
+        preextracted.update(
+            content_format="markdown_v1",
+            markdown_body="![A caption](https://media.example.org/illustration.jpg)",
+        )
+    if kind in ("metadata_only", "unsupported_format"):
+        preextracted["blocks"][0].update(block_type="paragraph", plain_text="A metadata teaser.")
+
+    headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="idem-body-boundary-1")
+    resp = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({
+            "url": "https://example.org/body-boundary",
+            "saved_via": "manual",
+            "preextracted_content": preextracted,
+        }),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="edge-ssot-test",
+        **headers,
+    )
+    assert resp.status_code == 201  # Submission acknowledged, not a completed save.
+    payload = resp.json()
+    assert payload["library_item"]["import_status"] == "fallback"
+    job = ImportJob.objects.get(id=payload["import_job_id"])
+    assert job.status == ImportJob.Status.FALLBACK
+    assert job.error_category == "content_not_ready"
+    body = auth_client.get(f"/v1/library/items/{payload['library_item']['id']}/content", **headers)
+    assert body.status_code == 404
+    assert body.json()["code"] == "content_not_ready"
+
+
+@pytest.mark.django_db
 def test_import_ignores_untrusted_preextracted_content_without_worker_secret(
     auth_client, monkeypatch
 ):
