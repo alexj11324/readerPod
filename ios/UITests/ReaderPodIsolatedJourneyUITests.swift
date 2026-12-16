@@ -1815,11 +1815,9 @@ extension ReaderPodIsolatedJourneyUITests {
                 return
             }
             editor.press(forDuration: 0.8)
-            let selectAll = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Select All")).firstMatch
-            try require(selectAll, "Use the system edit action; no clipboard getter")
+            guard let selectAll = nativeNoteEditAction("Select All", editor: editor, in: app) else { return }
             selectAll.tap()
-            let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Paste")).firstMatch
-            try require(paste, "Missing native Paste action")
+            guard let paste = nativeNoteEditAction("Paste", editor: editor, in: app) else { return }
             paste.tap()
             XCTAssertTrue((editor.value as? String)?.utf8.elementsEqual(expected.utf8) == true,
                           "Native paste did not preserve exact canonical code")
@@ -1829,6 +1827,75 @@ extension ReaderPodIsolatedJourneyUITests {
             discard.tap()
         }
     }
+    /// Find an actual native edit-menu item, following only the observed iOS
+    /// Next Page control. Never substitute a clipboard read or a screen tap.
+    @MainActor private func nativeNoteEditAction(_ title: String, editor: XCUIElement,
+                                                in app: XCUIApplication) -> XCUIElement? {
+        let menuItems = app.menuItems
+        guard menuItems.firstMatch.waitForExistence(timeout: 8) else {
+            XCTFail("Native edit menu did not appear for \(title)")
+            return nil
+        }
+
+        var visitedPages = Set<[String]>()
+        for page in 0...3 {
+            guard app.navigationBars["Edit Note"].firstMatch.exists, editor.exists,
+                  (editor.value as? String) == "Fixture replacement target" else {
+                XCTFail("The original seeded note editor is no longer available for \(title)")
+                return nil
+            }
+
+            let visible = menuItems.allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+            let labels = visible.map(\.label).sorted()
+            guard !labels.isEmpty, visitedPages.insert(labels).inserted else {
+                XCTFail("Native edit menu is missing or did not advance while looking for \(title)")
+                return nil
+            }
+            let matching = visible.filter { $0.label == title }
+            guard matching.count <= 1 else {
+                XCTFail("Native edit menu has multiple visible \(title) actions")
+                return nil
+            }
+            if let first = matching.first { return first }
+            guard page < 3, let current = visible.max(by: { $0.frame.maxX < $1.frame.maxX }) else { break }
+
+            let paging = app.buttons.matching(NSPredicate(format: "label == %@", "Next Page"))
+                .allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+            guard paging.count == 1, let next = paging.first else {
+                XCTFail("Expected one visible native Next Page control while looking for \(title)")
+                return nil
+            }
+            let currentFrame = current.frame
+            let nextFrame = next.frame
+            // The native pager visibly abuts the menu's trailing item (about
+            // 2pt overlap in the recorded AX5 hierarchy). Permit a small local
+            // layout tolerance, not any same-row app button farther away.
+            guard [currentFrame, nextFrame].allSatisfy({ frame in
+                !frame.isEmpty && [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
+            }),
+                  nextFrame.minX >= currentFrame.midX,
+                  abs(nextFrame.minX - currentFrame.maxX) <= 12,
+                  abs(nextFrame.midY - currentFrame.midY) <= 8 else {
+                XCTFail("Next Page is not adjacent to the active native edit menu")
+                return nil
+            }
+
+            let currentLabel = current.label
+            let prior = menuItems.matching(NSPredicate(format: "label == %@", currentLabel)).firstMatch
+            next.tap()
+            let advanced = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false OR hittable == false"), object: prior
+            )
+            guard XCTWaiter().wait(for: [advanced], timeout: 2) == .completed else {
+                XCTFail("Native edit menu stayed on the previous page while looking for \(title)")
+                return nil
+            }
+        }
+
+        XCTFail("Did not find native \(title) within four edit-menu pages")
+        return nil
+    }
+
     @MainActor private func verifyWideReferenceTable(ax5: Bool) throws {
         let app = launchLinkJourney("--reader-structure-qa", ax5: ax5)
         let row = firstWithLabel("Reference Tables", app)
