@@ -112,7 +112,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [web, x_post, x_article, wechat, youtube, podcast]
+            enum: [web, x_post, x_article, wechat, youtube, podcast, pdf, epub]
         - name: read_status
           in: query
           schema:
@@ -202,6 +202,29 @@ paths:
                     type: integer
 
   /library/items/{item_id}:
+    get:
+      operationId: getLibraryItem
+      summary: Fetch a single owner-scoped library item preserving exact source_type and saved_via
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Owner-scoped library item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryItem'
+        '404':
+          description: Library item not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     patch:
       operationId: updateLibraryItem
       summary: Edit a save, update position or explicitly mark it read or unread
@@ -617,7 +640,7 @@ components:
           maximum: 1
         saved_via:
           type: string
-          enum: [manual, share_extension, authorized_web, rss]
+          enum: [manual, share_extension, authorized_web, rss, file_import]
         import_status:
           type: string
           enum: [queued, processing, ready, fallback, failed]
@@ -636,7 +659,7 @@ components:
           format: uuid
         source_type:
           type: string
-          enum: [web, x_post, x_article, wechat, youtube, podcast]
+          enum: [web, x_post, x_article, wechat, youtube, podcast, pdf, epub]
         canonical_url:
           type: string
           format: uri

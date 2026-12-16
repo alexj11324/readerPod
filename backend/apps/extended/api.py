@@ -5,7 +5,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from django.conf import settings
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from ninja import Header, Router, Schema, Status
 from ninja.security import HttpBearer
@@ -32,6 +32,7 @@ from apps.extended.service import (
     create_document_upload,
     disconnect_export_integration,
     disconnect_gmail_oauth,
+    document_binary_store,
     get_gmail_status,
     get_or_provision_newsletter_alias,
     import_from_browser_extension,
@@ -557,6 +558,52 @@ def get_document_asset(request: Any, document_id: UUID):
             ErrorResponseSchema(error_code="not_found", message="Document not found."),
         )
     return Status(200, DocumentAssetStatusSchema(**serialize_document_status(doc)))
+
+
+def _safe_download_filename(filename: str | None, fallback: str) -> str:
+    base = os.path.basename((filename or "").replace("\\", "/")).strip()
+    cleaned = "".join(
+        ch for ch in base if 32 <= ord(ch) < 127 and ch not in {'"', "\\", "/", ";"}
+    ).strip()
+    return cleaned or fallback
+
+
+@router.get(
+    "/documents/{document_id}/download",
+    response={404: ErrorResponseSchema},
+    operation_id="downloadDocumentAsset",
+)
+def download_document_asset(request: Any, document_id: UUID):
+    user = _get_current_user(request)
+    doc = ExtendedDocument.objects.filter(
+        id=document_id,
+        user=user,
+        drm_status=ExtendedDocument.DrmStatus.DRM_FREE,
+    ).first()
+    if doc is None or not doc.r2_binary_key.startswith(f"private/{user.id}/"):
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document not found."),
+        )
+    raw_bytes = document_binary_store.get_bytes(doc.r2_binary_key)
+    if raw_bytes is None:
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document binary not found."),
+        )
+    content_type = (
+        "application/pdf"
+        if doc.asset_kind == ExtendedDocument.AssetKind.PDF
+        else "application/epub+zip"
+    )
+    safe_name = _safe_download_filename(doc.original_filename, f"{doc.id}.{doc.asset_kind}")
+    response = HttpResponse(raw_bytes, content_type=content_type)
+    response["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["X-ReaderPod-Source-Type"] = doc.asset_kind
+    return response
 
 
 # --- Export Integrations ---

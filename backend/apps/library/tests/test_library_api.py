@@ -820,3 +820,438 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     )
     assert lookup().status_code == 404
     assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
+
+
+def _build_synthetic_pdf(text: str | None = "Synthetic PDF chapter") -> bytes:
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    ]
+    if text is not None:
+        stream = f"BT /F1 12 Tf 20 80 Td ({text}) Tj ET".encode("latin-1")
+        objects.extend(
+            [
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 120] "
+                b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                b"<< /Length %d >>\nstream\n%b\nendstream" % (len(stream), stream),
+            ]
+        )
+    else:
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 120] >>")
+
+    pdf = b"%PDF-1.4\n"
+    offsets: list[int] = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += b"%d 0 obj\n%b\nendobj\n" % (index, obj)
+    xref = len(pdf)
+    pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    pdf += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        xref,
+    )
+    return pdf
+
+
+def _build_synthetic_epub(chapter_text: str = "Synthetic EPUB chapter") -> bytes:
+    import io
+    from zipfile import ZipFile
+
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as epub:
+        epub.writestr("mimetype", "application/epub+zip")
+        epub.writestr(
+            "META-INF/container.xml",
+            '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>',
+        )
+        epub.writestr(
+            "book.opf",
+            "<package><metadata><title>Fixture Book</title><creator>Ada Author</creator>"
+            "<language>en</language></metadata>"
+            '<manifest><item id="chapter" href="chapter.xhtml"/></manifest>'
+            '<spine><itemref idref="chapter"/></spine></package>',
+        )
+        epub.writestr(
+            "chapter.xhtml",
+            f"<html><body><h1>Chapter One</h1><p>{chapter_text}</p></body></html>",
+        )
+    return buffer.getvalue()
+
+
+@pytest.mark.django_db
+def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isolation(
+    auth_client, users, monkeypatch
+):
+    import hashlib
+
+    from apps.extended import service
+    from apps.extended.models import ExtendedDocument
+
+    pdf_bytes = _build_synthetic_pdf("Synthetic PDF chapter")
+    epub_bytes = _build_synthetic_epub("Synthetic EPUB chapter")
+
+    monkeypatch.setattr(content_store, "_r2_enabled", lambda: False)
+    monkeypatch.setattr(content_store, "_local_dir", lambda: None)
+    monkeypatch.setattr(service.document_binary_store, "_r2_enabled", lambda: False)
+    monkeypatch.setattr(service.document_binary_store, "_memory", {})
+
+    # Ordinary web saves for both Alice and Bob remain untouched throughout.
+    alice_web_url = "https://fixture.invalid/alice-ordinary-web"
+    alice_web_article = CanonicalArticle.objects.create(
+        canonical_url=alice_web_url,
+        url_hash=hashlib.sha256(alice_web_url.encode()).hexdigest(),
+        source_type=CanonicalArticle.SourceType.WEB,
+        source_domain="fixture.invalid",
+        title="Alice synthetic web save",
+    )
+    alice_web_item = LibraryItem.objects.create(
+        user=users["alice"], article=alice_web_article, saved_via="authorized_web"
+    )
+
+    bob_web_url = "https://fixture.invalid/bob-ordinary-web"
+    bob_web_article = CanonicalArticle.objects.create(
+        canonical_url=bob_web_url,
+        url_hash=hashlib.sha256(bob_web_url.encode()).hexdigest(),
+        source_type=CanonicalArticle.SourceType.WEB,
+        source_domain="fixture.invalid",
+        title="Bob synthetic web save",
+    )
+    bob_web_item = LibraryItem.objects.create(
+        user=users["bob"], article=bob_web_article, saved_via="manual"
+    )
+
+    # Unauthenticated callers rejected on upload endpoint.
+    assert (
+        auth_client.post(
+            "/v1/extended/documents/uploads",
+            data=json.dumps(
+                {
+                    "asset_kind": "pdf",
+                    "filename": "unauth.pdf",
+                    "file_size_bytes": len(pdf_bytes),
+                    "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+                }
+            ),
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="unauth-doc-upload",
+        ).status_code
+        == 401
+    )
+
+    documents: dict[str, dict[str, object]] = {}
+    for kind, payload, expected_mime in (
+        ("pdf", pdf_bytes, "application/pdf"),
+        ("epub", epub_bytes, "application/epub+zip"),
+    ):
+        upload = auth_client.post(
+            "/v1/extended/documents/uploads",
+            data=json.dumps(
+                {
+                    "asset_kind": kind,
+                    "filename": f"fixture.{kind}",
+                    "file_size_bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "tags": ["Reading", kind],
+                }
+            ),
+            content_type="application/json",
+            **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY=f"fixture-document-{kind}"),
+        )
+        assert upload.status_code == 201
+        document_id = upload.json()["document_id"]
+        document = ExtendedDocument.objects.get(id=document_id)
+        assert document.r2_binary_key.startswith(f"private/{users['alice'].id}/")
+        service.document_binary_store.put_bytes(document.r2_binary_key, payload)
+
+        complete_endpoint = f"/v1/extended/documents/{document_id}/complete"
+        assert auth_client.post(complete_endpoint).status_code == 401
+        assert auth_client.post(complete_endpoint, **_headers("tok-bob")).status_code == 404
+        first_complete = auth_client.post(complete_endpoint, **_headers("tok-alice"))
+        assert first_complete.status_code == 202
+        # Retrying /complete is idempotent and does not raise IntegrityError.
+        retry_complete = auth_client.post(complete_endpoint, **_headers("tok-alice"))
+        assert retry_complete.status_code == 202
+        assert retry_complete.json()["article_id"] == first_complete.json()["article_id"]
+
+        document.refresh_from_db()
+        assert document.status == ExtendedDocument.Status.READY
+        item = LibraryItem.objects.get(user=users["alice"], article=document.article)
+        documents[kind] = {
+            "document_id": str(document_id),
+            "item_id": str(item.id),
+            "article": document.article,
+            "payload": payload,
+            "mime": expected_mime,
+        }
+
+    def read_page(token: str, cursor: str | None = None) -> dict:
+        params: dict[str, object] = {"limit": 1}
+        if cursor:
+            params["cursor"] = cursor
+        response = auth_client.get("/v1/library/items", params, **_headers(token))
+        assert response.status_code == 200
+        return response.json()
+
+    # Signed-out list rejected with 401.
+    assert auth_client.get("/v1/library/items").status_code == 401
+    assert auth_client.get("/v1/library/items", {"source_type": "pdf"}).status_code == 401
+
+    # Alice paginates across all 3 items (PDF, EPUB, ordinary web) with exact types preserved.
+    one = read_page("tok-alice")
+    assert one["next_cursor"]
+    two = read_page("tok-alice", one["next_cursor"])
+    assert two["next_cursor"]
+    three = read_page("tok-alice", two["next_cursor"])
+    assert three["next_cursor"] is None
+    alice_items = one["items"] + two["items"] + three["items"]
+    assert len(alice_items) == 3
+    assert {(row["id"], row["article"]["source_type"], row["saved_via"]) for row in alice_items} == {
+        (documents["pdf"]["item_id"], "pdf", "file_import"),
+        (documents["epub"]["item_id"], "epub", "file_import"),
+        (str(alice_web_item.id), "web", "authorized_web"),
+    }
+
+    # Bob sees ONLY his own ordinary web save; filtering for pdf/epub returns empty.
+    bob_page = read_page("tok-bob")
+    assert bob_page["next_cursor"] is None
+    assert [(r["id"], r["article"]["source_type"], r["saved_via"]) for r in bob_page["items"]] == [
+        (str(bob_web_item.id), "web", "manual")
+    ]
+    assert auth_client.get("/v1/library/items", {"source_type": "pdf"}, **_headers("tok-bob")).json()["items"] == []
+    assert auth_client.get("/v1/library/items", {"source_type": "epub"}, **_headers("tok-bob")).json()["items"] == []
+
+    # Verify filter, detail, patch, content reopen, asset metadata, and raw asset download for both PDF & EPUB.
+    for kind, meta in documents.items():
+        item_id = str(meta["item_id"])
+        document_id = str(meta["document_id"])
+        expected_bytes = meta["payload"]
+        expected_mime = str(meta["mime"])
+
+        # Filter by exact source_type
+        filtered = auth_client.get(
+            "/v1/library/items", {"source_type": kind}, **_headers("tok-alice")
+        )
+        assert filtered.status_code == 200
+        assert [(row["id"], row["article"]["source_type"], row["saved_via"]) for row in filtered.json()["items"]] == [
+            (item_id, kind, "file_import")
+        ]
+
+        # Single-item detail endpoint
+        detail_url = f"/v1/library/items/{item_id}"
+        assert auth_client.get(detail_url).status_code == 401
+        assert auth_client.get(detail_url, **_headers("tok-bob")).status_code == 404
+        detail = auth_client.get(detail_url, **_headers("tok-alice"))
+        assert detail.status_code == 200
+        detail_body = detail.json()
+        assert detail_body["id"] == item_id
+        assert detail_body["article"]["source_type"] == kind
+        assert detail_body["saved_via"] == "file_import"
+
+        # Content reopen endpoint
+        content_url = f"/v1/library/items/{item_id}/content"
+        assert auth_client.get(content_url).status_code == 401
+        assert auth_client.get(content_url, **_headers("tok-bob")).status_code == 404
+        content_resp = auth_client.get(content_url, **_headers("tok-alice"))
+        assert content_resp.status_code == 200
+        blocks = content_resp.json()["blocks"]
+        assert any(block["plain_text"] == f"Synthetic {kind.upper()} chapter" for block in blocks)
+        first_locator = blocks[0]["locator_id"]
+        assert first_locator.startswith(f"{kind}_v1_")
+
+        # PATCH mutation preserves exact source_type & saved_via while rejecting Bob & signed-out
+        patch_payload = json.dumps(
+            {"is_favorite": True, "progress_ratio": 0.4, "progress_locator_id": first_locator}
+        )
+        assert auth_client.patch(detail_url, data=patch_payload, content_type="application/json").status_code == 401
+        assert (
+            auth_client.patch(
+                detail_url, data=patch_payload, content_type="application/json", **_headers("tok-bob")
+            ).status_code
+            == 404
+        )
+        patched = auth_client.patch(
+            detail_url, data=patch_payload, content_type="application/json", **_headers("tok-alice")
+        )
+        assert patched.status_code == 200
+        patched_body = patched.json()
+        assert patched_body["is_favorite"] is True
+        assert patched_body["progress_locator_id"] == first_locator
+        assert patched_body["article"]["source_type"] == kind
+        assert patched_body["saved_via"] == "file_import"
+
+        # Asset metadata & signed URLs endpoint
+        asset_url = f"/v1/extended/documents/{document_id}"
+        assert auth_client.get(asset_url).status_code == 401
+        assert auth_client.get(asset_url, **_headers("tok-bob")).status_code == 404
+        asset = auth_client.get(asset_url, **_headers("tok-alice"))
+        assert asset.status_code == 200
+        asset_body = asset.json()
+        assert asset_body["asset_kind"] == kind
+        assert asset_body["drm_status"] == "drm_free"
+        assert f"private/{users['alice'].id}/" in asset_body["signed_binary_url"]
+        if kind == "epub":
+            assert asset_body["signed_locator_map_url"] is not None
+            assert f"private/{users['alice'].id}/" in asset_body["signed_locator_map_url"]
+
+        # Original PDF / EPUB asset binary download endpoint
+        download_url = f"/v1/extended/documents/{document_id}/download"
+        assert auth_client.get(download_url).status_code == 401
+        assert auth_client.get(download_url, **_headers("tok-bob")).status_code == 404
+        download = auth_client.get(download_url, **_headers("tok-alice"))
+        assert download.status_code == 200
+        assert download.content == expected_bytes
+        assert download["Content-Type"] == expected_mime
+        assert "private" in download["Cache-Control"] and "no-store" in download["Cache-Control"]
+        assert download["X-Content-Type-Options"] == "nosniff"
+        assert download["X-ReaderPod-Source-Type"] == kind
+
+        # Defense-in-depth: even if a corrupt LibraryItem pointed Bob at Alice's private file article,
+        # list, detail, patch, and content endpoints MUST refuse Bob.
+        corrupt_bob_item = LibraryItem.objects.create(
+            user=users["bob"], article=meta["article"], saved_via="file_import"
+        )
+        try:
+            bob_list_ids = [
+                row["id"]
+                for row in auth_client.get("/v1/library/items", **_headers("tok-bob")).json()["items"]
+            ]
+            assert str(corrupt_bob_item.id) not in bob_list_ids
+            assert (
+                auth_client.get(f"/v1/library/items/{corrupt_bob_item.id}", **_headers("tok-bob")).status_code
+                == 404
+            )
+            assert (
+                auth_client.patch(
+                    f"/v1/library/items/{corrupt_bob_item.id}",
+                    data=json.dumps({"is_favorite": True}),
+                    content_type="application/json",
+                    **_headers("tok-bob"),
+                ).status_code
+                == 404
+            )
+            assert (
+                auth_client.get(
+                    f"/v1/library/items/{corrupt_bob_item.id}/content", **_headers("tok-bob")
+                ).status_code
+                == 404
+            )
+        finally:
+            corrupt_bob_item.delete()
+
+    # Two-owner identical-file isolation: Bob uploading identical PDF bytes gets his own isolated copy.
+    bob_upload = auth_client.post(
+        "/v1/extended/documents/uploads",
+        data=json.dumps(
+            {
+                "asset_kind": "pdf",
+                "filename": "bob-copy.pdf",
+                "file_size_bytes": len(pdf_bytes),
+                "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+            }
+        ),
+        content_type="application/json",
+        **_headers("tok-bob", HTTP_IDEMPOTENCY_KEY="fixture-document-bob-pdf"),
+    )
+    assert bob_upload.status_code == 201
+    bob_doc_id = bob_upload.json()["document_id"]
+    assert bob_doc_id != documents["pdf"]["document_id"]
+    bob_doc = ExtendedDocument.objects.get(id=bob_doc_id)
+    assert bob_doc.r2_binary_key.startswith(f"private/{users['bob'].id}/")
+    service.document_binary_store.put_bytes(bob_doc.r2_binary_key, pdf_bytes)
+    assert auth_client.post(f"/v1/extended/documents/{bob_doc_id}/complete", **_headers("tok-bob")).status_code == 202
+    assert auth_client.get(f"/v1/extended/documents/{bob_doc_id}/download", **_headers("tok-alice")).status_code == 404
+    bob_dl = auth_client.get(f"/v1/extended/documents/{bob_doc_id}/download", **_headers("tok-bob"))
+    assert bob_dl.status_code == 200 and bob_dl.content == pdf_bytes
+
+    # Ordinary web saves for Alice and Bob remain unchanged.
+    alice_web_detail = auth_client.get(f"/v1/library/items/{alice_web_item.id}", **_headers("tok-alice"))
+    assert alice_web_detail.status_code == 200
+    assert alice_web_detail.json()["article"]["source_type"] == "web"
+    assert alice_web_detail.json()["saved_via"] == "authorized_web"
+    bob_web_detail = auth_client.get(f"/v1/library/items/{bob_web_item.id}", **_headers("tok-bob"))
+    assert bob_web_detail.status_code == 200
+    assert bob_web_detail.json()["article"]["source_type"] == "web"
+    assert bob_web_detail.json()["saved_via"] == "manual"
+
+
+@pytest.mark.django_db
+def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, users, monkeypatch):
+    import hashlib
+
+    from apps.extended import service
+    from apps.extended.models import ExtendedDocument
+
+    monkeypatch.setattr(content_store, "_r2_enabled", lambda: False)
+    monkeypatch.setattr(content_store, "_local_dir", lambda: None)
+    monkeypatch.setattr(service.document_binary_store, "_r2_enabled", lambda: False)
+    monkeypatch.setattr(service.document_binary_store, "_memory", {})
+
+    # 1. Scanned (image-only) PDF still preserves exact source_type=pdf, saved_via=file_import, and intact binary.
+    scanned_pdf = _build_synthetic_pdf(text=None)
+    up = auth_client.post(
+        "/v1/extended/documents/uploads",
+        data=json.dumps(
+            {
+                "asset_kind": "pdf",
+                "filename": 'scanned "notes";v1.pdf',
+                "file_size_bytes": len(scanned_pdf),
+                "sha256": hashlib.sha256(scanned_pdf).hexdigest(),
+            }
+        ),
+        content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY="fixture-scanned-pdf"),
+    )
+    assert up.status_code == 201
+    doc_id = up.json()["document_id"]
+    doc = ExtendedDocument.objects.get(id=doc_id)
+    service.document_binary_store.put_bytes(doc.r2_binary_key, scanned_pdf)
+    comp = auth_client.post(f"/v1/extended/documents/{doc_id}/complete", **_headers("tok-alice"))
+    assert comp.status_code == 202
+    assert comp.json()["status"] == "fallback_original_only"
+    assert comp.json()["has_text_layer"] is False
+
+    doc.refresh_from_db()
+    item = LibraryItem.objects.get(user=users["alice"], article=doc.article)
+    detail = auth_client.get(f"/v1/library/items/{item.id}", **_headers("tok-alice"))
+    assert detail.status_code == 200
+    assert detail.json()["article"]["source_type"] == "pdf"
+    assert detail.json()["saved_via"] == "file_import"
+    assert detail.json()["import_status"] == "fallback"
+
+    content = auth_client.get(f"/v1/library/items/{item.id}/content", **_headers("tok-alice"))
+    assert content.status_code == 200
+    assert content.json()["blocks"] == []
+
+    dl = auth_client.get(f"/v1/extended/documents/{doc_id}/download", **_headers("tok-alice"))
+    assert dl.status_code == 200
+    assert dl.content == scanned_pdf
+    assert dl["Content-Type"] == "application/pdf"
+    assert 'filename="scanned notesv1.pdf"' in dl["Content-Disposition"]
+
+    # 2. URL import endpoint still rejects saved_via=file_import (only document upload pipeline sets it).
+    forged = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({"url": "https://example.org/not-a-file", "saved_via": "file_import"}),
+        content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY="forged-file-import-01"),
+    )
+    assert forged.status_code == 422
+
+    # 3. OpenAPI schema advertises pdf/epub/file_import and detail/download endpoints accurately.
+    schema = auth_client.get("/v1/openapi.json").json()
+    assert "get" in schema["paths"]["/v1/library/items/{item_id}"]
+    assert "get" in schema["paths"]["/v1/extended/documents/{document_id}/download"]
+    article_source_enum = schema["components"]["schemas"]["ArticleSummarySchema"]["properties"][
+        "source_type"
+    ]["enum"]
+    assert "pdf" in article_source_enum and "epub" in article_source_enum
+    saved_via_enum = schema["components"]["schemas"]["LibraryItemSchema"]["properties"][
+        "saved_via"
+    ]["enum"]
+    assert "file_import" in saved_via_enum
+    import_req_saved_via = schema["components"]["schemas"]["ImportRequestSchema"]["properties"][
+        "saved_via"
+    ]["enum"]
+    assert "file_import" not in import_req_saved_via
