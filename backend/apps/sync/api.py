@@ -23,7 +23,7 @@ from apps.accounts.auth import (
     existing_product_owner,
 )
 from apps.accounts.models import UserProfile
-from apps.sync.models import ExportJob
+from apps.sync.models import ErasureRequest, ExportJob
 from apps.sync.service import (
     ErasureOperationallyUnavailable,
     LibrarySearchChanged,
@@ -234,19 +234,11 @@ class CreateErasureRequestSchema(Schema):
     recent_auth_token: str = ""
 
 
-class ErasureRecoveryReceiptSchema(Schema):
-    receipt_id: UUID
-    completed_at: datetime
-
-
 class ErasureRecoveryStatusSchema(Schema):
     job_id: UUID
-    status: Literal[
-        "pending", "purging_pg", "purging_r2", "verifying_r2",
-        "deleting_clerk", "completed", "failed",
-    ]
-    requested_at: datetime
-    receipt: ErasureRecoveryReceiptSchema | None = None
+    policy: Literal["readerpod-erasure-v1"]
+    status: Literal["pending"]
+    apple_revocation: Literal["pending"]
 
 
 def _private(response: HttpResponse) -> None:
@@ -579,17 +571,37 @@ def request_permanent_account_erasure(
 @router.get(
     "/account/erasure-requests/{job_id}",
     auth=None,
-    response={200: ErasureRecoveryStatusSchema, 404: ErrorResponseSchema},
+    response={200: ErasureRecoveryStatusSchema, 404: ErrorResponseSchema, 503: ErrorResponseSchema},
     operation_id="getAccountErasureStatus",
 )
 def get_account_erasure_status(
     request: Any,
     response: HttpResponse,
     job_id: UUID,
-    receipt_token: str | None = Query(default=None),
 ):
+    from readerpod.release_readiness import mounted_artifact_id
+
     response["Cache-Control"] = "private, no-store"
-    found = get_erasure_status_by_token(job_id=job_id, receipt_token=receipt_token)
+    response["Vary"] = "X-ReaderPod-Erasure-Receipt, Authorization"
+    secret = _get_worker_shared_secret()
+    mounted = mounted_artifact_id()
+    if not secret or not hmac.compare_digest(
+        request.headers.get("X-Worker-Secret", "").encode(), secret.encode(),
+    ):
+        return Status(404, ErrorResponseSchema(
+            error_code="not_found", message="Erasure request not found or invalid receipt token.",
+        ))
+    if not mounted or mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact") or not _source_pinned():
+        return Status(503, ErrorResponseSchema(
+            error_code="account_erasure_unavailable",
+            message="Account deletion status is currently unavailable.",
+        ))
+    response["X-ReaderPod-Django-Artifact"] = mounted
+    receipt_token = request.headers.get("X-ReaderPod-Erasure-Receipt")
+    expected_path = f"/v1/sync/account/erasure-requests/{job_id}"
+    found = None if (request.path_info != expected_path or request.META.get("QUERY_STRING")) else get_erasure_status_by_token(
+        job_id=job_id, receipt_token=receipt_token,
+    )
     if found is None:
         return Status(
             404,
@@ -598,18 +610,23 @@ def get_account_erasure_status(
                 message="Erasure request not found or invalid receipt token.",
             ),
         )
-    erasure_req, receipt = found
-    receipt_schema = (
-        ErasureRecoveryReceiptSchema(receipt_id=receipt.receipt_id, completed_at=receipt.completed_at)
-        if receipt is not None
-        else None
-    )
+    erasure_req, _ = found
+    if erasure_req.status not in {
+        ErasureRequest.Status.PENDING, ErasureRequest.Status.PURGING_PG,
+        ErasureRequest.Status.PURGING_R2, ErasureRequest.Status.VERIFYING_R2,
+        ErasureRequest.Status.DELETING_CLERK,
+    }:
+        # Historical booleans do not prove issuer, Apple or storage completion.
+        return Status(503, ErrorResponseSchema(
+            error_code="account_erasure_unavailable",
+            message="Account deletion status is currently unavailable.",
+        ))
     return Status(
         200,
         ErasureRecoveryStatusSchema(
             job_id=erasure_req.id,
-            status=erasure_req.status,  # type: ignore[arg-type]
-            requested_at=erasure_req.requested_at,
-            receipt=receipt_schema,
+            policy="readerpod-erasure-v1",
+            status="pending",
+            apple_revocation="pending",
         ),
     )

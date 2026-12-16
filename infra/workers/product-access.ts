@@ -18,7 +18,7 @@ const workerEndpoints = new Set([
   "POST /v1/discover/catalog/editorial-backfill", "POST /v1/discover/catalog/upsert-batch",
   "POST /v1/discover/catalog/viewport-history",
 ]);
-const erasureReceipt = /^\/v1\/sync\/account\/erasure-requests\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+export const erasureReceipt = /^\/v1\/sync\/account\/erasure-requests\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
 export function requiresReaderPodProductUser(method: string, path: string) {
   if (path !== "/v1" && !path.startsWith("/v1/")) return false;

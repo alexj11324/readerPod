@@ -1106,42 +1106,139 @@ def test_saved_read_replay_is_bound_to_observation_instant(sync_client, sync_use
     assert snapshot["items"][0]["occurred_at"] == original
 
 
+@pytest.fixture
+def recovery_pair_settings(settings, monkeypatch):
+    settings.WORKER_SHARED_SECRET = "synthetic-sync-fixture"
+    settings.CLERK_ISSUER = "https://fixture-issuer.invalid"
+    settings.READERPOD_CLERK_SOURCE_ISSUER = settings.CLERK_ISSUER
+    settings.CLERK_JWKS_URL = settings.CLERK_ISSUER + "/.well-known/jwks.json"
+    # Emulate the already mounted artifact-ID file without writing /app.
+    monkeypatch.setattr("readerpod.release_readiness.mounted_artifact_id", lambda: "d" * 64)
+    return settings
+
+
 @pytest.mark.django_db
-def test_erasure_recovery_has_no_existence_or_owner_leak(sync_client, sync_users):
-    token = "Z" * 43  # Synthetic shape, never generated or transmitted for a real job.
-    fixture = ErasureRequest.objects.create(
-        user_id=sync_users["alice"].id,
-        clerk_user_id="synthetic-subject-must-not-leave-db",
+def test_erasure_recovery_has_no_existence_or_owner_leak(client, recovery_pair_settings, sync_users, monkeypatch, caplog):
+    # Use the actual Django mounted route and source-pinning predicate, not a bare Ninja router or mocked Clerk session.
+    a_token, b_token = "Z" * 43, "Y" * 43
+    a = ErasureRequest.objects.create(
+        user_id=sync_users["alice"].id, clerk_user_id="synthetic-a",
+        status=ErasureRequest.Status.PENDING,
+        receipt_token_hash=hashlib.sha256(a_token.encode()).hexdigest(),
+    )
+    b = ErasureRequest.objects.create(
+        user_id=sync_users["bob"].id, clerk_user_id="synthetic-b",
         status=ErasureRequest.Status.COMPLETED,
-        receipt_token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        receipt_token_hash=hashlib.sha256(b_token.encode()).hexdigest(),
     )
     proof = ErasureAuditReceipt.objects.create(
-        erasure_request_id=fixture.id,
-        user_id_sha256="a" * 64,
-        r2_deleted_prefixes_json=["synthetic/private/do-not-disclose"],
-        pg_rows_deleted_json={"synthetic_internal_table": 1},
+        erasure_request_id=b.id, user_id_sha256="a" * 64,
+        r2_deleted_prefixes_json=["synthetic/owner/private"],
+        pg_rows_deleted_json={"synthetic_table": 1},
+        r2_verified_empty=True, clerk_deleted=True,
     )
-    path = f"/account/erasure-requests/{fixture.id}"
-    unknown = f"/account/erasure-requests/{uuid4()}"
-    misses = []
-    for candidate, query in (
-        (path, {}), (path, {"receipt_token": "malformed"}),
-        (path, {"receipt_token": "M" * 43}), (unknown, {"receipt_token": token}),
-    ):
-        miss = sync_client.get(candidate, query_params=query)
-        assert miss.status_code == 404
-        assert miss.headers["Cache-Control"] == "private, no-store"
-        misses.append(miss.json())
-    assert len({json.dumps(value, sort_keys=True) for value in misses}) == 1
-    found = sync_client.get(path, query_params={"receipt_token": token})
-    assert found.status_code == 200
-    assert found.headers["Cache-Control"] == "private, no-store"
-    result = found.json()
-    assert set(result) == {"job_id", "status", "requested_at", "receipt"}
-    assert set(result["receipt"]) == {"receipt_id", "completed_at"}
-    assert result["receipt"]["receipt_id"] == str(proof.receipt_id)
-    assert ErasureRequest.objects.get(pk=fixture.pk).clerk_user_id == "synthetic-subject-must-not-leave-db"
-    assert ErasureAuditReceipt.objects.count() == 1
+    a_path = f"/v1/sync/account/erasure-requests/{a.id}"
+    b_path = f"/v1/sync/account/erasure-requests/{b.id}"
+    unknown = f"/v1/sync/account/erasure-requests/{uuid4()}"
+    pair = {"X-Worker-Secret": "synthetic-sync-fixture",
+            "X-ReaderPod-Expected-Django-Artifact": "d" * 64}
+
+    from apps.sync import api as sync_api
+    verify = sync_api.get_erasure_status_by_token
+    visited = []
+
+    def count_verification(**values):
+        visited.append(values["job_id"])
+        return verify(**values)
+
+    monkeypatch.setattr(sync_api, "get_erasure_status_by_token", count_verification)
+    response = client.get(a_path, headers={"X-ReaderPod-Erasure-Receipt": a_token})
+    assert response.status_code == 404 and not visited
+    response = client.get(a_path, headers={**pair,
+        "X-ReaderPod-Expected-Django-Artifact": "c" * 64,
+        "X-ReaderPod-Erasure-Receipt": a_token})
+    assert response.status_code == 503 and not visited
+    recovery_pair_settings.READERPOD_CLERK_SOURCE_ISSUER = "https://other-issuer.invalid"
+    response = client.get(a_path, headers={**pair, "X-ReaderPod-Erasure-Receipt": a_token})
+    assert response.status_code == 503 and not visited
+    recovery_pair_settings.READERPOD_CLERK_SOURCE_ISSUER = recovery_pair_settings.CLERK_ISSUER
+    response = client.get(a_path, {"unused": "fixture"}, headers={**pair,
+        "X-ReaderPod-Erasure-Receipt": a_token})
+    assert response.status_code == 404 and not visited
+    problems = []
+    for path, token in [(a_path, ""), (a_path, "malformed"), (b_path, a_token),
+                        (a_path, b_token), (unknown, a_token)]:
+        response = client.get(path, headers={**pair, "X-ReaderPod-Erasure-Receipt": token})
+        assert response.status_code == 404
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert response.headers["X-ReaderPod-Django-Artifact"] == "d" * 64
+        problems.append(response.json())
+    assert len({json.dumps(value, sort_keys=True) for value in problems}) == 1
+    for _ in range(2):
+        response = client.get(a_path, headers={**pair, "X-ReaderPod-Erasure-Receipt": a_token})
+        assert response.status_code == 200
+        assert response.json() == {"policy": "readerpod-erasure-v1", "job_id": str(a.id),
+                                   "status": "pending", "apple_revocation": "pending"}
+    response = client.get(b_path, headers={**pair, "X-ReaderPod-Erasure-Receipt": b_token})
+    assert response.status_code == 503
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["X-ReaderPod-Django-Artifact"] == "d" * 64
+    assert response.json()["error_code"] == "account_erasure_unavailable"
+    assert set(response.json()) <= {"error_code", "message", "request_id"}
+    a.refresh_from_db()
+    b.refresh_from_db()
+    proof.refresh_from_db()
+    assert a.status == "pending" and b.status == "completed"
+    assert proof.pg_rows_deleted_json == {"synthetic_table": 1}
+    assert ErasureRequest.objects.count() == 2 and ErasureAuditReceipt.objects.count() == 1
+    if any(token in caplog.text for token in (a_token, b_token)):
+        pytest.fail("synthetic recovery capability reached Django logs", pytrace=False)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_existing_recovery_mounted_worker_django(live_server, recovery_pair_settings, sync_users, caplog):
+    import os
+    import subprocess
+    from pathlib import Path
+
+    guard = os.environ.get("READERPOD_MANUAL_LOOPBACK_GUARD")
+    if not guard:
+        pytest.skip("existing explicit no-egress Node guard required")
+    a_token, b_token = "Z" * 43, "Y" * 43
+    a = ErasureRequest.objects.create(
+        user_id=sync_users["alice"].id, status=ErasureRequest.Status.PENDING,
+        receipt_token_hash=hashlib.sha256(a_token.encode()).hexdigest(),
+    )
+    b = ErasureRequest.objects.create(
+        user_id=sync_users["bob"].id, status=ErasureRequest.Status.COMPLETED,
+        receipt_token_hash=hashlib.sha256(b_token.encode()).hexdigest(),
+    )
+    proof = ErasureAuditReceipt.objects.create(erasure_request_id=b.id, user_id_sha256="a" * 64,
+        r2_verified_empty=True, clerk_deleted=True)
+    url = live_server.url.replace("localhost", "127.0.0.1")
+    assert url.startswith("http://127.0.0.1:")
+    run = subprocess.run(
+        ["node", "--import", guard, "--import", "./workers/__tests__/ts-loader.mjs",
+         "./workers/__tests__/account-erasure-recovery-paired-fixture.mjs"],
+        cwd=Path(__file__).resolve().parents[4] / "infra",
+        input=json.dumps({"origin": url, "a": str(a.id), "b": str(b.id),
+                          "a_cap": a_token, "b_cap": b_token}),
+        capture_output=True, text=True, check=False, timeout=25,
+    )
+    assert run.returncode == 0 and run.stderr == "" and run.stdout.splitlines() == [
+        "ok active pending replay, owner-isolated misses and historical terminal hold; 5 mounts",
+        "ok echoed receipt and paired 401/403 refused; zero extra mounts",
+    ], f"paired synthetic fixture unsuccessful (exit={run.returncode})"
+    if any(token in stream for token in (a_token, b_token)
+           for stream in (run.stdout, run.stderr, caplog.text)):
+        pytest.fail("synthetic recovery capability reached fixture logs", pytrace=False)
+    a.refresh_from_db()
+    b.refresh_from_db()
+    proof.refresh_from_db()
+    assert a.status == "pending" and b.status == "completed"
+    assert proof.clerk_deleted is True and proof.r2_verified_empty is True
+    assert ErasureRequest.objects.count() == 2 and ErasureAuditReceipt.objects.count() == 1
+
 
 @pytest.mark.django_db
 def test_active_saved_intents_use_owner_current_work_and_replay_private_receipt(sync_client, sync_users):

@@ -2,7 +2,7 @@ import { prepareCurrentDiscoverSave, signDiscoverImportWitness } from "./current
 import { isCurrentSavedBodyPath, resolveCurrentSavedBody } from "./current-saved-body";
 import { ingestPublisherCaptions, type PublisherCaptionMessage } from "./publisher-captions";
 import { preferenceCommand, preferencePath, preferenceWitness } from "./discover-preferences";
-import { isReaderPodWorkerService, privateReaderPodProductResponse, productSignInRequired, readerPodLocalProductNeedsActiveOwner, readerPodPersonalTokenAccess, requiresReaderPodProductUser } from "./product-access";
+import { erasureReceipt, isReaderPodWorkerService, privateReaderPodProductResponse, productSignInRequired, readerPodLocalProductNeedsActiveOwner, readerPodPersonalTokenAccess, requiresReaderPodProductUser } from "./product-access";
 import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
@@ -598,7 +598,8 @@ export function buildContainerForwardRequest(
         normalized === "x-readerpod-expected-django-artifact" || normalized === "x-readerpod-saved-body" ||
         normalized === READING_VERIFY_TRACE || normalized === DISCOVER_EXPOSURE_PROOF.toLowerCase() ||
         normalized === preferenceWitness.toLowerCase() ||
-        normalized === "x-readerpod-import-witness" || normalized === "x-readerpod-import-origin") headers.delete(key);
+        normalized === "x-readerpod-import-witness" || normalized === "x-readerpod-import-origin" ||
+        normalized === "x-readerpod-erasure-receipt") headers.delete(key);
   }
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
@@ -3517,6 +3518,48 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return Response.json({code:"discover_force_sync_retired"}, {
         status:410, headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
       });
+    }
+    if (request.method === "GET" && erasureReceipt.test(endpointPath)) {
+      const receipt = request.headers.get("X-ReaderPod-Erasure-Receipt");
+      const privateHeaders = {"Cache-Control":"private, no-store","Vary":"X-ReaderPod-Erasure-Receipt, Authorization"};
+      if (url.pathname !== endpointPath || endpointPath !== endpointPath.toLowerCase() || url.search !== "" ||
+          [...request.headers.keys()].some(key => key !== "x-readerpod-erasure-receipt" &&
+            key.replaceAll("_","-") === "x-readerpod-erasure-receipt") ||
+          !receipt || !/^[A-Za-z0-9_-]{43}$/.test(receipt)) {
+        return Response.json({error_code:"not_found",message:"Erasure request not found or invalid receipt token."},
+          {status:404,headers:privateHeaders});
+      }
+      const missing = () => Response.json({error_code:"not_found",message:"Erasure request not found or invalid receipt token."},
+        {status:404,headers:privateHeaders});
+      const unavailable = () => Response.json({
+        error_code:"account_erasure_unavailable",message:"Account deletion status is currently unavailable.",
+      },{status:503,headers:privateHeaders});
+      // Send only the exact existing recovery credential. Never use a URL
+      // token, fall back to the generic container, or echo credentials.
+      const secret = getConfiguredWorkerSecret(env);
+      const artifact = env.RELEASE_EXPECTED_DJANGO_ARTIFACT;
+      if (!secret || env.RELEASE_PAIR_MODE !== "artifact-v1" || !artifact || !matchesPairedDjango(env, artifact)) return unavailable();
+      const bare = new Request(new URL(endpointPath, url), {method:"GET",signal:request.signal});
+      const headers = new Headers(buildContainerForwardRequest(bare,{workerSecret:secret,attachWorkerSecret:true}).headers);
+      headers.set("Accept","application/json");
+      headers.set("X-ReaderPod-Erasure-Receipt",receipt);
+      const forward = new Request(bare,{headers,redirect:"manual"});
+      const reply = await fetchPairedDiscoverBackend(env, forward).catch(() => null);
+      if (!reply || !matchesPairedDjango(env, reply.headers.get("X-ReaderPod-Django-Artifact")) ||
+          ![200,404,503].includes(reply.status)) return unavailable();
+      if (reply.status === 404) return missing();
+      if (reply.status !== 200) return unavailable();
+      try {
+        if (!reply.headers.get("Cache-Control")?.split(",").some(value => value.trim().toLowerCase() === "no-store")) return unavailable();
+        const bytes = await readBoundedBytes(reply,513,5000);
+        if (bytes.length > 512) return unavailable();
+        const body = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+        const job = endpointPath.slice(endpointPath.lastIndexOf("/") + 1).toLowerCase();
+        if (!body || Object.keys(body).length !== 4 || body.policy !== "readerpod-erasure-v1" ||
+            body.job_id !== job || body.status !== "pending" || body.apple_revocation !== "pending") return unavailable();
+        return Response.json({policy:"readerpod-erasure-v1",job_id:job,status:"pending",apple_revocation:"pending"},
+          {status:200,headers:privateHeaders});
+      } catch { return unavailable(); }
     }
     // The mounted predecessor formerly claimed provider deletion without proof.
     // Until real issuer-backed erasure is commissioned, don't give it a POST
