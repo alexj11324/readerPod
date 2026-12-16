@@ -42,29 +42,318 @@ class OfficialVoiceSpec:
     language_tag: str
     subtitle: str
     orb_colors: tuple[str, str, str]
+    language_codes: tuple[str, ...] = ()
 
 
 OFFICIAL_TTS_VOICES: tuple[OfficialVoiceSpec, ...] = (
-    # Fish Audio Official Voices
-    OfficialVoiceSpec("fish_yutong", "语彤 Yutong", "fish_audio", "cf71d823861b4e0eadff1672d646da36", "zh-CN", "声音清晰自然，表达流畅", ("#C23857", "#F28F9E", "#FFDBE0")),
-    OfficialVoiceSpec("fish_zixuan", "梓轩 Zixuan", "fish_audio", "54bb123f256947d08eb184541793926d", "zh-CN", "适合长文朗读与播客对谈", ("#1A4770", "#3D8FBD", "#BDE6FA")),
-    OfficialVoiceSpec("fish_xiaotong", "晓彤 Xiaotong", "fish_audio", "b1d6267a706e4b1297061e8fba01ac6f", "zh-CN", "自然温和的普通话女声", ("#75388F", "#C785E0", "#F0D6FC")),
-    OfficialVoiceSpec("fish_jianguo", "建国 Jianguo", "fish_audio", "7d4cc998f68c413ba5605d892d7acc87", "zh-CN", "沉稳浑厚的成熟男声", ("#423329", "#9E704D", "#E6C7A3")),
-    OfficialVoiceSpec("fish_shihan", "诗涵 Shihan", "fish_audio", "23632847285a487d8e0c6ae5bc593c71", "zh-CN", "清亮柔和的叙述风格", ("#247A6B", "#6BCCAD", "#D6F7EB")),
-    OfficialVoiceSpec("fish_haoran", "浩然 Haoran", "fish_audio", "d1b4c732b7f446d4a0f3cc20b7c75239", "zh-CN", "清爽利落的科技播报音色", ("#AD571F", "#F0A34D", "#FFE6B3")),
-    OfficialVoiceSpec("fish_chenghan", "承翰 Chenghan", "fish_audio", "834e2f9d963246d9a115ae40ea932ad0", "zh-CN", "沉静专注的长篇朗读音色", ("#2E523D", "#70A375", "#D1EBC7")),
-    OfficialVoiceSpec("fish_bohan", "柏翰 Bohan", "fish_audio", "f4e4280e229b4feba6017a2ffb66149e", "zh-TW", "温和通透的台湾腔男声", ("#1F5C85", "#5CB8D1", "#CCF5FA")),
-    OfficialVoiceSpec("fish_yating", "雅婷 Ya-Ting", "fish_audio", "64a6a81acca1493a96b789aecca60a48", "zh-CN", "富有表现力的播客女声", ("#94297A", "#EB70B8", "#FCD1EB")),
-    # Xiaomi MiMo Official Voices
-    OfficialVoiceSpec("mimo_aria", "MiMo Aria", "xiaomi_mimo", "mimo_v26_aria", "zh-CN/en-US", "Xiaomi MiMo 细腻情感控制官方音色", ("#FC6B29", "#FCAD4D", "#FCDB8A")),
-    OfficialVoiceSpec("mimo_orion", "MiMo Orion", "xiaomi_mimo", "mimo_v26_orion", "zh-CN/en-US", "Xiaomi MiMo 沉稳播客男声", ("#2E3852", "#FA752E", "#6B85AD")),
-    OfficialVoiceSpec("mimo_luna", "MiMo Luna", "xiaomi_mimo", "mimo_v26_luna", "zh-CN/en-US", "Xiaomi MiMo 柔和夜间叙述女声", ("#5C70F5", "#A394FA", "#D6CCFC")),
-    # Microsoft Edge TTS Official Neural Voices
-    OfficialVoiceSpec("edge_en_aria", "Aria (en-US)", "edge_tts", "en-US-AriaNeural", "en-US", "Microsoft Edge 官方自然英语女声", ("#0F85EB", "#3DC7E0", "#9EEBF5")),
-    OfficialVoiceSpec("edge_en_guy", "Guy (en-US)", "edge_tts", "en-US-GuyNeural", "en-US", "Microsoft Edge 官方新闻与深度文章男声", ("#1F6BB8", "#52A3DB", "#A3D6F5")),
-    OfficialVoiceSpec("edge_zh_xiaoxiao", "晓晓 Xiaoxiao", "edge_tts", "zh-CN-XiaoxiaoNeural", "zh-CN", "Microsoft Edge 官方旗舰中文女声", ("#14A89E", "#4DD1BD", "#B3F5E6")),
-    OfficialVoiceSpec("edge_zh_yunxi", "云希 Yunxi", "edge_tts", "zh-CN-YunxiNeural", "zh-CN", "Microsoft Edge 官方阳光男声", ("#387AF0", "#7AB3FA", "#C2E0FC")),
+    # Fish Audio Official English Voices
+    OfficialVoiceSpec("fish_en_aria", "Aria", "fish_audio", "933563129e564b19a115bedd57b7406a", "en-US", "Expressive, natural voice for long-form essays", ("#7A383D", "#DB7A57", "#FACCA0"), ("en",)),
+    OfficialVoiceSpec("fish_en_nova", "Nova", "fish_audio", "b545c585f631496c914815291da4e893", "en-US", "Clear, modern voice for tech & journalism", ("#1F618F", "#42B8BD", "#C7F5EB"), ("en",)),
+    OfficialVoiceSpec("fish_en_paula", "Paula", "fish_audio", "c2623f0c075b4492ac367989aee1576f", "en-US", "Steady, thoughtful narrator for deep reads", ("#5C3D8F", "#A38FC7", "#D1F0DB"), ("en",)),
+    OfficialVoiceSpec("fish_en_poppy", "Poppy", "fish_audio", "bebd3797a58b4b3d9934bf86776b7d2b", "en-GB", "Friendly Northern English storytelling voice", ("#942E47", "#E68052", "#FAD6AD"), ("en",)),
+    OfficialVoiceSpec("fish_en_ethan", "Ethan", "fish_audio", "536d3a5e000945adb7038665781a4aca", "en-US", "Grounded, articulate narrator for news & commentary", ("#243357", "#6B5C70", "#DB9975"), ("en",)),
+    OfficialVoiceSpec("fish_en_atlas", "Atlas", "fish_audio", "c5f56a6cc2ec4fa8920cb4c5889a3fb7", "en-US", "Rich, resonant narrator for history & biographies", ("#14574D", "#2E9480", "#ADE6C7"), ("en",)),
+    OfficialVoiceSpec("fish_en_max", "Max", "fish_audio", "802e3bc2b27e49c2995d23ef70e6ac89", "en-US", "Relaxed podcast-style voice for essays & interviews", ("#7A5724", "#DBA847", "#FAE6A8"), ("en",)),
+    OfficialVoiceSpec("fish_en_adrian", "Adrian", "fish_audio", "bf322df2096a46f18c579d0baa36f41d", "en-US", "Authoritative voice for analysis & briefings", ("#292E4D", "#C2572E", "#F0AD70"), ("en",)),
+    # Xiaomi MiMo Official English Presets
+    OfficialVoiceSpec("mimo_en_chloe", "Chloe", "xiaomi_mimo", "Chloe", "en-US", "Nuanced, emotive narrator with natural pacing", ("#A83824", "#F08533", "#FCD680"), ("en",)),
+    OfficialVoiceSpec("mimo_en_mia", "Mia", "xiaomi_mimo", "Mia", "en-US", "Gentle storytelling voice for evening reading", ("#3D3894", "#9470DB", "#EBC2F5"), ("en",)),
+    OfficialVoiceSpec("mimo_en_milo", "Milo", "xiaomi_mimo", "Milo", "en-US", "Natural conversational voice for long articles", ("#1A5C47", "#42AD7A", "#C2F0C2"), ("en",)),
+    OfficialVoiceSpec("mimo_en_dean", "Dean", "xiaomi_mimo", "Dean", "en-US", "Calm, resonant voice for deep dives & podcasts", ("#4D248F", "#B84DA3", "#F5B8E0"), ("en",)),
+    # Fish Audio Official Chinese Voices (Mainland & Taiwan Mandarin; zero Cantonese)
+    OfficialVoiceSpec("fish_yutong", "语彤", "fish_audio", "cf71d823861b4e0eadff1672d646da36", "zh-CN", "声音清晰自然，表达流畅，适合播报与长文", ("#C23857", "#F28F9E", "#FFDBE0"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_zixuan", "梓轩", "fish_audio", "54bb123f256947d08eb184541793926d", "zh-CN", "声音清晰自然，适合长文朗读与播客对谈", ("#1A4770", "#3D8FBD", "#BDE6FA"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_xiaotong", "晓彤", "fish_audio", "b1d6267a706e4b1297061e8fba01ac6f", "zh-CN", "自然温和的普通话女声，适合深度阅读", ("#75388F", "#C785E0", "#F0D6FC"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_jianguo", "建国", "fish_audio", "7d4cc998f68c413ba5605d892d7acc87", "zh-CN", "沉稳浑厚的成熟男声，适合深度评论与传记", ("#423329", "#9E704D", "#E6C7A3"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_shihan", "诗涵", "fish_audio", "23632847285a487d8e0c6ae5bc593c71", "zh-CN", "清亮柔和的叙述风格，适合散文与故事", ("#247A6B", "#6BCCAD", "#D6F7EB"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_haoran", "浩然", "fish_audio", "d1b4c732b7f446d4a0f3cc20b7c75239", "zh-CN", "清爽利落的播报音色，适合科技与商业文章", ("#AD571F", "#F0A34D", "#FFE6B3"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_chenghan", "承翰", "fish_audio", "834e2f9d963246d9a115ae40ea932ad0", "zh-CN", "沉静专注的朗读音色，适合长篇技术与历史", ("#2E523D", "#70A375", "#D1EBC7"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("fish_bohan", "柏翰", "fish_audio", "f4e4280e229b4feba6017a2ffb66149e", "zh-TW", "温和通透的台湾腔男声，节奏舒缓耐听", ("#1F5C85", "#5CB8D1", "#CCF5FA"), ("zh", "zh-Hans", "zh-Hant")),
+    OfficialVoiceSpec("fish_yating", "雅婷", "fish_audio", "64a6a81acca1493a96b789aecca60a48", "zh-CN", "富有表现力的播客女声，适合专栏与访谈", ("#94297A", "#EB70B8", "#FCD1EB"), ("zh", "zh-Hans")),
+    # Xiaomi MiMo Official Chinese Presets
+    OfficialVoiceSpec("mimo_zh_bingtang", "冰糖", "xiaomi_mimo", "冰糖", "zh-CN", "清脆灵动的叙述女声，节奏明快", ("#943357", "#E0708F", "#FCE0CC"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("mimo_zh_moli", "茉莉", "xiaomi_mimo", "茉莉", "zh-CN", "柔和知性的朗读音色，适合长文与书评", ("#24614D", "#57A885", "#E6F5C7"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("mimo_zh_suda", "苏打", "xiaomi_mimo", "苏打", "zh-CN", "通透轻快的播报音色，适合资讯与科技", ("#1A5285", "#3DA3DB", "#C2F0FC"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("mimo_zh_baihua", "白桦", "xiaomi_mimo", "白桦", "zh-CN", "低沉克制的成熟男声，适合深度专栏", ("#38332E", "#8A7A66", "#E6D6B8"), ("zh", "zh-Hans")),
+    # Fish Audio Official French, Japanese, Korean & Spanish Voices
+    OfficialVoiceSpec("fish_fr_claire", "Claire", "fish_audio", "5567200c7d8341738f0892bbacd3be3c", "fr-FR", "Voix chaleureuse et fluide pour essais", ("#5C3385", "#BD70A8", "#F5CCE0"), ("fr",)),
+    OfficialVoiceSpec("fish_ja_yuki", "Yuki", "fish_audio", "5161d41404314212af1254556477c17d", "ja-JP", "穏やかで自然な長文朗読ボイス", ("#94335C", "#EB8FAD", "#FCD6E6"), ("ja",)),
+    OfficialVoiceSpec("fish_ko_jihoon", "Jihoon", "fish_audio", "1dc6c2dc086b48c4b2a7f943401059b6", "ko-KR", "차분하고 명료한 장문 내레이션", ("#1F577A", "#52A8CC", "#BDEBF5"), ("ko",)),
+    OfficialVoiceSpec("fish_es_mateo", "Mateo", "fish_audio", "8d2c17a9b26d4d83888ea67a1ee565b2", "es-ES", "Voz cálida y natural para lectura larga", ("#8F3D29", "#E08547", "#FCD6A3"), ("es",)),
+    # Microsoft Edge TTS Official Neural Baseline Voices (zero Cantonese)
+    OfficialVoiceSpec("edge_en_aria", "Ava", "edge_tts", "en-US-AvaNeural", "en-US", "Natural, expressive narrator for everyday reading", ("#1F429E", "#3DA3C7", "#C2EBFA"), ("en",)),
+    OfficialVoiceSpec("edge_en_guy", "Guy", "edge_tts", "en-US-GuyNeural", "en-US", "Clear, steady news & essay narrator", ("#297070", "#D68F70", "#F5DBBD"), ("en",)),
+    OfficialVoiceSpec("edge_en_jenny", "Jenny", "edge_tts", "en-US-JennyNeural", "en-US", "Warm, conversational voice for long-form articles", ("#70334D", "#D1705C", "#FAD19E"), ("en",)),
+    OfficialVoiceSpec("edge_en_andrew", "Andrew", "edge_tts", "en-US-AndrewNeural", "en-US", "Confident, warm podcast-style voice", ("#1F388F", "#578AE0", "#B8DBFC"), ("en",)),
+    OfficialVoiceSpec("edge_en_sonia", "Sonia", "edge_tts", "en-GB-SoniaNeural", "en-GB", "Crisp British narrator for journalism & literature", ("#8F2461", "#E66BA3", "#FAC7E0"), ("en",)),
+    OfficialVoiceSpec("edge_zh_xiaoxiao", "晓晓", "edge_tts", "zh-CN-XiaoxiaoNeural", "zh-CN", "旗舰自然女声，清晰流畅", ("#146666", "#3DBDAD", "#BDF5E6"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("edge_zh_yunxi", "云希", "edge_tts", "zh-CN-YunxiNeural", "zh-CN", "阳光自然男声，适合科技与评论", ("#244D9E", "#669EEB", "#C7E6FC"), ("zh", "zh-Hans")),
+    OfficialVoiceSpec("edge_zh_tw_hsiaochen", "曉臻", "edge_tts", "zh-TW-HsiaoChenNeural", "zh-TW", "自然清亮的台灣國語女聲", ("#1A5C75", "#479EBD", "#BFEAF5"), ("zh", "zh-Hans", "zh-Hant")),
+    OfficialVoiceSpec("edge_ja_nanami", "Nanami", "edge_tts", "ja-JP-NanamiNeural", "ja-JP", "クリアで聴きやすい標準ナレーター", ("#703D85", "#C77ABD", "#F5D1F0"), ("ja",)),
+    OfficialVoiceSpec("edge_ja_keita", "Keita", "edge_tts", "ja-JP-KeitaNeural", "ja-JP", "落ち着いたニュース・解説ナレーター", ("#24478A", "#6194D6", "#C2E0FA"), ("ja",)),
+    OfficialVoiceSpec("edge_ko_sunhi", "Sun-Hi", "edge_tts", "ko-KR-SunHiNeural", "ko-KR", "자연스럽고 부드러운 여성 내레이터", ("#4D389E", "#947AE6", "#DBD1FC"), ("ko",)),
+    OfficialVoiceSpec("edge_ko_injoon", "InJoon", "edge_tts", "ko-KR-InJoonNeural", "ko-KR", "깊고 안정적인 뉴스·칼럼 내레이터", ("#246157", "#57AD99", "#C2F0E0"), ("ko",)),
+    OfficialVoiceSpec("edge_es_elvira", "Elvira", "edge_tts", "es-ES-ElviraNeural", "es-ES", "Voz clara y expresiva para artículos", ("#9E3342", "#EB8F5C", "#FCDBAD"), ("es",)),
+    OfficialVoiceSpec("edge_es_alvaro", "Alvaro", "edge_tts", "es-ES-AlvaroNeural", "es-ES", "Narrador profesional para prensa y ensayos", ("#612938", "#BD5C52", "#F5BDA8"), ("es",)),
+    OfficialVoiceSpec("edge_fr_denise", "Denise", "edge_tts", "fr-FR-DeniseNeural", "fr-FR", "Voix claire et naturelle pour lecture longue", ("#24479E", "#6B8FE0", "#CCE0FC"), ("fr",)),
+    OfficialVoiceSpec("edge_fr_henri", "Henri", "edge_tts", "fr-FR-HenriNeural", "fr-FR", "Narrateur posé pour presse et littérature", ("#243870", "#5C7ABD", "#BDD1F5"), ("fr",)),
 )
+
+CANTONESE_EDGE_VOICE_IDS: frozenset[str] = frozenset(
+    {
+        "zh-hk-hiumaanneural",
+        "zh-hk-wanlungneural",
+        "zh-hk-hiugaaineural",
+        "zh-hk-hiumaan:dragonhdomniv2neural",
+        "zh-hk-perlacourante:dragonlatestneural",
+        "zh-hk-wanlung:dragonhdomniv2neural",
+    }
+)
+
+RETIRED_VOICE_IDS: frozenset[str] = frozenset(
+    {
+        "mimo_aria",
+        "mimo_orion",
+        "mimo_luna",
+        "mimo_v26_aria",
+        "mimo_v26_orion",
+        "mimo_v26_luna",
+        "mimo_default",
+    }
+)
+
+DEFAULT_VOICE_ID_BY_LANGUAGE: dict[str, str] = {
+    "en": "edge_en_aria",
+    "zh": "edge_zh_xiaoxiao",
+    "ja": "edge_ja_nanami",
+    "ko": "edge_ko_sunhi",
+    "es": "edge_es_elvira",
+    "fr": "edge_fr_denise",
+}
+
+DEFAULT_LANGUAGE_LABEL_BY_VOICE_ID: dict[str, str] = {
+    "edge_en_aria": "en",
+    "edge_zh_xiaoxiao": "zh-Hans",
+    "edge_ja_nanami": "ja",
+    "edge_ko_sunhi": "ko",
+    "edge_es_elvira": "es",
+    "edge_fr_denise": "fr",
+}
+
+PREVIEW_SAMPLE_TEXT_BY_LANGUAGE: dict[str, str] = {
+    "zh": "你好，这是 ReaderPod 官方音色试听。",
+    "ja": "こんにちは。ReaderPodの公式音声プレビューです。",
+    "ko": "안녕하세요. ReaderPod 공식 음성 미리듣기입니다.",
+    "es": "Hola, esta es una vista previa de la voz oficial de ReaderPod.",
+    "fr": "Bonjour, ceci est un aperçu de la voix officielle ReaderPod.",
+    "en": "Hello, this is a ReaderPod official voice preview.",
+}
+
+_SAFE_EDGE_SHORTNAME_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8}){1,2}-[a-z0-9:]+neural$", re.IGNORECASE)
+_CANTONESE_FRIENDLY_RE = re.compile(r"\bcantonese\b", re.IGNORECASE)
+
+
+class VoiceCatalogError(ValueError):
+    """Structured fail-closed error for unsupported, retired, or unknown voice IDs."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int = 400,
+        fallback_voice_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.fallback_voice_id = fallback_voice_id
+
+
+def normalize_voice_language(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "cantonese":
+        return "yue"
+    parts = [p for p in re.split(r"[-_]", cleaned) if p]
+    if not parts:
+        return None
+    if parts[0] == "yue":
+        return "yue"
+    if parts[0] == "zh" and len(parts) > 1 and parts[1] == "yue":
+        return "yue"
+    return parts[0]
+
+
+def is_cantonese_voice(
+    *,
+    locale: str | None = None,
+    voice_id: str | None = None,
+    friendly_name: str | None = None,
+) -> bool:
+    if locale and normalize_voice_language(locale) == "yue":
+        return True
+    cleaned_id = (voice_id or "").strip().lower()
+    if cleaned_id and (
+        cleaned_id in CANTONESE_EDGE_VOICE_IDS
+        or cleaned_id.startswith("yue-")
+        or cleaned_id.startswith("zh-yue-")
+        or cleaned_id.startswith("edge_yue_")
+        or cleaned_id.startswith("edge_zh_yue_")
+        or cleaned_id in {
+            "edge_zh_hk_hiumaanneural",
+            "edge_zh_hk_wanlungneural",
+            "edge_zh_hk_hiugaaineural",
+        }
+    ):
+        return True
+    if friendly_name and _CANTONESE_FRIENDLY_RE.search(friendly_name):
+        return True
+    return False
+
+
+def is_retired_voice_id(voice_id: str | None) -> bool:
+    if not voice_id:
+        return False
+    return voice_id.strip().lower() in RETIRED_VOICE_IDS
+
+
+def default_voice_id_for_language(language: str | None) -> str | None:
+    base = normalize_voice_language(language) or "en"
+    if base == "yue":
+        return None
+    return DEFAULT_VOICE_ID_BY_LANGUAGE.get(base, DEFAULT_VOICE_ID_BY_LANGUAGE["en"])
+
+
+def preview_sample_text_for_language(language: str | None) -> str:
+    base = normalize_voice_language(language) or "en"
+    return PREVIEW_SAMPLE_TEXT_BY_LANGUAGE.get(base, PREVIEW_SAMPLE_TEXT_BY_LANGUAGE["en"])
+
+
+def build_voice_preview_url(voice_id: str) -> str:
+    return f"/v1/reader-audio/audio/voices/{voice_id}/preview"
+
+
+def _canonical_edge_id(short_name: str) -> str:
+    return "edge_" + re.sub(r"[^a-z0-9]+", "_", short_name.lower()).strip("_")
+
+
+def resolve_voice_for_synthesis(
+    *,
+    provider: str,
+    voice_id: str,
+    language: str | None = None,
+) -> tuple[str, str, str]:
+    """Validate and resolve a requested voice against the official server catalog."""
+    clean_provider = (provider or "").strip()
+    clean_voice_id = (voice_id or "").strip()
+    lang_base = normalize_voice_language(language)
+
+    if clean_provider not in {"fish_audio", "xiaomi_mimo", "edge_tts"}:
+        raise VoiceCatalogError(
+            "UNSUPPORTED_PROVIDER",
+            f"Unsupported TTS provider: {clean_provider}",
+            status_code=400,
+            fallback_voice_id=default_voice_id_for_language(lang_base),
+        )
+
+    if lang_base == "yue" or is_cantonese_voice(locale=language, voice_id=clean_voice_id):
+        raise VoiceCatalogError(
+            "UNSUPPORTED_VOICE_LANGUAGE",
+            "Cantonese voices are not supported.",
+            status_code=400,
+            fallback_voice_id=None,
+        )
+
+    if not clean_voice_id:
+        raise VoiceCatalogError(
+            "UNKNOWN_VOICE",
+            "voice_id is required.",
+            status_code=400,
+            fallback_voice_id=default_voice_id_for_language(lang_base),
+        )
+
+    if is_retired_voice_id(clean_voice_id):
+        raise VoiceCatalogError(
+            "RETIRED_VOICE",
+            f"Voice '{clean_voice_id}' has been retired. Select an active catalog voice.",
+            status_code=400,
+            fallback_voice_id=default_voice_id_for_language(lang_base),
+        )
+
+    lowered = clean_voice_id.lower()
+    if clean_provider in {"fish_audio", "xiaomi_mimo"}:
+        for spec in OFFICIAL_TTS_VOICES:
+            if spec.provider == clean_provider and (
+                spec.id.lower() == lowered or spec.provider_voice_id.lower() == lowered
+            ):
+                spec_lang = normalize_voice_language(spec.language_codes[0] if spec.language_codes else spec.language_tag) or "en"
+                return spec.id, spec.provider_voice_id, spec_lang
+        raise VoiceCatalogError(
+            "UNKNOWN_VOICE",
+            f"Voice '{clean_voice_id}' is not in the authorized {clean_provider} catalog.",
+            status_code=400,
+            fallback_voice_id=default_voice_id_for_language(lang_base),
+        )
+
+    # edge_tts: match canonical entries first, then allow valid non-Cantonese Edge Neural ShortNames.
+    for spec in OFFICIAL_TTS_VOICES:
+        if spec.provider == "edge_tts" and (
+            spec.id.lower() == lowered
+            or spec.provider_voice_id.lower() == lowered
+            or _canonical_edge_id(spec.provider_voice_id) == lowered
+        ):
+            spec_lang = normalize_voice_language(spec.language_codes[0] if spec.language_codes else spec.language_tag) or "en"
+            return spec.id, spec.provider_voice_id, spec_lang
+
+    if not _SAFE_EDGE_SHORTNAME_RE.match(clean_voice_id):
+        raise VoiceCatalogError(
+            "UNKNOWN_VOICE",
+            f"Voice '{clean_voice_id}' is not a valid Edge Neural voice ID.",
+            status_code=400,
+            fallback_voice_id=default_voice_id_for_language(lang_base),
+        )
+    inferred_lang = normalize_voice_language(clean_voice_id.split("-")[0]) or lang_base or "en"
+    return _canonical_edge_id(clean_voice_id), clean_voice_id, inferred_lang
+
+
+def resolve_voice_for_preview(voice_id: str) -> OfficialVoiceSpec:
+    """Resolve an official voice for static/cached preview playback (fail closed on retired/Cantonese/unknown)."""
+    clean_id = (voice_id or "").strip()
+    if not clean_id or len(clean_id) > 128 or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+        raise VoiceCatalogError("INVALID_VOICE_ID", "Invalid voice_id.", status_code=400)
+    if is_cantonese_voice(voice_id=clean_id):
+        raise VoiceCatalogError(
+            "VOICE_UNSUPPORTED",
+            "Cantonese voices are not supported.",
+            status_code=404,
+            fallback_voice_id=None,
+        )
+    if is_retired_voice_id(clean_id):
+        raise VoiceCatalogError(
+            "RETIRED_VOICE",
+            f"Voice '{clean_id}' has been retired.",
+            status_code=404,
+            fallback_voice_id=default_voice_id_for_language("en"),
+        )
+    lowered = clean_id.lower()
+    for spec in OFFICIAL_TTS_VOICES:
+        if (
+            spec.id.lower() == lowered
+            or spec.provider_voice_id.lower() == lowered
+            or (spec.provider == "edge_tts" and _canonical_edge_id(spec.provider_voice_id) == lowered)
+        ):
+            return spec
+    raise VoiceCatalogError(
+        "VOICE_NOT_FOUND",
+        f"Voice '{clean_id}' was not found in the ReaderPod catalog.",
+        status_code=404,
+        fallback_voice_id=default_voice_id_for_language("en"),
+    )
 
 
 class UnifiedTTSService:
@@ -109,15 +398,24 @@ class UnifiedTTSService:
             "edge_tts": True,
         }
 
-    def list_voices(self) -> list[dict]:
+    def list_voices(self, language: str | None = None) -> list[dict]:
+        lang_base = normalize_voice_language(language)
+        if lang_base == "yue":
+            return []
         status = self.provider_status()
         policy_map = {
             "fish_audio": "fish_audio:s3-pro-free",
             "xiaomi_mimo": "xiaomi_mimo:mimo-v2.6-tts",
             "edge_tts": "edge_tts:neural",
         }
+        default_id = default_voice_id_for_language(lang_base or "en")
         result = []
         for v in OFFICIAL_TTS_VOICES:
+            if is_cantonese_voice(locale=v.language_tag, voice_id=v.provider_voice_id):
+                continue
+            codes = v.language_codes or (normalize_voice_language(v.language_tag) or "en",)
+            if lang_base and not any(normalize_voice_language(c) == lang_base for c in codes):
+                continue
             policy = PROVIDER_POLICIES.get(policy_map[v.provider])
             result.append(
                 {
@@ -125,6 +423,7 @@ class UnifiedTTSService:
                     "display_name": v.display_name,
                     "provider": v.provider,
                     "provider_voice_id": v.provider_voice_id,
+                    "language_codes": list(codes),
                     "language_tag": v.language_tag,
                     "subtitle": v.subtitle,
                     "orb_colors": list(v.orb_colors),
@@ -134,9 +433,9 @@ class UnifiedTTSService:
                     "commercial_status": policy.commercial_status.value if policy else "unverified",
                     "promo_expires_at": policy.promo_expires_at.isoformat() if (policy and policy.promo_expires_at) else None,
                     "verified_at": policy.verified_at if policy else None,
-                    "is_default_for_language": (
-                        "zh-Hans" if v.id == "edge_zh_xiaoxiao" else ("en" if v.id == "edge_en_aria" else None)
-                    ),
+                    "is_default": v.id == default_id,
+                    "is_default_for_language": DEFAULT_LANGUAGE_LABEL_BY_VOICE_ID.get(v.id),
+                    "preview_url": build_voice_preview_url(v.id),
                 }
             )
         return result

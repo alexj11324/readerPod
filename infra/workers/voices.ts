@@ -1,7 +1,9 @@
-// Dynamic Cloud Voice Catalog for ReaderPod
-// Aggregates live Microsoft Edge Neural voices (315+ voices across 75 languages),
-// Fish Audio official preset voices, and Xiaomi MiMo official voices,
+// Dynamic Cloud Voice Catalog & Static Cached Preview Handler for ReaderPod
+// Aggregates live Microsoft Edge Neural voices (excluding Cantonese),
+// Fish Audio official preset voices, and Xiaomi MiMo official preset voices,
 // filtered by requested BCP-47 language code and cached at the Cloudflare edge.
+
+import { scheduleR2Write } from "./r2-cache";
 
 export interface CloudVoiceItem {
   id: string;
@@ -14,17 +16,23 @@ export interface CloudVoiceItem {
   primary_rgb: [number, number, number];
   secondary_rgb: [number, number, number];
   accent_rgb: [number, number, number];
+  is_default?: boolean;
+  preview_url?: string;
+}
+
+export interface VoicePreviewEnv {
+  CONTENT_BUCKET?: R2Bucket;
 }
 
 interface EdgeVoiceRaw {
-  Name: string;
-  ShortName: string;
-  Gender: string;
-  Locale: string;
-  FriendlyName?: string;
+  Name?: unknown;
+  ShortName?: unknown;
+  Gender?: unknown;
+  Locale?: unknown;
+  FriendlyName?: unknown;
   VoiceTag?: {
-    ContentCategories?: string[];
-    VoicePersonalities?: string[];
+    ContentCategories?: unknown;
+    VoicePersonalities?: unknown;
   };
 }
 
@@ -372,7 +380,7 @@ export const OFFICIAL_PARTNER_VOICES: CloudVoiceItem[] = [
     secondary_rgb: [0.54, 0.48, 0.40],
     accent_rgb: [0.90, 0.84, 0.72],
   },
-  // Fish Audio French & Japanese
+  // Fish Audio French, Japanese, Korean & Spanish
   {
     id: "fish_fr_claire",
     display_name: "Claire",
@@ -397,13 +405,111 @@ export const OFFICIAL_PARTNER_VOICES: CloudVoiceItem[] = [
     secondary_rgb: [0.92, 0.56, 0.68],
     accent_rgb: [0.99, 0.84, 0.90],
   },
+  {
+    id: "fish_ko_jihoon",
+    display_name: "Jihoon",
+    provider: "fish_audio",
+    provider_voice_id: "1dc6c2dc086b48c4b2a7f943401059b6",
+    language_codes: ["ko"],
+    language_tag: "남성",
+    subtitle: "차분하고 명료한 장문 내레이션",
+    primary_rgb: [0.12, 0.34, 0.48],
+    secondary_rgb: [0.32, 0.66, 0.80],
+    accent_rgb: [0.74, 0.92, 0.96],
+  },
+  {
+    id: "fish_es_mateo",
+    display_name: "Mateo",
+    provider: "fish_audio",
+    provider_voice_id: "8d2c17a9b26d4d83888ea67a1ee565b2",
+    language_codes: ["es"],
+    language_tag: "Masculino",
+    subtitle: "Voz cálida y natural para lectura larga",
+    primary_rgb: [0.56, 0.24, 0.16],
+    secondary_rgb: [0.88, 0.52, 0.28],
+    accent_rgb: [0.99, 0.84, 0.64],
+  },
 ];
 
+interface CanonicalEdgeBaseline {
+  id: string;
+  provider_voice_id: string;
+  language_base: string;
+}
+
+// Baseline official Edge Neural voices shared with iOS offline fallback and Django.
+// Used for per-language defaults and preview lookup even if Microsoft's list endpoint is unreachable.
+const CANONICAL_EDGE_BASELINES: readonly CanonicalEdgeBaseline[] = [
+  { id: "edge_en_aria", provider_voice_id: "en-US-AvaNeural", language_base: "en" },
+  { id: "edge_en_aria_legacy", provider_voice_id: "en-US-AriaNeural", language_base: "en" },
+  { id: "edge_en_guy", provider_voice_id: "en-US-GuyNeural", language_base: "en" },
+  { id: "edge_en_jenny", provider_voice_id: "en-US-JennyNeural", language_base: "en" },
+  { id: "edge_en_andrew", provider_voice_id: "en-US-AndrewNeural", language_base: "en" },
+  { id: "edge_en_sonia", provider_voice_id: "en-GB-SoniaNeural", language_base: "en" },
+  { id: "edge_zh_xiaoxiao", provider_voice_id: "zh-CN-XiaoxiaoNeural", language_base: "zh" },
+  { id: "edge_zh_yunxi", provider_voice_id: "zh-CN-YunxiNeural", language_base: "zh" },
+  { id: "edge_zh_tw_hsiaochen", provider_voice_id: "zh-TW-HsiaoChenNeural", language_base: "zh" },
+  { id: "edge_ja_nanami", provider_voice_id: "ja-JP-NanamiNeural", language_base: "ja" },
+  { id: "edge_ja_keita", provider_voice_id: "ja-JP-KeitaNeural", language_base: "ja" },
+  { id: "edge_ko_sunhi", provider_voice_id: "ko-KR-SunHiNeural", language_base: "ko" },
+  { id: "edge_ko_injoon", provider_voice_id: "ko-KR-InJoonNeural", language_base: "ko" },
+  { id: "edge_es_elvira", provider_voice_id: "es-ES-ElviraNeural", language_base: "es" },
+  { id: "edge_es_alvaro", provider_voice_id: "es-ES-AlvaroNeural", language_base: "es" },
+  { id: "edge_fr_denise", provider_voice_id: "fr-FR-DeniseNeural", language_base: "fr" },
+  { id: "edge_fr_henri", provider_voice_id: "fr-FR-HenriNeural", language_base: "fr" },
+];
+
+// Zero-cost Edge Neural default voices per language (free-first per ADR 0006).
+export const DEFAULT_EDGE_PROVIDER_VOICE_BY_LANG: Record<string, string[]> = {
+  en: ["en-US-AvaNeural", "en-US-AriaNeural"],
+  zh: ["zh-CN-XiaoxiaoNeural", "zh-TW-HsiaoChenNeural"],
+  ja: ["ja-JP-NanamiNeural"],
+  ko: ["ko-KR-SunHiNeural"],
+  es: ["es-ES-ElviraNeural"],
+  fr: ["fr-FR-DeniseNeural"],
+};
+
+// Retired/non-official aliases rejected explicitly so playback never silently swaps narrators.
+export const RETIRED_VOICE_IDS = new Set([
+  "mimo_aria",
+  "mimo_orion",
+  "mimo_luna",
+  "mimo_v26_aria",
+  "mimo_v26_orion",
+  "mimo_v26_luna",
+  "mimo_default",
+]);
+
+const PREVIEW_SAMPLE_TEXT_BY_LANG: Record<string, string> = {
+  zh: "你好，这是 ReaderPod 官方音色试听。",
+  ja: "こんにちは。ReaderPodの公式音声プレビューです。",
+  ko: "안녕하세요. ReaderPod 공식 음성 미리듣기입니다.",
+  es: "Hola, esta es una vista previa de la voz oficial de ReaderPod.",
+  fr: "Bonjour, ceci est un aperçu de la voix officielle ReaderPod.",
+  en: "Hello, this is a ReaderPod official voice preview.",
+};
+
+const SAFE_EDGE_VOICE_SHORTNAME_RE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){1,2}-[a-z0-9:]+neural$/i;
+
+function canonicalEdgeItemId(shortName: string): string {
+  return `edge_${shortName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+}
+
+export function buildVoicePreviewPath(voiceId: string): string {
+  return `/v1/reader-audio/audio/voices/${encodeURIComponent(voiceId)}/preview`;
+}
+
+export function previewSampleTextForLanguage(langRaw: string): string {
+  const base = normalizeVoiceLanguageBase(langRaw);
+  return PREVIEW_SAMPLE_TEXT_BY_LANG[base] || PREVIEW_SAMPLE_TEXT_BY_LANG.en;
+}
+
 function extractEdgeShortDisplayName(shortName: string): string {
-  // e.g. "en-US-AvaNeural" -> "Ava", "en-GB-SoniaNeural" -> "Sonia", "fr-FR-DeniseNeural" -> "Denise"
+  // e.g. "en-US-AvaNeural" -> "Ava", "zh-CN-Xiaoxiao:DragonHDLatestNeural" -> "Xiaoxiao"
   const parts = shortName.split("-");
   const tail = parts[parts.length - 1] || shortName;
   return tail
+    .replace(/:.*$/, "")
     .replace(/MultilingualNeural$/i, "")
     .replace(/Neural$/i, "")
     .trim();
@@ -420,7 +526,7 @@ function regionLabel(locale: string): string {
     IE: "IE",
     CN: "普通话",
     TW: "台湾",
-    HK: "粤语",
+    HK: "HK",
     FR: "FR",
     DE: "DE",
     JP: "JP",
@@ -433,88 +539,637 @@ function regionLabel(locale: string): string {
   return map[region] || region;
 }
 
-function normalizeLangBase(raw: string): string {
+export function normalizeVoiceLanguageBase(raw: string): string {
   const clean = raw.trim().toLowerCase();
   if (!clean) return "en";
-  return clean.split(/[-_]/)[0] || clean;
+  if (clean === "cantonese") return "yue";
+  const parts = clean.split(/[-_]/).filter(Boolean);
+  if (parts.length === 0) return "en";
+  if (parts[0] === "yue") return "yue";
+  // BCP-47 extlang/grandfathered tag for Cantonese (zh-yue, zh-yue-HK)
+  if (parts[0] === "zh" && parts[1] === "yue") return "yue";
+  return parts[0];
 }
 
-export async function handleListDynamicVoices(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const rawLang = (url.searchParams.get("lang") || "").trim();
-  const langBase = rawLang ? normalizeLangBase(rawLang) : "";
+// Microsoft lists these exact primary voices as Cantonese. Locale alone
+// does not justify removing every future Hong Kong record (e.g. en-HK).
+export const CANTONESE_EDGE_VOICE_IDS = new Set([
+  "zh-hk-hiumaanneural",
+  "zh-hk-wanlungneural",
+  "zh-hk-hiugaaineural",
+  "zh-hk-hiumaan:dragonhdomniv2neural",
+  "zh-hk-perlacourante:dragonlatestneural",
+  "zh-hk-wanlung:dragonhdomniv2neural",
+]);
 
-  let edgeVoices: CloudVoiceItem[] = [];
+export function isCantoneseVoice(input: {
+  locale?: string;
+  voiceId?: string;
+  friendlyName?: string;
+}): boolean {
+  const locale = (input.locale || "").trim();
+  if (locale && normalizeVoiceLanguageBase(locale) === "yue") {
+    return true;
+  }
+  const voiceId = (input.voiceId || "").trim().toLowerCase();
+  if (voiceId) {
+    if (
+      CANTONESE_EDGE_VOICE_IDS.has(voiceId) ||
+      voiceId.startsWith("yue-") ||
+      voiceId.startsWith("zh-yue-") ||
+      voiceId.startsWith("edge_yue_") ||
+      voiceId.startsWith("edge_zh_yue_") ||
+      voiceId === "edge_zh_hk_hiumaanneural" ||
+      voiceId === "edge_zh_hk_wanlungneural" ||
+      voiceId === "edge_zh_hk_hiugaaineural"
+    ) {
+      return true;
+    }
+  }
+  const friendlyName = (input.friendlyName || "").trim();
+  if (friendlyName && /\bcantonese\b/i.test(friendlyName)) {
+    return true;
+  }
+  return false;
+}
+
+export function isRetiredVoiceId(voiceId: string): boolean {
+  return RETIRED_VOICE_IDS.has(voiceId.trim().toLowerCase());
+}
+
+export function defaultVoiceIdForLanguage(langRaw: string, voices?: readonly CloudVoiceItem[]): string | null {
+  const base = normalizeVoiceLanguageBase(langRaw);
+  if (base === "yue") return null;
+  const preferredProviders = DEFAULT_EDGE_PROVIDER_VOICE_BY_LANG[base] || [];
+  if (voices !== undefined) {
+    if (voices.length === 0) return null;
+    for (const candidate of preferredProviders) {
+      const lower = candidate.toLowerCase();
+      const match = voices.find((v) => v.provider === "edge_tts" && v.provider_voice_id.toLowerCase() === lower);
+      if (match) return match.id;
+    }
+    const firstEdge = voices.find((v) => v.provider === "edge_tts");
+    if (firstEdge) return firstEdge.id;
+    return voices[0].id;
+  }
+  if (preferredProviders.length > 0) {
+    return canonicalEdgeItemId(preferredProviders[0]);
+  }
+  const partner = OFFICIAL_PARTNER_VOICES.find((v) =>
+    v.language_codes.some((code) => normalizeVoiceLanguageBase(code) === base)
+  );
+  return partner ? partner.id : canonicalEdgeItemId(DEFAULT_EDGE_PROVIDER_VOICE_BY_LANG.en[0]);
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+}
+
+interface ParsedEdgeRoster {
+  status: "complete" | "unavailable";
+  voices: CloudVoiceItem[];
+}
+
+async function fetchParsedEdgeRoster(langBase: string): Promise<ParsedEdgeRoster> {
   try {
     const resp = await fetch(EDGE_VOICES_URL, {
       cf: { cacheTtl: 21600, cacheEverything: true },
     });
-    if (resp.ok) {
-      const rawList = (await resp.json()) as EdgeVoiceRaw[];
-      const seenNames = new Set<string>();
-      for (const v of rawList) {
-        const locale = (v.Locale || "").trim();
-        const vLangBase = normalizeLangBase(locale);
-        if (langBase && vLangBase !== langBase) continue;
-
-        const baseName = extractEdgeShortDisplayName(v.ShortName);
-        if (!baseName) continue;
-        // Prefer standard neural & multilingual neural voices, avoid duplicate region spam beyond 24 Edge voices per language
-        const region = regionLabel(locale);
-        const dedupeKey = `${vLangBase}:${baseName.toLowerCase()}`;
-        if (seenNames.has(dedupeKey)) continue;
-        seenNames.add(dedupeKey);
-
-        const personalities = v.VoiceTag?.VoicePersonalities?.slice(0, 2).join(", ");
-        const categories = v.VoiceTag?.ContentCategories?.slice(0, 2).join(" & ");
-        const gender = v.Gender || "Neutral";
-        const tag = region ? `${region} · ${gender}` : gender;
-        const subtitle =
-          personalities && categories
-            ? `${personalities} · ${categories}`
-            : personalities || categories || "Natural neural voice";
-        const [p, s, a] = paletteForKey(v.ShortName);
-        const langCodes = vLangBase === "zh" ? ["zh", "zh-Hans"] : [vLangBase];
-        edgeVoices.push({
-          id: `edge_${v.ShortName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`,
-          display_name: baseName,
-          provider: "edge_tts",
-          provider_voice_id: v.ShortName,
-          language_codes: langCodes,
-          language_tag: tag,
-          subtitle,
-          primary_rgb: p,
-          secondary_rgb: s,
-          accent_rgb: a,
-        });
-        if (langBase && edgeVoices.length >= 24) break;
-      }
+    if (!resp.ok) {
+      return { status: "unavailable", voices: [] };
     }
+    const rawList: unknown = await resp.json();
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      return { status: "unavailable", voices: [] };
+    }
+
+    const edgeVoices: CloudVoiceItem[] = [];
+    const seenNames = new Set<string>();
+    let validUpstreamCount = 0;
+
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== "object") continue;
+      const v = entry as EdgeVoiceRaw;
+      // Gracefully skip malformed rows instead of invalidating healthy voices.
+      if (typeof v.Locale !== "string" || typeof v.ShortName !== "string") continue;
+      const locale = v.Locale.trim();
+      const shortName = v.ShortName.trim();
+      if (!locale || !shortName) continue;
+      validUpstreamCount += 1;
+
+      const friendlyName = typeof v.FriendlyName === "string" ? v.FriendlyName : undefined;
+      if (isCantoneseVoice({ locale, voiceId: shortName, friendlyName })) continue;
+
+      const vLangBase = normalizeVoiceLanguageBase(locale);
+      if (langBase && vLangBase !== langBase) continue;
+      if (langBase && edgeVoices.length >= 24) break;
+
+      const baseName = extractEdgeShortDisplayName(shortName);
+      if (!baseName) continue;
+      const region = regionLabel(locale);
+      const dedupeKey = `${vLangBase}:${baseName.toLowerCase()}`;
+      if (seenNames.has(dedupeKey)) continue;
+      seenNames.add(dedupeKey);
+
+      const personalities = asStringArray(v.VoiceTag?.VoicePersonalities).slice(0, 2).join(", ");
+      const categories = asStringArray(v.VoiceTag?.ContentCategories).slice(0, 2).join(" & ");
+      const gender = typeof v.Gender === "string" && v.Gender.trim() ? v.Gender.trim() : "Neutral";
+      const tag = region ? `${region} · ${gender}` : gender;
+      const subtitle =
+        personalities && categories
+          ? `${personalities} · ${categories}`
+          : personalities || categories || "Natural neural voice";
+      const [p, s, a] = paletteForKey(shortName);
+      const regionCode = locale.split("-")[1]?.toUpperCase() || "";
+      const langCodes =
+        vLangBase === "zh"
+          ? regionCode === "TW"
+            ? ["zh", "zh-Hans", "zh-Hant"]
+            : ["zh", "zh-Hans"]
+          : [vLangBase];
+      edgeVoices.push({
+        id: canonicalEdgeItemId(shortName),
+        display_name: baseName,
+        provider: "edge_tts",
+        provider_voice_id: shortName,
+        language_codes: langCodes,
+        language_tag: tag,
+        subtitle,
+        primary_rgb: p,
+        secondary_rgb: s,
+        accent_rgb: a,
+      });
+    }
+
+    if (validUpstreamCount === 0) {
+      return { status: "unavailable", voices: [] };
+    }
+    return { status: "complete", voices: edgeVoices };
   } catch {
-    // Graceful fallback to partner voices if Edge list fetch is temporarily unreachable
+    return { status: "unavailable", voices: [] };
+  }
+}
+
+export async function handleListDynamicVoices(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const rawLang = (url.searchParams.get("lang") || url.searchParams.get("language") || "").trim();
+  const langBase = rawLang ? normalizeVoiceLanguageBase(rawLang) : "";
+
+  // Cantonese is an explicit product opt-out; do not query upstream or serve fallback voices.
+  if (langBase === "yue") {
+    return new Response(
+      JSON.stringify({
+        language: rawLang,
+        total: 0,
+        default_voice_id: null,
+        edge_catalog: "complete",
+        voices: [],
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+        },
+      }
+    );
   }
 
+  const edgeRoster = await fetchParsedEdgeRoster(langBase);
   const partnerMatches = langBase
     ? OFFICIAL_PARTNER_VOICES.filter((v) =>
-        v.language_codes.some((code) => normalizeLangBase(code) === langBase)
+        v.language_codes.some((code) => normalizeVoiceLanguageBase(code) === langBase)
       )
     : OFFICIAL_PARTNER_VOICES;
 
-  // Deduplicate display names across providers only if identical provider+name
-  const combined = [...partnerMatches, ...edgeVoices];
+  const combinedRaw = [...partnerMatches, ...edgeRoster.voices];
+  const defaultVoiceId = defaultVoiceIdForLanguage(langBase || "en", combinedRaw);
+  const combined: CloudVoiceItem[] = combinedRaw.map((voice) => ({
+    ...voice,
+    is_default: defaultVoiceId !== null && voice.id === defaultVoiceId,
+    preview_url: buildVoicePreviewPath(voice.id),
+  }));
 
   return new Response(
     JSON.stringify({
       language: rawLang || "all",
       total: combined.length,
+      default_voice_id: defaultVoiceId,
+      edge_catalog: edgeRoster.status,
       voices: combined,
     }),
     {
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": edgeRoster.status === "complete" ? "public, max-age=3600" : "no-store",
       },
     }
   );
+}
+
+export type VoiceValidationResult =
+  | {
+      ok: true;
+      provider: "fish_audio" | "xiaomi_mimo" | "edge_tts";
+      canonicalId: string;
+      providerVoiceId: string;
+      languageBase: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      code:
+        | "UNSUPPORTED_PROVIDER"
+        | "UNSUPPORTED_VOICE_LANGUAGE"
+        | "RETIRED_VOICE"
+        | "UNKNOWN_VOICE";
+      message: string;
+      fallbackVoiceId: string | null;
+    };
+
+export function validateVoiceForSynthesis(params: {
+  provider: string;
+  voiceId: string;
+  language?: string;
+}): VoiceValidationResult {
+  const provider = params.provider.trim();
+  const rawVoiceId = params.voiceId.trim();
+  const rawLang = (params.language || "").trim();
+  const langBase = rawLang ? normalizeVoiceLanguageBase(rawLang) : "";
+
+  if (provider !== "fish_audio" && provider !== "xiaomi_mimo" && provider !== "edge_tts") {
+    return {
+      ok: false,
+      status: 400,
+      code: "UNSUPPORTED_PROVIDER",
+      message: `Unsupported TTS provider: ${provider}`,
+      fallbackVoiceId: defaultVoiceIdForLanguage(langBase || "en"),
+    };
+  }
+
+  if (langBase === "yue" || isCantoneseVoice({ locale: rawLang, voiceId: rawVoiceId })) {
+    return {
+      ok: false,
+      status: 400,
+      code: "UNSUPPORTED_VOICE_LANGUAGE",
+      message: "Cantonese voices are not supported.",
+      fallbackVoiceId: null,
+    };
+  }
+
+  if (!rawVoiceId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "UNKNOWN_VOICE",
+      message: "voice_id is required.",
+      fallbackVoiceId: defaultVoiceIdForLanguage(langBase || "en"),
+    };
+  }
+
+  if (isRetiredVoiceId(rawVoiceId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RETIRED_VOICE",
+      message: `Voice '${rawVoiceId}' has been retired. Select an active catalog voice.`,
+      fallbackVoiceId: defaultVoiceIdForLanguage(langBase || "en"),
+    };
+  }
+
+  if (provider === "fish_audio" || provider === "xiaomi_mimo") {
+    const lower = rawVoiceId.toLowerCase();
+    const match = OFFICIAL_PARTNER_VOICES.find(
+      (v) =>
+        v.provider === provider &&
+        (v.id.toLowerCase() === lower || v.provider_voice_id.toLowerCase() === lower)
+    );
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        code: "UNKNOWN_VOICE",
+        message: `Voice '${rawVoiceId}' is not in the authorized ${provider} catalog.`,
+        fallbackVoiceId: defaultVoiceIdForLanguage(langBase || "en"),
+      };
+    }
+    return {
+      ok: true,
+      provider,
+      canonicalId: match.id,
+      providerVoiceId: match.provider_voice_id,
+      languageBase: normalizeVoiceLanguageBase(match.language_codes[0] || langBase || "en"),
+    };
+  }
+
+  // edge_tts
+  const lower = rawVoiceId.toLowerCase();
+  const baseline = CANONICAL_EDGE_BASELINES.find(
+    (b) =>
+      b.id === lower ||
+      b.provider_voice_id.toLowerCase() === lower ||
+      canonicalEdgeItemId(b.provider_voice_id) === lower
+  );
+  if (baseline) {
+    return {
+      ok: true,
+      provider: "edge_tts",
+      canonicalId: canonicalEdgeItemId(baseline.provider_voice_id),
+      providerVoiceId: baseline.provider_voice_id,
+      languageBase: baseline.language_base,
+    };
+  }
+  if (!SAFE_EDGE_VOICE_SHORTNAME_RE.test(rawVoiceId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "UNKNOWN_VOICE",
+      message: `Voice '${rawVoiceId}' is not a valid Edge Neural voice ID.`,
+      fallbackVoiceId: defaultVoiceIdForLanguage(langBase || "en"),
+    };
+  }
+  return {
+    ok: true,
+    provider: "edge_tts",
+    canonicalId: canonicalEdgeItemId(rawVoiceId),
+    providerVoiceId: rawVoiceId,
+    languageBase: normalizeVoiceLanguageBase(rawVoiceId.split("-")[0] || langBase || "en"),
+  };
+}
+
+interface ResolvedPreviewTarget {
+  id: string;
+  provider: "fish_audio" | "xiaomi_mimo" | "edge_tts";
+  providerVoiceId: string;
+  languageBase: string;
+}
+
+async function resolveVoiceForPreview(
+  voiceId: string
+): Promise<
+  | { ok: true; target: ResolvedPreviewTarget }
+  | { ok: false; status: number; code: string; message: string; fallbackVoiceId: string | null }
+> {
+  if (isCantoneseVoice({ voiceId })) {
+    return {
+      ok: false,
+      status: 404,
+      code: "VOICE_UNSUPPORTED",
+      message: "Cantonese voices are not supported.",
+      fallbackVoiceId: null,
+    };
+  }
+
+  if (isRetiredVoiceId(voiceId)) {
+    return {
+      ok: false,
+      status: 404,
+      code: "RETIRED_VOICE",
+      message: `Voice '${voiceId}' has been retired.`,
+      fallbackVoiceId: defaultVoiceIdForLanguage("en"),
+    };
+  }
+
+  const lower = voiceId.toLowerCase();
+  const partner = OFFICIAL_PARTNER_VOICES.find(
+    (v) => v.id.toLowerCase() === lower || v.provider_voice_id.toLowerCase() === lower
+  );
+  if (partner) {
+    return {
+      ok: true,
+      target: {
+        id: partner.id,
+        provider: partner.provider,
+        providerVoiceId: partner.provider_voice_id,
+        languageBase: normalizeVoiceLanguageBase(partner.language_codes[0] || "en"),
+      },
+    };
+  }
+
+  const baseline = CANONICAL_EDGE_BASELINES.find(
+    (b) =>
+      b.id === lower ||
+      b.provider_voice_id.toLowerCase() === lower ||
+      canonicalEdgeItemId(b.provider_voice_id) === lower
+  );
+  if (baseline) {
+    return {
+      ok: true,
+      target: {
+        id: canonicalEdgeItemId(baseline.provider_voice_id),
+        provider: "edge_tts",
+        providerVoiceId: baseline.provider_voice_id,
+        languageBase: baseline.language_base,
+      },
+    };
+  }
+
+  if (lower.startsWith("edge_") || SAFE_EDGE_VOICE_SHORTNAME_RE.test(voiceId)) {
+    const roster = await fetchParsedEdgeRoster("");
+    if (roster.status === "unavailable") {
+      return {
+        ok: false,
+        status: 503,
+        code: "VOICE_CATALOG_UNAVAILABLE",
+        message: "Dynamic Edge voice catalog is temporarily unavailable.",
+        fallbackVoiceId: defaultVoiceIdForLanguage("en"),
+      };
+    }
+    const edgeMatch = roster.voices.find(
+      (v) => v.id.toLowerCase() === lower || v.provider_voice_id.toLowerCase() === lower
+    );
+    if (edgeMatch) {
+      return {
+        ok: true,
+        target: {
+          id: edgeMatch.id,
+          provider: "edge_tts",
+          providerVoiceId: edgeMatch.provider_voice_id,
+          languageBase: normalizeVoiceLanguageBase(edgeMatch.language_codes[0] || "en"),
+        },
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 404,
+    code: "VOICE_NOT_FOUND",
+    message: `Voice '${voiceId}' was not found in the ReaderPod catalog.`,
+    fallbackVoiceId: defaultVoiceIdForLanguage("en"),
+  };
+}
+
+export async function handleVoicePreview(
+  request: Request,
+  rawVoiceIdParam: string,
+  env: VoicePreviewEnv,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  synthesizeTts?: (req: Request) => Promise<Response>
+): Promise<Response> {
+  let decodedVoiceId = "";
+  try {
+    decodedVoiceId = decodeURIComponent(rawVoiceIdParam).trim();
+  } catch {
+    return Response.json(
+      { code: "INVALID_VOICE_ID", message: "Malformed voice_id encoding." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (
+    !decodedVoiceId ||
+    decodedVoiceId.length > 128 ||
+    decodedVoiceId.includes("..") ||
+    decodedVoiceId.includes("/") ||
+    decodedVoiceId.includes("\\")
+  ) {
+    return Response.json(
+      { code: "INVALID_VOICE_ID", message: "Invalid voice_id." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const url = new URL(request.url);
+  const requestedLangRaw = (url.searchParams.get("lang") || url.searchParams.get("language") || "").trim();
+  if (requestedLangRaw && normalizeVoiceLanguageBase(requestedLangRaw) === "yue") {
+    return Response.json(
+      {
+        code: "VOICE_UNSUPPORTED",
+        voice_id: decodedVoiceId,
+        message: "Cantonese previews are not supported.",
+      },
+      { status: 404, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const resolved = await resolveVoiceForPreview(decodedVoiceId);
+  if (!resolved.ok) {
+    return Response.json(
+      {
+        code: resolved.code,
+        voice_id: decodedVoiceId,
+        fallback_voice_id: resolved.fallbackVoiceId,
+        message: resolved.message,
+      },
+      { status: resolved.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const target = resolved.target;
+  const previewLang = requestedLangRaw
+    ? normalizeVoiceLanguageBase(requestedLangRaw)
+    : target.languageBase;
+  const safeSlug = target.id.toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+  const previewR2Key = `cache/voice-previews/v1/${target.provider}/${safeSlug}/${previewLang}.mp3`;
+  const bucket = env.CONTENT_BUCKET;
+
+  if (bucket) {
+    try {
+      const cached = await bucket.get(previewR2Key);
+      if (cached) {
+        const headers: Record<string, string> = {
+          "Content-Type": cached.httpMetadata?.contentType || "audio/mpeg",
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          "X-ReaderPod-Cache": "HIT",
+          "X-ReaderPod-Voice-Id": target.id,
+          "X-ReaderPod-TTS-Provider": cached.customMetadata?.ttsProvider || target.provider,
+        };
+        return new Response(request.method === "HEAD" ? null : cached.body, {
+          status: 200,
+          headers,
+        });
+      }
+    } catch {
+      // Fall through to one-time preview generation on transient R2 read error
+    }
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/mpeg",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-Voice-Id": target.id,
+        "X-ReaderPod-TTS-Provider": target.provider,
+      },
+    });
+  }
+
+  if (!synthesizeTts) {
+    return Response.json(
+      {
+        code: "PREVIEW_NOT_CACHED",
+        voice_id: target.id,
+        message: "Voice preview is not cached and no synthesizer is configured.",
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const synthReq = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: previewSampleTextForLanguage(previewLang),
+      provider: target.provider,
+      voice_id: target.providerVoiceId,
+      language: previewLang,
+    }),
+  });
+
+  const synthResp = await synthesizeTts(synthReq);
+  if (!synthResp.ok) {
+    return synthResp;
+  }
+
+  const audioBytes = await synthResp.arrayBuffer();
+  if (audioBytes.byteLength === 0) {
+    return Response.json(
+      {
+        code: "TTS_EMPTY_PREVIEW",
+        voice_id: target.id,
+        message: "Upstream TTS returned empty preview audio.",
+      },
+      { status: 502, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const contentType = synthResp.headers.get("Content-Type") || "audio/mpeg";
+  const ttsProvider = synthResp.headers.get("X-ReaderPod-TTS-Provider") || target.provider;
+
+  if (bucket) {
+    await scheduleR2Write(
+      ctx,
+      bucket.put(previewR2Key, audioBytes, {
+        httpMetadata: { contentType },
+        customMetadata: {
+          voiceId: target.id,
+          provider: target.provider,
+          providerVoiceId: target.providerVoiceId,
+          ttsProvider,
+          language: previewLang,
+          previewVersion: "v1",
+        },
+      })
+    );
+  }
+
+  return new Response(audioBytes, {
+    status: 200,
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+      "X-ReaderPod-Cache": "MISS",
+      "X-ReaderPod-Voice-Id": target.id,
+      "X-ReaderPod-TTS-Provider": ttsProvider,
+    },
+  });
 }
