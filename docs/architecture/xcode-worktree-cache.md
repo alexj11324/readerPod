@@ -7,9 +7,10 @@ Xcode's local content-addressed compilation cache, at
 `~/Library/Caches/app.readerpod.xcode/CompilationCache.noindex` on the same
 Mac/user account. Do not clean that shared cache as part of worktree cleanup.
 
-From any subdirectory run, for example:
+From the worktree root, regenerate the Xcode project with the same XcodeGen step used by CI when the checked-in project is stale; then build:
 
 ```sh
+(cd ios && xcodegen generate)
 scripts/readerpod-xcodebuild.sh -scheme ReaderPodApp -configuration Debug \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
