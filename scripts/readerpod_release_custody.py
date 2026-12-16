@@ -165,11 +165,11 @@ def paired_step(run, job, source, *, outcome="success"):
     return successful_step(job, DIRECT, outcome=outcome)
 
 
-def signed_receipt(raw, step, live, now):
+def signed_receipt(raw, step, live, now, *, require_retired=True):
     start = instant(step.get("started_at"))
     end = instant(step.get("completed_at"))
     require(start <= live.deployed_at.replace(microsecond=0) <= end <= now
-            and live.signer_expiry + 30 <= now.timestamp(),
+            and (not require_retired or live.signer_expiry + 30 <= now.timestamp()),
             "previous signed issuer may still be active")
     expected = {"source": live.source, "worker": live.worker, "container_digest": live.image, "db": "postgresql"}
     typed = []
