@@ -12,11 +12,18 @@ if [[ "${1:-}" == --configure-xcode ]]; then
   workspace="$project/project.xcworkspace"
   settings_dir="$workspace/xcuserdata/$(id -un).xcuserdatad"
   settings="$settings_dir/WorkspaceSettings.xcsettings"
-  mkdir -p "$settings_dir"
-  [[ "$(cd -P "$settings_dir" && pwd -P)" == "$settings_dir" && ! -L "$settings" ]] || {
-    echo 'Refusing workspace settings outside this worktree.' >&2
+  # Validate each existing ancestor before mkdir can follow a linked path.
+  for dir in "$root/ios" "$project" "$workspace" "$workspace/xcuserdata" "$settings_dir"; do
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+      echo 'Refusing a linked or non-directory workspace settings path.' >&2
+      exit 2
+    fi
+  done
+  if [[ ! -d "$workspace" || -L "$settings" || ( -e "$settings" && ! -f "$settings" ) ]]; then
+    echo 'Refusing a linked or non-regular workspace settings file.' >&2
     exit 2
-  }
+  fi
+  mkdir -p "$settings_dir"
   if [[ ! -e "$settings" ]]; then
     cp "$workspace/xcshareddata/WorkspaceSettings.xcsettings" "$settings"
   else
