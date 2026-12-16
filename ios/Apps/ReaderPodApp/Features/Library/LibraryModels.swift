@@ -213,6 +213,14 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     }
 
     var suppressesReaderBody: Bool {
+        Self.shouldSuppressReaderBody(sourceType: sourceType, accessState: accessState, fallbackReason: fallbackReason)
+    }
+
+    nonisolated private static func shouldSuppressReaderBody(
+        sourceType: SourceType,
+        accessState: AccessState,
+        fallbackReason: String?
+    ) -> Bool {
         // Handoff rows do not attest that cached blocks were an authorized excerpt.
         if accessState == .paywallPreview { return true }
         return sourceType == .web && accessState == .fetchFailed &&
@@ -451,7 +459,11 @@ public extension LibraryItemViewModel {
             .split(separator: ",")
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
         let derivedSummary: String = {
+            if Self.shouldSuppressReaderBody(
+                sourceType: resolvedSourceType, accessState: resolvedAccessState, fallbackReason: record.fallbackReason
+            ) { return "" }
             if let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty }) {
                 return firstParagraph.plainText
             }
@@ -474,7 +486,6 @@ public extension LibraryItemViewModel {
             }
             return nil
         }()
-        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
         let persistedCompleteness = BodyCompleteness(rawValue: record.bodyCompleteness)
         let resolvedCompleteness: BodyCompleteness = {
             if let persistedCompleteness, persistedCompleteness != .unknown {

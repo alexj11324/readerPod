@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from apps.extraction.security import assert_safe_public_url
 from apps.extraction.service import (
     CloudflareBrowserRunProvider,
     ContentExtractionService,
@@ -246,8 +247,16 @@ def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_brow
 
 
 @pytest.mark.parametrize("outcome", ["same", "no_origin", "different_article", "held_origin", "origin_denied"])
-def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(outcome) -> None:
+def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(monkeypatch, outcome) -> None:
     url = "https://dynamic-app.example.org/article"
+    dns_contract = []
+
+    def check_public_url(address, *, resolve_dns):
+        dns_contract.append((address, resolve_dns))
+        # Exercise the provider's DNS guard configuration without doing DNS.
+        return assert_safe_public_url(address, resolve_dns=False)
+
+    monkeypatch.setattr("apps.extraction.service.assert_safe_public_url", check_public_url)
     primary = _StubFetcher(
         {
             url: FetchedDocument(
@@ -290,6 +299,7 @@ def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(outcome
         endpoint_url="https://browser-run.internal/render",
         token="br-tok",
         client=br_client,
+        resolve_dns=True,
     )
     paid_stub = _StubFetcher({}, provider_name="firecrawl")
 
@@ -307,12 +317,17 @@ def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(outcome
     assert failing_local.calls == [url]
     assert browser_calls == ["https://browser-run.internal/render"]
     assert paid_stub.calls == []
+    # The configured DNS requirement applies at both request and resolved response boundaries.
+    assert [enabled for _, enabled in dns_contract[1:]] == ([True] if outcome == "no_origin" else [True, True])
     if outcome == "same":
         assert res.provider_used == "cf_browser_run"
         assert res.access_state == "public_full"
         assert res.blocks
     elif outcome == "no_origin":
-        assert res.access_state != "public_full"
+        assert res.provider_used != "cf_browser_run"
+        assert res.access_state not in {"public_full", "authorized_full", "paywall_preview"}
+        assert res.paywall_policy == "open_web"
+        assert all("rendered dynamically" not in block.plain_text for block in res.blocks)
     else:
         assert res.access_state == "fetch_failed"
         assert res.fallback_reason == ("publisher_restricted" if outcome == "origin_denied" else "article_identity_conflict")

@@ -1218,6 +1218,10 @@ it("Browser Run only promotes HTML with a matching successful origin receipt", a
     const exact = await fetchCfBrowserRunFallback(articleUrl, endpoint);
     assert.equal(exact?.access_state, "public_full");
     assert.ok(exact?.blocks.length > 0);
+    envelope.result = '<html><head><meta property="article:template" content="preview"></head>' +
+      '<body><article><h1>Restricted excerpt</h1><p>Only a short excerpt is available here.</p></article></body></html>';
+    assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), "publisher_restricted");
+    envelope.result = html;
     envelope.meta.status = 403;
     assert.equal(await fetchCfBrowserRunFallback(articleUrl, endpoint), "publisher_restricted");
     envelope.meta = { finalUrl: "https://www.ft.com/content/unrelated", status: 200 };

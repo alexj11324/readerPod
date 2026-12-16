@@ -3125,6 +3125,11 @@ function measureExtractionRichness(result: WebExtractResponse | null): {
   return { textBlockCount, totalChars };
 }
 
+function isRestrictedArticleResult(result: WebExtractResponse | null): boolean {
+  return result?.access_state === "paywall_preview" || result?.access_state === "paywall_direct" ||
+    result?.fallback_reason === "publisher_restricted" || result?.fallback_reason === "bot_challenge_shell";
+}
+
 function isThinExtraction(result: WebExtractResponse | null): boolean {
   if (result?.content_type === "video" && result.blocks.some((b) => b.block_type === "video")) {
     return false;
@@ -4003,7 +4008,7 @@ export async function fetchCfBrowserRunFallback(
     if (!Number.isInteger(data.meta.status) || data.meta.status < 200 || data.meta.status >= 300 ||
         typeof data.result !== "string" || !data.result.trim()) return null;
     const extracted = await extractArticleFromHtml(data.result, final.url.href, false, true);
-    if (extracted.fallback_reason === "publisher_restricted") return "publisher_restricted";
+    if (isRestrictedArticleResult(extracted)) return "publisher_restricted";
     return {
       ...extracted,
       extractor_provider: "cf_browser_run",
@@ -4916,9 +4921,7 @@ export async function handleWebExtract(
     }
     const restrictedUpstream = stage1Error instanceof HttpStatusError &&
       isOriginRestrictionStatus(stage1Error.status) ? stage1Error.status : undefined;
-    const restrictedPage = stage1Result?.access_state === "paywall_preview" ||
-      stage1Result?.access_state === "paywall_direct" ||
-      stage1Result?.fallback_reason === "bot_challenge_shell";
+    const restrictedPage = isRestrictedArticleResult(stage1Result);
     if (restrictedUpstream !== undefined || restrictedPage) {
       return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "publisher_restricted", restrictedUpstream);
     }

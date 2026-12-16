@@ -830,7 +830,7 @@ class CloudflareBrowserRunProvider:
                     provider_used=self.provider_name, error_category="provider_origin_unverified",
                     latency_ms=latency_ms,
                 )
-            final_url = assert_safe_public_url(final_url, resolve_dns=False)
+            final_url = assert_safe_public_url(final_url, resolve_dns=self.resolve_dns)
             if _article_identity(final_url) != _article_identity(canonical_url):
                 return FetchedDocument(
                     url=url, canonical_url=canonical_url, source_domain=domain, status_code=0,

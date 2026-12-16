@@ -819,6 +819,28 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
     // MARK: - Paywall HIG, Publisher Identity & Preview Contract Regressions
 
+    func testColdLibraryHydrationDoesNotUseWithheldBodyAsSummary() {
+        let prose = [ContentBlock(locatorID: "saved", position: 0, blockType: "paragraph", plainText: "Previously saved prose.")]
+        func hydrate(_ access: AccessState, reason: String?) -> LibraryItemViewModel {
+            var record = LocalLibraryRecord(
+                id: "local-preview", articleID: "saved-preview", canonicalURL: "https://example.org/article",
+                sourceDomain: "example.org", title: "Stored article", accessState: access.rawValue, importStatus: "ready"
+            )
+            record.fallbackReason = reason
+            return LibraryItemViewModel(from: record, blocks: prose, transcriptSegments: [])
+        }
+
+        for item in [hydrate(.paywallPreview, reason: nil), hydrate(.fetchFailed, reason: "publisher_restricted")] {
+            XCTAssertTrue(item.suppressesReaderBody)
+            XCTAssertTrue(item.summary.isEmpty)
+            XCTAssertEqual(item.blocks, prose, "Withholding presentation must not delete held bytes")
+            XCTAssertFalse(item.hasOwnerPaywallBadge)
+        }
+        let publicCopy = hydrate(.publicFull, reason: nil)
+        XCTAssertFalse(publicCopy.suppressesReaderBody)
+        XCTAssertEqual(publicCopy.summary, "Previously saved prose.")
+    }
+
     func testLocalArticleAccessWallIgnoresOnlyUnrelatedSiteChrome() {
         let account = #"<form><input type="password"></form>"#
         let prose = "A public report documents the recent community grant and new library opening hours."
