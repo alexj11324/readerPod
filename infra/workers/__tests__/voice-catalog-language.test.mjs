@@ -8,7 +8,12 @@ const records=[
   ["yue-CN","yue-CN-XiaoMinNeural"], ["zh-TW","zh-TW-HsiaoChenNeural"], ["zh-CN","zh-CN-XiaoxiaoNeural"],
   ["zh-HK","zh-HK-FixtureMandarinNeural"], ["en-HK","en-HK-FixtureEnglishNeural"],
 ].map(([Locale,ShortName])=>({Locale,ShortName,Gender:"Female"}));
-const six=records.slice(0,6).map(v=>v.ShortName);
+// Independent expected exclusions: reordering the upstream fixture cannot change these.
+const expectedCantoneseIDs = [
+  "zh-HK-HiuMaanNeural", "zh-HK-WanLungNeural", "zh-HK-HiuGaaiNeural",
+  "zh-HK-Hiumaan:DragonHDOmniV2Neural", "zh-HK-PerlaCourante:DragonLatestNeural",
+  "zh-HK-Wanlung:DragonHDOmniV2Neural",
+];
 test("the Edge catalog excludes confirmed Cantonese without dropping ordinary Mandarin", async (t) => {
   let requests=0;
   let payload=records;
@@ -26,11 +31,11 @@ test("the Edge catalog excludes confirmed Cantonese without dropping ordinary Ma
   const edge=arr=>arr.filter(v=>v.provider==="edge_tts");
   const ids=arr=>edge(arr).map(v=>v.provider_voice_id);
   const newzh=await read("zh-Hans");
-  assert(six.every(x=>!ids(newzh).includes(x)));
+  assert(expectedCantoneseIDs.every(x=>!ids(newzh).includes(x)));
   assert(ids(newzh).includes("zh-TW-HsiaoChenNeural") && ids(newzh).includes("zh-CN-XiaoxiaoNeural"));
   assert(newzh.find(v=>v.provider_voice_id==="zh-HK-FixtureMandarinNeural").language_tag.startsWith("HK"));
   const all=await read();
-  assert([...six,"yue-CN-XiaoMinNeural"].every(x=>!ids(all).includes(x)));
+  assert([...expectedCantoneseIDs,"yue-CN-XiaoMinNeural"].every(x=>!ids(all).includes(x)));
   assert(ids(all).includes("en-HK-FixtureEnglishNeural"));
   assert.equal(ids(await read("yue-Hant")).length,0);
   assert(newzh.some(v=>v.provider==="fish_audio"));
@@ -84,4 +89,37 @@ test("only a successfully parsed Edge roster attests replacement for the offered
   assert.equal(intentionallyUnsupported.edge_catalog, "complete");
   assert.deepEqual(intentionallyUnsupported.voices, []);
   assert.equal(calls, 9);
+});
+
+test("a malformed requested-locale ID withholds authority without losing partner fallback", async (t) => {
+  const voice = { Locale: "zh-TW", ShortName: "zh-TW-HsiaoChenNeural" };
+  // Alphabetic suffixes are distinct display names under the existing Edge deduper.
+  const fullOffer = Array.from({ length: 24 }, (_, i) => ({
+    Locale: "zh-CN",
+    ShortName: "zh-CN-Fixture" + String.fromCharCode(65 + i) + "Neural",
+  }));
+  let upstream;
+  t.mock.method(globalThis, "fetch", async () => Response.json(upstream));
+  const list = () => handleListDynamicVoices(new Request("https://fixture.example/catalog?lang=zh-Hans"));
+  for (const [name, rows] of [
+    ["missing", [voice, { Locale: "zh-CN" }]],
+    ["non-string", [voice, { Locale: "zh-CN", ShortName: 7 }]],
+    ["blank", [voice, { Locale: "zh-CN", ShortName: "   " }]],
+    ["after display cap", [...fullOffer, { Locale: "zh-CN" }]],
+  ]) {
+    upstream = rows;
+    const response = await list();
+    const offered = await response.json();
+    await t.test(name, () => {
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("Cache-Control"), "no-store");
+      assert.equal(offered.edge_catalog, "unavailable");
+      assert(offered.voices.some((v) => v.provider === "fish_audio"));
+      assert(offered.voices.every((v) => v.provider !== "edge_tts"));
+    });
+  }
+  upstream = [{ Locale: "es-ES" }, ...fullOffer, { Locale: "en-US", ShortName: " " }];
+  const recovered = await (await list()).json();
+  assert.equal(recovered.edge_catalog, "complete");
+  assert.equal(recovered.voices.filter((v) => v.provider === "edge_tts").length, 24);
 });

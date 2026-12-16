@@ -478,10 +478,15 @@ export async function handleListDynamicVoices(request: Request): Promise<Respons
         const locale = (v.Locale || "").trim();
         const vLangBase = normalizeLangBase(locale);
         if (vLangBase === "yue" || (langBase && vLangBase !== langBase)) continue;
+        // An incomplete requested slice must not evict previously accepted voices.
+        if (typeof v.ShortName !== "string" || !v.ShortName.trim()) {
+          throw new Error("Edge voice ID missing in offered locale");
+        }
         const voiceID = v.ShortName.trim().toLowerCase();
-        if (!voiceID) continue;
         requestedLocaleObserved = true;
-        if (CANTONESE_EDGE_VOICE_IDS.has(voiceID)) continue;
+        // Keep validating IDs after the display cap; the upstream slice is still
+        // authoritative only if its requested rows can all be classified.
+        if ((langBase && edgeVoices.length >= 24) || CANTONESE_EDGE_VOICE_IDS.has(voiceID)) continue;
 
         const baseName = extractEdgeShortDisplayName(v.ShortName);
         if (!baseName) continue;
@@ -513,7 +518,6 @@ export async function handleListDynamicVoices(request: Request): Promise<Respons
           secondary_rgb: s,
           accent_rgb: a,
         });
-        if (langBase && edgeVoices.length >= 24) break;
       }
       if (!requestedLocaleObserved) throw new Error("Edge voice locale not represented");
       edgeCatalog = "complete";
