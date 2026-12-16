@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from ninja import Schema
 from pydantic import Field, model_validator
@@ -140,24 +141,30 @@ def discover_polling_source_rows():
     )
 
 
-def _negative_directory_alias(keys: set[str], *, lock_enrollment: bool) -> bool:
-    # Only needed before certifying a complete true zero. Publisher labels
-    # are attribution, not a second lifecycle authority for the same feed.
-    from django.db.models import Q
-
-    negative = discover_polling_source_rows().filter(Q(is_active=False) | Q(is_withdrawn=True)).order_by("pk")
-    matches = [
-        pk for pk, feed_url in negative.values_list("pk", "feed_url").iterator()
+def _directory_alias_ids(keys: set[str], *, include_active: bool) -> list[int]:
+    if not keys:
+        return []
+    rows = discover_polling_source_rows()
+    if not include_active:
+        rows = rows.filter(Q(is_active=False) | Q(is_withdrawn=True))
+    return [
+        pk for pk, feed_url in rows.values_list("pk", "feed_url").iterator()
         if directory_feed_key(feed_url) in keys
     ]
-    if not matches:
-        return False
-    if not lock_enrollment:
-        return True
-    return any(
-        directory_feed_key(feed_url) in keys
-        for feed_url in negative.filter(pk__in=matches).select_for_update().values_list("feed_url", flat=True)
+
+
+def _locked_source_review_rows(labels: tuple[str, str], alias_ids: list[int]):
+    # One lock pass in common order, including currently active peers. Lock
+    # before reading lifecycle flags; dates/publisher labels can share peers.
+    return list(
+        discover_polling_source_rows().filter(Q(site_domain__in=labels) | Q(pk__in=alias_ids))
+        .order_by("pk").select_for_update()
+        .values_list("site_domain", "feed_url", "is_active", "is_withdrawn", "feed_verified_at")
     )
+
+
+def _directory_keys(rows) -> set[str]:
+    return {key for feed_url, *_ in rows if (key := directory_feed_key(feed_url))}
 
 
 def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: str, *, lock_enrollment=False):
@@ -167,10 +174,26 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
         return None
     parsed = SourceCaptureEvidence.model_validate(evidence)
     row = next((row for row in parsed.publishers if row.publisher == publisher), None)
-    sources = discover_polling_source_rows().filter(site_domain__in=(publisher, "www." + publisher)).order_by("pk")
+    labels = (publisher, "www." + publisher)
+    sources = discover_polling_source_rows().filter(site_domain__in=labels).order_by("pk")
+    needs_aliases = row is not None and row.status == "zero_captured"
+    negative_alias = False
     if lock_enrollment:
-        sources = sources.select_for_update()
-    source_rows = list(sources.values_list("feed_url", "is_active", "is_withdrawn", "feed_verified_at"))
+        preview_keys = (
+            {key for feed_url in sources.values_list("feed_url", flat=True) if (key := directory_feed_key(feed_url))}
+            if needs_aliases else set()
+        )
+        aliases = _directory_alias_ids(preview_keys, include_active=True)
+        locked_rows = _locked_source_review_rows(labels, aliases)
+        source_rows = [fields for label, *fields in locked_rows if label in labels]
+        if needs_aliases:
+            locked_keys = _directory_keys(source_rows)
+            negative_alias = locked_keys != preview_keys or any(
+                (not active or withdrawn) and directory_feed_key(feed_url) in locked_keys
+                for _, feed_url, active, withdrawn, _ in locked_rows
+            )
+    else:
+        source_rows = list(sources.values_list("feed_url", "is_active", "is_withdrawn", "feed_verified_at"))
     enrolled = {
         sha256(feed_url.encode()).hexdigest(): active and not withdrawn and verified_at is not None
         for feed_url, active, withdrawn, verified_at in source_rows
@@ -188,9 +211,8 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
         status = (
             "no_exact_enrollment" if not enrolled else "enrollment_mismatch" if reported != set(enrolled)
             else "observation_incomplete" if row.status == "zero_captured" and (
-                not all(enrolled.values()) or _negative_directory_alias(
-                    {key for feed_url, *_ in source_rows if (key := directory_feed_key(feed_url))},
-                    lock_enrollment=lock_enrollment,
+                not all(enrolled.values()) or negative_alias or (
+                    not lock_enrollment and bool(_directory_alias_ids(_directory_keys(source_rows), include_active=False))
                 )
             )
             else row.status
