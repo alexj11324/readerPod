@@ -50,6 +50,7 @@ import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-gu
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   isPrivateOrBlockedHost,
+  matchUrlResolverAdapter,
   resolveCanonicalUrl,
   URL_RESOLVER_MAX_HTML_BYTES,
   validateSafePublicHttpUrl,
@@ -4539,7 +4540,9 @@ export function withheldReading(allowed: false | null) {
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  existingImport?: () => Promise<Response | null>,
+  didImportFallbackStart?: () => boolean
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4615,6 +4618,15 @@ export async function handleWebExtract(
       if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
     }
 
+    // Known wrappers still need the ordinary resolver and final-host policy.
+    // This is reuse of an existing canonical copy, not an assertion about
+    // where an origin or a previously unseen redirect serves today.
+    if (existingImport && body.context === "import" && activePolicy.decision === "open" &&
+        !matchUrlResolverAdapter(parsedUrl)) {
+      const prior = await existingImport();
+      if (prior) return prior;
+    }
+
     // Unified URL Resolution Stage (Issue #37):
     // Resolves HTTP 301/302/303/307/308 redirects, meta-refresh, Apple News 200 interstitials,
     // and Techmeme permalinks BEFORE content extraction, using free-first native fetch + HTMLRewriter
@@ -4626,6 +4638,10 @@ export async function handleWebExtract(
         forceRefresh: body.force_refresh,
         context: body.context,
       });
+
+      // An in-flight resolver may finish after this import handed off to Django.
+      // Do not start a new publisher or provider phase from the abandoned result.
+      if (didImportFallbackStart?.()) return new Response(null, { status: 499 });
 
       if (urlResolution.status === "blocked") {
         return Response.json(

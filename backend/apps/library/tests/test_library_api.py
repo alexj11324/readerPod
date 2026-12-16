@@ -759,3 +759,64 @@ def test_root_sync_queue_retry_and_second_device(auth_client, users, push, pull)
     assert item.state == "queue" and item.archived_at is None
     assert item.note == "Preserve me" and item.tags == ["science"]
     assert item.progress_ratio == 0.45 and item.progress_locator_id == "paragraph7"
+
+
+@pytest.mark.django_db
+def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, monkeypatch):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-import-secret")
+    base = {"url": "https://readable.example.org/essay", "saved_via": "manual"}
+    idem = "idem-art-copy-01"
+    seed = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({**base, "preextracted_content": {
+            "title": "Saved copy", "access_state": "public_full",
+            "blocks": [{"block_type": "paragraph", "plain_text": "Durable original article prose."}],
+        }}),
+        content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY=idem, HTTP_X_WORKER_SECRET="fixture-import-secret"),
+    )
+    assert seed.status_code == 201
+    assert seed.json()["library_item"]["import_status"] == "ready"
+    counts = (LibraryItem.objects.count(), ImportJob.objects.count())
+    unknown = auth_client.post(
+        "/v1/library/imports/existing-readable",
+        data=json.dumps(base), content_type="application/json",
+        HTTP_X_READERPOD_API_USER_ID="missing-import-fixture-owner",
+        HTTP_X_WORKER_SECRET="fixture-import-secret", HTTP_X_READERPOD_IMPORT_REPLAY="1",
+        HTTP_IDEMPOTENCY_KEY=idem,
+    )
+    assert unknown.status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id="missing-import-fixture-owner").exists()
+
+    def lookup(token="tok-alice", payload=base, purpose="1"):
+        return auth_client.post(
+            "/v1/library/imports/existing-readable",
+            data=json.dumps(payload), content_type="application/json",
+            **_headers(token, HTTP_IDEMPOTENCY_KEY=idem, HTTP_X_WORKER_SECRET="fixture-import-secret",
+                       HTTP_X_READERPOD_IMPORT_REPLAY=purpose),
+        )
+
+    article = CanonicalArticle.objects.get(library_items__id=seed.json()["library_item"]["id"])
+    content_before = CanonicalArticle.objects.filter(pk=article.pk).values().get()
+
+    def forbid_extraction(*args, **kwargs):
+        pytest.fail("existing-save lookup must not invoke extraction")
+
+    monkeypatch.setattr("apps.library.api.mark_import_job_extracted", forbid_extraction)
+
+    hit = lookup()
+    assert hit.status_code == 200
+    assert hit.json()["deduplicated"] is True
+    assert hit.json()["library_item"] == seed.json()["library_item"]
+    assert hit.json()["import_job_id"] == seed.json()["import_job_id"]
+    assert lookup("tok-bob").status_code == 404
+    assert lookup(purpose="").status_code == 404
+    assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
+    assert lookup(payload={**base, "url": "https://readable.example.org/other"}).status_code == 404
+    assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == content_before
+    content_store.clear_memory()
+    CanonicalArticle.objects.filter(pk=article.pk).update(
+        content_json=None,
+    )
+    assert lookup().status_code == 404
+    assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
