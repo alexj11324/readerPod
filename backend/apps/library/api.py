@@ -564,7 +564,9 @@ def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
             fallback_reason = "owner_paywall_policy"
         else:
             access_state = CanonicalArticle.AccessState.FETCH_FAILED
-            fallback_reason = "publisher_restricted"
+            if fallback_reason != "publisher_restricted":
+                # A historical roster-only preview does not prove any origin response.
+                fallback_reason = "article_public_access_unverified"
     return ArticleSummarySchema(
         id=article.id,
         source_type=article.source_type,  # type: ignore[arg-type]

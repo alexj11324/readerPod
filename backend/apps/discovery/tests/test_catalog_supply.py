@@ -11,7 +11,6 @@ from django.core.management import call_command
 from apps.discovery.catalog_seed import (
     CURATED_CATEGORIES,
     CURATED_SOURCES,
-    CURATED_SOURCES_BY_DOMAIN,
     CURATED_SOURCES_BY_SLUG,
 )
 from apps.discovery.management.commands.sync_discovery_supply import (

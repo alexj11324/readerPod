@@ -820,3 +820,38 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     )
     assert lookup().status_code == 404
     assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
+
+
+@pytest.mark.parametrize(
+    ("url", "state", "reason", "expected_state", "expected_reason"),
+    [
+        ("https://www.scmp.com/news/example", "paywall_preview", "paywall_allowlist_handoff",
+         "fetch_failed", "article_public_access_unverified"),
+        ("https://www.wsj.com/articles/example", "paywall_preview", None,
+         "fetch_failed", "article_public_access_unverified"),
+        ("https://www.scmp.com/news/example", "paywall_preview", "publisher_restricted",
+         "fetch_failed", "publisher_restricted"),
+        ("https://www.ft.com/content/example", "paywall_preview", None,
+         "paywall_preview", "owner_paywall_policy"),
+        ("https://www.scmp.com/news/example", "public_full", None, "public_full", None),
+    ],
+)
+def test_saved_article_projects_policy_without_inventing_origin_restriction(
+    url, state, reason, expected_state, expected_reason,
+):
+    from apps.library.api import _serialize_article
+
+    article = CanonicalArticle(
+        canonical_url=url,
+        source_domain=url.split("/")[2],
+        title="Synthetic saved article",
+        access_state=state,
+        fallback_reason=reason,
+        content_json={"blocks": [{"plain_text": "Previously stored bytes."}]},
+    )
+
+    result = _serialize_article(article)
+
+    assert (result.access_state, result.fallback_reason) == (expected_state, expected_reason)
+    assert (article.access_state, article.fallback_reason) == (state, reason)
+    assert article.content_json == {"blocks": [{"plain_text": "Previously stored bytes."}]}
