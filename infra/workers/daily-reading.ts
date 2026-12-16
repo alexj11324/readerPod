@@ -221,6 +221,15 @@ export function supplementalLimits(day: string, remainingUsd: number) {
   return { recent, priority, archive: quota - recent - priority };
 }
 
+function samePublishedApproval(item: Item, approved: Item | undefined) {
+  return !!approved && isAcceptedReading(approved) && !!(approved.catalog_source_id || approved.daily_feed_key) &&
+    item.canonical_url === approved.canonical_url && item.id === approved.id &&
+    item.source_domain === approved.source_domain && item.source_slug === approved.source_slug &&
+    item.catalog_source_id === approved.catalog_source_id && item.daily_feed_key === approved.daily_feed_key &&
+    item.jev_intel_version === approved.jev_intel_version &&
+    !!item.jev_evidence_hash && item.jev_evidence_hash === approved.jev_evidence_hash;
+}
+
 async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
   const started = stamp();
   const previous = await read<Progress>(env, PROGRESS);
@@ -382,8 +391,22 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   const bodyEligible = qualified.filter(item => item.content_kind !== "article" || canReadLink(item, env));
   const bodyIds = new Set(bodyEligible);
   const metadataDecisions = qualified.filter(item => !bodyIds.has(item) && item.catalog_source_id);
+  // One read of the existing publication pins reuse for this selection only.
+  // A pin avoids origin work, but never grants serving rights. The final
+  // publication still verifies exact current article and source authority.
+  const published = bodyEligible.some(isAcceptedReading)
+    ? await read<DiscoverCatalogSnapshot>(env, PUBLISHED_READING_KEY) : undefined;
+  const approvals = new Map(published?.automated && Array.isArray(published.items)
+    ? published.items.map(item => [item.canonical_url, item]) : []);
+  const acquisition = bodyEligible.map(item => {
+    const approved = approvals.get(item.canonical_url);
+    return {
+      ...item, approval_proof_cutoff_at: samePublishedApproval(item, approved)
+        ? approved?.approval_proof_cutoff_at : undefined,
+    };
+  });
   return { day, started, cursors, scanned, unavailable,
-    items: bodyEligible, ...(metadataDecisions.length ? { metadataDecisions } : {}), reused, qualification,
+    items: acquisition, ...(metadataDecisions.length ? { metadataDecisions } : {}), reused, qualification,
     classified: result?.jevEnrichedCount ?? 0, cost: result?.jevEstimatedCostUsd ?? 0,
     error: noBudget ? "budget_reserved_for_fresh" :
       undecided.size && !available ? "jev_unavailable" :
@@ -419,9 +442,13 @@ async function freeReading(
   const bucket = env.CONTENT_BUCKET;
   const key = readingKey(url);
   const existing = await bucket.get(key);
-  // Revalidate yesterday's proofs even during the two-hour expiration overlap.
-  if (existing && recentlyVerified(existing.uploaded) &&
-      validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return "cached";
+  // Never refresh an unchanged successful approval solely because the short
+  // acquisition window elapsed. Do not extend its existing proof expiry.
+  const publishedProof = existing && item.approval_proof_cutoff_at &&
+    isFreshProof(existing.uploaded) &&
+    existing.uploaded.getTime() <= Date.parse(item.approval_proof_cutoff_at);
+  if (existing && (publishedProof || recentlyVerified(existing.uploaded)) &&
+      validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return publishedProof ? "reused" : "cached";
   // Selection is not an enduring permission. The existing origin cache does
   // not call a third party. Authorize network-bound work at its point of use.
   if (!await stillEligible()) return "eligibility_changed";
@@ -603,9 +630,7 @@ async function publish(
     const cutoff = was?.approval_proof_cutoff_at;
     const proof = proofs.get(digestOf(item));
     const sameApproval = typeof cutoff === "string" && !!proof &&
-      proof.uploaded.getTime() <= Date.parse(cutoff) && was?.id === item.id &&
-      was.catalog_source_id === item.catalog_source_id && was.daily_feed_key === item.daily_feed_key &&
-      was.jev_evidence_hash === item.jev_evidence_hash;
+      proof.uploaded.getTime() <= Date.parse(cutoff) && samePublishedApproval(item, was);
     return { ...item, approval_proof_cutoff_at: sameApproval ? cutoff : effectiveAt };
   });
   const carry = retained.filter(i => !approved.has(i.canonical_url));

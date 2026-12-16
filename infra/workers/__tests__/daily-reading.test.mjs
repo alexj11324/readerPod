@@ -2701,7 +2701,11 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
   await f.execute(repeated.body);
   await f.execute(cycle);
   await assertOriginal();
-  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  const receipt=await f.read(base+"complete.json");
+  // The unchanged neighbor is retained, not recorded as a new publication.
+  assert.equal(receipt.free.reused,1);
+  assert.equal(receipt.published.articles,0);
+  assert.equal(receipt.published.retained_articles,6);
   assert.equal(f.posts.length+f.calls.length,0);
 });
 
@@ -3048,3 +3052,66 @@ test("an Inbox queue failure remains visible without stopping the scheduled Disc
     {kind:"discover_cycle",day},
   ]);
 });
+
+test("exact still-approved stored body inside 26h lease needs no repeat origin inspection",async t=>{
+  const from=await priorPool(t,1);
+  const f=await nextPool(t,from,0);
+  const row=from.f.items[0];
+  const key=readingKey(row.canonical_url);
+  f.bucket.store.get(key).uploaded=new Date(Date.now()-3*3600_000);
+  const oldProof=await f.bucket.get(key);
+  f.items.push(row);
+  f.snapshot.item_count=f.items.length;
+  await f.save();
+  const [job]=await startFree(f);
+  await f.execute(job.body);
+  assert.deepEqual(f.tasks,[],"a retained body adds no new publication wake");
+  await f.execute(cycle);
+  const pool=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(pool.items.some(i=>i.id===row.id&&i.jev_evidence_hash===row.jev_evidence_hash),true);
+  assert.equal(f.posts.length,0);
+  assert.equal(f.calls.length,0,"unchanged still-current approval already owns a valid body");
+  const receipt=await f.read(base+"complete.json");
+  assert.equal(receipt.free.reused,1);
+  assert.equal(receipt.published.articles,0);
+  assert.equal(receipt.published.retained_articles,1);
+  assert.equal((await f.bucket.get(key)).etag,oldProof.etag);
+  assert.equal((await f.bucket.get(key)).uploaded.getTime(),oldProof.uploaded.getTime());
+});
+
+for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection"]) {
+  test("stored approval reuse keeps required checks: "+kind,async t=>{
+    const from=await priorPool(t,1);
+    const f=await nextPool(t,from,0);
+    const old=from.f.items[0];
+    const key=readingKey(old.canonical_url);
+    f.bucket.store.get(key).uploaded=new Date(Date.now()-(kind==="expired"?27:3)*3600_000);
+    const item={...old};
+    if(kind==="changed-approved-tuple") {
+      item.title="A different assessment needs a current body";
+      await assessCatalogBatch(f.env,[item]);
+      assert.notEqual(item.jev_evidence_hash,old.jev_evidence_hash);
+    }
+    f.items.push(item);
+    f.snapshot.item_count=f.items.length;
+    await f.save();
+    const jobs=await startFree(f);
+    assert.equal(jobs.length,1);
+    if(kind==="withdrawn-after-selection") {
+      f.directory.is_active=false;
+      f.directory.is_withdrawn=true;
+    }
+    await f.execute(jobs[0].body);
+    await f.drain();
+    await f.execute(cycle);
+    assert.equal(f.posts.length,0);
+    assert.equal(f.calls.length,kind==="withdrawn-after-selection"?0:1);
+    const result=await f.read(PUBLISHED_READING_KEY);
+    if(kind==="withdrawn-after-selection") {
+      assert.ok(!(await f.read(PUBLISHED_READING_KEY)).items.some(x=>x.id===old.id));
+    } else {
+      assert.ok(result.items.some(x=>x.id===item.id&&x.jev_evidence_hash===item.jev_evidence_hash));
+      assert.ok((await f.bucket.get(key)).uploaded.getTime()>Date.now()-3600_000);
+    }
+  });
+}
