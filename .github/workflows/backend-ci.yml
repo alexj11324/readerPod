@@ -50,6 +50,7 @@ jobs:
       - id: filter
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          APPLIED_MIGRATION_SOURCE: 62bf743f062c2a648e05e16e330c762f1e6e4f1a
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -59,7 +60,15 @@ jobs:
             else
               result=$?
               if [ "$result" -ne 1 ]; then exit "$result"; fi
-              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              # A later ordinary merge must not carry a pending schema change.
+              if git diff --quiet "$APPLIED_MIGRATION_SOURCE" "$GITHUB_SHA" -- ':(glob)backend/**/migrations/**'; then
+                echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              else
+                result=$?
+                if [ "$result" -ne 1 ]; then exit "$result"; fi
+                echo "should_publish=false" >> "$GITHUB_OUTPUT"
+                echo "Backend has pending migration changes; use the separately approved PlanetScale change path." >> "$GITHUB_STEP_SUMMARY"
+              fi
             fi
             exit 0
           fi
