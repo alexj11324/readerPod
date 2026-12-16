@@ -33,6 +33,8 @@ public final class ReaderPodAppStore {
     private static let currentSeedVersion = 5
 
     private var isHydratingPersistedState: Bool = true
+    let preferenceDefaults: UserDefaults
+    let readerLanguagePreferences: LanguagePreferences
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private(set) var productAccount: LiveServicesManager.ProductAccount? = LiveServicesManager.productAccount
@@ -53,19 +55,19 @@ public final class ReaderPodAppStore {
     }
     public var hasCompletedOnboarding: Bool {
         didSet {
-            UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
+            preferenceDefaults.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
         }
     }
     public var isProEntitled: Bool = false
     public var trialDaysRemaining: Int = 0
-    public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
+    public var isGetStartedDismissed: Bool {
         didSet {
-            UserDefaults.standard.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
+            preferenceDefaults.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
         }
     }
-    public var hasEnabledSaveFromPhone: Bool = UserDefaults.standard.bool(forKey: "readerpod.hasEnabledSaveFromPhone") {
+    public var hasEnabledSaveFromPhone: Bool {
         didSet {
-            UserDefaults.standard.set(hasEnabledSaveFromPhone, forKey: Self.saveFromPhoneDefaultsKey)
+            preferenceDefaults.set(hasEnabledSaveFromPhone, forKey: Self.saveFromPhoneDefaultsKey)
         }
     }
     public var hasEnabledSaveFromComputer: Bool = false
@@ -86,13 +88,13 @@ public final class ReaderPodAppStore {
     public var previewStyle: ListPreviewStyle = .summary {
         didSet {
             guard !isHydratingPersistedState else { return }
-            UserDefaults.standard.set(previewStyle.rawValue, forKey: Self.previewStyleDefaultsKey)
+            preferenceDefaults.set(previewStyle.rawValue, forKey: Self.previewStyleDefaultsKey)
         }
     }
     public var queueSort: LibrarySortOption = .manual {
         didSet {
             guard !isHydratingPersistedState else { return }
-            UserDefaults.standard.set(queueSort.rawValue, forKey: Self.queueSortDefaultsKey)
+            preferenceDefaults.set(queueSort.rawValue, forKey: Self.queueSortDefaultsKey)
         }
     }
     public var queueFilter = LibraryFilterCriteria()
@@ -410,8 +412,18 @@ public final class ReaderPodAppStore {
         authTokenProvider: (any AuthTokenProvider)? = nil,
         overrideOnboardingCompleted: Bool? = nil,
         spotlightIndexService: CoreSpotlightIndexService = .shared,
-        spotlightAccountIDProvider: (@MainActor () -> String?)? = nil
+        spotlightAccountIDProvider: (@MainActor () -> String?)? = nil,
+        isolatedPreferenceDefaults: UserDefaults? = nil
     ) {
+        let defaults = isolatedPreferenceDefaults ?? .standard
+        self.preferenceDefaults = defaults
+        if let isolatedPreferenceDefaults {
+            self.readerLanguagePreferences = LanguagePreferences(defaults: isolatedPreferenceDefaults)
+        } else {
+            self.readerLanguagePreferences = .shared
+        }
+        self.isGetStartedDismissed = defaults.bool(forKey: Self.getStartedDismissedDefaultsKey)
+        self.hasEnabledSaveFromPhone = defaults.bool(forKey: Self.saveFromPhoneDefaultsKey)
         let resolvedDatabase = database ?? Self.openPersistentDatabase()
         self.database = resolvedDatabase
         self.libraryStore = resolvedDatabase.map { LibraryStore(database: $0) }
@@ -420,10 +432,10 @@ public final class ReaderPodAppStore {
         self.spotlightIndexService = spotlightIndexService
         self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
         if spotlightIndexService === CoreSpotlightIndexService.shared {
-            self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
+            self.isSpotlightIndexingEnabled = preferenceDefaults.bool(
                 forKey: SpotlightPrivacySettings.enabledDefaultsKey
             )
-            self.includePrivateSpotlightContent = UserDefaults.standard.bool(
+            self.includePrivateSpotlightContent = preferenceDefaults.bool(
                 forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey
             )
         }
@@ -440,14 +452,14 @@ public final class ReaderPodAppStore {
             self.syncEngine = nil
         }
         self.hasCompletedOnboarding = overrideOnboardingCompleted
-            ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
+            ?? preferenceDefaults.bool(forKey: Self.onboardingDefaultsKey)
 
         if apiBaseURL != nil { previousPairedShareOpening = try? resolvedDatabase?.signedShareOpening() }
         self.annotations = []
-        let persistedLanguagePrefs = Self.loadPersistedLanguagePreferences()
+        let persistedLanguagePrefs = Self.loadPersistedLanguagePreferences(from: defaults)
         var initialLanguagePrefs = persistedLanguagePrefs ?? LanguageAudioPreferences()
-        if LanguagePreferences.shared.followsSystemLanguage || persistedLanguagePrefs == nil {
-            let resolvedLanguage = LanguagePreferences.shared.preferredReadingLanguage
+        if readerLanguagePreferences.followsSystemLanguage || persistedLanguagePrefs == nil {
+            let resolvedLanguage = readerLanguagePreferences.preferredReadingLanguage
             initialLanguagePrefs.preferredReadLanguage = resolvedLanguage
             if persistedLanguagePrefs == nil {
                 initialLanguagePrefs.preferredAudioLanguage = resolvedLanguage
@@ -455,24 +467,24 @@ public final class ReaderPodAppStore {
             self.languagePreferences = initialLanguagePrefs
         } else {
             self.languagePreferences = initialLanguagePrefs
-            LanguagePreferences.shared.preferredReadingLanguage = initialLanguagePrefs.preferredReadLanguage
+            readerLanguagePreferences.preferredReadingLanguage = initialLanguagePrefs.preferredReadLanguage
         }
         self.items = []
-        if let savedStartTab = UserDefaults.standard.string(forKey: Self.startTabDefaultsKey),
+        if let savedStartTab = preferenceDefaults.string(forKey: Self.startTabDefaultsKey),
            let destination = PrimaryDestination(rawValue: savedStartTab) {
             self.selectedPrimaryTab = destination
             self.selectedSidebarDestination = .primary(destination)
         }
-        self.appearance = Self.loadPersistedAppearance()
-        if let savedPreviewRaw = UserDefaults.standard.string(forKey: Self.previewStyleDefaultsKey),
+        self.appearance = Self.loadPersistedAppearance(from: defaults)
+        if let savedPreviewRaw = preferenceDefaults.string(forKey: Self.previewStyleDefaultsKey),
            let savedPreview = ListPreviewStyle(rawValue: savedPreviewRaw) {
             self.previewStyle = savedPreview
         }
-        if let savedSortRaw = UserDefaults.standard.string(forKey: Self.queueSortDefaultsKey),
+        if let savedSortRaw = preferenceDefaults.string(forKey: Self.queueSortDefaultsKey),
            let savedSort = LibrarySortOption(rawValue: savedSortRaw) {
             self.queueSort = savedSort
         }
-        self.lastReadTimestamps = Self.loadPersistedReadingActivityTimestamps()
+        self.lastReadTimestamps = Self.loadPersistedReadingActivityTimestamps(from: defaults)
 
         loadOrSeedFromDatabase(seedItems: seedItems)
         scopeLibraryAnnotations()
@@ -792,7 +804,7 @@ public final class ReaderPodAppStore {
     }
 
     public func persistAppearance() {
-        let defaults = UserDefaults.standard
+        let defaults = preferenceDefaults
         defaults.set(appearance.theme.rawValue, forKey: Self.readerThemeDefaultsKey)
         defaults.set(appearance.theme.rawValue, forKey: Self.legacyReaderThemeDefaultsKey)
         defaults.set(appearance.fontFamily.rawValue, forKey: Self.readerFontFamilyDefaultsKey)
@@ -803,7 +815,7 @@ public final class ReaderPodAppStore {
     }
 
     public func syncThemeForSystemColorScheme(_ scheme: ColorScheme) {
-        let defaults = UserDefaults.standard
+        let defaults = preferenceDefaults
         guard !defaults.bool(forKey: "readerpod.reader.themeExplicitOverride") else { return }
         let themeMode = defaults.string(forKey: "readerpod.appearance.appTheme") ?? "system"
         guard themeMode == "system" else { return }
@@ -1924,7 +1936,7 @@ public final class ReaderPodAppStore {
             }
             switch sort {
             case .manual:
-                if UserDefaults.standard.bool(forKey: "readerpod.queue.hasManualOrder") {
+                if preferenceDefaults.bool(forKey: "readerpod.queue.hasManualOrder") {
                     if lhs.queueOrder != rhs.queueOrder {
                         return lhs.queueOrder < rhs.queueOrder
                     }
@@ -3089,7 +3101,7 @@ public final class ReaderPodAppStore {
         do {
             let expected = try selectedLibraryRows(Set(visibleIDs))
             try libraryStore?.saveLibraryOrders(orders, owner: signedReadingOwner, expected: expected)
-            UserDefaults.standard.set(true, forKey: "readerpod.queue.hasManualOrder")
+            preferenceDefaults.set(true, forKey: "readerpod.queue.hasManualOrder")
             var next = items
             for index in next.indices {
                 if let order = orders[next[index].id] { next[index].queueOrder = order }
@@ -3997,7 +4009,7 @@ public final class ReaderPodAppStore {
             "art-willison-llms",
             "art-stratechery-ai"
         ]
-        let savedSeedVersion = UserDefaults.standard.integer(forKey: Self.seedVersionKey)
+        let savedSeedVersion = preferenceDefaults.integer(forKey: Self.seedVersionKey)
         let hasLegacyStubs = persisted.contains { legacyStubArticleIDs.contains($0.articleID) }
 
         if savedSeedVersion < Self.currentSeedVersion || hasLegacyStubs {
@@ -4008,7 +4020,7 @@ public final class ReaderPodAppStore {
             if !seeds.isEmpty {
                 persistAllToLocalDatabase(includeContent: true)
             }
-            UserDefaults.standard.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
+            preferenceDefaults.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         } else {
             let hydratedPersisted = loadedLibraryItems(persisted, store: store, owner: account)
             if hydratedPersisted.isEmpty && !seeds.isEmpty {
@@ -4251,14 +4263,14 @@ public final class ReaderPodAppStore {
                         .map { $0.toModel() }
                 } else if case .account = scope {
                     let owners = try database.legacyAnnotationOwners(scope)
-                    let legacy = Self.loadPersistedAnnotations()
+                    let legacy = Self.loadPersistedAnnotations(from: preferenceDefaults)
                     let proven = legacy.filter { owners[$0.itemID] == $0.articleID }
                     if !proven.isEmpty {
                         let payload = try JSONEncoder().encode(proven.map(PersistedAnnotationDTO.init(from:)))
                         try database.storeAnnotations(payload, scope: scope)
                         let other = legacy.filter { owners[$0.itemID] != $0.articleID }
                         let remainder = try JSONEncoder().encode(other.map(PersistedAnnotationDTO.init(from:)))
-                        UserDefaults.standard.set(remainder, forKey: Self.annotationsDefaultsKey)
+                        preferenceDefaults.set(remainder, forKey: Self.annotationsDefaultsKey)
                         annotations = proven
                     }
                 }
@@ -4300,8 +4312,8 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private static func loadPersistedAnnotations() -> [ReaderAnnotation] {
-        guard let data = UserDefaults.standard.data(forKey: annotationsDefaultsKey),
+    private static func loadPersistedAnnotations(from preferenceDefaults: UserDefaults) -> [ReaderAnnotation] {
+        guard let data = preferenceDefaults.data(forKey: annotationsDefaultsKey),
               let dtos = try? JSONDecoder().decode([PersistedAnnotationDTO].self, from: data) else {
             return []
         }
@@ -4315,23 +4327,22 @@ public final class ReaderPodAppStore {
     }
 
     private func persistLanguagePreferences() {
-        LanguagePreferences.shared.preferredReadingLanguage = languagePreferences.preferredReadLanguage
+        readerLanguagePreferences.preferredReadingLanguage = languagePreferences.preferredReadLanguage
         let dto = PersistedLanguagePreferencesDTO(from: languagePreferences)
         if let data = try? JSONEncoder().encode(dto) {
-            UserDefaults.standard.set(data, forKey: Self.languagePreferencesDefaultsKey)
+            preferenceDefaults.set(data, forKey: Self.languagePreferencesDefaultsKey)
         }
     }
 
-    private static func loadPersistedLanguagePreferences() -> LanguageAudioPreferences? {
-        guard let data = UserDefaults.standard.data(forKey: languagePreferencesDefaultsKey),
+    private static func loadPersistedLanguagePreferences(from preferenceDefaults: UserDefaults) -> LanguageAudioPreferences? {
+        guard let data = preferenceDefaults.data(forKey: languagePreferencesDefaultsKey),
               let dto = try? JSONDecoder().decode(PersistedLanguagePreferencesDTO.self, from: data) else {
             return nil
         }
         return dto.toModel()
     }
 
-    private static func loadPersistedAppearance() -> ReaderAppearanceSettings {
-        let defaults = UserDefaults.standard
+    private static func loadPersistedAppearance(from defaults: UserDefaults) -> ReaderAppearanceSettings {
         var loaded = ReaderAppearanceSettings()
         if let savedThemeRaw = defaults.string(forKey: readerThemeDefaultsKey)
             ?? defaults.string(forKey: legacyReaderThemeDefaultsKey),
@@ -4376,11 +4387,11 @@ public final class ReaderPodAppStore {
             let newest = payload.sorted { $0.value > $1.value }.prefix(250)
             payload = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
         }
-        UserDefaults.standard.set(payload, forKey: Self.readingActivityTimestampsDefaultsKey)
+        preferenceDefaults.set(payload, forKey: Self.readingActivityTimestampsDefaultsKey)
     }
 
-    private static func loadPersistedReadingActivityTimestamps() -> [String: TimeInterval] {
-        guard let raw = UserDefaults.standard.dictionary(forKey: readingActivityTimestampsDefaultsKey) else {
+    private static func loadPersistedReadingActivityTimestamps(from preferenceDefaults: UserDefaults) -> [String: TimeInterval] {
+        guard let raw = preferenceDefaults.dictionary(forKey: readingActivityTimestampsDefaultsKey) else {
             return [:]
         }
         var result: [String: TimeInterval] = [:]

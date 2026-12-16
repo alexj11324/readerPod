@@ -907,6 +907,7 @@ public struct ArticleReaderView: View {
                     AppearanceSheetView(
                         settings: $store.appearance,
                         includesChineseScript: detectedArticleLanguage.hasPrefix("zh") || (languageMode != .original && targetLanguage == .zhHans),
+                        preferenceDefaults: store.preferenceDefaults,
                         onActivateSearch: {
                             activeSheet = nil
                             Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }

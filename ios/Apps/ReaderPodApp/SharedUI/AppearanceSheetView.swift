@@ -10,21 +10,26 @@ public struct AppearanceSheetView: View {
     @Binding var searchQuery: String
     public let includesChineseScript: Bool
     public let onActivateSearch: () -> Void
+    private let preferenceDefaults: UserDefaults
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("readerpod.reader.themeExplicitOverride") private var hasExplicitThemeOverride: Bool = false
+    @AppStorage private var hasExplicitThemeOverride: Bool
     @State private var isShowingFontPicker: Bool = false
 
     public init(
         settings: Binding<ReaderAppearanceSettings>,
         searchQuery: Binding<String> = .constant(""),
         includesChineseScript: Bool = false,
+        preferenceDefaults: UserDefaults = .standard,
         onActivateSearch: @escaping () -> Void = {}
     ) {
         self._settings = settings
         self._searchQuery = searchQuery
         self.includesChineseScript = includesChineseScript
+        self.preferenceDefaults = preferenceDefaults
+        self._hasExplicitThemeOverride = AppStorage(wrappedValue: false, "readerpod.reader.themeExplicitOverride",
+                                                     store: preferenceDefaults)
         self.onActivateSearch = onActivateSearch
     }
 
@@ -112,7 +117,7 @@ public struct AppearanceSheetView: View {
                         if hasExplicitThemeOverride {
                             Button {
                                 hasExplicitThemeOverride = false
-                                UserDefaults.standard.set(false, forKey: "readerpod.reader.themeExplicitOverride")
+                                preferenceDefaults.set(false, forKey: "readerpod.reader.themeExplicitOverride")
                                 settings.theme = resolveAppConfiguredTheme()
                             } label: {
                                 Label("Match App Theme", systemImage: "circle.lefthalf.filled")
@@ -267,7 +272,7 @@ public struct AppearanceSheetView: View {
                     if settings != ReaderAppearanceSettings() || hasExplicitThemeOverride {
                         Button("Reset to Defaults") {
                             hasExplicitThemeOverride = false
-                            UserDefaults.standard.set(false, forKey: "readerpod.reader.themeExplicitOverride")
+                            preferenceDefaults.set(false, forKey: "readerpod.reader.themeExplicitOverride")
                             settings = ReaderAppearanceSettings()
                         }
                         .font(.subheadline)
@@ -323,7 +328,7 @@ public struct AppearanceSheetView: View {
     // MARK: - Persistence & Subviews
 
     private func persistAppearance(_ value: ReaderAppearanceSettings) {
-        let defaults = UserDefaults.standard
+        let defaults = preferenceDefaults
         defaults.set(value.theme.rawValue, forKey: "readerpod.reader.theme")
         defaults.set(value.theme.rawValue, forKey: "readerpod.appearance.readerTheme")
         defaults.set(value.fontFamily.rawValue, forKey: "readerpod.reader.fontFamily")
@@ -340,17 +345,17 @@ public struct AppearanceSheetView: View {
                 switch option {
                 case .matchSystem:
                     hasExplicitThemeOverride = false
-                    UserDefaults.standard.set(false, forKey: "readerpod.reader.themeExplicitOverride")
+                    preferenceDefaults.set(false, forKey: "readerpod.reader.themeExplicitOverride")
                     settings.theme = .matchSystem
                 case .light:
                     hasExplicitThemeOverride = true
-                    UserDefaults.standard.set(true, forKey: "readerpod.reader.themeExplicitOverride")
+                    preferenceDefaults.set(true, forKey: "readerpod.reader.themeExplicitOverride")
                     if settings.theme.isDarkSwatch || settings.theme == .matchSystem {
                         settings.theme = .light
                     }
                 case .dark:
                     hasExplicitThemeOverride = true
-                    UserDefaults.standard.set(true, forKey: "readerpod.reader.themeExplicitOverride")
+                    preferenceDefaults.set(true, forKey: "readerpod.reader.themeExplicitOverride")
                     if !settings.theme.isDarkSwatch || settings.theme == .matchSystem {
                         settings.theme = .carbon
                     }
@@ -360,7 +365,7 @@ public struct AppearanceSheetView: View {
     }
 
     private func resolveAppConfiguredTheme() -> ReaderTheme {
-        let defaults = UserDefaults.standard
+        let defaults = preferenceDefaults
         let appTheme = defaults.string(forKey: "readerpod.appearance.appTheme") ?? "system"
         let isDark: Bool
         switch appTheme {
@@ -400,7 +405,7 @@ public struct AppearanceSheetView: View {
 
         return Button {
             hasExplicitThemeOverride = true
-            UserDefaults.standard.set(true, forKey: "readerpod.reader.themeExplicitOverride")
+            preferenceDefaults.set(true, forKey: "readerpod.reader.themeExplicitOverride")
             settings.theme = theme
         } label: {
             VStack(spacing: 2) {

@@ -41,6 +41,14 @@ enum ReaderPodIsolatedAcceptance {
         ProcessInfo.processInfo.arguments.contains("--isolated-reader-qa")
     }
 
+    static var copyAndScrollRequested: Bool {
+        #if targetEnvironment(simulator)
+        requested && ProcessInfo.processInfo.arguments.contains("--reader-performance-copy-qa")
+        #else
+        false
+        #endif
+    }
+
     static let store: ReaderPodAppStore? = requested ? makeStore() : nil
 
     private static func makeStore() -> ReaderPodAppStore? {
@@ -64,9 +72,24 @@ enum ReaderPodIsolatedAcceptance {
             return nil
         }
         let args = ProcessInfo.processInfo.arguments
+        // Only the guarded, in-memory Copy/Scroll simulator fixture may
+        // select this per-launch preferences domain. No normal domain writes.
+        let preferences: UserDefaults?
+        #if targetEnvironment(simulator)
+        if copyAndScrollRequested {
+            guard let isolated = UserDefaults(suiteName: "app.readerpod.qa.copy-scroll.\(UUID().uuidString)") else {
+                return nil
+            }
+            preferences = isolated
+        } else {
+            preferences = nil
+        }
+        #else
+        preferences = nil
+        #endif
         let store = ReaderPodAppStore(
             database: db, apiBaseURL: nil, overrideOnboardingCompleted: !args.contains("--first-launch"),
-            spotlightAccountIDProvider: { nil }
+            spotlightAccountIDProvider: { nil }, isolatedPreferenceDefaults: preferences
         )
         store.discoverFeedProbe = { _ in .transportUnavailable }
         store.isGetStartedDismissed = true
@@ -75,7 +98,7 @@ enum ReaderPodIsolatedAcceptance {
         }
         guard !args.contains("--empty-library") else { return store }
         #if targetEnvironment(simulator)
-        if args.contains("--reader-performance-copy-qa") {
+        if copyAndScrollRequested {
             ReaderStructureFixture.installCopyAndScroll(store, control: args.contains("--reader-performance-control"))
             return store
         }

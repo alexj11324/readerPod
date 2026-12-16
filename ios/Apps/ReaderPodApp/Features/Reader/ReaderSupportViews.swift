@@ -1157,7 +1157,7 @@ extension ArticleReaderView {
     var theme: ReaderTheme { store.appearance.theme }
     var targetLanguage: SupportedLanguage {
         let preferred = store.languagePreferences.preferredReadLanguage
-        return LanguagePreferences.shared.translationTarget(for: detectedArticleLanguage, preferred: preferred)
+        return store.readerLanguagePreferences.translationTarget(for: detectedArticleLanguage, preferred: preferred)
             ?? preferred
     }
 }

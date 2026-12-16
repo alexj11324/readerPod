@@ -29,6 +29,44 @@ final class ReaderCodeCopyBodyXCTests: XCTestCase {
     }
 }
 
+final class ReaderQAIsolatedPreferencesXCTests: XCTestCase {
+    @MainActor
+    func testCopyScrollFixturePreferencesNeverReadOrWriteItsControlDomain() throws {
+        let firstName = "app.readerpod.qa.prefs-test." + UUID().uuidString
+        let secondName = "app.readerpod.qa.prefs-test." + UUID().uuidString
+        let first = try XCTUnwrap(UserDefaults(suiteName: firstName))
+        let second = try XCTUnwrap(UserDefaults(suiteName: secondName))
+        defer {
+            first.removePersistentDomain(forName: firstName)
+            second.removePersistentDomain(forName: secondName)
+        }
+        let fontKey = "readerpod.reader.fontSize"
+        let introKey = "readerpod.getStartedDismissed"
+        let languageKey = "readerpod.persisted.languagePreferences.v1"
+        first.set(22.0, forKey: fontKey)
+        second.set(15.0, forKey: fontKey)
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true,
+            spotlightAccountIDProvider: { nil },
+            isolatedPreferenceDefaults: first
+        )
+        XCTAssertTrue(store.preferenceDefaults === first)
+        XCTAssertEqual(store.appearance.fontSize, 22)
+        store.appearance.fontSize = 23
+        store.isGetStartedDismissed = true
+        store.languagePreferences.preferredReadLanguage = .zhHans
+        XCTAssertEqual(store.readerLanguagePreferences.preferredReadingLanguage, .zhHans)
+        XCTAssertEqual(first.double(forKey: fontKey), 23)
+        XCTAssertTrue(first.bool(forKey: introKey))
+        XCTAssertNotNil(first.data(forKey: languageKey))
+        XCTAssertEqual(second.double(forKey: fontKey), 15)
+        XCTAssertFalse(second.bool(forKey: introKey))
+        XCTAssertNil(second.data(forKey: languageKey))
+    }
+}
+
 @Suite("Private reader text and delivery")
 @MainActor
 struct ReaderScopedTextTests {
