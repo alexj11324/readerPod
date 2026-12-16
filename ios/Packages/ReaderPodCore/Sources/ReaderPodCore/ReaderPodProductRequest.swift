@@ -55,6 +55,27 @@ public struct ReaderPodProductRequest: Sendable {
         return purpose.permits(request.httpMethod ?? "GET", segments.map(String.init))
     }
 
+    public static func admissionUnavailable(_ response: HTTPURLResponse, data: Data) -> Bool {
+        if response.statusCode == 401 { return true }
+        struct Denial: Decodable { let code: String }
+        guard response.statusCode == 503, data.count <= 1_024,
+              let denial = try? JSONDecoder().decode(Denial.self, from: data) else { return false }
+        return ["account_access_unavailable", "account_initialization_unavailable"].contains(denial.code)
+    }
+
+    /// Direct publisher fallback is never an alternate product login path.
+    public static func withCurrentAdmission<Result: Sendable>(
+        _ isAdmitted: @Sendable () async -> Bool,
+        perform: @Sendable () async throws -> Result
+    ) async throws -> Result {
+        try Task.checkCancellation()
+        guard await isAdmitted() else { throw URLError(.userAuthenticationRequired) }
+        try Task.checkCancellation()
+        let result = try await perform()
+        guard await isAdmitted(), !Task.isCancelled else { throw CancellationError() }
+        return result
+    }
+
     public func authorize(_ original: URLRequest, purpose: Purpose, with token: String) throws -> URLRequest {
         guard permits(original, purpose: purpose), !token.isEmpty else { throw URLError(.userAuthenticationRequired) }
         var request = original

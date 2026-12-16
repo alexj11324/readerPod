@@ -75,3 +75,56 @@ private func awaitRedirect(
         ) { continuation.resume(returning: $0) }
     }
 }
+
+private actor FeedFallbackWitness {
+    var isAdmitted = false
+    var calls = 0
+
+    func setAdmission(_ value: Bool) { isAdmitted = value }
+    func fetch(switched: Bool = false) -> String {
+        calls += 1
+        if switched { isAdmitted = false }
+        return "synthetic-feed"
+    }
+}
+
+@Test func feedFallbackNeverCallsAPublisherForMissingOrRejectedAdmission() async throws {
+    let witness = FeedFallbackWitness()
+    do {
+        _ = try await ReaderPodProductRequest.withCurrentAdmission({ await witness.isAdmitted }) {
+            await witness.fetch()
+        }
+        Issue.record("Publisher fallback must not run before admission")
+    } catch let error as URLError {
+        #expect(error.code == .userAuthenticationRequired)
+    }
+    #expect(await witness.calls == 0)
+    await witness.setAdmission(true)
+    let result = try await ReaderPodProductRequest.withCurrentAdmission({ await witness.isAdmitted }) {
+        await witness.fetch()
+    }
+    #expect(result == "synthetic-feed")
+    #expect(await witness.calls == 1)
+    do {
+        _ = try await ReaderPodProductRequest.withCurrentAdmission({ await witness.isAdmitted }) {
+            await witness.fetch(switched: true)
+        }
+        Issue.record("A changed account must not receive the earlier feed")
+    } catch is CancellationError {
+        // The already-started result did not cross the replaced admission.
+    }
+    #expect(await witness.calls == 2)
+}
+
+@Test func ownerAdmissionResponsesAreNeverPublisherTransportFailures() throws {
+    let url = try #require(URL(string: "https://readerpod.invalid/v1/feeds/fetch"))
+    for (status, body, isAdmission) in [
+        (401, #"{"code":"sign_in_required"}"#, true),
+        (503, #"{"code":"account_access_unavailable"}"#, true),
+        (503, #"{"code":"account_initialization_unavailable"}"#, true),
+        (503, #"{"code":"origin_timeout"}"#, false)
+    ] {
+        let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+        #expect(ReaderPodProductRequest.admissionUnavailable(response, data: Data(body.utf8)) == isAdmission)
+    }
+}

@@ -206,25 +206,40 @@ public enum LiveServicesManager {
         streamingSession: ReaderPodURLSessions.api
     )
 
+    static func hasProductAdmission(_ lease: ProductReadLease) -> Bool {
+        productReadLease == lease && preparedProductLease == lease
+    }
+
     static func signedProductRequest(
-        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
     ) async throws -> (URLRequest, ProductReadLease) {
         let boundary = ReaderPodProductRequest(baseURL: apiBaseURL)
-        guard let lease = productReadLease, boundary.permits(original, purpose: purpose),
-              let token = try await ClerkAuthTokenProvider().bearerToken(),
-              productReadLease == lease, !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
+        guard let lease = productReadLease, expectedLease == nil || expectedLease == lease,
+              boundary.permits(original, purpose: purpose) else { throw URLError(.userAuthenticationRequired) }
+        let token: String?
+        do {
+            token = try await ClerkAuthTokenProvider().bearerToken()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // An initialization/identity refusal is not a product transport error.
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let token, hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
         return (try boundary.authorize(original, purpose: purpose, with: token), lease)
     }
 
     static func dataForProductRead(
-        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
     ) async throws -> (Data, URLResponse) {
-        let (request, lease) = try await signedProductRequest(original, purpose: purpose)
+        let (request, lease) = try await signedProductRequest(original, purpose: purpose, expectedLease: expectedLease)
         let result = try await productHTTP.data(for: request)
-        guard productReadLease == lease, result.1.url == request.url, !Task.isCancelled else {
+        guard hasProductAdmission(lease), result.1.url == request.url, !Task.isCancelled else {
             throw CancellationError()
         }
-        if (result.1 as? HTTPURLResponse)?.statusCode == 401 {
+        if let http = result.1 as? HTTPURLResponse,
+           ReaderPodProductRequest.admissionUnavailable(http, data: result.0) {
+            if preparedProductLease == lease { preparedProductLease = nil }
             throw URLError(.userAuthenticationRequired)
         }
         return result
