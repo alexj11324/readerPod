@@ -9,8 +9,6 @@ from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Sum
@@ -269,6 +267,8 @@ class AudioBinaryStore:
         )
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -290,6 +290,8 @@ class AudioBinaryStore:
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read()
