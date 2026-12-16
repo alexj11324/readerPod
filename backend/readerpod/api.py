@@ -313,10 +313,17 @@ class SynthesizeSpeechRequest(Schema):
 @api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
+    import httpx
+
     from apps.audio.tts_providers import (
         UnifiedTTSService,
         VoiceCatalogError,
         resolve_voice_for_synthesis,
+    )
+    from apps.core.provider_governance import (
+        BudgetAdmissionError,
+        ConcurrencyLimitExceededError,
+        PaidFallbackNotApprovedError,
     )
 
     try:
@@ -341,6 +348,7 @@ def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
         return resp
 
     service = UnifiedTTSService()
+    chunk_iter = None
     try:
         if payload.provider == "fish_audio":
             chunk_iter = iter(
@@ -356,21 +364,72 @@ def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
             chunk_iter = iter(service.stream_edge_tts(payload.text, voice_id=resolved_voice_id))
 
         # Eagerly pull the first audio chunk before committing to HTTP 200 so upstream failures
-        # return a clean HTTP 502 JSON error instead of an empty 200 stream.
+        # return a structured JSON error instead of an empty 200 stream.
         first_chunk = next(chunk_iter, None)
         if not first_chunk:
             raise RuntimeError("Upstream TTS returned an empty audio stream.")
 
+        active_iter = chunk_iter
+        chunk_iter = None  # Ownership transferred to StreamingHttpResponse
+
         def _body():
-            yield first_chunk
-            yield from chunk_iter
+            try:
+                yield first_chunk
+                yield from active_iter
+            finally:
+                close_fn = getattr(active_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
         response = StreamingHttpResponse(_body(), content_type="audio/mpeg")
         response["X-Accel-Buffering"] = "no"
         return response
+    except (BudgetAdmissionError, PaidFallbackNotApprovedError) as exc:
+        status_code = getattr(exc, "http_status", 403)
+        return api.create_response(
+            request,
+            {
+                "code": "TTS_BILLING_NOT_APPROVED",
+                "reason": getattr(getattr(exc, "reason", None), "value", "billing_not_approved"),
+                "message": str(exc),
+            },
+            status=status_code,
+        )
+    except ConcurrencyLimitExceededError as exc:
+        resp = api.create_response(
+            request,
+            {"code": "TTS_CONCURRENCY_LIMITED", "message": str(exc)},
+            status=429,
+        )
+        resp["Retry-After"] = "2"
+        return resp
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            raw_ra = exc.response.headers.get("Retry-After", "2")
+            retry_after = raw_ra.strip() if isinstance(raw_ra, str) and raw_ra.strip() else "2"
+            resp = api.create_response(
+                request,
+                {
+                    "code": "TTS_RATE_LIMITED",
+                    "message": f"{payload.provider} rate limited; retry shortly.",
+                },
+                status=429,
+            )
+            resp["Retry-After"] = retry_after
+            return resp
+        return api.create_response(
+            request,
+            {"code": "TTS_SYNTHESIS_ERROR", "message": f"{payload.provider} synthesis failed: {exc}"},
+            status=502,
+        )
     except Exception as exc:
         return api.create_response(
             request,
             {"code": "TTS_SYNTHESIS_ERROR", "message": f"{payload.provider} synthesis failed: {exc}"},
             status=502,
         )
+    finally:
+        if chunk_iter is not None:
+            close_fn = getattr(chunk_iter, "close", None)
+            if callable(close_fn):
+                close_fn()

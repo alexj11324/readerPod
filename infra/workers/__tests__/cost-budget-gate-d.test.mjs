@@ -557,7 +557,26 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.ok(extJson.skipped_providers.includes("exa_contents"));
       assert.ok(extJson.skipped_providers.includes("firecrawl"));
 
-      // 5. Live TypeSafe Jev call blocked by COST_KILL_SWITCH with 0 AI.run / fetch calls
+      // 5. Live TTS endpoint (fish_audio & xiaomi_mimo) blocked by COST_KILL_SWITCH with 0 outbound fetches
+      const { handleCachedTtsSynthesize } = await import("../index.ts");
+      for (const [provider, voiceId] of [
+        ["fish_audio", "fish_en_aria"],
+        ["xiaomi_mimo", "Chloe"],
+      ]) {
+        const ttsResp = await handleCachedTtsSynthesize(
+          new Request("https://api.getreaderpod.app/v1/reader-audio/audio/synthesize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: "Kill switch TTS verification.", provider, voice_id: voiceId }),
+          }),
+          { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true", EDGE_MIMO_TTS_APPROVED: "true" }
+        );
+        assert.equal(ttsResp.status, 503);
+        const ttsJson = await ttsResp.json();
+        assert.equal(ttsJson.code, "KILL_SWITCH_ACTIVE");
+      }
+
+      // 6. Live TypeSafe Jev call blocked by COST_KILL_SWITCH with 0 AI.run / fetch calls
       let aiBindingCalls = 0;
       const jevOut = await callJevSystemOne(
         {
