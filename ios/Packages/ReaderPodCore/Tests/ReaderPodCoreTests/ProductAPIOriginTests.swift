@@ -45,3 +45,50 @@ struct ProductAPIOriginTests {
         }
     }
 }
+
+
+private actor BootstrapRequestFixture: HTTPTransport {
+    nonisolated let status: Int
+    private(set) var requests: [URLRequest] = []
+
+    init(status: Int) { self.status = status }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        requests.append(request)
+        let destination = try #require(request.url)
+        let response = try #require(HTTPURLResponse(url: destination, statusCode: status,
+            httpVersion: nil, headerFields: nil))
+        return (Data(), response)
+    }
+}
+
+struct ProductAccountBootstrapTests {
+    @Test func enrollingUsesExplicitAuthenticatedPostAndOnlyAccepts204() async throws {
+        let base = try #require(URL(string: "https://readerpod.example/v1"))
+        let transport = BootstrapRequestFixture(status: 204)
+        let client = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "synthetic-session"),
+                                        transport: transport)
+        try await client.initializeProductAccount()
+        let requests = await transport.requests
+        let request = try #require(requests.first)
+        #expect(requests.count == 1)
+        #expect(request.url?.path == "/v1/account/bootstrap")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-session")
+        #expect(request.httpBody == nil)
+
+        let guestTransport = BootstrapRequestFixture(status: 204)
+        let guest = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: nil),
+                                       transport: guestTransport)
+        await #expect(throws: ReaderPodAPIError.missingAuthToken) {
+            try await guest.initializeProductAccount()
+        }
+        #expect(await guestTransport.requests.isEmpty)
+
+        let unexpected = ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "synthetic-session"),
+                                            transport: BootstrapRequestFixture(status: 200))
+        await #expect(throws: ReaderPodAPIError.unexpectedStatusCode(statusCode: 200, body: "")) {
+            try await unexpected.initializeProductAccount()
+        }
+    }
+}

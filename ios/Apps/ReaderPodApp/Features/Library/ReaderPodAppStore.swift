@@ -626,9 +626,14 @@ public final class ReaderPodAppStore {
         return normalizeAuthors(for: vm)
     }
 
+    func initializeCloudProductAccount() async -> Bool {
+        guard !isOfflineMode, let apiClient else { return false }
+        return await LiveServicesManager.initializeProductAccount(using: apiClient)
+    }
+
     public func refreshFromCloud() async {
+        guard let apiClient, await initializeCloudProductAccount() else { return }
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
             guard !page.items.isEmpty else { return }

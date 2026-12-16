@@ -143,6 +143,7 @@ struct ReaderPodApp: App {
                 .task {
                     await LiveServicesManager.syncAuthenticatedIdentity()
                     store.reconcileAuthenticationState()
+                    _ = await store.initializeCloudProductAccount()
                     // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
                     await store.healIncompleteQueueItems()
                     Task {
@@ -169,6 +170,7 @@ struct ReaderPodApp: App {
                         if transitionedToOnline && isSceneActive {
                             reconnectFlushTask?.cancel()
                             reconnectFlushTask = Task { @MainActor in
+                                guard await store.initializeCloudProductAccount() else { return }
                                 _ = await store.flushPendingImports()
                             }
                         }

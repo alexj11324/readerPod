@@ -270,6 +270,11 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         self.requireAuthToken = requireAuthToken
     }
 
+    /// Explicit normal sign-in enrollment; ordinary reads never provision an account.
+    public func initializeProductAccount() async throws {
+        try await sendEmpty(method: "POST", path: "/account/bootstrap", expectedStatuses: [204])
+    }
+
     // MARK: - Imports
 
     public func importContentUrl(

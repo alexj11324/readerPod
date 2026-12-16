@@ -387,6 +387,8 @@ public enum LiveServicesManager {
         let sessionID: String
     }
 
+    private static var initializedProductSession: ProductRequestSession?
+
     fileprivate static var productRequestSession: ProductRequestSession? {
         guard let subject = currentUserID, !subject.isEmpty,
               let session = Clerk.shared.session, session.status == .active,
@@ -422,6 +424,24 @@ public enum LiveServicesManager {
 
     static func authorizedProductRequest(_ request: URLRequest) async throws -> URLRequest {
         try await productRequestPreparation()(request)
+    }
+
+    /// Call on the normal online sign-in/restore path, never from a random
+    /// feature read. The same live session must still own the receipt.
+    static func initializeProductAccount(using client: ReaderPodAPIClient) async -> Bool {
+        guard let session = productRequestSession,
+              ProductAPIOrigin.contains(client.baseURL, base: apiBaseURL),
+              client.baseURL.path == apiBaseURL.path else { return false }
+        if initializedProductSession == session { return true }
+        do {
+            try await client.initializeProductAccount()
+            try Task.checkCancellation()
+            guard productRequestSession == session else { return false }
+            initializedProductSession = session
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
