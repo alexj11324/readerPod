@@ -596,3 +596,170 @@ def test_progress_playback_queue_and_honest_related_articles(api_client, users):
     rel3 = api_client.get(f"/articles/{art3.id}/related", headers=_auth("tok-alice"))
     assert rel3.status_code == 200
     assert rel3.json()["items"] == []
+
+
+@pytest.mark.django_db
+def test_long_article_sentence_chunking_fast_chunk0_and_start_locator_ordering(api_client, users):
+    from apps.audio.service import chunk_blocks_for_tts, request_audio_track, retry_audio_segment
+
+    # Oversized single bilingual paragraph (> 1200 chars) + multiple normal paragraphs
+    oversized_en = " ".join(
+        f"Sentence {i} discusses long-form audio synthesis stability across complex paragraphs."
+        for i in range(1, 26)
+    )
+    oversized_zh = "".join(
+        f"第{i}句验证中文长段落按句号边界切分，绝不截断、不漏读、不重复。" for i in range(1, 35)
+    )
+    _, item, blocks = _seed_article_and_item(
+        users["alice"],
+        raw_texts=[
+            oversized_en,
+            "Short transition paragraph between two dense sections.",
+            oversized_zh,
+            "Closing summary paragraph for final verification.",
+        ],
+    )
+
+    synth_blocks = [TTSSynthesisBlock(locator_id=b.locator_id, text=b.plain_text) for b in blocks]
+    chunks = chunk_blocks_for_tts(
+        synth_blocks,
+        max_chars_per_segment=600,
+        first_segment_max_chars=240,
+    )
+    assert len(chunks) >= 5
+    # Chunk 0 uses fast-start TTFB budget (<= 240 chars); subsequent chunks scale up to 600 chars
+    assert sum(len(b.text) for b in chunks[0]) <= 240
+    assert all(sum(len(b.text) for b in c) <= 600 for c in chunks[1:])
+    # Lossless coverage: every sentence from oversized_en and oversized_zh appears exactly once in order
+    joined = " ".join(b.text for chunk in chunks for b in chunk)
+    for i in range(1, 26):
+        assert joined.count(f"Sentence {i} discusses") == 1
+    for i in range(1, 35):
+        assert joined.count(f"第{i}句验证中文长段落") == 1
+
+    # Verify start_locator_id synthesizes target segment FIRST while keeping segment_index strictly monotonic
+    synth_order: list[list[str]] = []
+    seen_voices: set[str] = set()
+
+    class OrderSpyProvider(DeterministicMockTTSProvider):
+        def __init__(self) -> None:
+            self.fail_once_text: str | None = None
+
+        def synthesize_segment(
+            self,
+            *,
+            blocks: list[TTSSynthesisBlock],
+            language: str,
+            voice_id: str,
+            audio_format: str = "aac",
+        ) -> TTSSynthesisResult:
+            seen_voices.add(voice_id)
+            synth_order.append([b.locator_id for b in blocks])
+            if self.fail_once_text and any(self.fail_once_text in b.text for b in blocks):
+                self.fail_once_text = None
+                raise TTSSynthesisError("rate_limited", "Simulated 429 on split segment")
+            return super().synthesize_segment(
+                blocks=blocks, language=language, voice_id=voice_id, audio_format=audio_format
+            )
+
+    spy = OrderSpyProvider()
+    spy.fail_once_text = "Sentence 18 discusses"
+    target_locator = blocks[2].locator_id  # Mid-article zh paragraph
+
+    track, cache_hit = request_audio_track(
+        user=users["alice"],
+        library_item_id=item.id,
+        audio_mode="original",
+        language="en",
+        voice_id="voice_en_02",
+        start_locator_id=target_locator,
+        idempotency_key="tts-long-order-01",
+        provider=spy,
+    )
+    assert cache_hit is False
+    assert target_locator in synth_order[0], "Synthesis must start at segment containing start_locator_id first for fast TTFB"
+    assert seen_voices == {"voice_en_02"}, "Voice must stay identical across all segments"
+
+    persisted_segs = list(track.segments.all().order_by("segment_index"))
+    assert [s.segment_index for s in persisted_segs] == list(range(len(persisted_segs)))
+    assert persisted_segs[0].locator_ids[0] == blocks[0].locator_id, "segment_index 0 must stay document start"
+    assert persisted_segs[-1].locator_ids[-1] == blocks[-1].locator_id, "last segment must stay document end"
+
+    # Retry ONLY the failed split segment and verify it synthesizes the split slice with the exact same voice
+    failed_seg = next(s for s in persisted_segs if s.status == AudioSegment.Status.FAILED)
+    retried_seg = retry_audio_segment(
+        user=users["alice"],
+        track_id=track.id,
+        segment_index=failed_seg.segment_index,
+        provider=spy,
+    )
+    assert retried_seg.status == AudioSegment.Status.READY
+    assert retried_seg.char_count < len(oversized_en), "Split-segment retry must synthesize only that slice"
+    assert seen_voices == {"voice_en_02"}
+
+    # Retrying an already-READY segment is idempotent with 0 provider calls
+    calls_before = len(synth_order)
+    idem_seg = retry_audio_segment(
+        user=users["alice"],
+        track_id=track.id,
+        segment_index=failed_seg.segment_index,
+        provider=spy,
+    )
+    assert idem_seg.status == AudioSegment.Status.READY
+    assert len(synth_order) == calls_before
+
+
+@pytest.mark.django_db
+def test_mid_flight_track_cancellation_stops_remaining_segments_and_prevents_r2_or_quota_writes(users):
+    from apps.audio.service import cancel_audio_track, request_audio_track
+
+    _, item, _ = _seed_article_and_item(
+        users["alice"],
+        raw_texts=["First " + ("A" * 700), "Second " + ("B" * 700), "Third " + ("C" * 700)],
+    )
+
+    synthesized_indices: list[int] = []
+
+    class CancelDuringSecondSegmentProvider(DeterministicMockTTSProvider):
+        def synthesize_segment(
+            self,
+            *,
+            blocks: list[TTSSynthesisBlock],
+            language: str,
+            voice_id: str,
+            audio_format: str = "aac",
+        ) -> TTSSynthesisResult:
+            text = blocks[0].text
+            if text.startswith("First"):
+                synthesized_indices.append(0)
+            elif text.startswith("Second"):
+                synthesized_indices.append(1)
+                # Simulate user tapping Stop/Cancel while segment 1 is in flight
+                track = AudioTrack.objects.get(article=item.article)
+                cancel_audio_track(user=users["alice"], track_id=track.id)
+            else:
+                synthesized_indices.append(2)
+            return super().synthesize_segment(
+                blocks=blocks, language=language, voice_id=voice_id, audio_format=audio_format
+            )
+
+    track, _ = request_audio_track(
+        user=users["alice"],
+        library_item_id=item.id,
+        audio_mode="original",
+        language="en",
+        idempotency_key="tts-mid-cancel-01",
+        provider=CancelDuringSecondSegmentProvider(),
+    )
+
+    assert synthesized_indices == [0, 1], "Segment 2 must never invoke provider after cancellation"
+    assert track.status == AudioTrack.Status.CANCELLED
+    assert track.ready_segments == 1
+    segs = list(track.segments.all().order_by("segment_index"))
+    assert segs[0].status == AudioSegment.Status.READY
+    assert segs[1].status == AudioSegment.Status.CANCELLED
+    assert segs[1].r2_audio_key is None, "Cancelled in-flight segment must not persist partial R2 object"
+    assert segs[2].status == AudioSegment.Status.CANCELLED
+    # Only segment 0 billed to AudioQuotaLedger
+    assert AudioQuotaLedger.objects.filter(track=track, cache_hit=False).count() == 1
+
