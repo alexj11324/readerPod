@@ -434,10 +434,6 @@ def test_pluggable_export_formatters_and_integrations(ext_client, ext_users):
     assert "> [!quote]" in obs["content"]
     assert "#reading" in obs["content"]
 
-    notion = format_export_payload("notion", bundle, database_id="db-123")
-    assert notion["parent"]["database_id"] == "db-123"
-    assert any(b["type"] == "quote" for b in notion["children"])
-
     rw = format_export_payload("readwise", bundle)
     assert len(rw["highlights"]) == 1
     assert rw["highlights"][0]["author"] == "Mortimer Adler"
@@ -446,11 +442,7 @@ def test_pluggable_export_formatters_and_integrations(ext_client, ext_users):
     assert qc["quote"] == "Active reading demands asking questions."
     assert qc["theme"] == "ink"
 
-    kindle = format_export_payload("kindle", bundle, kindle_email="alice@kindle.com")
-    assert kindle["to_email"] == "alice@kindle.com"
-    assert kindle["filename"].endswith(".html")
-
-    # Configure Notion integration, trigger sync, then disconnect
+    # The active provider still has an independent local configuration lifecycle.
     article = CanonicalArticle.objects.create(
         source_type=CanonicalArticle.SourceType.WEB,
         canonical_url="https://example.com/how-to-read",
@@ -461,11 +453,11 @@ def test_pluggable_export_formatters_and_integrations(ext_client, ext_users):
     item = LibraryItem.objects.create(user=alice, article=article, note="Great summary")
 
     put_resp = ext_client.put(
-        "/exports/integrations/notion",
+        "/exports/integrations/readwise",
         json={
-            "api_token": "secret-notion-token",
+            "api_token": "synthetic-readwise",
             "auto_sync_enabled": True,
-            "config": {"database_id": "db-123"},
+            "config": {"format": "highlights"},
         },
         headers=_auth("tok-alice"),
     )
@@ -473,16 +465,16 @@ def test_pluggable_export_formatters_and_integrations(ext_client, ext_users):
     assert put_resp.json()["status"] == "active"
 
     trig = ext_client.post(
-        "/exports/integrations/notion/trigger",
+        "/exports/integrations/readwise/trigger",
         json={"library_item_ids": [str(item.id)]},
         headers=_auth("tok-alice", **{"Idempotency-Key": "exp-sync-0001"}),
     )
     assert trig.status_code == 202
     assert ExportDeliveryLog.objects.filter(entity_id=item.id).count() == 1
 
-    disc = ext_client.delete("/exports/integrations/notion", headers=_auth("tok-alice"))
+    disc = ext_client.delete("/exports/integrations/readwise", headers=_auth("tok-alice"))
     assert disc.status_code == 204
-    integ = ExportIntegration.objects.get(user=alice, provider="notion")
+    integ = ExportIntegration.objects.get(user=alice, provider="readwise")
     assert integ.encrypted_credentials is None
     assert integ.status == ExportIntegration.Status.REVOKED
 
@@ -518,3 +510,53 @@ def test_ai_dual_host_podcast_pro_gating_and_disclosure(ext_client, ext_users):
     get_ep = ext_client.get(f"/audio/ai-podcasts/{ep['id']}", headers=_auth("tok-alice"))
     assert get_ep.status_code == 200
     assert get_ep.json()["disclosure_label"] == AI_PODCAST_DISCLOSURE_LABEL
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("retired", ["notion", "kindle"])
+def test_retired_export_not_discoverable_or_callable_even_with_active_row(
+    ext_client, ext_users, retired
+):
+    from apps.extended.service import (
+        configure_export_integration,
+        disconnect_export_integration,
+        trigger_export_sync,
+    )
+
+    alice, bob = ext_users["alice"], ext_users["bob"]
+    for who in (alice, bob):
+        ExportIntegration.objects.create(
+            user=who,
+            provider=retired,
+            status="active",
+            auto_sync_enabled=True,
+            config_json={"legacy": "not-for-the-client"},
+            encrypted_credentials=b"fixture-value",
+        )
+    ExportIntegration.objects.create(user=alice, provider="obsidian")
+    before = list(ExportIntegration.objects.order_by("pk").values())
+    logs = list(ExportDeliveryLog.objects.order_by("pk").values())
+    listing = ext_client.get("/exports/integrations", headers=_auth("tok-alice"))
+    assert listing.status_code == 200
+    assert [i["provider"] for i in listing.json()["integrations"]] == ["obsidian"]
+    assert "not-for-the-client" not in str(listing.json())
+    path = "/exports/integrations/" + retired
+    assert ext_client.post(path + "/trigger", json={}).status_code == 401
+    for method, suffix in [("put", ""), ("delete", ""), ("post", "/trigger")]:
+        kwargs = {"json": {"api_token": "older-client"}} if method != "delete" else {}
+        response = getattr(ext_client, method)(path + suffix, headers=_auth("tok-alice"), **kwargs)
+        assert response.status_code == 410
+        assert response.json()["error_code"] == "INTEGRATION_RETIRED"
+        assert "older-client" not in str(response.json())
+        assert "no-store" in response.headers["Cache-Control"]
+    for operation in [
+        configure_export_integration,
+        disconnect_export_integration,
+        trigger_export_sync,
+    ]:
+        with pytest.raises(ValueError, match="unavailable"):
+            operation(user=alice, provider=retired)
+    with pytest.raises(ValueError, match="Unsupported export"):
+        format_export_payload(retired, {})
+    assert list(ExportIntegration.objects.order_by("pk").values()) == before
+    assert list(ExportDeliveryLog.objects.order_by("pk").values()) == logs

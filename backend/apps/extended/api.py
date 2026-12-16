@@ -5,6 +5,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from django.conf import settings
+from django.http import JsonResponse
 from django.utils import timezone
 from ninja import Header, Router, Schema, Status
 from ninja.security import HttpBearer
@@ -19,6 +20,7 @@ from apps.extended.models import (
     NewsletterAlias,
 )
 from apps.extended.service import (
+    ACTIVE_EXPORT_PROVIDERS,
     AiPodcastQuotaExceededError,
     DocumentSizeLimitError,
     ProEntitlementRequiredError,
@@ -45,8 +47,8 @@ from apps.extraction.security import UnsafeURLError
 
 router = Router(tags=["extended"])
 
-ProviderLiteral = Literal["notion", "readwise", "obsidian", "kindle"]
-TriggerProviderLiteral = Literal["notion", "readwise", "kindle"]
+ProviderLiteral = Literal["readwise", "obsidian"]
+TriggerProviderLiteral = Literal["readwise"]
 BrowserLiteral = Literal["safari", "chrome", "firefox"]
 
 
@@ -560,6 +562,20 @@ def get_document_asset(request: Any, document_id: UUID):
 # --- Export Integrations ---
 
 
+# Exact paths precede the active provider parameter. Preserve router authentication
+# but never deserialize old credentials, mutate records or create delivery jobs.
+@router.api_operation(["PUT", "DELETE"], "/exports/integrations/notion", include_in_schema=False)
+@router.api_operation(["PUT", "DELETE"], "/exports/integrations/kindle", include_in_schema=False)
+@router.post("/exports/integrations/notion/trigger", include_in_schema=False)
+@router.post("/exports/integrations/kindle/trigger", include_in_schema=False)
+def retired_export_integration(request: Any):
+    return JsonResponse(
+        {"error_code": "INTEGRATION_RETIRED", "message": "This integration has been removed."},
+        status=410,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @router.get(
     "/exports/integrations",
     response={200: ExportIntegrationListSchema},
@@ -567,7 +583,7 @@ def get_document_asset(request: Any, document_id: UUID):
 )
 def list_export_integrations(request: Any):
     user = _get_current_user(request)
-    integrations = ExportIntegration.objects.filter(user=user).order_by("provider")
+    integrations = ExportIntegration.objects.filter(user=user, provider__in=ACTIVE_EXPORT_PROVIDERS).order_by("provider")
     return Status(
         200,
         ExportIntegrationListSchema(
