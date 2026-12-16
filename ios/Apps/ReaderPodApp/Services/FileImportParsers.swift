@@ -44,6 +44,7 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
     public let canonicalMarkdown: String?
     public let epubLocatorBridge: EPUBLocatorBridge?
     public let pdfOCRReport: PDFOCRDocumentReport?
+    var fileSourceType: SourceType? = nil
     var stagedPDFOriginal: LocalPDFOriginal? = nil
 
     public init(
@@ -1666,6 +1667,7 @@ public enum LocalDocumentParser {
             canonicalMarkdown: assembled.markdown,
             pdfOCRReport: report
         )
+        entry.fileSourceType = .pdf
         entry.stagedPDFOriginal = try rawData.map { try LocalPDFOriginal($0) }
         return entry
     }
@@ -1722,6 +1724,7 @@ public enum LocalDocumentParser {
             canonicalMarkdown: extracted.canonicalMarkdown,
             pdfOCRReport: extracted.report
         )
+        entry.fileSourceType = .pdf
         entry.stagedPDFOriginal = try LocalPDFOriginal(rawData)
         return entry
     }
@@ -2102,7 +2105,7 @@ public enum LocalDocumentParser {
             )
 
             let slug = makeSlug(from: baseFilename)
-            return ImportedLibraryEntry(
+            var entry = ImportedLibraryEntry(
                 title: projection.title,
                 author: projection.author,
                 domain: "local.epub",
@@ -2115,6 +2118,8 @@ public enum LocalDocumentParser {
                 canonicalMarkdown: projection.markdownBody,
                 epubLocatorBridge: projection.locatorBridge
             )
+            entry.fileSourceType = .epub
+            return entry
         } catch let securityError as EPUBSecurityError {
             throw mapEPUBSecurityError(securityError, filename: filename)
         }
@@ -2483,7 +2488,7 @@ public extension ReaderPodAppStore {
                 let created = LibraryItemViewModel(
                     id: UUID().uuidString,
                     articleID: UUID().uuidString,
-                    sourceType: .web,
+                    sourceType: entry.fileSourceType ?? .web,
                     canonicalURL: source.key,
                     sourceDomain: entry.domain,
                     title: entry.title,
@@ -2495,7 +2500,7 @@ public extension ReaderPodAppStore {
                     isFavorite: false,
                     tags: entry.tags,
                     note: entry.note,
-                    accessState: .publicFull,
+                    accessState: entry.fileSourceType == nil ? .publicFull : .authorizedFull,
                     importStatus: "ready",
                     estimatedMinutes: max(1, totalWords / 225),
                     publishedAt: entry.publishedAt,

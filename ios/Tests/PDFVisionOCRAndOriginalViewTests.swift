@@ -242,6 +242,52 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
     // MARK: - Original-Layout PDF View & Annotation Isolation Tests
 
     @MainActor
+    func testOwnerScopedFilesPDFReopensWithItsPrivateFormatAndOriginal() async throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let data = makePDFData(pages: [
+            .selectableText("The PDF retains selectable text and an original owned only by the importing account.")
+        ])
+        let url = temp.appendingPathComponent("scope-test.pdf")
+        try data.write(to: url)
+        let entries = try await FileImportService.importFileAsync(at: url)
+        let entry = try XCTUnwrap(entries.first)
+
+        let db = try ReaderPodDatabase.inMemory()
+        let app = ReaderPodAppStore(
+            database: db, apiBaseURL: nil, overrideOnboardingCompleted: true,
+            spotlightAccountIDProvider: { "fixture-pdf-owner-" + temp.lastPathComponent }
+        )
+        app.isAuthenticated = true
+        let owner = try XCTUnwrap(app.localLibraryScope?.owner)
+        try db.setShareRecipient(owner)
+        let root = try XCTUnwrap(LocalDocumentParser.storedPDFDirectory())
+        let original = try LocalPDFOriginal.url(for: entry.sourceURL, owner: owner, root: root)
+        defer { try? LocalPDFOriginal.erase(owner: owner, root: root) }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        let summary = app.importParsedEntries(entries)
+        XCTAssertEqual(summary.itemsAdded, 1)
+        XCTAssertEqual(try Data(contentsOf: original), data)
+        XCTAssertNotNil(PDFDocument(url: original))
+        let other = try XCTUnwrap(ReadingProjection.ownerKey("fixture-other-pdf-owner"))
+        let otherPath = try LocalPDFOriginal.url(for: entry.sourceURL, owner: other, root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: otherPath.path))
+
+        let record = try XCTUnwrap(db.scopedLibrary(.account(owner)).rows.first)
+        XCTAssertEqual(record.canonicalURL, entry.sourceURL)
+        XCTAssertEqual(record.sourceType, SourceType.pdf.rawValue)
+        XCTAssertEqual(record.accessState, AccessState.authorizedFull.rawValue)
+        XCTAssertEqual(record.savedVia, SavedVia.fileImport.rawValue)
+        app.reloadFromDatabase()
+        XCTAssertEqual(app.items.first?.sourceType, .pdf)
+        XCTAssertEqual(app.items.first?.accessState, .authorizedFull)
+        XCTAssertTrue(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "local.pdf", sourceType: .pdf))
+    }
+
+    @MainActor
     func testOriginalDocumentViewHostsCleanlyAndKeepsPDFAnnotationsIsolated() {
         let pdfData = makePDFData(pages: [
             .selectableText("Original PDF page text for layout preservation and isolated PDF annotation testing.")

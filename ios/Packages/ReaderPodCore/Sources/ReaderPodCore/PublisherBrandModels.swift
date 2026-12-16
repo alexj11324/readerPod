@@ -286,7 +286,9 @@ public enum EditorialMastheadPolicy {
                 return "x.com"
             case .youtube:
                 return "youtube.com"
-            case .podcast, .web, .newsletter, .pdf, .epub:
+            case .pdf, .epub:
+                return ""
+            case .podcast, .web, .newsletter:
                 break
             }
         }
@@ -316,14 +318,14 @@ public enum EditorialMastheadPolicy {
     ) -> Bool {
         if let sourceType {
             switch sourceType {
-            case .xPost, .xArticle:
+            case .xPost, .xArticle, .pdf, .epub:
                 return true
             case .podcast:
                 let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
                 if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
                     return true
                 }
-            case .wechat, .youtube, .web, .newsletter, .pdf, .epub:
+            case .wechat, .youtube, .web, .newsletter:
                 break
             }
         }

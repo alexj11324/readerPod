@@ -467,6 +467,39 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         XCTAssertNil(legacyEntry.pdfOCRReport)
     }
 
+    @MainActor
+    func testOwnerScopedFilesEPUBReopensWithItsPrivateFormat() async throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let url = temp.appendingPathComponent("scope-test.epub")
+        try buildZIPData(files: makeStandardValidEPUBFiles()).write(to: url)
+        let entries = try await FileImportService.importFileAsync(at: url)
+        let entry = try XCTUnwrap(entries.first)
+
+        let db = try ReaderPodDatabase.inMemory()
+        let app = ReaderPodAppStore(
+            database: db, apiBaseURL: nil, overrideOnboardingCompleted: true,
+            spotlightAccountIDProvider: { "fixture-epub-owner" }
+        )
+        app.isAuthenticated = true
+        let owner = try XCTUnwrap(app.localLibraryScope?.owner)
+        try db.setShareRecipient(owner)
+        let summary = app.importParsedEntries(entries)
+        XCTAssertEqual(summary.itemsAdded, 1)
+
+        let record = try XCTUnwrap(db.scopedLibrary(.account(owner)).rows.first)
+        XCTAssertEqual(record.canonicalURL, entry.sourceURL)
+        XCTAssertEqual(record.sourceType, SourceType.epub.rawValue)
+        XCTAssertEqual(record.accessState, AccessState.authorizedFull.rawValue)
+        XCTAssertEqual(record.savedVia, SavedVia.fileImport.rawValue)
+        app.reloadFromDatabase()
+        XCTAssertEqual(app.items.first?.sourceType, .epub)
+        XCTAssertEqual(app.items.first?.accessState, .authorizedFull)
+        XCTAssertTrue(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "local.epub", sourceType: .epub))
+    }
+
     func testZIPEncryptedTrailingEntryAndMissingVsZeroByteEPUBErrors() throws {
         // Flip Central Directory GPBF bit 0 (0x0001) on the final entry of a real ZIPFoundation archive
         // to simulate a ZIP-encrypted trailing entry where ZIPFoundation's makeIterator() silently stops.
