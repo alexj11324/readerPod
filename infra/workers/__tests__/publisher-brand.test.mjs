@@ -90,6 +90,7 @@ RGB: 255, 255, 255
 
 function createMemoryR2() {
   const store = new Map();
+  let sequence = 0;
   return {
     store,
     async get(key) {
@@ -97,6 +98,7 @@ function createMemoryR2() {
       if (!entry) return null;
       return {
         key,
+        etag: entry.etag,
         size: entry.bytes.byteLength,
         body: null,
         httpMetadata: entry.httpMetadata,
@@ -116,6 +118,10 @@ function createMemoryR2() {
       };
     },
     async put(key, value, options = {}) {
+      const current = store.get(key);
+      if (options.onlyIf?.etagMatches && options.onlyIf.etagMatches !== current?.etag) return null;
+      if (options.onlyIf?.etagDoesNotMatch === "*" && current) return null;
+      const etag = String(++sequence);
       let bytes;
       if (typeof value === "string") {
         bytes = new TextEncoder().encode(value);
@@ -127,10 +133,12 @@ function createMemoryR2() {
         bytes = new TextEncoder().encode(String(value));
       }
       store.set(key, {
+        etag,
         bytes,
         httpMetadata: options.httpMetadata || {},
         customMetadata: options.customMetadata || {},
       });
+      return { etag };
     },
     async delete(key) {
       store.delete(key);
