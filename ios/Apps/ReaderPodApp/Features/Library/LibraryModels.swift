@@ -231,13 +231,12 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
 
     mutating func preserveReadableWebEdition(from existing: Self, in remote: Self) {
         // Ambiguous legacy handoff cannot revoke the verified same saved edition.
-        guard (remote.accessState == .metadataOnly || remote.accessState == .publicFull ||
-               remote.fallbackReason == "article_public_access_unverified"),
-              !remote.hasOwnerPaywallBadge,
+        let isNeutral = remote.fallbackReason == "article_public_access_unverified"
+        guard remote.accessState == .publicFull || isNeutral else { return }
+        guard !remote.hasOwnerPaywallBadge,
               existing.articleID == remote.articleID,
-              existing.contentVersion == remote.contentVersion,
-              existing.sourceType == .web,
-              existing.accessState == .publicFull,
+              existing.contentVersion == remote.contentVersion else { return }
+        guard existing.sourceType == .web, existing.accessState == .publicFull,
               existing.bodyCompleteness == .full,
               existing.hasReadableAuthorizedWebBody(existing.blocks) else { return }
         blocks = existing.blocks
