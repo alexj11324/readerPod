@@ -6,7 +6,7 @@ fingerprint. No fetch is added. The receipt counts distinct canonical works
 that this intake handed off, not unique PostgreSQL inserts, publication or
 recommendations. Observe parsed and bounded samples, complete empty feed,
 malformed feed, transport failure, conditional unchanged and not attempted
-separately. A bounded publication index records parsed, malformed and unavailable
+separately. A bounded publication index records parsed, partially parsed, malformed and unavailable
 attempts separately, even when it returned no matching links. It is never a
 complete source observation. Missing outbox, old receipt, 304/partial/failure or excluded binding
 must not be reported as proven zero supply. One configured canonical publisher

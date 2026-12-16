@@ -3837,7 +3837,7 @@ async function fetchSingleFeed(
     }
     return {
       source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items",
-      settlement: result.indexEvidence?.parsed ? "sampled" : "unavailable",
+      settlement: result.indexEvidence && (result.indexEvidence.parsed || result.indexEvidence.partial) ? "sampled" : "unavailable",
       indexEvidence: result.indexEvidence,
     };
   }

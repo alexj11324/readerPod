@@ -31,6 +31,7 @@ CaptureDisposition = Literal[
 
 class PublicationIndexEvidence(Schema):
     parsed: int = Field(ge=0, le=3, strict=True)
+    partial: int = Field(ge=0, le=3, strict=True)
     malformed: int = Field(ge=0, le=3, strict=True)
     unavailable: int = Field(ge=0, le=3, strict=True)
 
@@ -57,8 +58,8 @@ class SourceCaptureSettlement(Schema):
         parsed = self.disposition in {"verified_empty_feed", "sampled", "parsed"}
         index = self.index_evidence
         if index is not None and (
-            not 1 <= index.parsed + index.malformed + index.unavailable <= 3
-            or self.disposition != ("sampled" if index.parsed else "unavailable")
+            not 1 <= index.parsed + index.partial + index.malformed + index.unavailable <= 3
+            or self.disposition != ("sampled" if index.parsed or index.partial else "unavailable")
             or self.raw_entries is not None
         ):
             raise ValueError("Invalid bounded index evidence.")
@@ -170,7 +171,7 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
         if index_observations:
             coverage["index_observations"] = {
                 key: sum(getattr(index, key) for index in index_observations)
-                for key in ("parsed", "malformed", "unavailable")
+                for key in ("parsed", "partial", "malformed", "unavailable")
             }
         if status != row.status:
             coverage["durable_captured_distinct"] = None

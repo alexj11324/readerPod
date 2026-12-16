@@ -50,33 +50,40 @@ function publicDescription(title: string, raw: unknown): string {
   return text.toLowerCase() === stripHtmlToPlainText(title).toLowerCase() ? "" : text.slice(0, 420);
 }
 
-function validateIndexRows<T>(rows: T[] | undefined): asserts rows is T[] {
-  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
-    throw new Error("invalid_index_sample");
-  }
+function readIndexRows<T>(rows: T[] | undefined, isRow: (row: T) => boolean) {
+  if (!Array.isArray(rows)) throw new Error("invalid_index_sample");
+  const valid = rows.filter(row => !!row && typeof row === "object" && !Array.isArray(row) && isRow(row));
+  if (rows.length && !valid.length) throw new Error("invalid_index_sample");
+  return { rows: valid, partial: valid.length !== rows.length };
 }
 
-async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<Link[]> {
+async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<{links: Link[]; partial: boolean}> {
   const response = await fetch(endpoint, init);
   if (!response.ok) throw new Error("http_" + response.status);
   if (endpoint === bluesky(domain)) {
     const data = await response.json() as { feed?: { post?: Post; reason?: object }[] };
-    validateIndexRows(data?.feed);
-    return data.feed.flatMap(({ post, reason }) => {
+    const { rows, partial } = readIndexRows(data?.feed, row => {
+      const card = row.post?.embed?.external;
+      return typeof row.post?.author?.handle === "string" && (card == null ||
+        (typeof card.title === "string" && typeof card.uri === "string"));
+    });
+    const links = rows.flatMap(({ post, reason }) => {
       const card = post?.embed?.external;
-      if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
+      if (reason || post?.author?.handle !== domain || typeof card?.title !== "string" || typeof card.uri !== "string") return [];
       return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "",
         summary: publicDescription(card.title, card.description) }];
     });
+    return { links, partial };
   }
   if (endpoint === hn(domain)) {
     const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
-    validateIndexRows(data?.hits);
-    return data.hits.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
+    const { rows, partial } = readIndexRows(data?.hits,
+      row => typeof row.title === "string" && typeof row.url === "string" && typeof row.created_at === "string");
+    return { links: rows.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at })), partial };
   }
   const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
   if (!feed) throw new Error("invalid_index_sample");
-  return feed.entries.map(entry => {
+  const links = feed.entries.map(entry => {
     // The wrapper is data only. Never request the tracking URL.
     const wrapper = new URL(entry.url);
     const target = wrapper.hostname === "www.bing.com" && wrapper.pathname === "/news/apiclick.aspx"
@@ -84,6 +91,7 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "",
       summary: publicDescription(entry.title, entry.summary_text) };
   });
+  return { links, partial: false };
 }
 
 function destination(raw: string, domain: string): string | null {
@@ -98,14 +106,14 @@ function destination(raw: string, domain: string): string | null {
   return u.href;
 }
 
-export type PublicationIndexEvidence = { parsed: number; malformed: number; unavailable: number };
+export type PublicationIndexEvidence = { parsed: number; partial: number; malformed: number; unavailable: number };
 
 export async function readPublicationLinks(source: DiscoverSourceDef, now: string, limit: number, agent: string) {
   const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
   if (!fixed) return { links: [], failure: "unregistered_index" };
   const { domain } = fixed;
   const errors: string[] = [];
-  const indexEvidence: PublicationIndexEvidence = { parsed: 0, malformed: 0, unavailable: 0 };
+  const indexEvidence: PublicationIndexEvidence = { parsed: 0, partial: 0, malformed: 0, unavailable: 0 };
   const links = new Map<string, Link>();
   const endpoints = [...new Set([fixed.feedUrl, bing(domain), hn(domain)])];
   for (const endpoint of endpoints) {
@@ -113,8 +121,8 @@ export async function readPublicationLinks(source: DiscoverSourceDef, now: strin
     const timer = setTimeout(() => controller.abort(), 12000);
     const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
     try {
-      const entries = await readIndex(endpoint, domain, init);
-      indexEvidence.parsed++;
+      const { links: entries, partial } = await readIndex(endpoint, domain, init);
+      indexEvidence[partial ? "partial" : "parsed"]++;
       let attempts = 0;
       for (const entry of entries) {
         if (controller.signal.aborted || links.size >= limit) break;

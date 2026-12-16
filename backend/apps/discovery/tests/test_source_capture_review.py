@@ -150,12 +150,13 @@ def test_zero_requires_exact_live_enrollment_not_a_sibling_or_unregistered_fallb
 @pytest.mark.parametrize(
     ("disposition", "observed", "index", "valid"),
     [
-        ("sampled", 0, {"parsed": 1, "malformed": 1, "unavailable": 1}, True),
-        ("sampled", 1, {"parsed": 1, "malformed": 0, "unavailable": 0}, True),
-        ("unavailable", None, {"parsed": 0, "malformed": 1, "unavailable": 2}, True),
-        ("verified_empty_feed", 0, {"parsed": 3, "malformed": 0, "unavailable": 0}, False),
-        ("unavailable", None, {"parsed": 2, "malformed": 1, "unavailable": 0}, False),
-        ("sampled", 0, {"parsed": 0, "malformed": 0, "unavailable": 0}, False),
+        ("sampled", 0, {"parsed": 1, "partial": 0, "malformed": 1, "unavailable": 1}, True),
+        ("sampled", 1, {"parsed": 1, "partial": 0, "malformed": 0, "unavailable": 0}, True),
+        ("sampled", 1, {"parsed": 0, "partial": 1, "malformed": 0, "unavailable": 0}, True),
+        ("unavailable", None, {"parsed": 0, "partial": 0, "malformed": 1, "unavailable": 2}, True),
+        ("verified_empty_feed", 0, {"parsed": 3, "partial": 0, "malformed": 0, "unavailable": 0}, False),
+        ("unavailable", None, {"parsed": 2, "partial": 0, "malformed": 1, "unavailable": 0}, False),
+        ("sampled", 0, {"parsed": 0, "partial": 0, "malformed": 0, "unavailable": 0}, False),
     ],
 )
 def test_bounded_index_counts_cannot_certify_publisher_zero(disposition, observed, index, valid):

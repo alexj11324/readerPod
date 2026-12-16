@@ -3132,7 +3132,7 @@ test("publisher capture denominators do not double count shared canonical metada
   assert.equal(absent.status,"intake_unconfirmed");
 });
 
-for(const mode of ["no-matches","mixed","all-failed","match"]){
+for(const mode of ["no-matches","mixed","all-failed","match","valid-null-siblings"]){
   test("bounded index observation stays distinct from both complete zero and fresh transport failure: "+mode,async t=>{
     const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
     const f=await setup(t,[]);
@@ -3151,8 +3151,9 @@ for(const mode of ["no-matches","mixed","all-failed","match"]){
       if(url.host==="public.api.bsky.app"){
         if(mode==="mixed")return Response.json({feed:[null]});
         if(mode==="all-failed")return new Response(null,{status:503});
-        return Response.json({feed:mode==="match"?[{post:{author:{handle:index.domain},record:{createdAt:now},
-          embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}}]:[]});
+        const good={post:{author:{handle:index.domain},record:{createdAt:now},
+          embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}};
+        return Response.json({feed:mode==="match"?[good]:mode==="valid-null-siblings"?[null,good,{wrong_shape:true}]:[]});
       }
       if(url.host==="www.bing.com"){
         if(mode==="mixed")return new Response(null,{status:503});
@@ -3168,16 +3169,18 @@ for(const mode of ["no-matches","mixed","all-failed","match"]){
     const source=receipt.sourceSettlement.find(x=>x.publisher===index.domain);
     const aggregate=receipt.publisherCapture.find(x=>x.publisher===index.domain);
     const expected={
-      "no-matches":["sampled",0,{parsed:3,malformed:0,unavailable:0}],
-      "mixed":["sampled",0,{parsed:1,malformed:1,unavailable:1}],
-      "all-failed":["unavailable",null,{parsed:0,malformed:1,unavailable:2}],
-      "match":["sampled",1,{parsed:1,malformed:0,unavailable:0}],
+      "no-matches":["sampled",0,{parsed:3,partial:0,malformed:0,unavailable:0}],
+      "mixed":["sampled",0,{parsed:1,partial:0,malformed:1,unavailable:1}],
+      "all-failed":["unavailable",null,{parsed:0,partial:0,malformed:1,unavailable:2}],
+      "match":["sampled",1,{parsed:1,partial:0,malformed:0,unavailable:0}],
+      "valid-null-siblings":["sampled",1,{parsed:0,partial:1,malformed:0,unavailable:0}],
     }[mode];
     assert.deepEqual([source.disposition,source.observedDistinct,source.indexEvidence],expected);
     assert.equal(aggregate.incompleteSourceObservations,1);
-    assert.equal(aggregate.status,mode==="match"?"captured":"observation_incomplete");
+    const matched=mode==="match"||mode==="valid-null-siblings";
+    assert.equal(aggregate.status,matched?"captured":"observation_incomplete");
     assert.deepEqual(calls.filter(host=>["public.api.bsky.app","www.bing.com","hn.algolia.com"].includes(host)),
-      mode==="match"?["public.api.bsky.app"]:["public.api.bsky.app","www.bing.com","hn.algolia.com"]);
+      matched?["public.api.bsky.app"]:["public.api.bsky.app","www.bing.com","hn.algolia.com"]);
     assert.equal(calls.includes(index.domain),false,"index discovery must not request the publisher");
     const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
     const contract=outbox.run.source_capture.publishers.find(x=>x.publisher===index.domain).receipts[0];

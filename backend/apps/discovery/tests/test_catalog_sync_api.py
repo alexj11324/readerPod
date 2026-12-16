@@ -1888,7 +1888,7 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
         row.update(status="observation_incomplete", incomplete_source_observations=1, dispositions={"sampled": 1})
         row["receipts"][0].update(
             disposition="sampled", raw_entries=None,
-            index_evidence={"parsed": 1, "malformed": 1, "unavailable": 1},
+            index_evidence={"parsed": 1, "partial": 0, "malformed": 1, "unavailable": 1},
         )
 
     def report(char, minute, scope="run", rank="daily_run_marker", day="2026-12-16"):
