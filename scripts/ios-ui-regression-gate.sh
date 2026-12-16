@@ -10,6 +10,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT_DIR"
 
+# Require the exact authorized Simulator ID; the managed launcher owns
+# bounded inventory, boot-state verification, and the final prelaunch check.
+BOOTED_UDID="${SIM_UDID:-}"
+if [[ ! "$BOOTED_UDID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
+  exit 1
+fi
+
 echo "=== [1/3] SwiftLint Strict Gate ==="
 swiftlint lint --strict
 
@@ -17,18 +25,6 @@ echo "=== [2/3] 46-Rule iOS Architecture & Anti-Scroll-Jump Guard ==="
 bash scripts/ios-architecture-guard.sh
 
 echo "=== [3/3] XCUITest Layout Stability, Tab Bar Isolation & Scroll CLS Suite ==="
-# Use only an already-booted simulator; never provision or boot competitors.
-BOOTED_UDID="${SIM_UDID:-}"
-if [[ -z "$BOOTED_UDID" ]]; then
-  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
-  exit 1
-fi
-BOOTED_DEVICES="$(xcrun simctl list devices booted | grep -oE '[0-9A-F-]{36}' || true)"
-if ! grep -Fqx -- "$BOOTED_UDID" <<< "$BOOTED_DEVICES"; then
-  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
-  exit 1
-fi
-
 RESULT_DIR="$ROOT_DIR/DerivedData/TestResults/layout.$(date -u +%Y%m%dT%H%M%SZ).$$"
 RESULT_BUNDLE="$RESULT_DIR/readerpod-layout-stability.xcresult"
 
