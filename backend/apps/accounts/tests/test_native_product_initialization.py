@@ -13,6 +13,7 @@ ROUTE = "/v1/users/session/initialize"
 ARTIFACT = "a" * 64
 EXPECTED = "X-ReaderPod-Expected-Django-Artifact"
 OBSERVED = "X-ReaderPod-Django-Artifact"
+CAPABILITY = "X-ReaderPod-Native-Setup"
 
 
 @pytest.fixture
@@ -65,6 +66,7 @@ def test_setup_accepts_only_same_artifact_exact_session_and_is_idempotent(client
     for _ in range(2):
         response = initialize(client, valid)
         assert response.status_code == 200 and response[OBSERVED] == ARTIFACT
+        assert response[CAPABILITY] == "readerpod-native-setup-v1"
         assert response.json() == {"policy": "readerpod-account-v1", "ready": True}
         assert response["Vary"] == "Authorization"
         assert response["Cache-Control"] == "private, no-store"
@@ -91,3 +93,22 @@ def test_setup_never_recreates_known_or_ambiguous_erasure_and_keeps_known_owners
     known.refresh_from_db()
     assert known.email == "keep@fixture.invalid"
     assert not UserEntitlement.objects.exists()
+
+
+@pytest.mark.django_db
+def test_ordinary_setup_confirms_django_capability_without_echoing_the_client(client, bearer, monkeypatch):
+    monkeypatch.setattr("readerpod.api.mounted_artifact_id", lambda: None)
+    subject = "fixture-ordinary-native-owner"
+    auth = bearer(subject)
+    refused = initialize(client, auth | {CAPABILITY: "readerpod-native-setup-v1"})
+    assert refused.status_code == 503 and CAPABILITY not in refused.headers
+    assert not UserProfile.objects.exists()
+
+    del auth[EXPECTED]
+    denied = initialize(client, {CAPABILITY: "readerpod-native-setup-v1"})
+    assert denied.status_code == 401 and CAPABILITY not in denied.headers
+    for _ in range(2):
+        accepted = initialize(client, auth)
+        assert accepted.status_code == 200 and accepted.json() == {"policy": "readerpod-account-v1", "ready": True}
+        assert accepted[CAPABILITY] == "readerpod-native-setup-v1" and OBSERVED not in accepted.headers
+    assert UserProfile.objects.filter(clerk_user_id=subject).count() == 1

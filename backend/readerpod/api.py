@@ -43,13 +43,15 @@ def initialize_native_product_account(request):
         result["Cache-Control"] = "private, no-store"
         result["Vary"] = "Authorization"
         if status == 200:
-            result["X-ReaderPod-Django-Artifact"] = mounted
+            result["X-ReaderPod-Native-Setup"] = "readerpod-native-setup-v1"
+            if mounted is not None:
+                result["X-ReaderPod-Django-Artifact"] = mounted
         if status == 401:
             result["WWW-Authenticate"] = "Bearer"
         return result
 
     unavailable = {"code": "account_initialization_unavailable"}
-    if not mounted or mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact"):
+    if mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact"):
         return reply(503, unavailable)
     if (request.GET or request.content_type != "application/json" or
             request.headers.get("Content-Length") != "2" or request.body != b"{}"):

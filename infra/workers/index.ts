@@ -367,6 +367,7 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
 }
 
 const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
+const PRODUCT_ACCOUNT_CAPABILITY = "readerpod-native-setup-v1";
 
 async function initializeNativeProductAccount(request: Request, env: Env, url: URL): Promise<Response> {
   const headers = {"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
@@ -392,17 +393,18 @@ async function initializeNativeProductAccount(request: Request, env: Env, url: U
   } catch {
     return invalid();
   }
-  if (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
-      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT)) return unavailable();
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return unavailable();
 
   const reply = await fetchPairedDiscoverBackend(env,new Request(new URL(PRODUCT_ACCOUNT_INITIALIZATION,url),{
     method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2"},
     body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
   })).catch(()=>null);
   if (reply?.status === 401) return denied();
-  if (reply?.status !== 200 || !reply.headers.get("Cache-Control")?.split(",").some(v=>v.trim()==="no-store")) {
-    return unavailable();
-  }
+  const cache = (reply?.headers.get("Cache-Control") || "").split(",").map(v=>v.trim().toLowerCase());
+  if (reply?.status !== 200 || reply.headers.get("X-ReaderPod-Native-Setup") !== PRODUCT_ACCOUNT_CAPABILITY ||
+      !cache.includes("private") || !cache.includes("no-store") || cache.includes("public")) return unavailable();
   try {
     const bytes = await readBoundedBytes(reply,129,8000);
     if (bytes.length > 128) return unavailable();
