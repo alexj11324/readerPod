@@ -320,24 +320,27 @@ def _is_probable_natural_person_byline(name: str, *, source_name: str, source_do
     lowered = clean.casefold()
     organization_markers = (
         "editorial board",
+        "editorial team",
         "staff writer",
         "staff writers",
         "newsroom",
-        "editorial team",
         "the editors",
         "magazine",
         "review of books",
-        "new york times",
-        "wall street journal",
-        "financial times",
         "associated press",
-        "reuters",
-        "bbc news",
-        "guardian",
+        "wire service",
+        "publishing",
+        "foundation",
+        "institute",
+        "news desk",
     )
     if any(marker in lowered for marker in organization_markers):
         return False
     if source_name and lowered == _normalized_author_name_key(source_name):
+        return False
+    domain_core = (normalize_domain(source_domain).split(".")[0] or "").strip()
+    compact_name = "".join(ch for ch in lowered.removeprefix("the ") if ch.isalnum())
+    if domain_core and len(domain_core) >= 4 and compact_name == domain_core and " " not in clean:
         return False
     return True
 
