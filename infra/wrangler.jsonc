@@ -42,8 +42,7 @@
     },
     {
       "class_name": "RssHubContainer",
-      "image": "./containers/rsshub/Dockerfile",
-      "image_build_context": "./containers/rsshub",
+      "image": "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-rsshubcontainer@sha256:d62c35f922ec06da56b1acdc770e256716ee0e18bc09b251ca1ac9b9e316df56",
       "max_instances": 2,
       "rollout_step_percentage": 100,
       "rollout_active_grace_period": 0

@@ -90,13 +90,10 @@ ruby -ryaml -e '
     end
 
     # 7. Production deploy workflow must NEVER trigger on feature branches
-    if path == ".github/workflows/deploy-cloudflare.yml" && on_block.is_a?(Hash)
-      push_cfg = on_block["push"]
-      if push_cfg.is_a?(Hash) && push_cfg["branches"].is_a?(Array)
-        non_main = push_cfg["branches"].reject { |b| b == "main" }
-        unless non_main.empty?
-          errors << "#{path}: production deploy workflow lists non-main push branches: #{non_main.join(", ")}"
-        end
+    if path == ".github/workflows/backend-ci.yml" && jobs.key?("publish-backend")
+      push_cfg = on_block.is_a?(Hash) ? on_block["push"] : nil
+      unless push_cfg.is_a?(Hash) && push_cfg["branches"] == ["main"]
+        errors << "#{path}: production publisher must use exactly on.push.branches: [main]"
       end
     end
 

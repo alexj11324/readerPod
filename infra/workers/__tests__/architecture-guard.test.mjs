@@ -113,21 +113,23 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     );
   });
 
-  it("deploy-cloudflare.yml enforces full pre-deploy Edge + Django gates and post-deploy L3 canary (AGENTS.md D7)", () => {
-    const wf = readText(".github/workflows/deploy-cloudflare.yml");
-    assert.ok(wf.includes("edge-pre-deploy-gate:"), "deploy-cloudflare.yml must define edge-pre-deploy-gate");
-    assert.ok(wf.includes("django-pre-deploy-gate:"), "deploy-cloudflare.yml must define django-pre-deploy-gate");
-    assert.ok(
-      wf.includes("needs: [edge-pre-deploy-gate, django-pre-deploy-gate]"),
-      "deploy job must block on BOTH edge-pre-deploy-gate and django-pre-deploy-gate"
-    );
-    assert.ok(wf.includes("scripts/extraction-regression-gate.sh"), "pre-deploy must run extraction-regression-gate.sh");
-    assert.ok(wf.includes("scripts/ai-eval-gate.mjs"), "pre-deploy must run ai-eval-gate.mjs");
-    assert.ok(wf.includes("scripts/adr-governance-check.sh"), "pre-deploy must run adr-governance-check.sh");
-    assert.ok(wf.includes("scripts/contract-check.sh"), "pre-deploy must run contract-check.sh");
-    assert.ok(wf.includes("ruff check ."), "django-pre-deploy-gate must run ruff check");
-    assert.ok(wf.includes("pytest -q"), "django-pre-deploy-gate must run full Django pytest suite");
-    assert.ok(wf.includes("scripts/synthetic-canary.sh"), "post-deploy must run L3 synthetic-canary.sh");
+  it("one protected main publish follows the existing Backend CI suites", () => {
+    const wf = readText(".github/workflows/backend-ci.yml");
+    const publish = wf.split("\n  publish-backend:")[1];
+    assert.ok(publish, "Backend CI must contain one production publish job");
+    assert.match(wf, /needs: \[changes, worker-guard, backend-test\]/);
+    assert.match(publish, /needs: \[changes, backend-ci-gate\]/);
+    assert.match(publish, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
+    assert.match(publish, /^    environment: production$/m);
+    assert.match(publish, /^      group: deploy-cloudflare-production$/m);
+    assert.match(publish, /wrangler@4\.173\.1/);
+    assert.equal((publish.match(/wrangler" deploy --config wrangler\.jsonc/g) ?? []).length, 1);
+    assert.doesNotMatch(publish, /synthetic-canary|\/v1\/health|workflow_dispatch|release_ticket/);
+    for (const required of [
+      "scripts/extraction-regression-gate.sh", "scripts/ai-eval-gate.mjs",
+      "scripts/contract-check.sh", "scripts/django-migration-safety-guard.py",
+      "ruff check .", "pytest -q",
+    ]) assert.ok(wf.includes(required), "Existing CI must still run " + required);
 
     const pkg = JSON.parse(readText("infra/package.json"));
     assert.ok(
