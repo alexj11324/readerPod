@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -714,7 +716,24 @@ def append_public_author_arrivals(request: Any, payload: AuthorArrivalBatch):
 )
 def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest):
     """Read Zone A article metadata for scheduled acquisition or revalidate a selection."""
-    return reading_candidate_page(payload)
+    trace = request.headers.get("X-ReaderPod-Reading-Verify-Trace", "")
+    if payload.lane != "verify" or payload.purpose != "reading" or not re.fullmatch(r"[0-9a-f]{32}", trace):
+        return reading_candidate_page(payload)
+
+    # The router has already authenticated the Worker. This marker correlates
+    # request stages; it does not authorize any additional work or data.
+    started = time.monotonic_ns()
+    logger.warning("readerpod_reading_verify trace=%s stage=django outcome=enter elapsed_ms=0", trace)
+    outcome = "failed"
+    try:
+        result = reading_candidate_page(payload)
+        outcome = "reply"
+        return result
+    finally:
+        logger.warning(
+            "readerpod_reading_verify trace=%s stage=django outcome=%s elapsed_ms=%d",
+            trace, outcome, (time.monotonic_ns() - started) // 1_000_000,
+        )
 
 
 class EditorialBackfillRequest(Schema):
