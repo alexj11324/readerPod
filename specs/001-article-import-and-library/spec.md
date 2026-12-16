@@ -157,3 +157,7 @@ As a reader following independent writers and publications, I want to subscribe 
 The same URL is not permission to delete, merge, restore or overwrite another save. Removing from Queue archives it. Permanent deletion is separate. Explicit Mark Unread resets status and resume position, not a real visit. Preserve existing exact legacy completion without guessing at 95%.
 
 Acceptance: a same-URL sibling and its annotations survive normal refresh, reconnect, concurrent save receipt, archive and local Undo. Preserve a changed or intentionally cleared note on conflict. A changed reading projection must agree across GET, list filters and the owner's sync stream. Never automatically submit private, user-authorized or unknown content for classification.
+
+## Reuse of an existing readable save (#9)
+
+An authenticated ordinary import must return the existing same-owner public save without contacting the origin when the request’s normalized URL is the exact stored canonical URL, current access checks permit reuse, and the stored body is readable. Pending, unavailable, private, other-owner and nonmatching URLs stay on the existing import path. Known resolver wrappers, including Apple News, still use normal URL resolution and final-publisher policy; this fast path does not infer new aliases or redirect destinations.

@@ -117,3 +117,8 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 - [x] Define the joined acceptance contract and add deterministic offline regression cases.
 - [ ] Prove save and note conflict handling and second-device status consistency in the joined gate.
+
+## Reuse of an existing readable save (#9)
+
+- [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
+- [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.

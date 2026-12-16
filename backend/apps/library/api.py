@@ -15,7 +15,7 @@ from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.accounts.auth import _extract_header, _get_worker_shared_secret
+from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
@@ -653,6 +653,68 @@ def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile
     if is_owned_private and not LibraryItem.objects.filter(article=article).exists():
         article_content_repo.delete_article_objects(article)
         article.delete()
+
+
+@router.post(
+    "/imports/existing-readable",
+    response={200: ImportResponseSchema, 404: ErrorResponseSchema},
+    include_in_schema=False,
+    auth=ExistingClerkBearerAuth(),
+)
+def find_existing_readable_import(request: Any,
+    payload: ImportRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Only the Edge importer may reuse a verified same-owner readable copy."""
+    missing = Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    secret = _get_worker_shared_secret()
+    supplied = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+    purpose = _extract_header(request, "X-ReaderPod-Import-Replay", "HTTP_X_READERPOD_IMPORT_REPLAY")
+    if not secret or not supplied or not hmac.compare_digest(secret, supplied) or purpose != "1":
+        return missing
+    if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+        return missing
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return missing
+    user = _get_current_user(request)
+    try:
+        safe_url = validate_safe_public_url(payload.url, resolve_dns=False)
+        canonical_url, url_hash = canonicalize_url(safe_url)
+    except UnsafeURLError:
+        return missing
+    job = ImportJob.objects.filter(user=user, idempotency_key=idempotency_key.strip()).first()
+    if job is not None and job.submitted_url != canonical_url:
+        return missing
+    item = (
+        LibraryItem.objects.select_related("article")
+        .filter(
+            user=user,
+            article__url_hash=url_hash,
+            article__canonical_url=canonical_url,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+            import_status=LibraryItem.ImportStatus.READY,
+        )
+        .first()
+    )
+    if item is None or (job is not None and item.idempotency_key != idempotency_key.strip()):
+        return missing
+    try:
+        document = article_content_repo.read_article_content(
+            item.article, requesting_user_id=user.id
+        )
+    except TenantIsolationError:
+        return missing
+    if not document or not _compute_word_count_from_blocks(document.get("blocks") or []):
+        return missing
+    return Status(
+        200,
+        ImportResponseSchema(
+            deduplicated=True,
+            import_job_id=job.id if job is not None else None,
+            library_item=_serialize_library_item(item),
+        ),
+    )
 
 
 @router.post(

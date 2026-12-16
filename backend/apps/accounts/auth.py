@@ -43,6 +43,13 @@ def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
 class ClerkBearerAuth(HttpBearer):
     """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
 
+    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
+        user, _ = UserProfile.objects.get_or_create(
+            clerk_user_id=clerk_user_id,
+            defaults={"email": email},
+        )
+        return user
+
     def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
         expected_secret = _get_worker_shared_secret()
         if not expected_secret:
@@ -58,11 +65,7 @@ class ClerkBearerAuth(HttpBearer):
         if not api_user_id or len(api_user_id) > 128:
             return None
 
-        user, _ = UserProfile.objects.get_or_create(
-            clerk_user_id=api_user_id,
-            defaults={"email": ""},
-        )
-        return user
+        return self._resolve_profile(api_user_id, "")
 
     def __call__(self, request: Any) -> UserProfile | None:
         worker_user = self._authenticate_worker_api_user(request)
@@ -93,11 +96,13 @@ class ClerkBearerAuth(HttpBearer):
             if not clerk_user_id:
                 return None
 
-            email = payload.get("email") or ""
-            user, _ = UserProfile.objects.get_or_create(
-                clerk_user_id=clerk_user_id,
-                defaults={"email": email},
-            )
-            return user
+            return self._resolve_profile(clerk_user_id, payload.get("email") or "")
         except Exception:
             return None
+
+
+class ExistingClerkBearerAuth(ClerkBearerAuth):
+    """Use ordinary bearer verification without provisioning a missing profile."""
+
+    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
+        return UserProfile.objects.filter(clerk_user_id=clerk_user_id).first()
