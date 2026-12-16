@@ -173,6 +173,25 @@ deny() {
   [[ ! -e "$qa/$name" ]]
 }
 
+if [[ "${1-}" == "--ui-entrypoint-integrated" ]]; then
+  cp "$homebase/scripts/ios-ui-regression-gate.sh" "$qa/a/scripts/ios-ui-regression-gate.sh"
+  printf '#!/bin/bash\nexit 0\n' > "$qa/a/scripts/ios-architecture-guard.sh"
+  printf '#!/bin/bash\nexit 0\n' > "$qa/bin/swiftlint"
+  chmod +x "$qa/a/scripts/readerpod-xcodebuild.sh" "$qa/bin/swiftlint"
+  ui_gate() { SIM_UDID="$ONE" bash "$qa/a/scripts/ios-ui-regression-gate.sh"; }
+  OUT="$qa/ui-clean" ui_gate >"$qa/ui-clean.log" 2>&1
+  [[ $(grep -Fxc "platform=iOS Simulator,id=$ONE" "$qa/ui-clean") == 1 ]]
+  [[ $(grep -Fxc -- '-only-testing:ReaderPodUITests/ReaderPodLayoutStabilityUITests' "$qa/ui-clean") == 1 ]]
+  PEER=distinct OUT="$qa/ui-distinct" ui_gate >"$qa/ui-distinct.log" 2>&1
+  [[ $(grep -Fxc "platform=iOS Simulator,id=$ONE" "$qa/ui-distinct") == 1 ]]
+  SIM_BOOTED=no deny ui-not-booted ui_gate
+  grep -Fq 'selected simulator must already be booted' "$qa/ui-not-booted.log"
+  PEER=shared deny ui-shared ui_gate
+  PEER=unknown deny ui-unknown ui_gate
+  printf 'PASS: actual UI entrypoint and lifecycle (five mock toolchain scenarios only)\n'
+  exit 0
+fi
+
 build() { bash "$qa/a/scripts/readerpod-xcodebuild.sh" build "$@"; }
 base="$qa/a/DerivedData"
 pin="$base/TestResults/layout.fixture/readerpod-layout-stability.xcresult"
