@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import ssl
@@ -164,15 +165,17 @@ class SignedRouteNotFound(ReleaseStepError):
     """Only the signed GET, never a provider or verification error."""
 
 
-def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
-    url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
+def signed_proof(signer, phase, worker, nonce, gate, *, budget=None, purpose=None, http_seconds=None):
+    options = {"purpose": purpose} if purpose else {}
+    url, checked, ticket = signer.next_request(phase, worker, nonce=nonce, **options)
     step_need(checked == nonce, Reason.PROBE_NONCE)
-    request = urllib.request.Request(url, headers={
-        "X-ReaderPod-Release-Ticket": ticket, "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
-    })
+    headers = {"X-ReaderPod-Release-Ticket": ticket, "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json"}
+    if purpose:
+        headers["X-ReaderPod-Release-Purpose"] = purpose
+    request = urllib.request.Request(url, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     try:
-        with opener.open(request, timeout=budget.timeout(DIRECT_ATTEMPT_HTTP_SECONDS) if budget else 18) as response:
+        with opener.open(request, timeout=budget.timeout(http_seconds or DIRECT_ATTEMPT_HTTP_SECONDS) if budget else 18) as response:
             step_need(response.status == 200 and response.headers.get("Cache-Control") == "private, no-store", Reason.PROBE_PRIVATE)
             data = response.read(4097)
             if budget:
@@ -229,8 +232,12 @@ def upload(infra, config, gate):
          gate.gate.VERSION.fullmatch(selected[0].get("version_id", "")), "missing exact uploaded Worker version")
     return selected[0]["version_id"]
 
-def activate(infra, worker):
-    command(infra, ["versions", "deploy", worker+"@100%", "--yes"])
+def activate(infra, worker, *, immediate_do_update=False):
+    args = ["versions", "deploy", worker+"@100%", "--yes"]
+    if immediate_do_update:
+        # This reviewed full cut must run the new RPC on the new DO, not a deferred W0.
+        args += ["--durable-objects-code-update-mode", "immediate"]
+    command(infra, args)
 
 DIRECT_PROOF_TRANSIENT = frozenset({
     Reason.TIMEOUT, Reason.NETWORK, Reason.PROBE_429, Reason.PROBE_EDGE_TRANSIENT,
@@ -308,14 +315,16 @@ def enforce_subdeadline(budget, deadline, reason):
         signal.setitimer(signal.ITIMER_REAL, budget.remaining())
 
 
-def await_worker_arrival(gate, worker, budget):
+def await_worker_arrival(gate, worker, budget, reserve=None):
     # The Worker-only health route on the same pinned HTTPS authority as the
     # signed proof. No ticket, routing override, redirect or backend warmup.
     request = urllib.request.Request(f"https://{gate.OPERATOR_HOST}/health", headers={
         "X-ReaderPod-Observe-Version": "1", "Cache-Control": "no-cache",
         "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
     })
-    deadline = min(time.monotonic() + DIRECT_EDGE_ARRIVAL_SECONDS, budget.deadline - DIRECT_ATTEMPT_HTTP_SECONDS)
+    if reserve is None:
+        reserve = DIRECT_ATTEMPT_HTTP_SECONDS
+    deadline = min(time.monotonic() + DIRECT_EDGE_ARRIVAL_SECONDS, budget.deadline - reserve)
     with enforce_subdeadline(budget, deadline, Reason.EDGE_ARRIVAL):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
         while (remaining := deadline - time.monotonic()) > 0:
@@ -342,15 +351,15 @@ def await_worker_arrival(gate, worker, budget):
     raise ReleaseStepError(Reason.EDGE_ARRIVAL)
 
 
-def pair(gate, plan, signer, phase, worker, *, direct=False, recheck_owner=None):
+def pair(gate, plan, signer, phase, worker, *, direct=False, recheck_owner=None, native=False):
     if not direct:
         return _pair(gate, plan, signer, phase, worker, budget=None)
     budget = ProofBudget(DIRECT_PROOF_SECONDS)
     with enforce_proof_deadline(budget):
-        return _pair(gate, plan, signer, phase, worker, budget=budget, recheck_owner=recheck_owner)
+        return _pair(gate, plan, signer, phase, worker, budget=budget, recheck_owner=recheck_owner, native=native)
 
 
-def _pair(gate, plan, signer, phase, worker, *, budget, recheck_owner=None):
+def _pair(gate, plan, signer, phase, worker, *, budget, recheck_owner=None, native=False):
     direct = budget is not None
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
     first = None
@@ -382,7 +391,8 @@ def _pair(gate, plan, signer, phase, worker, *, budget, recheck_owner=None):
                 # Reserve the full HTTP window after the last authority read.
                 if budget and (not attempt or confirming) and budget.remaining() < DIRECT_ATTEMPT_HTTP_SECONDS:
                     raise ReleaseStepError(Reason.DEADLINE)
-                return signed_proof(signer, phase, worker, nonce, gate, budget=budget)
+                options = {"purpose": "native-proof"} if native else {}
+                return signed_proof(signer, phase, worker, nonce, gate, budget=budget, **options)
 
             ready = gate.verify(expected, **kwargs, probe=probe)
             if budget:
@@ -434,30 +444,14 @@ def wait_container(gate, plan, worker, image, rollout, seconds=DJANGO_CONVERGENC
         time.sleep(5)
 
 
-def await_django_http(gate, budget):
-    # Ordinary W0 -> primary -> Django, not Worker-only /health. A successful
-    # socket bind or completed scheduler rollout may precede application HTTP.
-    request = urllib.request.Request(f"https://{gate.OPERATOR_HOST}/v1/health", headers={
-        "Cache-Control": "no-cache", "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
-    })
+def await_django_http(gate, budget, signer, worker):
+    # A purpose-bound reply confirms native HTTP on W1, not its mounted Django artifact.
+    nonce = secrets.token_hex(16)
     deadline = min(budget.deadline, time.monotonic() + DJANGO_READINESS_HTTP_SECONDS)
     with enforce_subdeadline(budget, deadline, Reason.TIMEOUT):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
-        try:
-            with opener.open(request, timeout=budget.timeout(DJANGO_READINESS_HTTP_SECONDS)) as response:
-                step_need(response.status == 200
-                          and response.headers.get_all("Age") in (None, ["0"])
-                          and response.headers.get_all("CF-Cache-Status") in (None, ["DYNAMIC"], ["BYPASS"], ["MISS"]),
-                          Reason.DJANGO_HTTP)
-                data = response.read(4097)
-                step_need(len(data) <= 4096, Reason.DJANGO_HTTP)
-                body = json.loads(data)
-                step_need(isinstance(body, dict) and body.keys() == {"status", "service", "version"}
-                          and body["status"] == "ok" and body["service"] == "readerpod-backend"
-                          and isinstance(body["version"], str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", body["version"]),
-                          Reason.DJANGO_HTTP)
-        except (urllib.error.HTTPError, ValueError):
-            raise ReleaseStepError(Reason.DJANGO_HTTP) from None
+        receipt = signed_proof(signer, "W-D", worker, nonce, gate, budget=budget,
+                               purpose="ready", http_seconds=DJANGO_READINESS_HTTP_SECONDS)
+        step_need(receipt == {"nonce": nonce, "workerVersion": worker}, Reason.DJANGO_HTTP)
 
 
 def load_resume_probe():
@@ -545,22 +539,25 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                     stage = Stage.PRE_ACTIVATE
                     check_position(gate,plan,old,d1)
                     owned_revision = current_rollout(old)
+                    stage = Stage.ACTIVATE
+                    custody.require_current_main(reader, plan["source"])
+                    activate(w1_infra,w1,immediate_do_update=True)
+                    stage = Stage.ACTIVE
+                    check_position(gate,plan,w1,d1)
                     stage = Stage.DJANGO_HTTP
-                    await_django_http(gate, convergence)
-                    load_resume_probe().require_running(gate, plan, old)
-                    current_rollout(old)
+                    await_worker_arrival(gate, w1, convergence, reserve=DJANGO_READINESS_HTTP_SECONDS)
+                    current_rollout(w1)
+                    custody.require_current_main(reader, plan["source"])
+                    await_django_http(gate, convergence, signer, w1)
+                    current_rollout(w1)
                     custody.require_current_main(reader, plan["source"])
                     convergence.remaining()
-                stage = Stage.ACTIVATE
-                activate(w1_infra,w1)
-                stage = Stage.ACTIVE
-                check_position(gate,plan,w1,d1)
                 stage = Stage.PAIR
                 def recheck_owner():
                     custody.require_current_main(reader, plan["source"])
                     current_rollout(w1)
 
-                result = pair(gate,plan,signer,"W-D",w1,direct=True,recheck_owner=recheck_owner)
+                result = pair(gate,plan,signer,"W-D",w1,direct=True,recheck_owner=recheck_owner,native=True)
                 current_rollout(w1)
                 return result
             except Exception as forward:
@@ -575,7 +572,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                         if state["worker_version"]==w1:
                             rstage = Stage.RESTORE_WORKER
                             current_rollout(w1)
-                            activate(incumbent_infra,old)
+                            activate(incumbent_infra,old,immediate_do_update=True)
                         rstage = Stage.CHECK_WORKER
                         check_position(gate,plan,old,d1)
                         current_rollout(old)

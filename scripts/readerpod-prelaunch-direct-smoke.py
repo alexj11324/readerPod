@@ -25,17 +25,15 @@ plan={"original_worker":old,"w0_source":base_source,"from_digest":d0,"to_digest"
 env={"GITHUB_ACTIONS":"true","GITHUB_REF":"refs/heads/main","READERPOD_PROTECTED_RELEASE":"production-approved",
      "READERPOD_PRELAUNCH_DIRECT":"explicitly-approved","GITHUB_SHA":plan["source"], "GITHUB_REPOSITORY":m.custody.REPOSITORY,"REVIEWED_TARGET":"exact-fixture","GITHUB_RUN_ID":"1234"}
 STARTUP_FAILURES = {
-    "cached_health": "candidate_django_http_unconfirmed",
+    "cached_health": "proof_not_private",
     "wrong_health": "candidate_django_http_unconfirmed",
     "startup_timeout": "timeout",
     "startup_ownership": "competing_rollout",
-    "startup_fleet_ownership": "competing_rollout",
-    "wrong_running_image": "operation_failed",
     "startup_budget": "proof_deadline_exhausted",
 }
 
-def trial(fault=None,override=None,*,race=False,cold=False):
-    state=dict(worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
+def trial(fault=None,override=None,*,race=False,cold=False,fleet_case=None):
+    state=dict(worker=old,do_worker=old,image=d0,rollout=None,app_version=137); calls=[]; observed=dict(plan,**(override or {}))
     receipt_reads, startup_reads, fleet_reads = [], [], []
     class Signer:
         def __init__(self,*a,**kw):pass
@@ -62,12 +60,24 @@ def trial(fault=None,override=None,*,race=False,cold=False):
         assert method == "GET"
         if route == plan["app_path"] + "/instances-v2":
             fleet_reads.append(state["worker"])
-            if fault == "startup_budget" and state["worker"] == old:
-                elapsed[0] = 211
-            if fault == "startup_fleet_ownership" and state["worker"] == old:
-                state["app_version"] += 1
-            images = [d0, d1] if fault == "wrong_running_image" and state["image"] == d1 else [state["image"]]
-            return [{"status":{"state":"running"}, "image":gate.IMAGE_PREFIX+image} for image in images]
+            def instance(image, state="running"):
+                return {"status":{"state":state}, "image":gate.IMAGE_PREFIX+image}
+            if fleet_case and state["worker"] == w1:
+                if not signed:
+                    # A genuine HTTP-ready process can precede provider running evidence.
+                    # No release should fail this unused pre-proof snapshot or wait on it.
+                    return [instance(d1, "provisioning")]
+                if fleet_case == "none":
+                    return []
+                if fleet_case == "wrong":
+                    return [instance(d0)]
+                if fleet_case == "mixed":
+                    return [instance(d0), instance(d1)]
+                if fleet_case in ("unhealthy", "unknown"):
+                    return [instance(d1), instance(d1, fleet_case)]
+                if fleet_case == "ownership":
+                    state["app_version"] += 1
+            return [instance(state["image"])]
         if route == plan["app_path"] + "/rollouts/" + rollback:
             return {"id": rollback, "target_version": 139, "status": "completed",
                     "description": "ReaderPod protected rollback-django " + plan["change_id"] + " run:1234",
@@ -75,12 +85,12 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                     "target_configuration": {"image": gate.IMAGE_PREFIX + d0}}
         assert route == plan["app_path"] + "/rollouts/" + owned
         receipt_reads.append(state["worker"])
-        if fault == "worker_races_ownership_read" and state["worker"] == w1:
+        if fault == "worker_races_ownership_read" and state["worker"] == w1 and "typed-proof" in calls:
             state["worker"] = "unrelated"
         return {
             "id": owned, "target_version": 138, "status": "completed",
             "description": "ReaderPod protected django-first " + (
-                "unrelated-operation" if fault == "wrong_operation" and state["worker"] == w1 else plan["change_id"]
+                "unrelated-operation" if fault == "wrong_operation" and state["worker"] == w1 and "typed-proof" in calls else plan["change_id"]
             ),
             "current_configuration": {"image": gate.IMAGE_PREFIX + d0},
             "target_configuration": {"image": gate.IMAGE_PREFIX + d1},
@@ -116,15 +126,17 @@ def trial(fault=None,override=None,*,race=False,cold=False):
         assert config["triggers"]["crons"] == [current.QUARTER_HOUR]
         calls.append("upload-W1")
         return w1
-    def activate(p,worker):
-        if worker == w1 and cold and startup_reads:
-            assert fleet_reads == [old]
+    def activate(p,worker,*,immediate_do_update=False):
+        if worker == w1 and cold:
+            assert not startup_reads and not fleet_reads
         state["worker"]=worker
+        if immediate_do_update:
+            state["do_worker"]=worker
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
         if worker == old and fault == "competing_revision_after_worker_restore":
             state["app_version"] += 1
-    def prove(g,p,signer,phase,worker,*,direct,recheck_owner=None):
-        assert direct
+    def prove(g,p,signer,phase,worker,*,direct,recheck_owner=None,native=False):
+        assert direct and native
         assert (state["worker"],state["image"],phase)==(w1,d1,"W-D")
         calls.append("typed-proof")
         if fault=="other_worker":state["worker"]="unrelated"
@@ -137,7 +149,7 @@ def trial(fault=None,override=None,*,race=False,cold=False):
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ,{k:v for k,v in env.items() if k!="READERPOD_PRELAUNCH_DIRECT" or fault!="no_opt_in"},clear=True))
         def restored(g,p,w,d):
-            assert (state["worker"],state["image"],w,d)==(old,d0,old,d0)
+            assert (state["worker"],state["do_worker"],state["image"],w,d)==(old,old,d0,old,d0)
             calls.append("restored-health")
             if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
             if fault=="after_deep_competing_revision":state["app_version"] += 1
@@ -147,32 +159,8 @@ def trial(fault=None,override=None,*,race=False,cold=False):
             elapsed, signed, arrivals = [0.0], [], []
             @contextmanager
             def opener(req, timeout):
-                if req.full_url == "https://fixture.invalid/v1/health":
-                    assert (state["worker"], state["image"], state["app_version"]) == (old, d1, 138)
-                    assert receipt_reads == [old] and not fleet_reads
-                    assert req.get_header("X-readerpod-release-ticket") is None
-                    assert req.get_header("Cache-control") == "no-cache"
-                    startup_reads.append(timeout)
-                    if fault == "startup_timeout":
-                        elapsed[0] += timeout
-                        raise TimeoutError()
-                    if cold:
-                        # 49841945527: forwarding to the application required 29.605 s before handler entry.
-                        assert timeout >= 29.605
-                        elapsed[0] += 29.605
-                    headers = Message()
-                    headers.add_header("Content-Type", "application/json")
-                    if fault == "cached_health":
-                        headers.add_header("Age", "9")
-                    if fault == "startup_ownership":
-                        state["app_version"] += 1
-                    body = dict(status="ok", service="readerpod-backend", version="0.7.0")
-                    if fault == "wrong_health":
-                        body = {"status": "ok", "gateway": "cloudflare-worker"}
-                    yield SimpleNamespace(status=200, headers=headers, read=lambda n: json.dumps(body).encode())
-                    return
                 if req.full_url == "https://fixture.invalid/health":
-                    actual = old if len(arrivals) < 2 else w1
+                    actual = w1 if not startup_reads or len(arrivals) >= 3 else old
                     arrivals.append(actual)
                     headers = Message()
                     headers.add_header("Cache-Control", "private, no-store")
@@ -181,17 +169,43 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                     return
                 assert req.full_url.startswith("https://fixture.invalid/v1/ops/release-ready?nonce=")
                 nonce = req.full_url.split("=")[1]
+                purpose = req.get_header("X-readerpod-release-purpose")
+                ticket = req.get_header("X-readerpod-release-ticket")
+                if purpose == "ready":
+                    assert (state["worker"], state["image"], state["app_version"]) == (w1, d1, 138)
+                    assert receipt_reads == [old, w1] and not fleet_reads and arrivals == [w1]
+                    assert ticket and not startup_reads and not signed
+                    startup_reads.append(timeout)
+                    # 49871123225: W1 serves HTTPS but its RPC still executes W0.
+                    if state["do_worker"] != w1:
+                        raise m.urllib.error.HTTPError(req.full_url, 503, "stale DO code", {}, None)
+                    if fault == "startup_timeout":
+                        elapsed[0] += timeout
+                        raise TimeoutError()
+                    if cold:
+                        assert timeout >= 29.605
+                        elapsed[0] += 29.605
+                    headers = {"Cache-Control": "public, max-age=60" if fault == "cached_health" else "private, no-store"}
+                    if fault == "startup_ownership":
+                        state["app_version"] += 1
+                    body = dict(nonce=nonce, workerVersion=old if fault == "wrong_health" else w1)
+                    yield SimpleNamespace(status=200, headers=headers, read=lambda n: json.dumps(body).encode())
+                    return
+                assert purpose == "native-proof" and ticket and startup_reads == [45]
                 signed.append((nonce, req.get_header("X-readerpod-release-ticket")))
                 if len(signed) == 1:
-                    # 49831556478: two old, then new health, then a signed GET to old.
-                    assert arrivals == [old, old, w1]
-                    elapsed[0] += 4.794
-                    if fault == "revision_drift":
-                        state["app_version"] += 1
-                    raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
-                assert len(signed) == 2 and len(arrivals) == 4
-                assert receipt_reads[-1] == w1 and all(v == old for v in receipt_reads[:-1])
-                assert calls[-1] == "recheck-main"
+                    assert arrivals == [w1, old, old, w1] and not fleet_reads
+                    if not fleet_case:
+                        # 49831556478: two old, then new health, then a signed GET to old.
+                        elapsed[0] += 4.794
+                        if fault == "revision_drift":
+                            state["app_version"] += 1
+                        raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
+                else:
+                    assert not fleet_case and len(signed) == 2 and len(arrivals) == 5
+                    assert receipt_reads == [old, w1, w1, w1] and not fleet_reads
+                    assert calls[-1] == "recheck-main"
+                    assert signed[0][0] != nonce and signed[0][1] != signed[1][1]
                 if cold:
                     # The exact old controller timed out here; the same open app now has only
                     # the 5.198 s PostgreSQL/migration portion left, not the cold ingress delay.
@@ -199,7 +213,6 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                     elapsed[0] += min(timeout, needed)
                     if needed > timeout:
                         raise TimeoutError()
-                assert signed[0][0] != nonce and signed[0][1] != signed[1][1]
                 if fault == "second_404":
                     raise m.urllib.error.HTTPError(req.full_url, 404, "masked", {}, None)
                 if fault == "second_timeout":
@@ -215,7 +228,8 @@ def trial(fault=None,override=None,*,race=False,cold=False):
         else:
             stack.enter_context(patch.object(m, "ReleaseSigner", Signer))
             stack.enter_context(patch.object(m, "pair", prove))
-            stack.enter_context(patch.object(m, "await_django_http", create=True))
+            stack.enter_context(patch.object(m, "await_django_http"))
+            stack.enter_context(patch.object(m, "await_worker_arrival"))
         for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,rendered=render,upload=upload,activate=activate).items():
             stack.enter_context(patch.object(m,name,val))
         def incumbent(_gate, _baseline, _capability):
@@ -228,7 +242,7 @@ def trial(fault=None,override=None,*,race=False,cold=False):
             schedule_reads.append(state["worker"])
             if fault == "before_activate_schedule_drift":
                 raise RuntimeError("not exact schedules")
-            if fault == "after_activate_schedule_drift" and state["worker"] == w1:
+            if fault == "after_activate_schedule_drift" and state["worker"] == w1 and "typed-proof" in calls:
                 raise RuntimeError("not exact schedules")
         def bindings(_gate, worker):
             return {"binding": worker if fault == "binding_drift" else "unchanged"}
@@ -249,6 +263,8 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                 raise RuntimeError("prior signer remains active")
             return baseline
         def main_position(*_):
+            if race and fault == "startup_budget" and startup_reads and not signed:
+                elapsed[0] = 211
             if race and signed:
                 calls.append("recheck-main")
                 if fault == "reserve_exhausted":
@@ -266,13 +282,22 @@ def trial(fault=None,override=None,*,race=False,cold=False):
         try:
             r=m.run_prelaunch_direct(observed,plan["change_id"],w0,p)
             assert r["worker"]==w1 and fault is None and not override
+            if fleet_case:
+                assert fleet_case == "delayed" and r["container_digest"] == d1 and r["db"] == "postgresql"
         except RuntimeError as error:
-            assert fault or override
+            if fleet_case == "delayed":
+                raise AssertionError("pre-proof fleet status must not prevent a signed read") from error
+            assert fault or override or fleet_case
             assert isinstance(error,m.DirectReleaseHold)
             assert "private-artifact" not in str(error)
             assert "synthetic readiness" not in str(error)
             if fault in STARTUP_FAILURES:
                 assert f"stage=await_django_http reason={STARTUP_FAILURES[fault]}" in str(error)
+            elif fleet_case == "ownership":
+                assert "stage=verify_signed_pair reason=competing_rollout" in str(error)
+                assert "rollback_stage=restore_worker rollback_reason=competing_rollout" in str(error)
+            elif fleet_case:
+                assert "stage=verify_signed_pair reason=running_digest_not_proven" in str(error)
             elif race:
                 expected_reason = {"second_404":"proof_http_404", "second_timeout":"timeout",
                                    "revision_drift":"competing_rollout", "reserve_exhausted":"proof_deadline_exhausted"}
@@ -291,12 +316,16 @@ def trial(fault=None,override=None,*,race=False,cold=False):
                 assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
         result = [json.loads(line) for line in emitted.getvalue().splitlines() if line.startswith("{")]
         if fault in STARTUP_FAILURES:
-            assert startup_reads == [45] and not signed and not arrivals
+            assert startup_reads == [45] and not signed and arrivals == [w1]
+        elif fleet_case:
+            expected_fleet_reads = [w1] if fleet_case in ("delayed", "ownership") else [w1, old]
+            assert startup_reads == [45] and len(signed) == 1 and fleet_reads == expected_fleet_reads
         elif race:
             assert calls.count("recheck-main") == 1 and startup_reads == [45]
             assert len(signed) == (1 if fault in ("revision_drift", "reserve_exhausted") else 2)
         if (fault in ("proof_fail","canonical_changed_before_worker","second_404","second_timeout","reserve_exhausted")
-                or fault in STARTUP_FAILURES and fault not in ("startup_ownership", "startup_fleet_ownership")):
+                or fault in STARTUP_FAILURES and fault != "startup_ownership"
+                or fleet_case in ("none", "mixed", "wrong", "unhealthy", "unknown")):
             assert len(result) == 1
             assert result[0]["restored"] == {
                 "worker":old,"deployment":"12121212-1212-4121-8121-121212121212", "rollout":rollback,
@@ -317,20 +346,30 @@ def signed_race(fault):
         expected += ["restore-incumbent", "rollback-django", "restored-health"]
     assert calls == expected
 
+for fleet_case in ("delayed", "none", "mixed", "wrong", "unhealthy", "unknown", "ownership"):
+    state, calls = trial(race=True, cold=True, fleet_case=fleet_case)
+    if fleet_case in ("delayed", "ownership"):
+        assert (state["worker"], state["image"], state["app_version"]) == (
+            w1, d1, 139 if fleet_case == "ownership" else 138)
+        assert calls == ["upload-W1", "django-first", "activate-W1"]
+    else:
+        assert (state["worker"], state["do_worker"], state["image"]) == (old, old, d0)
+        assert calls[-3:] == ["restore-incumbent", "rollback-django", "restored-health"]
+
 for scenario in (None, "second_404", "second_timeout", "revision_drift", "reserve_exhausted"):
     signed_race(scenario)
 
 def django_startup(fault):
     state, calls = trial(fault, race=True, cold=True)
-    expected = ["upload-W1", "django-first"]
+    expected = ["upload-W1", "django-first", "activate-W1"]
     if not fault:
-        assert state["worker"] == w1 and state["image"] == d1
-        expected += ["activate-W1", "recheck-main"]
-    elif fault in ("startup_ownership", "startup_fleet_ownership"):
-        assert (state["worker"], state["image"], state["app_version"]) == (old, d1, 139)
+        assert (state["worker"], state["do_worker"], state["image"]) == (w1,w1,d1)
+        expected += ["recheck-main"]
+    elif fault == "startup_ownership":
+        assert (state["worker"], state["image"], state["app_version"]) == (w1, d1, 139)
     else:
-        assert state["worker"] == old and state["image"] == d0
-        expected += ["rollback-django", "restored-health"]
+        assert (state["worker"], state["do_worker"], state["image"]) == (old,old,d0)
+        expected += ["restore-incumbent", "rollback-django", "restored-health"]
     assert calls == expected
 
 for scenario in (None, *STARTUP_FAILURES):
@@ -346,9 +385,11 @@ def delayed_startup(*args, **kwargs):
 with patch.object(m, "DJANGO_READINESS_HTTP_SECONDS", 0.02), \
      patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=delayed_startup)):
     time_limit = m.ProofBudget(1)
-    with m.enforce_proof_deadline(time_limit):
+    fixture_gate = m.load_gate()
+    with m.ReleaseSigner(fixture_gate.OPERATOR_HOST, plan["source"], plan["artifact_id"]) as signer, \
+         m.enforce_proof_deadline(time_limit):
         try:
-            m.await_django_http(m.load_gate(), time_limit)
+            m.await_django_http(fixture_gate, time_limit, signer, w1)
             raise AssertionError("startup deadline did not fire")
         except m.ReleaseStepError as error:
             assert error.reason == m.Reason.TIMEOUT
@@ -387,17 +428,22 @@ def versions_only_commands():
     simulation_gate = SimpleNamespace(WORKER="fixture-worker",gate=SimpleNamespace(VERSION=m.re.compile(r"[a-f0-9-]{36}")))
     config = {"triggers":{"crons":[current.QUARTER_HOUR]}}
     def command(_infra,args,*,output=None):
-        observed.append(args[:2])
+        observed.append(args)
         if output is not None:
             assert args[:3] == ["versions","upload","--config"]
             assert m.json.loads(Path(args[-1]).read_text()) == config
             output.write_text(m.json.dumps({"type":"version-upload","worker_name":"fixture-worker","version_id":w1}))
-        else:
-            assert args == ["versions","deploy",w1+"@100%","--yes"]
     with tempfile.TemporaryDirectory() as path, patch.object(m,"command",side_effect=command):
         assert m.upload(Path(path),config,simulation_gate)==w1
         m.activate(Path(path),w1)
-    assert observed == [["versions","upload"],["versions","deploy"]]
+        m.activate(Path(path),w1,immediate_do_update=True)
+        m.activate(Path(path),old,immediate_do_update=True)
+    assert observed[0][:2] == ["versions","upload"]
+    assert observed[1:] == [
+        ["versions","deploy",w1+"@100%","--yes"],
+        ["versions","deploy",w1+"@100%","--yes","--durable-objects-code-update-mode","immediate"],
+        ["versions","deploy",old+"@100%","--yes","--durable-objects-code-update-mode","immediate"],
+    ]
 
 
 versions_only_commands()

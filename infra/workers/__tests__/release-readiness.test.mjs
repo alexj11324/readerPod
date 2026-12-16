@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { privateReleaseProbe, releaseArrivalHeaders } from "../release-readiness.ts";
+import { nativeReleaseContainerFetch, privateReleaseProbe, releaseArrivalHeaders } from "../release-readiness.ts";
 
 test("protected artifact readiness requires a matching, expiring Ed25519 ticket", async t => {
   const events=[];t.mock.method(console,"info",(...args)=>events.push(args));
@@ -131,4 +131,146 @@ test("opt-in credentialless health marker uses only the observed Worker version"
   assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_VERSION: undefined }), undefined);
   assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_VERSION: { id: "untrusted" } }), undefined);
   assert.equal(releaseArrivalHeaders(request, { ...env, RELEASE_PAIR_MODE: undefined }), undefined);
+});
+
+test("release-only native startup waits for actual HTTP; warm tickets cannot authorize proof", async () => {
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const hex = bytes => Buffer.from(bytes).toString("hex");
+  const key = hex(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const host = "ops.example.test", route = "/v1/ops/release-ready";
+  const version = "00000000-0000-0000-0000-000000000001", artifact = "a".repeat(64), source = "b".repeat(40);
+  const issued = Math.floor(Date.now() / 1000), expiry = issued + 30, nonce = "c".repeat(32);
+  const env = { RELEASE_VERIFY_HOST: host, RELEASE_VERIFY_PUBLIC_KEY: key, RELEASE_VERIFY_EXPIRES_AT: String(issued + 90),
+    RELEASE_VERIFY_PHASE: "W-D", RELEASE_VERIFY_DJANGO_SOURCE: source, RELEASE_VERSION: { id: version },
+    RELEASE_PAIR_MODE: "artifact-v1", RELEASE_EXPECTED_DJANGO_ARTIFACT: artifact };
+  const ticket = async purpose => {
+    const domain = purpose === "proof" ? "readerpod-release-ticket-v1" : `readerpod-release-${purpose}-ticket-v1`;
+    const body = [domain, "GET", host, route, "W-D", source, artifact, version, nonce, issued, expiry].join("\n");
+    return `${issued}.${expiry}.${hex(await crypto.subtle.sign("Ed25519", pair.privateKey, new TextEncoder().encode(body)))}`;
+  };
+  let started = 0, renewed = 0, probes = 0, proofs = 0, badBody = false, unhealthy = false;
+  const container = {
+    running: false, // Deliberately NO legacy SDK healthy state.
+    getTcpPort(port) {
+      assert.equal(port, 8000);
+      return { fetch: async request => {
+        const url = new URL(request.url);
+        assert.equal(url.host, host);
+        assert.equal(url.protocol, "http:");
+        assert.equal(request.redirect, "manual");
+        assert.equal(request.headers.get("x-readerpod-release-ticket"), null);
+        assert.equal(request.headers.get("cookie"), null);
+        if (url.pathname === "/v1/health") {
+          assert.equal(request.headers.get("x-worker-secret"), null);
+          if (++probes === 1) throw new Error("Port 8000 not listening");
+          if (unhealthy) return new Response(null, { status: 503 });
+          return Response.json({ status: "ok", service: "readerpod-backend", version: "0.7.0" });
+        }
+        assert.equal(url.pathname, "/v1/internal/release-ready");
+        assert.equal(request.headers.get("x-worker-secret"), "fixture-service");
+        assert.equal(url.searchParams.get("nonce"), nonce);
+        ++proofs;
+        return Response.json({ nonce, djangoSource: source, djangoArtifact: artifact, pendingMigrations: badBody ? 1 : 0,
+          migrationLeafDigest: "sha256:" + "d".repeat(64), dbVendor: "postgresql" },
+          { headers: { "Cache-Control": "private, no-store" } });
+      } };
+    }
+  };
+  const invoke = async (purpose, signedPurpose = purpose) => {
+    const request = new Request(`https://${host}${route}?nonce=${nonce}`, { headers: {
+      ...(purpose === "proof" ? {} : { "X-ReaderPod-Release-Purpose": purpose }),
+      "X-ReaderPod-Release-Ticket": await ticket(signedPurpose), Cookie: "never-forward",
+    } });
+    return privateReleaseProbe(request, env, "fixture-service",
+      async () => { throw new Error("native release must not use legacy waitForPort"); },
+      (ready, nonceForRpc, secret) => {
+        const params = structuredClone([ready, nonceForRpc, secret]);
+        assert.deepEqual(params.map(x => typeof x), ["boolean", "string", "string"]);
+        return nativeReleaseContainerFetch(container, host, ...params,
+          async signal => { assert.equal(signal.aborted, false); ++started; container.running = true; },
+          () => { ++renewed; });
+      });
+  };
+  assert.equal((await invoke("proof", "ready")).status, 404);
+  assert.equal((await invoke("proof", "native-proof")).status, 404);
+  assert.equal((await invoke("ready", "proof")).status, 404);
+  assert.equal((await invoke("native-proof", "proof")).status, 404);
+  assert.equal((await invoke("native-proof", "ready")).status, 404);
+  assert.equal((await invoke("proof", "ready")).status, 404);
+  for (const malformed of ["http://untrusted.test/v1/internal/release-ready", "bad?nonce=" + nonce, nonce + "&extra=1"]) {
+    const result = await nativeReleaseContainerFetch(container, host, false, malformed, "fixture-service",
+      () => assert.fail("invalid input must not start the container"), () => assert.fail("invalid input must not forward"));
+    assert.equal(result.status, 503);
+  }
+  assert.equal(started, 0);
+  const warm = await invoke("ready");
+  assert.equal(warm.status, 200);
+  assert.equal(warm.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await warm.json(), { nonce, workerVersion: version });
+  assert.deepEqual({ started, probes, proofs }, { started: 1, probes: 2, proofs: 0 });
+  const proof = await invoke("native-proof");
+  assert.equal(proof.status, 200);
+  assert.equal((await proof.json()).djangoArtifact, artifact);
+  assert.deepEqual({ started, renewed, proofs }, { started: 1, renewed: 2, proofs: 1 });
+  badBody = true;
+  assert.equal((await invoke("native-proof")).status, 503);
+  unhealthy = true;
+  const before = probes;
+  assert.equal((await invoke("ready")).status, 503);
+  assert.equal(probes, before + 1); // Never retry a real HTTP status.
+});
+
+test("native proof distinguishes wire HTTP 503, local timeout, and transport error without payload", async t => {
+  const events = [];
+  t.mock.method(console, "info", (label, info) => {
+    if (label === "readerpod_release_native_tcp") events.push(info);
+  });
+  let controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", ms => {
+    assert.equal(ms, 31_000);
+    return controller.signal;
+  });
+  const probe = async operation => {
+    controller = new AbortController();
+    const before = events.length;
+    const container = { running: true, getTcpPort: port => {
+      assert.equal(port, 8000);
+      return { fetch: operation };
+    } };
+    const result = await nativeReleaseContainerFetch(container, "ops.example.test", false,
+      "c".repeat(32), "fixture-private-marker", () => assert.fail("must not start for full proof"), () => {});
+    assert.equal(events.length, before + 1);
+    const [event] = events.slice(before);
+    assert(Number.isSafeInteger(event.elapsed_ms) && event.elapsed_ms >= 0);
+    assert(!JSON.stringify(event).includes("fixture-private-marker"));
+    const { elapsed_ms, ...coarse } = event;
+    return [result.status, coarse];
+  };
+  assert.deepEqual(await probe(async () => new Response(null, { status: 200 })),
+    [200, { stage: "wire_response", status: 200, aborted: false }]);
+  assert.deepEqual(await probe(async () => new Response(null, { status: 503 })),
+    [503, { stage: "wire_response", status: 503, aborted: false }]);
+  assert.deepEqual(await probe(async () => {
+    controller.abort();
+    throw new Error("fixture-private-marker");
+  }), [503, { stage: "local_timeout" }]);
+  assert.deepEqual(await probe(async () => { throw new Error("fixture-private-marker"); }),
+    [503, { stage: "transport_error" }]);
+});
+
+test("a full native proof canceled before TCP does not attempt a fetch or log a wire result", async t => {
+  const controller = new AbortController();
+  const log = t.mock.method(console, "info", () => {});
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  let fetches = 0;
+  const container = { running: true, getTcpPort: () => ({ fetch: async () => {
+    ++fetches;
+    return new Response(null, { status: 200 });
+  } }) };
+  const result = await nativeReleaseContainerFetch(container, "ops.example.test", false,
+    "c".repeat(32), "fixture-private-marker", () => assert.fail("must not start for full proof"),
+    () => controller.abort());
+  assert.equal(result.status, 503);
+  assert.equal(fetches, 0);
+  assert.equal(log.mock.callCount(), 0);
 });

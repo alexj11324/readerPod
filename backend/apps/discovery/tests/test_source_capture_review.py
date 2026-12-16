@@ -376,6 +376,7 @@ def test_read_source_capture_evidence_uses_settled_provenance_without_writing():
     for fields in [
         {"source_capture_digest": None}, {"source_capture_digest": "f" * 64},
         {"generated_at": "2026-12-16T05:01:00Z"},
+        {"item_count": 0}, {"item_count": None}, {"item_count": True}, {"item_count": -1},
     ]:
         altered = deepcopy(original.per_source_metrics)
         altered["edge_snapshot"].update(fields)
@@ -384,6 +385,25 @@ def test_read_source_capture_evidence_uses_settled_provenance_without_writing():
         assert result["status"] == "settled_intake_evidence_unbound"
         assert result["durable_captured_distinct"] is None
         assert "evidence_digest" not in result and "settlement_digest" not in result
+
+    # This settlement is independently well-formed and its digest matches;
+    # the only contradiction is the nonzero item count outside that digest.
+    altered = deepcopy(original.per_source_metrics)
+    snapshot = altered["edge_snapshot"]
+    settlement = snapshot["source_capture"]
+    settlement["completion"] = "verified_empty"
+    settlement["publishers"] = [row for row in settlement["publishers"] if row["publisher"] == ZERO]
+    snapshot["source_capture_digest"] = capture_settlement_digest(DAY, settlement)
+    assert snapshot["item_count"] == 1
+    DiscoverDailyRunLedger.objects.filter(pk=original.pk).update(per_source_metrics=altered)
+    result = read(ZERO)
+    assert result["status"] == "settled_intake_evidence_unbound" and result["durable_captured_distinct"] is None
+    assert "settlement_digest" not in result and "outbox_fingerprint" not in result
+
+    snapshot["item_count"] = 0
+    DiscoverDailyRunLedger.objects.filter(pk=original.pk).update(per_source_metrics=altered)
+    result = read(ZERO)
+    assert result["status"] == "zero_captured" and result["durable_captured_distinct"] == 0
 
 
 @pytest.mark.django_db
