@@ -9,6 +9,9 @@ import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registr
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
+import {
+  READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
+} from "./reading-verify-observation";
 import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe } from "./release-readiness";
 import {
   handleIngestionQueue,
@@ -493,6 +496,9 @@ export function buildContainerForwardRequest(
     targetUrl.pathname = options.pathname;
   }
   const headers = new Headers(request.headers);
+  for (const key of [...headers.keys()]) {
+    if (key.replaceAll("_", "-") === READING_VERIFY_TRACE) headers.delete(key);
+  }
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
   headers.delete("X-ReaderPod-Discover-Projection");
@@ -3009,6 +3015,18 @@ export async function handleCachedTtsSynthesize(
 export class DjangoBackendContainer extends Container<Env> {
   defaultPort = 8000;
   sleepAfter = "10m";
+
+  override fetch(request: Request) {
+    const trace = readingVerifyTrace(request);
+    return trace
+      ? observeReadingVerify(trace, "container", request, () => super.fetch(request))
+      : super.fetch(request);
+  }
+
+  override onStart() {
+    observeReadingVerifyPortReady();
+    return super.onStart();
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);

@@ -55,7 +55,7 @@ export async function servingAuthority(
     const day = snapshot.daily_run_date || "";
     type Lane = { items: Item[]; response: Promise<Set<string>> };
     const lanes: Lane[] = [];
-    if (imported.length) lanes.push({ items: imported, response: revalidateArticles(env, day, imported) });
+    if (imported.length) lanes.push({ items: imported, response: revalidateArticles(env, day, imported, undefined, true) });
     if (daily.length || episodes.length) {
       const directory = activeReadingSources(env).then(check => {
         if (!check) throw new Error("reading_sources_unavailable");

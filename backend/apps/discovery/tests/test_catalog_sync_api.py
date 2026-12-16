@@ -1783,3 +1783,33 @@ def test_manual_metadata_sync_requires_exact_current_feed_and_never_creates_a_so
     late = send("late-arrival", source.feed_url)
     assert late.status_code == 200 and late.json()["blocked_items"] == 1
     assert CatalogItem.objects.count() == 1
+
+
+def test_foreground_reading_verify_logs_only_authenticated_bounded_trace(catalog_sync_client, caplog):
+    trace = "e6725ba2c7374e83b7644164c8cf6a4c"
+    candidate_id = "00000000-0000-4000-8000-000000000001"
+    endpoint = "/discover/catalog/reading-candidates"
+    verify = {"lane": "verify", "ids": [candidate_id]}
+    trace_only = {"X-ReaderPod-Reading-Verify-Trace": trace}
+    caplog.clear()
+    for headers, body, status in (
+        (trace_only, verify, 401),
+        ({**_AUTH, "X-ReaderPod-Reading-Verify-Trace": "not-a-trace"}, verify, 200),
+        ({**_AUTH, **trace_only}, {"lane": "recent", "limit": 1}, 200),
+        ({**_AUTH, **trace_only}, {**verify, "purpose": "metadata"}, 200),
+    ):
+        assert catalog_sync_client.post(endpoint, headers=headers, json=body).status_code == status
+    assert not [r for r in caplog.messages if r.startswith("readerpod_reading_verify")]
+    response = catalog_sync_client.post(endpoint, headers={**_AUTH, **trace_only}, json=verify)
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "next_cursor": "", "scanned": 0}
+    assert "X-ReaderPod-Reading-Verify-Trace" not in response.headers
+    events = [r for r in caplog.messages if r.startswith("readerpod_reading_verify")]
+    assert len(events) == 2
+    assert events == [
+        f"readerpod_reading_verify trace={trace} stage=django outcome=enter elapsed_ms=0",
+        f"readerpod_reading_verify trace={trace} stage=django outcome=reply elapsed_ms="
+        f"{events[1].rsplit('=', 1)[-1]}",
+    ]
+    assert events[1].rsplit("=", 1)[-1].isdecimal()
+    assert all(candidate_id not in event for event in events)

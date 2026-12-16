@@ -11,6 +11,7 @@ import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
 import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
+import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVerify } from "./reading-verify-observation";
 
 export type CatalogLane = "recent" | "priority" | "archive";
 export type HistoryCursors = Record<Exclude<CatalogLane, "recent">, string>;
@@ -81,7 +82,10 @@ export async function activeReadingSources(env: DiscoverEnv) {
   });
 }
 
-export async function postReadingCatalog(env: DiscoverEnv, route: "author-arrivals" | "reading-candidates" | "upsert-batch", body: object) {
+export async function postReadingCatalog(
+  env: DiscoverEnv, route: "author-arrivals" | "reading-candidates" | "upsert-batch", body: object,
+  traceServingVerify = false,
+) {
   const secret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!secret || (!env.BACKEND_ORIGIN && !env.DJANGO_BACKEND)) throw new Error("reading_directory_not_configured");
   const path = "/v1/discover/catalog/" + route;
@@ -90,20 +94,25 @@ export async function postReadingCatalog(env: DiscoverEnv, route: "author-arriva
     headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
     body: JSON.stringify(body),
   };
-  return env.BACKEND_ORIGIN
-    ? await fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, init)
-    : await getContainer(env.DJANGO_BACKEND as never, "primary").fetch(
-        new Request("https://django.readerpod.internal" + path, init));
+  if (env.BACKEND_ORIGIN) return fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, init);
+  const request = new Request(READING_VERIFY_INTERNAL_ORIGIN + path, init);
+  const dispatch = () => getContainer(env.DJANGO_BACKEND as never, "primary").fetch(request);
+  if (route !== "reading-candidates" || !traceServingVerify) return dispatch();
+  const trace = crypto.randomUUID().replaceAll("-", "");
+  request.headers.set(READING_VERIFY_TRACE, trace);
+  return observeReadingVerify(trace, "worker", request, dispatch);
 }
 
 async function readPage(env: DiscoverEnv, request:
   { lane: CatalogLane; cursor: string; limit: number; purpose?: "metadata" }
   | { lane: "verify"; ids: string[]; purpose?: "metadata" },
-  facts: ReadonlySet<string>): Promise<PublicPage> {
+  facts: ReadonlySet<string>, traceServingVerify = false): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
   const exclude_domains = [...facts].slice(0, 100);
-  const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains });
+  const response = await postReadingCatalog(
+    env, "reading-candidates", { ...request, exclude_domains }, request.lane === "verify" && traceServingVerify,
+  );
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
   if (request.lane === "verify") {
     // Never use stale or redirected verification as a current receipt.
@@ -244,14 +253,14 @@ async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogP
 // edits can change the whole catalog's ETag without invalidating this decision.
 export async function revalidateArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
-  directory?: Awaited<ReturnType<typeof activeReadingSources>>,
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>, traceServingVerify = false,
 ) {
-  return verifyArticles(env, day, articles, directory);
+  return verifyArticles(env, day, articles, directory, undefined, traceServingVerify);
 }
 
 async function verifyArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
-  directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin,
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false,
 ) {
   const valid = new Set<string>();
   if (!articles.length) return valid;
@@ -279,7 +288,7 @@ async function verifyArticles(
   }
   for (let i = 0; i < imported.length; i += 200) {
     const group = imported.slice(i, i + 200);
-    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) }, facts);
+    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) }, facts, traceServingVerify);
     const byId = new Map(page.items.map(row => [row.id, row]));
     for (const item of group) {
       const row = byId.get(item.id);
