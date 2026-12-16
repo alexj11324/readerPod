@@ -12,7 +12,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import {
   READING_VERIFY_TRACE, observeReadingVerify, observeReadingVerifyPortReady, readingVerifyTrace,
 } from "./reading-verify-observation";
-import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
+import { authorizedReleaseStage, matchesPairedDjango, nativeReleaseContainerFetch, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
@@ -3069,6 +3069,12 @@ export class DjangoBackendContainer extends Container<Env> {
       : super.fetch(request);
   }
 
+  async nativeReleaseFetch(request: Request, readiness: boolean): Promise<Response> {
+    return nativeReleaseContainerFetch(this.ctx.container, request, readiness,
+      signal => this.start(undefined, { signal, portToCheck: this.defaultPort }),
+      () => this.renewActivityTimeout());
+  }
+
   override onStart() {
     observeReadingVerifyPortReady();
     return super.onStart();
@@ -3183,7 +3189,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (endpointPath === "/v1/ops/release-ready") {
       return privateReleaseProbe(request, env, getConfiguredWorkerSecret(env),
-        (internal) => fetchDjangoContainer(env, internal));
+        (internal) => fetchDjangoContainer(env, internal),
+        (internal, readiness) => getContainer(env.DJANGO_BACKEND, "primary").nativeReleaseFetch(internal, readiness));
     }
     if (url.pathname === "/health") {
       return Response.json({

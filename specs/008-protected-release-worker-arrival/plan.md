@@ -9,7 +9,7 @@ Use the existing Cloudflare runtime version metadata binding in the Worker-only 
 
 Implement the bounded arrival poll and earlier wall alarm in the existing single-process direct controller, then restore its original absolute 100-second alarm. Budgeting reserves a full first signed HTTP allowance; it cannot guarantee worst-case latency of every provider read. The same Worker version may not handle the next request, so final signed proof and post-proof ownership are still mandatory.
 
-The scheduler can complete a rollout before Django serves HTTP. During the original convergence window, use the existing `/v1/health` route through the still-active Worker to receive shallow Django HTTP success. Revalidate ownership and the actual running image independently; mint tickets only in the existing post-activation path.
+The scheduler can complete a rollout before Django serves HTTP. Run 49848423749's ordinary W0 forwarding never returned application health; neither Gunicorn listen nor provider rollout is HTTP acceptance. Keep the approved direct cut. After exact W1 arrival, verify HTTP on the same named primary by using the Cloudflare native Container port fetch API with the existing SDK startup configuration. Do not change scheduling, namespace, normal traffic transport, or user-facing routes. Use distinct scoped ticket domains for the native ready check and full proof; return only nonce and Worker version for shallow readiness.
 
 ## Change and verification order
 
