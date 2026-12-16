@@ -3004,6 +3004,7 @@ test("completed days still withdraw at :00, never republish, and poll Inbox on b
   const article=f.items[0];
   assert.equal((await readingFilter(f.env))(article),true);
   f.directory.is_active=false;
+  f.directory.is_withdrawn=true;
   await worker.scheduled({scheduledTime:clock("06:00").getTime(),cron:"*/15 * * * *"},f.env,context);
   assert.equal((await readingFilter(f.env))(article),false);
   await worker.scheduled({scheduledTime:clock("06:15").getTime(),cron:"*/15 * * * *"},f.env,context);
