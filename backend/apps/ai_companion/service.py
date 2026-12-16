@@ -10,7 +10,6 @@ from uuid import UUID
 
 from django.db import transaction
 from django.utils import timezone
-from openai import APITimeoutError
 
 from apps.accounts.models import UserProfile
 from apps.ai_companion.grounding import (
@@ -392,6 +391,8 @@ class CloudflareAIGatewayLLMProvider:
 
         # Support injected OpenAI-compatible SDK client (e.g. unit test doubles)
         if self._client is not None:
+            from openai import APITimeoutError
+
             reservation = self._budget_admission.reserve_budget(
                 sku_id=input_sku,
                 action=f"folio:{ctx.action_kind}",
