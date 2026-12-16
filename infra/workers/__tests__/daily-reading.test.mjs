@@ -3509,7 +3509,12 @@ test("a shortlink-only incomplete source leaves no qualifying raw rows or comple
 });
 
 test("completed source receipt separates actual settled fresh, empty, 304, parse failure, transport and not attempted",async t=>{
+  const loopback = process.env.READERPOD_TEST_LOCAL_SOURCE_SETTLEMENT_D;
+  if (loopback) assert.match(loopback, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/);
+  const actualFetch = globalThis.fetch;
   const f=await setup(t,[]);
+  let finalAck;
+  let finalCalls=0;
   const tests=["fresh","empty","unchanged","invalid","transport","paused"];
   const input=tests.map(slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
     adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:slug!=="paused",
@@ -3522,6 +3527,16 @@ test("completed source receipt separates actual settled fresh, empty, 304, parse
   const seen=[];
   t.mock.method(globalThis,"fetch",async (value,init)=>{
     const u=new URL(String(value));
+    if (loopback && u.origin==="https://backend.example" && u.pathname==="/v1/discover/catalog/upsert-batch") {
+      assert.equal(init.method,"POST");
+      const response=await actualFetch(loopback+u.pathname,{...init,redirect:"error"});
+      if (JSON.parse(init.body).sync_key.endsWith(":run")) {
+        assert.equal(response.status,200);
+        finalAck=response.headers.get("X-ReaderPod-Source-Capture-Final");
+        finalCalls++;
+      }
+      return response;
+    }
     seen.push(u.host);
     const rss = entries => new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+
       entries+"</channel></rss>",{headers:{"content-type":"application/rss+xml"}});
@@ -3576,6 +3591,11 @@ test("completed source receipt separates actual settled fresh, empty, 304, parse
   assert.equal(receipt.captureIntake.syncKey,"full:"+day);
   const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
   assert.equal(outbox.items_fingerprint,receipt.captureIntake.outboxFingerprint);
+  const publisherReceipt = name => outbox.run.source_capture.publishers.find(row=>row.publisher===name+".example.org").receipts[0];
+  assert.equal(publisherReceipt("paused").not_attempted_reason,"paused");
+  for (const name of ["fresh","empty","unchanged","invalid","transport"]) {
+    assert.equal(Object.hasOwn(publisherReceipt(name),"not_attempted_reason"),false);
+  }
   const before=[...seen];
   await scheduleDailyReading(f.env,clock("05:15"));
   assert.deepEqual(seen,before,"the existing day marker prevents another origin poll");
@@ -3583,6 +3603,14 @@ test("completed source receipt separates actual settled fresh, empty, 304, parse
   assert.equal(seen.includes("paused.example.org"),false);
   assert.equal(JSON.stringify(receipt.sourceSettlement).includes(capturedUrl),false);
   assert.ok([...f.bucket.store.keys()].some(key=>key.includes("outbox")));
+  if (loopback) {
+    let acknowledged=0;
+    for (const attempt of [1,2]) await worker.queue({messages:[{body:outbox,attempts:attempt,
+      ack(){acknowledged++;},retry(){assert.fail("unexpected synthetic source settlement retry");}}]},f.env,context);
+    assert.equal(acknowledged,2);
+    assert.equal(finalCalls,1);
+    assert.equal(finalAck,receipt.captureIntake.outboxFingerprint+":"+receipt.captureIntake.settlementDigest);
+  }
 });
 
 

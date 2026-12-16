@@ -2029,8 +2029,9 @@ def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_
     assert not DiscoverDailyRunLedger.objects.filter(run_date="2026-12-16").exists()
 
 
-@pytest.mark.parametrize("bounded_index", [False, True])
-def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client, bounded_index):
+@pytest.mark.parametrize("source_fixture", ["empty", "bounded_index", "paused"])
+def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client, source_fixture):
+    observed_items = source_fixture != "empty"
     row = {
         "publisher": "proof.example.org", "sources": 1, "status": "zero_captured",
         "incomplete_source_observations": 0, "durable_captured_distinct": 0,
@@ -2038,7 +2039,12 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
         "receipts": [{"feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
                       "observed_distinct": 0, "durable_captured_distinct": 0}],
     }
-    if bounded_index:
+    if source_fixture == "paused":
+        row.update(status="observation_incomplete", incomplete_source_observations=1, dispositions={"not_attempted": 1})
+        row["receipts"][0].update(
+            disposition="not_attempted", raw_entries=None, observed_distinct=None, not_attempted_reason="paused",
+        )
+    elif source_fixture == "bounded_index":
         row.update(status="observation_incomplete", incomplete_source_observations=1, dispositions={"sampled": 1})
         row["receipts"][0].update(
             disposition="sampled", raw_entries=None,
@@ -2049,12 +2055,12 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
         import hashlib
         import json
 
-        evidence = {"completion": "items" if bounded_index else "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
+        evidence = {"completion": "items" if observed_items else "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
         digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return {
             "sync_key": f"full:{day}:{scope}", "run_date": day,
             "run": {"generated_at": f"2026-12-16T05:{minute:02d}:00Z", "completion_time_source": rank,
-                    "item_count": 1 if bounded_index else 0, "item_identity_fingerprint": "d" * 64,
+                    "item_count": 1 if observed_items else 0, "item_identity_fingerprint": "d" * 64,
                     "source_capture": evidence, "source_capture_digest": digest},
         }
     endpoint = "/discover/catalog/upsert-batch"
@@ -2095,6 +2101,10 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
     )
     assert provenance["settlement_digest"] != provenance["evidence_digest"]
     assert provenance["status"] == "no_exact_enrollment" and provenance["durable_captured_distinct"] is None
+    if source_fixture == "paused":
+        assert provenance["not_attempted_reasons"] == {"paused": 1}
+    else:
+        assert "not_attempted_reasons" not in provenance
 
 
 @pytest.mark.parametrize("ordering", [

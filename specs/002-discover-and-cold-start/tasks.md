@@ -199,3 +199,6 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [x] Add read-only command, shared settlement digest, and PostgreSQL-backed test cases.
 - [ ] Run matched Linux PostgreSQL acceptance and verify a naturally completed receipt after normal protected release. Do not replay intake.
+
+- [x] Add typed nonattempt reason preservation and cover exact legacy digest omission, Worker intake outcomes, and authenticated Django final acknowledgement. Separate Linux tests: 121 PostgreSQL 17.12 tests and the focused Worker capture fixture passed on the exact candidate; draft/merge/release are separate.
+- [ ] Execute the matched, opt-in Worker-to-Django-to-PostgreSQL loopback fixture in an approved isolated network with external egress blocked. Record an actual fresh natural batch under the released pair; no manual replay or authorization changes.

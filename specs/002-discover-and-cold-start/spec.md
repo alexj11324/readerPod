@@ -323,3 +323,7 @@ Acceptance: older qualifying work remains reachable beyond the daily selection. 
 ## Operator readback for exact daily source intake (#298)
 
 Inspect one exact UTC partition and canonical publisher from the existing completed intake ledger. Verify the final source-settlement digest and completion time against that partition. Report distinct captured articles only from valid, bound completed evidence. Missing, malformed, unsealed, incomplete, skipped, unmatched, or 304-only input is not zero. A publisher selector is not a priority designation; a topic such as World is not a publisher. Capture counts are separate from editorial eligibility and publication. No publisher fetch or database write is allowed.
+
+### Typed nonattempt reasons
+
+When the ordinary intake producer records why an enrolled source was not attempted, preserve that enumeration through its existing authenticated, final settlement. Known reasons are withdrawn, paused, policy hold, unverified, budget deferred, and unknown. A nonattempt remains incomplete and is never evidence of zero. Earlier receipts with no reason stay readable and retain their exact digests; do not infer a historical reason from a current flag. The operator readback emits only reason aggregates already present in the bound receipt. See the [source settlement readback contract](contracts/source-settlement-readback.md).

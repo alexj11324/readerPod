@@ -186,3 +186,5 @@ Use one [reading contract](contracts/reading-lifecycle.md) across qualification,
 ## Daily intake readback (#298)
 
 Use a management command over the existing completed ledger, sharing the authenticated ingest path's canonical final settlement digest. Use existing source review evidence for lifecycle and enrollment and omit URLs from output. Exercise the PostgreSQL-backed catalog sync and source review tests. No scheduler, authorization, or schema change.
+
+Preserve nonattempt reasons as an optional source receipt property covered by the existing final settlement digest. Test real Worker capture/outbox and Django PostgreSQL final acknowledgement separately, then run the opt-in exact Worker-to-Django-to-PostgreSQL fixture only under a verified transport boundary allowing isolated loopback and denying external egress. Release only as a matched pair; new typed bytes must not silently settle on an older backend.

@@ -30,6 +30,9 @@ CaptureDisposition = Literal[
 ]
 
 
+CaptureNotAttemptedReason = Literal["withdrawn", "paused", "policy_hold", "unverified", "budget_deferred", "unknown"]
+
+
 class PublicationIndexEvidence(Schema):
     parsed: int = Field(ge=0, le=3, strict=True)
     partial: int = Field(ge=0, le=3, strict=True)
@@ -44,6 +47,7 @@ class SourceCaptureSettlement(Schema):
     observed_distinct: int | None = Field(ge=0, strict=True)
     durable_captured_distinct: int | None = Field(ge=0, strict=True)
     index_evidence: PublicationIndexEvidence | None = None
+    not_attempted_reason: CaptureNotAttemptedReason | None = None
 
     @property
     def observation_complete(self):
@@ -58,6 +62,10 @@ class SourceCaptureSettlement(Schema):
         count = self.durable_captured_distinct
         parsed = self.disposition in {"verified_empty_feed", "sampled", "parsed"}
         index = self.index_evidence
+        if "not_attempted_reason" in self.model_fields_set and (
+            self.disposition != "not_attempted" or self.not_attempted_reason is None
+        ):
+            raise ValueError("Invalid nonattempt reason.")
         if index is not None and (
             not 1 <= index.parsed + index.partial + index.malformed + index.unavailable <= 3
             or self.disposition != ("sampled" if index.parsed or index.partial else "unavailable")
@@ -228,6 +236,11 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
                 key: sum(getattr(index, key) for index in index_observations)
                 for key in ("parsed", "partial", "malformed", "unavailable")
             }
+        not_attempted = [receipt for receipt in row.receipts if receipt.disposition == "not_attempted"]
+        if any(receipt.not_attempted_reason is not None for receipt in not_attempted):
+            coverage["not_attempted_reasons"] = dict(Counter(
+                receipt.not_attempted_reason or "unknown" for receipt in not_attempted
+            ))
         if status != row.status:
             coverage["durable_captured_distinct"] = None
     facts = {"day": ledger.run_date, "outbox": parsed.outbox_fingerprint, **coverage}
