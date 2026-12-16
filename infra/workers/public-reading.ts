@@ -146,13 +146,15 @@ export async function readingFilter(env: ReadingEnv, snapshot?: DiscoverCatalogS
 export async function prepareReadingFilter(
   env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot,
   observation?: { listStarted(): void; listed(n: number): void; proofFailed(error?: unknown): void },
-): Promise<{ ready: boolean; eligible: ReadingFilter }> {
+  relatedWindow?: ReadonlySet<string>,
+): Promise<{ ready: boolean; eligible: ReadingFilter; freshAt?: (card: Parameters<ReadingFilter>[0], at: number) => boolean }> {
   const ownerPermits: ReadingFilter = card =>
     !(typeof card.source_domain === "string" && discoverOwnerPaywallHeld(card.source_domain)) &&
     !(typeof (card.canonical_url || card.url) === "string" && discoverOwnerPaywallUrl(String(card.canonical_url || card.url)));
   if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: ownerPermits };
   let ready = false;
   const keys = new Set<string>();
+  const relatedUploads = new Map<string, Date>();
   const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
   let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
@@ -167,27 +169,46 @@ export async function prepareReadingFilter(
           }
         }
       }
-      let cursor: string | undefined;
-      const visited = new Set<string>();
-      do {
-        observation?.listStarted();
-        const page = await bucket.list({prefix: READING_PREFIX, cursor});
-        observation?.listed(page.objects.length);
-        for (const item of page.objects) {
-          if (isFreshProof(item.uploaded)) keys.add(item.key);
+      if (relatedWindow) {
+        if (relatedWindow.size > 20) throw new Error("related_proof_window_too_large");
+        const exact = [...relatedWindow].filter(url => approved?.has(url) && publicArticleUrl(url));
+        for (let i = 0; i < exact.length; i += 6) {
+          await Promise.all(exact.slice(i, i + 6).map(async url => {
+            const key = readingKey(url);
+            const object = await bucket.head(key);
+            if (!object) return;
+            if (object.key !== key || !(object.uploaded instanceof Date) || !Number.isFinite(object.uploaded.getTime())) {
+              throw new Error("invalid_related_r2_proof");
+            }
+            relatedUploads.set(key, object.uploaded);
+          }));
         }
-        if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
-        cursor = page.truncated ? page.cursor : undefined;
-        if (page.truncated) {
-          if (typeof cursor !== "string" || !cursor || visited.has(cursor)) throw new Error("invalid_proof_cursor");
-          visited.add(cursor);
-        }
-      } while (cursor);
+        const now = Date.now();
+        for (const [key, uploaded] of relatedUploads) if (isFreshProof(uploaded, now)) keys.add(key);
+      } else {
+        let cursor: string | undefined;
+        const visited = new Set<string>();
+        do {
+          observation?.listStarted();
+          const page = await bucket.list({prefix: READING_PREFIX, cursor});
+          observation?.listed(page.objects.length);
+          for (const item of page.objects) {
+            if (isFreshProof(item.uploaded)) keys.add(item.key);
+          }
+          if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
+          cursor = page.truncated ? page.cursor : undefined;
+          if (page.truncated) {
+            if (typeof cursor !== "string" || !cursor || visited.has(cursor)) throw new Error("invalid_proof_cursor");
+            visited.add(cursor);
+          }
+        } while (cursor);
+      }
       ready = true;
     } catch (error) {
       observation?.proofFailed(error);
       console.warn("discover_public_reading_unavailable");
       keys.clear();
+      relatedUploads.clear();
       episodes?.clear();
     }
   } else {
@@ -203,5 +224,12 @@ export async function prepareReadingFilter(
       keys.has(readingKey(url)) &&
       (!card.url || card.url === url);
   };
-  return { ready, eligible };
+  if (!relatedWindow) return { ready, eligible };
+  const freshAt = (card: Parameters<ReadingFilter>[0], at: number) => {
+    if (card.content_kind === "podcast_episode") return true;
+    const url = card.canonical_url || card.url;
+    const uploaded = typeof url === "string" ? relatedUploads.get(readingKey(url)) : undefined;
+    return !!uploaded && isFreshProof(uploaded, at);
+  };
+  return { ready, eligible, freshAt };
 }

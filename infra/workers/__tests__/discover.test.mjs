@@ -3590,12 +3590,19 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
   });
 
   it("never converts unavailable publication proof to empty, stale cursor or a successful advancement", async () => {
-    const { PUBLISHED_READING_KEY } = await import("../public-reading.ts");
+    const { PUBLISHED_READING_KEY, readingKey } = await import("../public-reading.ts");
     const snap = buildVariedSnapshot(32);
     snap.automated = true;
+    // Make one exact nominated article genuinely eligible for a keyed proof read.
+    snap.items[0].content_kind = "article";
+    const headCalls = [];
     const bucket = makeMemoryR2Bucket();
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
     bucket.list = async () => { throw new Error("synthetic"); };
+    bucket.head = async key => {
+      headCalls.push(key);
+      throw new Error("synthetic");
+    };
     try {
       setClerkJwtVerifierForTests(verify);
       setContainerFetchForTests(async () => Response.json({cards:snap.items.slice(0,4),
@@ -3606,6 +3613,9 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
         const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/" + path, signed),
           {CONTENT_BUCKET:bucket, DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
         assert.equal(response.status, 503, path);
+        if (path.startsWith("related")) {
+          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)]);
+        }
         assert.equal(response.headers.get("Cache-Control"), "private, no-store");
         assert.equal(response.headers.has(policy), false);
         const error = await response.json();
@@ -4009,13 +4019,12 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     if (extras.DISCOVER_AUTOMATIC_READING === "true") {
       const { readingKey, PUBLISHED_READING_KEY } = await import("../public-reading.ts");
       await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
-      bucket.list = async () => ({
-        truncated: false,
-        objects: snap.items.map((row, i) => ({
-          key: readingKey(row.canonical_url),
-          uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
-        })),
-      });
+      const bodyProof = snap.items.map((row, i) => ({
+        key: readingKey(row.canonical_url),
+        uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
+      }));
+      bucket.list = async () => ({ truncated: false, objects: bodyProof });
+      bucket.head = async key => bodyProof.find(proof => proof.key === key) ?? null;
     }
     if (hide) {
       await bucket.put("discover/signals/user_fixture.json", JSON.stringify({

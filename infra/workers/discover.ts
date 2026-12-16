@@ -7034,8 +7034,12 @@ export async function handleDiscoverRelated(
     status: 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
   });
   const { snapshot, cacheStatus } = catalog;
-  const [{ ready, eligible }, backend] = await Promise.all([prepareReadingFilter(env, snapshot), options.backend]);
   const authenticated = !!request.headers.get("Authorization")?.trim();
+  const bounded = authenticated && !!options.verifiedId && snapshot.automated === true &&
+    env.DISCOVER_AUTOMATIC_READING === "true" && env.DISCOVER_PUBLIC_READING === "true";
+  const [legacyProof, backend] = await Promise.all([
+    bounded ? undefined : prepareReadingFilter(env, snapshot), options.backend,
+  ]);
   const hidden = hiddenKeys(profile);
   const privateHeaders = {
     "Cache-Control": "private, no-store",
@@ -7046,14 +7050,33 @@ export async function handleDiscoverRelated(
       status: backend.status, headers: { ...privateHeaders, "Cache-Control": "private, no-store" },
     });
   }
-  if (!ready) return selectionUnavailable();
+  if (!bounded && !legacyProof?.ready) return selectionUnavailable();
   if (backend?.status === 200 && confirmsPersonalSelection(backend)) {
     try {
       const data = await backend.json() as Record<string, unknown>;
-      if (Array.isArray(data.cards) || Array.isArray(data.items)) {
-        const check = await checkedProjectionFilter(env, snapshot, data, projectionFilter(snapshot, eligible, hidden));
-        if (!check) return selectionUnavailable();
-        const rows = normalizeBackendDiscoverSectionPayload(data, check);
+      const offered = Array.isArray(data.cards) ? data.cards : Array.isArray(data.items) ? data.items : undefined;
+      if (offered) {
+        if (bounded && offered.length > 20) return selectionUnavailable();
+        const keys = new Set<string>();
+        if (bounded) {
+          // Django's matched response may narrow the current pool, never grant membership.
+          for (const candidate of offered) {
+            if (!candidate || typeof candidate !== "object") continue;
+            const card = candidate as { canonical_url?: unknown; url?: unknown };
+            const raw = card.canonical_url || card.url;
+            if (typeof raw === "string" && (!card.url || card.url === raw)) keys.add(raw);
+          }
+        }
+        const proof = bounded
+          ? await prepareReadingFilter(env, snapshot, undefined, keys)
+          : legacyProof;
+        if (!proof?.ready || (bounded && !proof.freshAt) || (bounded && request.signal.aborted)) return selectionUnavailable();
+        const check = await checkedProjectionFilter(env, snapshot, data, projectionFilter(snapshot, proof.eligible, hidden));
+        if (!check || (bounded && request.signal.aborted)) return selectionUnavailable();
+        const checkedAt = Date.now();
+        const stillFresh = proof.freshAt;
+        const rows = normalizeBackendDiscoverSectionPayload(data,
+          stillFresh ? card => check(card) && stillFresh(card, checkedAt) : check);
         // Successful exhaustion, including all candidates being hidden, is final.
         return Response.json(rows, {
           headers: { ...privateHeaders, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
@@ -7063,8 +7086,8 @@ export async function handleDiscoverRelated(
       // A malformed private result cannot authorize an unchecked public fallback.
     }
   }
-  if (authenticated) return selectionUnavailable();
-  const readableItems = selectableArticles(snapshot.items).filter(eligible);
+  if (authenticated || !legacyProof?.ready) return selectionUnavailable();
+  const readableItems = selectableArticles(snapshot.items).filter(legacyProof.eligible);
   const ranked = rankRelatedArticles(readableItems, {
     url: articleUrl || undefined,
     title: title || undefined,
