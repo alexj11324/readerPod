@@ -1,5 +1,6 @@
 """Run the reviewed release as one process so its diagnostic signer never leaves RAM."""
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 import argparse
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.request
 
 import readerpod_current_capability as current_capability
+import readerpod_release_custody as custody
 from readerpod_release_signer import ReleaseSigner, OPERATOR_USER_AGENT
 
 def load_gate():
@@ -377,18 +379,20 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
              plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
              "not the reviewed protected prelaunch release")
         old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
-        need(old == current_capability.WORKER and plan["w0_source"] == current_capability.WORKER_SOURCE and
-             d0 == current_capability.DJANGO_IMAGE and plan["app_path"] == current_capability.APP_PATH and
-             d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= current_capability.PRIOR_NOT_BEFORE and
-             plan["migration_leaf_digest"] == current_capability.LEAF,
-             "unverified current-capability predecessor, artifact, schema or ticket expiry")
-        base_config = current_capability.unique_json((incumbent_infra / "wrangler.jsonc").read_bytes())
-        cut_config = current_capability.unique_json((w1_infra / "wrangler.jsonc").read_bytes())
-        current_capability.check_config(base_config, cut_config)
+        reader = custody.github_reader(os.environ["GITHUB_REPOSITORY"], current_capability.command)
+        baseline = custody.resolve(gate, reader, datetime.now(UTC))
+        custody.require_candidate(plan, baseline)
+        base_config, cut_config = custody.require_target(
+            current_capability.command, plan["source"], os.environ["REVIEWED_TARGET"], baseline.live,
+            current_capability.check_config,
+        )
+        need(custody.unique_json((incumbent_infra / "wrangler.jsonc").read_bytes()) == base_config
+             and custody.unique_json((w1_infra / "wrangler.jsonc").read_bytes()) == cut_config,
+             "release workspace does not match the authorized runtime trees")
         base = base_config["vars"]
         need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
         stage = Stage.INCUMBENT
-        current_capability.actual_incumbent(gate)
+        custody.check_live(gate, baseline, current_capability)
         incumbent_bindings = current_capability.binding_inventory(gate, old)
         stage = Stage.SIGNER
         with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
@@ -396,9 +400,11 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
             candidate = rendered(w1_infra,base,"W-D",signer,d1,gate)
             candidate["triggers"] = cut_config["triggers"]
             stage = Stage.UPLOAD
+            custody.require_current_main(reader, plan["source"])
             w1 = upload(w1_infra,candidate,gate)
             stage = Stage.PRE_CONTAINER
-            incumbent_revision = current_capability.actual_incumbent(gate)
+            custody.require_current_main(reader, plan["source"])
+            incumbent_revision = custody.check_live(gate, baseline, current_capability)
             need(current_capability.binding_inventory(gate, w1) == incumbent_bindings,
                  "rendered Worker binding inventory changed")
             known_rollout = None

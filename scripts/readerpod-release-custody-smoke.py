@@ -1,0 +1,177 @@
+"""Two successive protected custody resolutions using synthetic provider envelopes only."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from io import BytesIO
+from types import SimpleNamespace as Namespace
+from uuid import UUID
+from zipfile import ZipFile
+
+import readerpod_release_custody as c
+
+NOW = datetime(2026, 12, 16, tzinfo=UTC)
+PREFIX = "registry.fixture.invalid/service@"
+APP = "/fixture-app"
+LEAF = "sha256:" + "a" * 64
+
+
+def digest(n):
+    return "sha256:" + f"{n:064x}"
+
+
+def oid(n):
+    return f"{n:040x}"
+
+
+def payload(name, rows):
+    return {"total_count": len(rows), name: rows}
+
+
+def pack(body):
+    out = BytesIO()
+    with ZipFile(out, "w") as z:
+        z.writestr("manifest.json", json.dumps(body))
+    return out.getvalue()
+
+
+def scenario(n, age=33, fault=None):
+    issue = NOW - timedelta(days=age)
+    start, receipt, end = (issue + timedelta(seconds=s) for s in (0, 90, 100))
+    worker = str(UUID(int=n))
+    image, previous = digest(n), digest(n - 1)
+    source, artifact = oid(n), f"{n:064x}"
+    app = {"version": n, "active_rollout_id": None, "scheduling_policy": "default",
+           "configuration": {"image": PREFIX + image}}
+    deploy = {"versions": [{"version_id": worker, "percentage": 100}],
+              "id": str(UUID(int=100+n)), "created_on": (start + timedelta(seconds=40)).isoformat()}
+    owned = {"target_version": n, "status": "completed", "id": str(UUID(int=200+n)),
+             "description": f"ReaderPod protected django-first synthetic-cut-{n}",
+             "current_configuration": {"image": PREFIX + previous},
+             "target_configuration": {"image": PREFIX + image}}
+    expiry = int((issue + timedelta(minutes=20)).timestamp())
+    if fault == "active_signer":
+        expiry = int((NOW + timedelta(minutes=20)).timestamp())
+    vals = {"RELEASE_PAIR_MODE": "artifact-v1", "RELEASE_VERIFY_PHASE": "W-D",
+            "RELEASE_VERIFY_DJANGO_SOURCE": source, "RELEASE_EXPECTED_DJANGO_ARTIFACT": artifact,
+            "RELEASE_VERIFY_EXPIRES_AT": str(expiry)}
+    bindings = [{"name": k, "type": "plain_text", "text": v} for k, v in vals.items()]
+    version = {"id": worker, "resources": {"bindings": bindings}}
+
+    def cf(method, path):
+        assert method == "GET"
+        if path.endswith("/versions/" + worker):
+            return version
+        if path == APP + "/rollouts":
+            return rollouts
+        if path == APP + "/instances-v2":
+            return []
+        raise AssertionError(path)
+
+    def normalize(*_):
+        return {"container": {"rollout_complete": True, "active_image_digests": [image],
+                              "running_instance_count": 1}}
+
+    gate = Namespace(A="fixture-account", WORKER="fixture-worker", IMAGE_PREFIX=PREFIX,
+                     authority=lambda _: (APP, app, deploy), cf=cf, gate=Namespace(normalize=normalize))
+
+    def run(index, workflow, path):
+        repo = {"full_name": c.REPOSITORY, "id": 11, "owner": {"id": 21}}
+        return {"id": index, "workflow_id": workflow, "run_attempt": 1, "event": "workflow_dispatch",
+                "head_branch": "main", "head_sha": source, "path": path, "status": "completed",
+                "conclusion": "success", "repository": repo, "head_repository": repo,
+                "actor": {"id": 21}, "triggering_actor": {"id": 21},
+                "run_started_at": start.isoformat(), "updated_at": end.isoformat()}
+
+    def step(name, number, conclusion="success"):
+        return {"name": name, "number": number, "status": "completed", "conclusion": conclusion,
+                "started_at": start.isoformat(), "completed_at": end.isoformat()}
+
+    def job(run, name, steps):
+        return {"run_id": run, "head_sha": source, "id": run + 100, "name": name,
+                "status": "completed", "conclusion": "success", "steps": steps,
+                "started_at": start.isoformat(), "completed_at": end.isoformat()}
+
+    manifest = {"source": source, "artifact_id": artifact, "change_id": f"synthetic-cut-{n}",
+                "from_digest": previous, "to_digest": image, "app_path": APP,
+                "account_id": gate.A, "worker_name": gate.WORKER, "migration_leaf_digest": LEAF}
+    packaged = pack(manifest)
+    metadata = {
+        "id": n + 900, "name": "readerpod-paired-release-manifest", "expired": fault == "expired",
+        "digest": "sha256:" + sha256(packaged).hexdigest(),
+        "workflow_run": {"id": n + 10, "head_branch": "main", "head_sha": source},
+    }
+    base = {"source": source, "worker": worker, "container_digest": image, "db": "postgresql"}
+    typed = receipt.isoformat() + " " + json.dumps(base) + "\n"
+    rollouts = [owned]
+    query = f"?head_sha={source}&per_page=100"
+    routes = {
+        f"actions/runs/{n+10}": run(n + 10, 454588240, c.BUILD_PATH),
+        "actions/workflows/454588242/runs" + query:
+            payload("workflow_runs", [run(n, 454588242, c.PAIRED_PATH)]),
+        "actions/workflows/454588240/runs" + query:
+            payload("workflow_runs", [run(n + 10, 454588240, c.BUILD_PATH)]),
+        f"actions/runs/{n}/attempts/1/jobs?per_page=100":
+            payload("jobs", [job(n, "paired", [step(c.CHECK, 6), step(c.BRIDGE, 7, "skipped"), step(c.DIRECT, 8)])]),
+        f"actions/jobs/{n+100}/steps/8/logs": (typed * (2 if fault == "duplicate" else 1)).encode(),
+        f"actions/runs/{n+10}/attempts/1/jobs?per_page=100": payload("jobs", [job(n + 10, "build", [step(c.PRODUCER, 5)])]),
+        f"actions/runs/{n+10}/artifacts": payload("artifacts", [metadata]),
+        f"actions/artifacts/{n+900}": metadata,
+        f"actions/artifacts/{n+900}/zip": packaged if fault != "tampered" else packaged + b"tampered",
+    }
+    if fault == "mixed":
+        deploy["versions"][0]["percentage"] = 50
+    if fault == "revision":
+        app["version"] += 1
+    if fault == "receipt_mismatch":
+        routes[f"actions/jobs/{n+100}/steps/8/logs"] = typed.replace(image, digest(17)).encode()
+    if fault == "reordered_duplicate":
+        reversed_order = dict(reversed(list(base.items())))
+        routes[f"actions/jobs/{n+100}/steps/8/logs"] = (typed + receipt.isoformat() + " "
+                                                        + json.dumps(reversed_order) + "\n").encode()
+    if fault == "not_owner":
+        routes["actions/workflows/454588242/runs" + query]["workflow_runs"][0]["triggering_actor"]["id"] = 12
+    if fault == "unreadable_old_log":
+        del routes[f"actions/jobs/{n+100}/steps/8/logs"]
+
+    def read(path, *, raw=False):
+        if path not in routes:
+            raise RuntimeError("protected evidence unavailable")
+        return routes[path] if raw else json.dumps(routes[path]).encode()
+
+    return gate, read
+
+
+def candidate(w, n):
+    return {"original_worker": w.live.worker, "w0_source": w.live.source, "from_digest": w.live.image,
+            "app_path": APP, "account_id": "fixture-account", "worker_name": "fixture-worker",
+            "migration_leaf_digest": LEAF, "to_digest": digest(n), "source": oid(n)}
+
+
+def test():
+    a = c.resolve(*scenario(137, age=61), NOW)
+    c.require_candidate(candidate(a, 138), a)
+    b = c.resolve(*scenario(138, age=1), NOW)
+    c.require_candidate(candidate(b, 139), b)
+    _, read = scenario(138)
+    assert c.read_candidate_manifest(read, oid(138), "148", "synthetic-cut-138") == b.manifest
+    assert b.live.previous_image == a.live.image and b.live.revision == a.live.revision + 1
+    for fault in ("active_signer", "expired", "tampered", "mixed", "revision", "receipt_mismatch",
+                  "duplicate", "reordered_duplicate", "not_owner", "unreadable_old_log"):
+        try:
+            c.resolve(*scenario(138, age=91 if fault in ("expired", "unreadable_old_log") else 10, fault=fault), NOW)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted {fault}")
+    for val in ({"original_worker": a.live.worker}, {"migration_leaf_digest": digest(99)},
+                {"from_digest": a.live.image}, {"app_path": "/wrong"}):
+        try:
+            c.require_candidate({**candidate(b, 139), **val}, b)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted {val}")
+    print("successive protected custody A→B→C: two positives, retained 61-day proof, fourteen fail-closed cases")
+
+
+if __name__ == "__main__":
+    test()
