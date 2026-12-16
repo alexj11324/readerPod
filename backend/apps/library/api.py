@@ -38,8 +38,10 @@ from apps.extraction.security import (
 from apps.library.import_processing import (
     article_has_stored_content,
     finish_unreadable_web_import,
-    record_bodyless_web_verdict,
+    has_readable_text_blocks,
     mark_import_job_extracted,
+    record_bodyless_web_verdict,
+    stored_body_matches_article_edition,
     unreadable_web_import_status,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -54,6 +56,7 @@ from apps.library.storage import (
     article_content_repo,
     assert_can_read_article,
     content_store,
+    is_storage_read_error,
 )
 from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
@@ -366,7 +369,15 @@ def _apply_preextracted_content(
         outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
         if outcome is None:
             return False
-        record_bodyless_web_verdict(article, preextracted.access_state, outcome[2])
+        record_bodyless_web_verdict(
+            article,
+            preextracted.access_state,
+            preextracted.fallback_reason or outcome[2],
+            title=preextracted.title,
+            authors=_normalize_authors(preextracted.authors),
+            published_at=preextracted.published_at,
+            detected_language=preextracted.detected_language,
+        )
         finish_unreadable_web_import(
             item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
         )
@@ -733,7 +744,15 @@ def find_existing_readable_import(request: Any,
         )
     except TenantIsolationError:
         return missing
-    if not document or not _compute_word_count_from_blocks(document.get("blocks") or []):
+    except Exception as exc:
+        if not is_storage_read_error(exc):
+            raise
+        return missing
+    if (
+        not document
+        or not stored_body_matches_article_edition(item.article, document)
+        or not has_readable_text_blocks(document.get("blocks") or [])
+    ):
         return missing
     return Status(
         200,
@@ -893,6 +912,7 @@ def import_content_url(
                 preextracted=payload.preextracted_content,
             )
         except Exception:
+            article.refresh_from_db()
             persisted_from_edge = False
 
     # Existing web content must be reopened by its real owner before reporting

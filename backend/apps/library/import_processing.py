@@ -6,9 +6,9 @@ extracted canonical content through the same storage and status transitions.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
-from botocore.exceptions import BotoCoreError, ClientError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -16,7 +16,14 @@ from django.utils import timezone
 from apps.extraction.models import ImportJob
 from apps.extraction.service import ContentExtractionService
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import TenantIsolationError, article_content_repo
+from apps.library.storage import (
+    TenantIsolationError,
+    article_content_repo,
+    build_r2_markdown_key,
+    build_r2_sidecar_key,
+    is_storage_read_error,
+    parse_r2_article_key,
+)
 
 ARTICLE_EXTRACTION_UPDATE_FIELDS = [
     "title",
@@ -34,9 +41,74 @@ ARTICLE_EXTRACTION_UPDATE_FIELDS = [
     "updated_at",
 ]
 
+NON_TEXT_BLOCK_TYPES = frozenset({"image", "cover", "video", "divider"})
+
 
 def article_has_stored_content(article: CanonicalArticle) -> bool:
     return bool(article.r2_markdown_key or article.r2_content_key or article.content_json)
+
+
+def has_readable_text_blocks(blocks: list[dict[str, Any]]) -> bool:
+    """Return True when at least one non-media block contains alphanumeric prose."""
+    return any(
+        isinstance(block, dict)
+        and block.get("block_type") not in NON_TEXT_BLOCK_TYPES
+        and any(character.isalnum() for character in str(block.get("plain_text") or ""))
+        for block in blocks
+    )
+
+
+def stored_body_matches_article_edition(
+    article: CanonicalArticle, body: dict[str, Any]
+) -> bool:
+    """Verify a stored body matches the article's current ID, owner, and edition."""
+    expected_article_id = str(article.id)
+    if (
+        body.get("article_id") != expected_article_id
+        or body.get("content_version") != article.content_version
+    ):
+        return False
+
+    source = body.get("source")
+    storage_key = body.get("storage_key")
+    if source == "r2_markdown":
+        try:
+            expected_md_key = build_r2_markdown_key(
+                article_id=article.id,
+                content_version=article.content_version,
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+            )
+            expected_sidecar_key = build_r2_sidecar_key(
+                article_id=article.id,
+                content_version=article.content_version,
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+            )
+        except (TenantIsolationError, ValueError):
+            return False
+        if storage_key != expected_md_key:
+            return False
+        sidecar_key = body.get("sidecar_key")
+        if sidecar_key and sidecar_key != expected_sidecar_key:
+            return False
+    elif source == "r2_json" and storage_key:
+        key_meta = parse_r2_article_key(storage_key)
+        if key_meta is not None:
+            if (
+                key_meta["article_id"] != expected_article_id
+                or key_meta["content_version"] != article.content_version
+            ):
+                return False
+            if article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE:
+                if not article.owner_user_id or key_meta["owner_user_id"] != str(
+                    article.owner_user_id
+                ):
+                    return False
+            elif key_meta["owner_user_id"] is not None:
+                return False
+
+    return True
 
 
 def unreadable_web_import_status(
@@ -50,38 +122,76 @@ def unreadable_web_import_status(
     is_full = access_state in {
         CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.AUTHORIZED_FULL,
     }
-    has_readable_text = any(
-        block.get("block_type") not in {"image", "cover", "video", "divider"}
-        and any(character.isalnum() for character in str(block.get("plain_text") or ""))
-        for block in blocks
-    )
-    if access_state == CanonicalArticle.AccessState.METADATA_ONLY or (is_full and not has_readable_text):
+    if access_state == CanonicalArticle.AccessState.METADATA_ONLY or (
+        is_full and not has_readable_text_blocks(blocks)
+    ):
         return LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, "content_not_ready"
     return None
 
 
-def record_bodyless_web_verdict(article: CanonicalArticle, access_state: str, reason: str) -> None:
-    """Record a failed first capture without touching a populated or restricted article."""
-    if article.access_state not in {
-        CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.METADATA_ONLY,
-    }:
-        return
+def _normalize_article_authors(raw_authors: Any) -> list[str]:
+    if not isinstance(raw_authors, list):
+        return []
+    result: list[str] = []
+    for entry in raw_authors:
+        if isinstance(entry, str) and entry.strip():
+            result.append(entry.strip())
+        elif isinstance(entry, dict):
+            name = str(entry.get("name", "")).strip()
+            if name:
+                result.append(name)
+    return result
+
+
+def record_bodyless_web_verdict(
+    article: CanonicalArticle,
+    access_state: str,
+    reason: str,
+    *,
+    title: str | None = None,
+    authors: list[Any] | None = None,
+    published_at: datetime | None = None,
+    detected_language: str | None = None,
+) -> None:
+    """Persist extracted metadata and terminal access_state without clobbering any stored body."""
     state = (
         CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
         if access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
         else CanonicalArticle.AccessState.METADATA_ONLY
     )
+    clean_title = (title or "").strip() or article.title
+    normalized_authors = _normalize_article_authors(authors)
+    clean_authors = normalized_authors if normalized_authors else list(article.authors or [])
+    clean_language = (detected_language or "").strip() or article.detected_language or "en"
+    clean_published_at = (
+        published_at if isinstance(published_at, datetime) else article.published_at
+    )
+    clean_reason = reason[:64]
+
     if CanonicalArticle.objects.filter(
         Q(r2_content_key__isnull=True) | Q(r2_content_key=""),
         pk=article.pk,
-        access_state=article.access_state,
         content_version=article.content_version,
         r2_markdown_key="",
         r2_sidecar_key="",
         content_json__isnull=True,
-    ).update(access_state=state, fallback_reason=reason, updated_at=timezone.now()):
+    ).update(
+        title=clean_title,
+        authors=clean_authors,
+        published_at=clean_published_at,
+        word_count=0,
+        detected_language=clean_language,
+        access_state=state,
+        fallback_reason=clean_reason,
+        updated_at=timezone.now(),
+    ):
+        article.title = clean_title
+        article.authors = clean_authors
+        article.published_at = clean_published_at
+        article.word_count = 0
+        article.detected_language = clean_language
         article.access_state = state
-        article.fallback_reason = reason
+        article.fallback_reason = clean_reason
 
 
 @transaction.atomic
@@ -128,17 +238,16 @@ def mark_import_job_extracted(
                     body = article_content_repo.read_article_content(article, requesting_user_id=item.user_id)
                 except TenantIsolationError:
                     body = None
-                except (BotoCoreError, ClientError, OSError, ValueError, TypeError, AttributeError):
+                except Exception as exc:
+                    if not is_storage_read_error(exc):
+                        raise
                     return finish_unreadable_web_import(
                         item,
                         job,
                         (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, "stored_content_unavailable"),
                         provider=job.provider_used or "stored_body",
                     )
-            if body is not None and (
-                body.get("article_id") != str(article.id)
-                or body.get("content_version") != article.content_version
-            ):
+            if body is not None and not stored_body_matches_article_edition(article, body):
                 body = None
             outcome = unreadable_web_import_status(
                 article.source_type, article.access_state, (body or {}).get("blocks") or [],
@@ -179,7 +288,14 @@ def mark_import_job_extracted(
     blocks = list(content_payload.get("blocks") or [])
     outcome = unreadable_web_import_status(article.source_type, extracted.access_state, blocks)
     if outcome is not None:
-        record_bodyless_web_verdict(article, extracted.access_state, outcome[2])
+        record_bodyless_web_verdict(
+            article,
+            extracted.access_state,
+            extracted.fallback_reason or outcome[2],
+            title=getattr(extracted, "title", None),
+            authors=getattr(extracted, "authors", None),
+            detected_language=getattr(extracted, "detected_language", None),
+        )
         return finish_unreadable_web_import(
             item,
             job,

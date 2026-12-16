@@ -658,6 +658,8 @@ def test_import_does_not_confirm_unreadable_web_article(auth_client, monkeypatch
     monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-test")
     preextracted = {
         "title": "A synthetic web article",
+        "authors": ["Ada Lovelace"],
+        "detected_language": "en",
         "access_state": kind if kind in ("metadata_only", "unsupported_format") else "public_full",
         "word_count": 420,
         "blocks": [
@@ -694,10 +696,16 @@ def test_import_does_not_confirm_unreadable_web_article(auth_client, monkeypatch
     payload = resp.json()
     unsupported = kind == "unsupported_format"
     assert payload["library_item"]["import_status"] == ("failed" if unsupported else "fallback")
+    assert payload["library_item"]["article"]["title"] == "A synthetic web article"
+    assert payload["library_item"]["article"]["authors"] == ["Ada Lovelace"]
+    assert payload["library_item"]["article"]["word_count"] == 0
     job = ImportJob.objects.get(id=payload["import_job_id"])
     assert job.status == (ImportJob.Status.FAILED if unsupported else ImportJob.Status.FALLBACK)
     assert job.error_category == ("unsupported_format" if unsupported else "content_not_ready")
     article = LibraryItem.objects.select_related("article").get(id=payload["library_item"]["id"]).article
+    assert article.title == "A synthetic web article"
+    assert article.authors == ["Ada Lovelace"]
+    assert article.word_count == 0
     assert article.access_state == ("unsupported_format" if unsupported else "metadata_only")
     assert article.fallback_reason == job.error_category
     body = auth_client.get(f"/v1/library/items/{payload['library_item']['id']}/content", **headers)
@@ -749,6 +757,99 @@ def test_first_web_save_reopens_existing_public_body_before_ready(auth_client, m
     assert content.json()["blocks"][0]["plain_text"] == text
     other = auth_client.get(f"/v1/library/items/{row['id']}/content", **_headers("tok-bob"))
     assert other.status_code == 404
+
+
+@pytest.mark.django_db
+def test_first_web_save_rejects_stale_markdown_edition_and_reports_stored_version(auth_client):
+    from apps.extraction.security import canonicalize_url
+    from apps.library.storage import article_content_repo
+
+    url, hash_value = canonicalize_url("https://example.org/stale-markdown-edition")
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=url,
+        url_hash=hash_value,
+        source_domain="example.org",
+        title="Edition drift essay",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    article_content_repo.write_article_content(
+        article,
+        blocks=[
+            {
+                "locator_id": "blk_v1_0000_9999eeee",
+                "position": 0,
+                "block_type": "paragraph",
+                "plain_text": "Edition one markdown body.",
+            }
+        ],
+    )
+    article.content_version = 2
+    article.save(update_fields=["content_version"])
+    initial = CanonicalArticle.objects.filter(pk=article.pk).values().get()
+
+    headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="idem-stale-md-edition-1")
+    resp = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({"url": url, "saved_via": "manual"}),
+        content_type="application/json",
+        **headers,
+    )
+    assert resp.status_code == 201
+    row = resp.json()["library_item"]
+    assert row["import_status"] == "fallback"
+    job = ImportJob.objects.get(id=resp.json()["import_job_id"])
+    assert job.status == ImportJob.Status.FALLBACK
+    assert job.error_category == "content_not_ready"
+    assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == initial
+
+    content = auth_client.get(f"/v1/library/items/{row['id']}/content", **headers)
+    assert content.status_code == 200
+    assert content.json()["content_version"] == 1
+
+
+@pytest.mark.django_db
+def test_preextracted_storage_write_failure_never_reports_ready(auth_client, monkeypatch):
+    from apps.library.storage import content_store
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-write-fail")
+
+    def fail_markdown_write(key, text, content_type="text/markdown; charset=utf-8"):
+        if key.endswith(".md"):
+            raise OSError("simulated R2 markdown put failure")
+        return original_put_text(key, text, content_type=content_type)
+
+    original_put_text = content_store.put_text
+    monkeypatch.setattr(content_store, "put_text", fail_markdown_write)
+
+    headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="idem-write-fail-01")
+    resp = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps(
+            {
+                "url": "https://example.org/storage-write-fail",
+                "saved_via": "manual",
+                "preextracted_content": {
+                    "title": "Write failure test",
+                    "access_state": "public_full",
+                    "blocks": [
+                        {"block_type": "paragraph", "plain_text": "Body whose R2 write fails."}
+                    ],
+                },
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="edge-ssot-write-fail",
+        **headers,
+    )
+    assert resp.status_code == 201
+    row = resp.json()["library_item"]
+    assert row["import_status"] != "ready"
+    article = LibraryItem.objects.select_related("article").get(id=row["id"]).article
+    assert not article.r2_markdown_key
+    assert not article.r2_content_key
+    assert article.content_json is None
+    assert auth_client.get(f"/v1/library/items/{row['id']}/content", **headers).status_code == 404
 
 
 @pytest.mark.django_db
@@ -913,6 +1014,11 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
     assert lookup(payload={**base, "url": "https://readable.example.org/other"}).status_code == 404
     assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == content_before
+    # Stale stored Markdown edition must not be replayed as a current readable copy.
+    CanonicalArticle.objects.filter(pk=article.pk).update(content_version=2)
+    assert lookup().status_code == 404
+    CanonicalArticle.objects.filter(pk=article.pk).update(content_version=1)
+    assert lookup().status_code == 200
     content_store.clear_memory()
     CanonicalArticle.objects.filter(pk=article.pk).update(
         content_json=None,
