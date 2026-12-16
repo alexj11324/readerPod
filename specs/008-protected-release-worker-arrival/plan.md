@@ -9,6 +9,8 @@ Use the existing Cloudflare runtime version metadata binding in the Worker-only 
 
 Implement the bounded arrival poll and earlier wall alarm in the existing single-process direct controller, then restore its original absolute 100-second alarm. Budgeting reserves a full first signed HTTP allowance; it cannot guarantee worst-case latency of every provider read. The same Worker version may not handle the next request, so final signed proof and post-proof ownership are still mandatory.
 
+The scheduler can complete a rollout before Django serves HTTP. During the original convergence window, use the existing `/v1/health` route through the still-active Worker to receive shallow Django HTTP success. Revalidate ownership and the actual running image independently; mint tickets only in the existing post-activation path.
+
 ## Change and verification order
 
 1. Add the Worker marker and narrow negative/positive tests. Do not change Django, database schema, release environment, or production permissions.

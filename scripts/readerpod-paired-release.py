@@ -46,6 +46,7 @@ class Reason(StrEnum):
     RECEIPT = "invalid_control_receipt"
     UNCHANGED = "rollback_not_owned"
     EDGE_ARRIVAL = "candidate_edge_version_unconfirmed"
+    DJANGO_HTTP = "candidate_django_http_unconfirmed"
     PROBE_PRIVATE = "proof_not_private"
     PROBE_401 = "proof_http_401"
     PROBE_403 = "proof_http_403"
@@ -137,6 +138,7 @@ class Stage(StrEnum):
     PRE_CONTAINER = "pre_container_position"
     APPLY = "apply_django"
     CONVERGE = "converge_django"
+    DJANGO_HTTP = "await_django_http"
     PRE_ACTIVATE = "pre_worker_position"
     ACTIVATE = "activate_worker"
     ACTIVE = "verify_serving_position"
@@ -242,6 +244,8 @@ DIRECT_ATTEMPT_HTTP_SECONDS = 32
 # Measured propagation still served the old Worker at +14.699s.
 # At most 24s for observations inside the existing 100s proof deadline.
 DIRECT_EDGE_ARRIVAL_SECONDS = 24
+DJANGO_CONVERGENCE_SECONDS = 210
+DJANGO_READINESS_HTTP_SECONDS = 45
 
 
 class ProofBudget:
@@ -281,22 +285,21 @@ def enforce_proof_deadline(budget):
 
 
 @contextmanager
-def enforce_arrival_deadline(budget, deadline):
-    # Use an earlier wall alarm during the unsigned edge observation. DNS and
-    # slow headers need the same protection as the signed proof, not just the
-    # socket timeout. Restore the outer absolute deadline, not its stale timer.
+def enforce_subdeadline(budget, deadline, reason):
+    # A socket timeout alone does not bound DNS or a slow response. Restore
+    # the outer absolute deadline rather than its stale timer.
     delay = deadline - time.monotonic()
-    step_need(delay > 0, Reason.EDGE_ARRIVAL)
+    step_need(delay > 0, reason)
     existing, interval = signal.getitimer(signal.ITIMER_REAL)
     step_need(existing > 0 and interval == 0, Reason.SCOPE)
 
     def expired(_signum, _frame):
-        raise ReleaseStepError(Reason.EDGE_ARRIVAL)
+        raise ReleaseStepError(reason)
 
     previous = signal.signal(signal.SIGALRM, expired)
     try:
         delay = deadline - time.monotonic()
-        step_need(delay > 0, Reason.EDGE_ARRIVAL)
+        step_need(delay > 0, reason)
         signal.setitimer(signal.ITIMER_REAL, delay)
         yield
     finally:
@@ -313,7 +316,7 @@ def await_worker_arrival(gate, worker, budget):
         "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
     })
     deadline = min(time.monotonic() + DIRECT_EDGE_ARRIVAL_SECONDS, budget.deadline - DIRECT_ATTEMPT_HTTP_SECONDS)
-    with enforce_arrival_deadline(budget, deadline):
+    with enforce_subdeadline(budget, deadline, Reason.EDGE_ARRIVAL):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
         while (remaining := deadline - time.monotonic()) > 0:
             try:
@@ -415,7 +418,7 @@ PRELAUNCH_OLD_IMAGE = "sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1
 PRELAUNCH_PREVIOUS_TICKET_EXPIRY = 1797383360
 
 
-def wait_container(gate, plan, worker, image, rollout, seconds=210):
+def wait_container(gate, plan, worker, image, rollout, seconds=DJANGO_CONVERGENCE_SECONDS):
     deadline = time.monotonic() + seconds
     while True:
         current = gate.snapshot(gate.cf)
@@ -431,13 +434,44 @@ def wait_container(gate, plan, worker, image, rollout, seconds=210):
         time.sleep(5)
 
 
+def await_django_http(gate, budget):
+    # Ordinary W0 -> primary -> Django, not Worker-only /health. A successful
+    # socket bind or completed scheduler rollout may precede application HTTP.
+    request = urllib.request.Request(f"https://{gate.OPERATOR_HOST}/v1/health", headers={
+        "Cache-Control": "no-cache", "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
+    })
+    deadline = min(budget.deadline, time.monotonic() + DJANGO_READINESS_HTTP_SECONDS)
+    with enforce_subdeadline(budget, deadline, Reason.TIMEOUT):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
+        try:
+            with opener.open(request, timeout=budget.timeout(DJANGO_READINESS_HTTP_SECONDS)) as response:
+                step_need(response.status == 200
+                          and response.headers.get_all("Age") in (None, ["0"])
+                          and response.headers.get_all("CF-Cache-Status") in (None, ["DYNAMIC"], ["BYPASS"], ["MISS"]),
+                          Reason.DJANGO_HTTP)
+                data = response.read(4097)
+                step_need(len(data) <= 4096, Reason.DJANGO_HTTP)
+                body = json.loads(data)
+                step_need(isinstance(body, dict) and body.keys() == {"status", "service", "version"}
+                          and body["status"] == "ok" and body["service"] == "readerpod-backend"
+                          and isinstance(body["version"], str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", body["version"]),
+                          Reason.DJANGO_HTTP)
+        except (urllib.error.HTTPError, ValueError):
+            raise ReleaseStepError(Reason.DJANGO_HTTP) from None
+
+
+def load_resume_probe():
+    spec=importlib.util.spec_from_file_location("resume_probe",Path(__file__).with_name("readerpod-resume-worker.py"))
+    probe=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    return probe
+
+
 def prove_restored_incumbent(gate,plan,worker,digest):
     # The old ephemeral signed ticket is expired. Corroborate the exact
     # restored fleet with the existing credential-free deep readiness, but
     # do not report it as a new same-source pair receipt.
-    spec=importlib.util.spec_from_file_location("resume_probe",Path(__file__).with_name("readerpod-resume-worker.py"))
-    probe=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
+    probe = load_resume_probe()
     need(probe.await_public_deep(gate), "restored incumbent deep readiness not proven")
     probe.require_running(gate,{**plan,"to_digest":digest},worker)
 
@@ -505,12 +539,19 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                 )
                 step_need(gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id","")), Reason.RECEIPT)
                 stage = Stage.CONVERGE
-                wait_container(gate,plan,old,d1,known_rollout["rollout_id"])
-                stage = Stage.PRE_ACTIVATE
-                check_position(gate,plan,old,d1)
-                owned_revision = current_rollout(old)
+                convergence = ProofBudget(DJANGO_CONVERGENCE_SECONDS)
+                with enforce_proof_deadline(convergence):
+                    wait_container(gate,plan,old,d1,known_rollout["rollout_id"],seconds=convergence.remaining())
+                    stage = Stage.PRE_ACTIVATE
+                    check_position(gate,plan,old,d1)
+                    owned_revision = current_rollout(old)
+                    stage = Stage.DJANGO_HTTP
+                    await_django_http(gate, convergence)
+                    load_resume_probe().require_running(gate, plan, old)
+                    current_rollout(old)
+                    custody.require_current_main(reader, plan["source"])
+                    convergence.remaining()
                 stage = Stage.ACTIVATE
-                custody.require_current_main(reader, plan["source"])
                 activate(w1_infra,w1)
                 stage = Stage.ACTIVE
                 check_position(gate,plan,w1,d1)
