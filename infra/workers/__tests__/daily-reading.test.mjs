@@ -2584,8 +2584,10 @@ async function priorPool(t,n) {
   await f.execute(cycle);
   const prior=await f.read(PUBLISHED_READING_KEY);
   assert.equal(prior.items.length,n);
-  // Only the day marker rolls; body and review timestamps remain real.
+  // Retain body/review timestamps, but roll both parts of the same synthetic
+  // publication epoch; a mismatched current slate must fail closed.
   prior.daily_run_date=aged(1).slice(0,10);
+  prior.recommendations.day=prior.daily_run_date;
   return {prior,f};
 }
 async function nextPool(t,from,n) {
@@ -4114,14 +4116,17 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
   const ordinarySingles=release.items.filter(row=>row.source_domain.startsWith("magazine-"));
   const historicApproved=release.items.find(row=>row.canonical_url===historic.canonical_url);
   assert.ok(historicApproved && historicApproved.catalog_source_id);
+  const currentIndependent=release.items.filter(row=>
+    row.source_domain==="independent-writer.example.org" && membership.has(row.canonical_url));
+  assert.equal(currentIndependent.length,2);
   const approvedOthers=release.items.filter(row=>row!==historicApproved &&
-    !ordinarySingles.includes(row) && membership.has(row.canonical_url));
+    !ordinarySingles.includes(row) && !currentIndependent.includes(row) && membership.has(row.canonical_url));
   const omitted=release.items.find(row=>!membership.has(row.canonical_url));
   // This controlled backend order supplies both pages with real, sufficiently
   // diverse recommendations. A thin page would legitimately exclude even
   // the historical row after applying the actual denominator.
   const backendFirst=[...ordinarySingles.slice(0,27),...approvedOthers.slice(0,4),omitted];
-  const backendNext=[historicApproved,...ordinarySingles.slice(27),...approvedOthers.slice(4)];
+  const backendNext=[historicApproved,...ordinarySingles.slice(27),...approvedOthers.slice(4),...currentIndependent];
   const olderCursor="pg.1.0123456789abcdef01234567."+backendFirst.length;
   const previousIndependent=release.items.filter(row=>
     row.source_domain==="independent-writer.example.org" && !membership.has(row.canonical_url),
