@@ -8,7 +8,6 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
-import feedparser
 import httpx
 from django.db import transaction
 from django.utils import timezone
@@ -494,6 +493,8 @@ def poll_feed_source(
             feed, error_code=f"http_{response.status_code}", now=current_time
         )
 
+    import feedparser
+
     parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
     feed_meta = getattr(parsed, "feed", {}) or {}
     feed_title = (feed_meta.get("title") or "").strip()
@@ -580,6 +581,8 @@ def subscribe_user_to_feed(
                 f"Feed returned HTTP {response.status_code}",
                 error_code=f"http_{response.status_code}",
             )
+        import feedparser
+
         parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
         feed_meta = getattr(parsed, "feed", {}) or {}
         feed_title = (feed_meta.get("title") or "").strip()
