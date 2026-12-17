@@ -594,6 +594,10 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
         )
         store.isAuthenticated = true
+        let alpha = LiveServicesManager.ProductReadLease(subject: "acct-alpha", session: "alpha-1", generation: 1)
+        let beta = LiveServicesManager.ProductReadLease(subject: "acct-beta", session: "beta-1", generation: 2)
+        store.spotlightLeaseProvider = { activeAccount.withLock { $0 == "acct-alpha" ? alpha : ($0 == "acct-beta" ? beta : nil) } }
+        store.acceptSpotlightOwnedItems(store.items, for: alpha)
 
         // 1. Default state: Spotlight OFF (0 indexed), GRDB FTS5 search works immediately.
         XCTAssertFalse(store.isSpotlightIndexingEnabled)
@@ -608,15 +612,13 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:gmail-sec-1"])
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:p1-epub-1"])
 
-        // 3. Metadata update (setTags) updates Spotlight asynchronously off MainActor.
+        // 3. A verified current-account refresh updates metadata; warm persistence cannot.
         store.setTags(["swift6", "spotlight"], for: "lib-fts-1")
-        for _ in 0..<40 {
-            _ = await store.flushSpotlightIndexing()
-            if client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true {
-                break
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        _ = await store.flushSpotlightIndexing()
+        XCTAssertFalse(client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true)
+        let metadataRefresh = try XCTUnwrap(store.acceptSpotlightOwnedItems(store.items, for: alpha))
+        await metadataRefresh.value
+        _ = await store.flushSpotlightIndexing()
         XCTAssertTrue(
             client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true
         )
@@ -683,6 +685,15 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         let afterColdStart = await service.currentIndexedDomainIdentifier()
         XCTAssertNil(afterColdStart)
 
+        // B toggling both public and private indexing cannot relabel the retained A cache.
+        _ = await store.setSpotlightPrivacySettings(enabled: false, includePrivateContent: false)
+        _ = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: false)
+        _ = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: true)
+        XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
+        store.acceptSpotlightOwnedItems(store.items, for: alpha)
+        let staleSettingsOpen = await store.handleSpotlightIdentifier("article:art-fts-2")
+        XCTAssertEqual(staleSettingsOpen, .denied(reason: .articleNotAuthorizedOrMissing, staleSpotlightIdentifier: nil))
+
         // An existing B index remains usable when B has its own Library item.
         let betaDB = try ReaderPodDatabase.inMemory()
         try betaDB.upsert(LocalLibraryRecord(
@@ -694,6 +705,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             spotlightIndexService: service, spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
         )
         betaStore.isAuthenticated = true
+        betaStore.spotlightLeaseProvider = { beta }
+        betaStore.acceptSpotlightOwnedItems(betaStore.items, for: beta)
         _ = await service.reindexLibrary(
             candidates: betaStore.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
             accountID: "acct-beta", isAuthorized: true

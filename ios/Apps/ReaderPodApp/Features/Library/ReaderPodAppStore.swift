@@ -222,6 +222,11 @@ public final class ReaderPodAppStore {
     private let apiClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
     internal let spotlightIndexService: CoreSpotlightIndexService
+    @ObservationIgnored internal var spotlightVerifiedLease: LiveServicesManager.ProductReadLease?
+    @ObservationIgnored internal var spotlightVerifiedItems: [LibraryItemViewModel] = []
+    @ObservationIgnored internal var spotlightLeaseProvider: @MainActor () -> LiveServicesManager.ProductReadLease? = {
+        LiveServicesManager.productReadLease
+    }
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
     @ObservationIgnored internal var activeSpotlightOperationCount: Int = 0
@@ -427,6 +432,8 @@ public final class ReaderPodAppStore {
     public func signOut() async {
         let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
         lastReconciledSpotlightAccountID = nil
+        spotlightVerifiedLease = nil
+        spotlightVerifiedItems = []
         audioPlayer.stop()
         dismissUndo()
         await LiveServicesManager.signOut()
@@ -740,7 +747,13 @@ public final class ReaderPodAppStore {
         await fetchDiscoverFromCloud()
         guard let apiClient else { return }
         do {
+            let spotlightLease = fileOwnerLease
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
+            if let spotlightLease, spotlightLease == currentSpotlightLease {
+                let owned = page.items.map { makeViewModel(from: $0, blocks: []) }
+                    .filter { !Self.isPoisonedGmailLoginItem($0) }
+                acceptSpotlightOwnedItems(owned, for: spotlightLease)
+            }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {

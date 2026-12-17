@@ -21,6 +21,34 @@ public extension ReaderPodAppStore {
         isAuthenticated && hasCompletedOnboarding && activeSpotlightAccountID != nil
     }
 
+    internal var currentSpotlightLease: LiveServicesManager.ProductReadLease? {
+        guard isAuthorizedForSpotlight, let lease = spotlightLeaseProvider(),
+              lease.subject == activeSpotlightAccountID else { return nil }
+        return lease
+    }
+
+    private var currentSpotlightItems: [LibraryItemViewModel] {
+        guard let lease = currentSpotlightLease, lease == spotlightVerifiedLease else { return [] }
+        return spotlightVerifiedItems
+    }
+
+    // Only the active-session Library response may supply articles here, never the merged local cache.
+    @discardableResult
+    internal func acceptSpotlightOwnedItems(
+        _ owned: [LibraryItemViewModel], for lease: LiveServicesManager.ProductReadLease
+    ) -> Task<Void, Never>? {
+        guard currentSpotlightLease == lease else { return nil }
+        spotlightVerifiedLease = lease
+        spotlightVerifiedItems = owned
+        guard isSpotlightIndexingEnabled else { return nil }
+        let candidates = owned.map(CoreSpotlightIndexService.makeCandidate(from:))
+        let service = spotlightIndexService
+        return Task { [weak self] in
+            guard self?.currentSpotlightLease == lease else { return }
+            await service.enqueueArticleBatch(candidates, accountID: lease.subject, isAuthorized: true)
+        }
+    }
+
     /// Synchronizes observable Settings toggle state from the backing `CoreSpotlightIndexService`.
     /// A user mutation that happens while the service read is in flight must win over the stale read.
     func syncSpotlightPreferencesFromService() async {
@@ -52,7 +80,7 @@ public extension ReaderPodAppStore {
             isSpotlightIndexingEnabled: enabled,
             includePrivateNewslettersAndDocs: resolvedIncludePrivate
         )
-        let candidates = items.map(CoreSpotlightIndexService.makeCandidate(from:))
+        let candidates = currentSpotlightItems.map(CoreSpotlightIndexService.makeCandidate(from:))
         let report = await spotlightIndexService.updateSettings(
             newSettings,
             activeAccountID: activeSpotlightAccountID,
@@ -110,17 +138,12 @@ public extension ReaderPodAppStore {
     internal func scheduleSpotlightUpsert(for item: LibraryItemViewModel) {
         let shouldPurgeIfRestricted = item.accessState != .publicFull && item.accessState != .authorizedFull
         guard isSpotlightIndexingEnabled || shouldPurgeIfRestricted else { return }
-        let candidate = CoreSpotlightIndexService.makeCandidate(from: item)
-        let accountID = activeSpotlightAccountID
-        let authorized = isAuthorizedForSpotlight
-        let service = spotlightIndexService
-        Task {
-            await service.enqueueArticleUpsert(
-                candidate,
-                accountID: accountID,
-                isAuthorized: authorized
-            )
+        if shouldPurgeIfRestricted {
+            scheduleSpotlightDelete(canonicalIDs: [item.id, item.articleID])
+            return
         }
+        // Ordinary persistence also handles warm-cache rows; it is never an authority to upsert.
+        // The next verified Library response publishes the current account's actual metadata.
     }
 
     internal func scheduleSpotlightDelete(canonicalIDs: [String]) {
@@ -191,6 +214,10 @@ public extension ReaderPodAppStore {
         isAuthorized: Bool
     ) -> Task<Void, Never>? {
         let service = spotlightIndexService
+        if !isAuthorized || currentSpotlightLease != spotlightVerifiedLease {
+            spotlightVerifiedLease = nil
+            spotlightVerifiedItems = []
+        }
 
         guard isAuthorized, let currentAccountID else {
             return Task {
@@ -235,15 +262,19 @@ public extension ReaderPodAppStore {
     /// SwiftUI article navigation after verifying account authorization and local library membership.
     @discardableResult
     func handleSpotlightIdentifier(_ identifier: String) async -> SpotlightDeepLinkResolution {
+        let lease = currentSpotlightLease
         let indexedDomain = await spotlightIndexService.currentIndexedDomainIdentifier()
         let policy = await spotlightIndexService.currentPolicy()
+        guard lease == currentSpotlightLease else {
+            return .denied(reason: .articleNotAuthorizedOrMissing, staleSpotlightIdentifier: nil)
+        }
         // An OS result arriving after removal is not proof of current Library ownership.
         if isAuthorizedForSpotlight, indexedDomain == nil {
             return await applySpotlightOpenDecision(
                 .deny(.articleNotAuthorizedOrMissing), fallbackStaleIdentifier: nil
             )
         }
-        let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: items)
+        let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: currentSpotlightItems)
 
         let decision = policy.evaluateOpenRequest(
             identifier: identifier,
@@ -258,9 +289,13 @@ public extension ReaderPodAppStore {
     /// Routes an incoming `readerpod://article/<id>` URL using the exact same fail-closed authorization gate.
     @discardableResult
     func handleSpotlightDeepLinkURL(_ url: URL) async -> SpotlightDeepLinkResolution {
+        let lease = currentSpotlightLease
         let indexedDomain = await spotlightIndexService.currentIndexedDomainIdentifier()
         let policy = await spotlightIndexService.currentPolicy()
-        let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: items)
+        guard lease == currentSpotlightLease else {
+            return .denied(reason: .articleNotAuthorizedOrMissing, staleSpotlightIdentifier: nil)
+        }
+        let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: currentSpotlightItems)
 
         let resolution = SpotlightActivityRouter.resolveNavigationTarget(
             from: url,
@@ -289,7 +324,10 @@ public extension ReaderPodAppStore {
     ) async -> SpotlightDeepLinkResolution {
         switch decision {
         case .allow(let articleID, let deepLinkURL):
-            guard let matchedItemID = SpotlightActivityRouter.resolveLibraryItemID(for: articleID, in: items) else {
+            let owned = currentSpotlightItems
+            guard let matchedItemID = SpotlightActivityRouter.resolveLibraryItemID(for: articleID, in: owned),
+                  let confirmed = owned.first(where: { $0.id == matchedItemID }),
+                  items.contains(where: { $0.id == matchedItemID && $0.articleID == confirmed.articleID }) else {
                 if let stale = fallbackStaleIdentifier ?? CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID) {
                     await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
                 }
