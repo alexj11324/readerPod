@@ -253,12 +253,22 @@ export function handleAISummarySseStream(params: {
           );
         }
       } finally {
+        admission.guard.reconcile(admission.reservation.reservationId, {
+          succeeded: false,
+          cancelled: true,
+          reason: "summary_stream_closed_before_upstream",
+        });
         safeClose();
       }
     },
     cancel() {
       closed = true;
       upstreamAbort.abort();
+      admission.guard.reconcile(admission.reservation.reservationId, {
+        succeeded: false,
+        cancelled: true,
+        reason: "summary_stream_cancelled",
+      });
     },
   });
 

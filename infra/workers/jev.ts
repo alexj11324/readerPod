@@ -22,6 +22,7 @@ import editorial from "../../backend/apps/discovery/editorial_topics.json" with 
 import {
   admitEdgeJevCall,
   MICROUSD_PER_USD,
+  reconcileEdgeAdmission,
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import { edgeAIGatewayMetadataFields, type EdgeAIGatewayTrigger } from "./ai/gateway-metadata";
@@ -459,13 +460,22 @@ export async function callJevSystemOne(
   const ledger = options?.preloadedLedger ?? (await readJevBudgetLedger(env, now));
   const estInputTokens = options?.estimatedInputTokens ?? 1_200;
   const projectedCost = estimateJevCostUsd(estInputTokens);
+  if (ledger.estimated_cost_usd + projectedCost > capUsd) {
+    return {
+      ok: false,
+      routeMode: transport.mode,
+      estimatedCostUsd: 0,
+      errorDetail: "budget_exceeded",
+      unavailableReason: "budget_exceeded",
+    };
+  }
   const jevAdmission = admitEdgeJevCall(env, {
     estimatedInputTokens: estInputTokens,
     currentMonthSpendMicroUsd: Math.round(ledger.estimated_cost_usd * MICROUSD_PER_USD),
     monthlyCapMicroUsd: Math.round(capUsd * MICROUSD_PER_USD),
     nowMs: now.getTime(),
   });
-  if (!jevAdmission.allowed || ledger.estimated_cost_usd + projectedCost > capUsd) {
+  if (!jevAdmission.allowed) {
     return {
       ok: false,
       routeMode: transport.mode,
@@ -477,161 +487,180 @@ export async function callJevSystemOne(
 
   const rawModel = (options?.model || env?.JEV_MODEL || DEFAULT_JEV_MODEL).trim();
   const maxRetries = Math.max(0, Math.min(2, options?.maxRetries ?? 1));
+  let meteredInputTokens: number | null = null;
 
-  // Native Cloudflare Workers AI Binding (`env.AI.run("typesafe/jev-1.14.0", { state, questions }, { gateway })`)
-  if (transport.mode === "cloudflare_ai_binding" && env?.AI) {
-    const bindingModel = rawModel.includes("/") ? rawModel : `typesafe/${rawModel}`;
-    let lastErrorDetail = "binding_error";
-    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      try {
-        const raw = await env.AI.run(
-          bindingModel,
-          { state, questions },
-          {
-            gateway: {
-              id: transport.gatewayId,
-              metadata: edgeAIGatewayMetadataFields(
-                options?.action || "discover:jev_system_one",
-                options?.trigger || "system_discover_jev"
-              ),
-            },
+  try {
+    // Native Cloudflare Workers AI Binding (`env.AI.run("typesafe/jev-1.14.0", { state, questions }, { gateway })`)
+    if (transport.mode === "cloudflare_ai_binding" && env?.AI) {
+      const bindingModel = rawModel.includes("/") ? rawModel : `typesafe/${rawModel}`;
+      let lastErrorDetail = "binding_error";
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        try {
+          const raw = await env.AI.run(
+            bindingModel,
+            { state, questions },
+            {
+              gateway: {
+                id: transport.gatewayId,
+                metadata: edgeAIGatewayMetadataFields(
+                  options?.action || "discover:jev_system_one",
+                  options?.trigger || "system_discover_jev"
+                ),
+              },
+            }
+          );
+          const parsed = unwrapBindingResponse(raw);
+          if (!parsed) {
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: 502,
+              errorDetail: "missing_answers_in_binding_response",
+              unavailableReason: "upstream_error",
+            };
           }
-        );
-        const parsed = unwrapBindingResponse(raw);
-        if (!parsed) {
+          const usage = meteredJevUsage(parsed.usage, estInputTokens);
+          const cost = options?.skipBudgetWrite
+            ? estimateJevCostUsd(usage.input_tokens)
+            : await recordJevUsage(env, usage, now);
+          meteredInputTokens = usage.input_tokens;
           return {
-            ok: false,
+            ok: true,
             routeMode: "cloudflare_ai_binding",
-            estimatedCostUsd: 0,
-            httpStatus: 502,
-            errorDetail: "missing_answers_in_binding_response",
-            unavailableReason: "upstream_error",
+            httpStatus: 200,
+            response: { ...parsed, usage },
+            estimatedCostUsd: cost,
           };
-        }
-        const usage = meteredJevUsage(parsed.usage, estInputTokens);
-        const cost = options?.skipBudgetWrite
-          ? estimateJevCostUsd(usage.input_tokens)
-          : await recordJevUsage(env, usage, now);
-        return {
-          ok: true,
-          routeMode: "cloudflare_ai_binding",
-          httpStatus: 200,
-          response: { ...parsed, usage },
-          estimatedCostUsd: cost,
-        };
-      } catch (err) {
-        lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
-        if (isJevBudgetLedgerError(err)) {
-          return {
-            ok: false,
-            routeMode: "cloudflare_ai_binding",
-            estimatedCostUsd: 0,
-            httpStatus: 502,
-            errorDetail: lastErrorDetail,
-            unavailableReason: "upstream_error",
-          };
-        }
-        const lowerErr = lastErrorDetail.toLowerCase();
-        const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
-        const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
-        if (isRateLimit || isOverloaded) {
+        } catch (err) {
+          lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
+          if (isJevBudgetLedgerError(err)) {
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: 502,
+              errorDetail: lastErrorDetail,
+              unavailableReason: "upstream_error",
+            };
+          }
+          const lowerErr = lastErrorDetail.toLowerCase();
+          const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
+          const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
+          if (isRateLimit || isOverloaded) {
+            if (attempt < maxRetries) {
+              await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+              continue;
+            }
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: isOverloaded ? 529 : 429,
+              errorDetail: lastErrorDetail,
+              unavailableReason: isOverloaded ? "overloaded" : "rate_limited",
+            };
+          }
           if (attempt < maxRetries) {
-            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+            await new Promise((resolve) => setTimeout(resolve, 350));
             continue;
           }
-          return {
-            ok: false,
-            routeMode: "cloudflare_ai_binding",
-            estimatedCostUsd: 0,
-            httpStatus: isOverloaded ? 529 : 429,
-            errorDetail: lastErrorDetail,
-            unavailableReason: isOverloaded ? "overloaded" : "rate_limited",
-          };
-        }
-        if (attempt < maxRetries) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          continue;
         }
       }
+      return {
+        ok: false,
+        routeMode: "cloudflare_ai_binding",
+        estimatedCostUsd: 0,
+        httpStatus: 502,
+        errorDetail: lastErrorDetail,
+        unavailableReason: "upstream_error",
+      };
     }
-    return {
-      ok: false,
-      routeMode: "cloudflare_ai_binding",
-      estimatedCostUsd: 0,
-      httpStatus: 502,
-      errorDetail: lastErrorDetail,
-      unavailableReason: "upstream_error",
-    };
-  }
 
-  // Direct TypeSafe HTTP fallback (standalone dev / tests)
-  const model = rawModel.replace(/^typesafe\//, "");
-  const timeoutMs = Math.max(500, Math.min(20_000, options?.timeoutMs ?? DEFAULT_JEV_TIMEOUT_MS));
-  const payload = JSON.stringify({ model, state, questions });
+    // Direct TypeSafe HTTP fallback (standalone dev / tests)
+    const model = rawModel.replace(/^typesafe\//, "");
+    const timeoutMs = Math.max(500, Math.min(20_000, options?.timeoutMs ?? DEFAULT_JEV_TIMEOUT_MS));
+    const payload = JSON.stringify({ model, state, questions });
 
-  let lastReason: JevCallOutcome["unavailableReason"] = "upstream_error";
-  let lastHttpStatus: number | undefined;
-  let lastErrorDetail: string | undefined;
+    let lastReason: JevCallOutcome["unavailableReason"] = "upstream_error";
+    let lastHttpStatus: number | undefined;
+    let lastErrorDetail: string | undefined;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(transport.endpoint, {
-        method: "POST",
-        signal: controller.signal,
-        headers: transport.headers,
-        body: payload,
-      });
-      lastHttpStatus = resp.status;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(transport.endpoint, {
+          method: "POST",
+          signal: controller.signal,
+          headers: transport.headers,
+          body: payload,
+        });
+        lastHttpStatus = resp.status;
 
-      if (resp.ok) {
-        const data = (await resp.json()) as JevSystemOneResponse;
-        if (!data || typeof data !== "object" || !data.answers || typeof data.answers !== "object") {
+        if (resp.ok) {
+          const data = (await resp.json()) as JevSystemOneResponse;
+          if (!data || typeof data !== "object" || !data.answers || typeof data.answers !== "object") {
+            return {
+              ok: false,
+              routeMode: transport.mode,
+              estimatedCostUsd: 0,
+              httpStatus: resp.status,
+              unavailableReason: "upstream_error",
+              errorDetail: "missing_answers_object",
+            };
+          }
+          const usage = meteredJevUsage(
+            {
+              input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
+              output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
+            },
+            estInputTokens
+          );
+          const cost = options?.skipBudgetWrite
+            ? estimateJevCostUsd(usage.input_tokens)
+            : await recordJevUsage(env, usage, now);
+          meteredInputTokens = usage.input_tokens;
+          return {
+            ok: true,
+            routeMode: transport.mode,
+            httpStatus: resp.status,
+            response: {
+              model: data.model || model,
+              answers: data.answers,
+              usage,
+            },
+            estimatedCostUsd: cost,
+          };
+        }
+
+        const rawErr = await resp.text().catch(() => "");
+        lastErrorDetail = rawErr.slice(0, 240);
+
+        if (resp.status === 429 || resp.status === 529) {
+          const isOverloaded = resp.status === 529;
+          lastReason = isOverloaded ? "overloaded" : "rate_limited";
+          if (attempt < maxRetries) {
+            const retryAfter = resp.headers.get("Retry-After");
+            const delayMs = retryAfter
+              ? parseRetryAfterMs(retryAfter)
+              : Math.min(3_000, 600 * (attempt + 1));
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          }
           return {
             ok: false,
             routeMode: transport.mode,
             estimatedCostUsd: 0,
             httpStatus: resp.status,
-            unavailableReason: "upstream_error",
-            errorDetail: "missing_answers_object",
+            errorDetail: lastErrorDetail,
+            unavailableReason: lastReason,
           };
         }
-        const usage = meteredJevUsage(
-          {
-            input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
-            output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
-          },
-          estInputTokens
-        );
-        const cost = options?.skipBudgetWrite
-          ? estimateJevCostUsd(usage.input_tokens)
-          : await recordJevUsage(env, usage, now);
-        return {
-          ok: true,
-          routeMode: transport.mode,
-          httpStatus: resp.status,
-          response: {
-            model: data.model || model,
-            answers: data.answers,
-            usage,
-          },
-          estimatedCostUsd: cost,
-        };
-      }
 
-      const rawErr = await resp.text().catch(() => "");
-      lastErrorDetail = rawErr.slice(0, 240);
-
-      if (resp.status === 429 || resp.status === 529) {
-        const isOverloaded = resp.status === 529;
-        lastReason = isOverloaded ? "overloaded" : "rate_limited";
-        if (attempt < maxRetries) {
-          const retryAfter = resp.headers.get("Retry-After");
-          const delayMs = retryAfter
-            ? parseRetryAfterMs(retryAfter)
-            : Math.min(3_000, 600 * (attempt + 1));
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (resp.status >= 500 && attempt < maxRetries) {
+          lastReason = "upstream_error";
+          await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
           continue;
         }
         return {
@@ -640,56 +669,58 @@ export async function callJevSystemOne(
           estimatedCostUsd: 0,
           httpStatus: resp.status,
           errorDetail: lastErrorDetail,
-          unavailableReason: lastReason,
-        };
-      }
-
-      if (resp.status >= 500 && attempt < maxRetries) {
-        lastReason = "upstream_error";
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
-        continue;
-      }
-      return {
-        ok: false,
-        routeMode: transport.mode,
-        estimatedCostUsd: 0,
-        httpStatus: resp.status,
-        errorDetail: lastErrorDetail,
-        unavailableReason: "upstream_error",
-      };
-    } catch (err) {
-      if (isJevBudgetLedgerError(err)) {
-        clearTimeout(timer);
-        return {
-          ok: false,
-          routeMode: transport.mode,
-          estimatedCostUsd: 0,
-          httpStatus: lastHttpStatus,
-          errorDetail: err.message.slice(0, 240),
           unavailableReason: "upstream_error",
         };
+      } catch (err) {
+        if (isJevBudgetLedgerError(err)) {
+          clearTimeout(timer);
+          return {
+            ok: false,
+            routeMode: transport.mode,
+            estimatedCostUsd: 0,
+            httpStatus: lastHttpStatus,
+            errorDetail: err.message.slice(0, 240),
+            unavailableReason: "upstream_error",
+          };
+        }
+        const isTimeout =
+          err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+        lastReason = isTimeout ? "timeout" : "upstream_error";
+        lastErrorDetail = err instanceof Error ? err.message.slice(0, 200) : "fetch_error";
+        if (attempt < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          continue;
+        }
+      } finally {
+        clearTimeout(timer);
       }
-      const isTimeout =
-        err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
-      lastReason = isTimeout ? "timeout" : "upstream_error";
-      lastErrorDetail = err instanceof Error ? err.message.slice(0, 200) : "fetch_error";
-      if (attempt < maxRetries) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        continue;
-      }
-    } finally {
-      clearTimeout(timer);
+    }
+
+    return {
+      ok: false,
+      routeMode: transport.mode,
+      estimatedCostUsd: 0,
+      httpStatus: lastHttpStatus,
+      errorDetail: lastErrorDetail,
+      unavailableReason: lastReason,
+    };
+  } finally {
+    if (meteredInputTokens !== null) {
+      reconcileEdgeAdmission(jevAdmission.handle, {
+        actualUnits: meteredInputTokens,
+        succeeded: true,
+        reason: "jev_system_one_ok",
+        nowMs: now.getTime(),
+      });
+    } else {
+      reconcileEdgeAdmission(jevAdmission.handle, {
+        succeeded: false,
+        cancelled: true,
+        reason: "jev_system_one_failed",
+        nowMs: now.getTime(),
+      });
     }
   }
-
-  return {
-    ok: false,
-    routeMode: transport.mode,
-    estimatedCostUsd: 0,
-    httpStatus: lastHttpStatus,
-    errorDetail: lastErrorDetail,
-    unavailableReason: lastReason,
-  };
 }
 
 export interface JevArticleIntelInput {
