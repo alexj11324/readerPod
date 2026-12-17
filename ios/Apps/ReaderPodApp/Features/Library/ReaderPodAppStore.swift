@@ -2014,7 +2014,7 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func markExtractionFailed(
+    func markExtractionFailed(
         targetID: String,
         fallbackLocalID: String,
         error: ExtractionError,
@@ -2025,22 +2025,27 @@ public final class ReaderPodAppStore {
         }
         let reason = error.localizedDescription
         let owner = LiveServicesManager.currentUserID
-        var preserveDurableSavedState = false
         var ownedEditionNoLongerReadable = false
         if case .publisherRestricted = error, initial.hasVerifiedSavedWebBody {
-            preserveDurableSavedState = true
-        }
-        if preserveDurableSavedState,
-           let owner, let apiClient,
-           let owned = try? await apiClient.getLibraryItem(itemID: initial.id) {
-            guard owner == LiveServicesManager.currentUserID else { return }
-            if owned.id == initial.id {
-                if owned.articleID == initial.articleID, owned.article.id == initial.articleID,
-                   owned.article.contentVersion == initial.contentVersion, owned.importStatus == .ready,
-                   owned.article.accessState == .publicFull || owned.article.accessState == .authorizedFull {
-                    return
-                }
+            // Refusal at the origin does not change the existing saved presentation. Only
+            // an authoritative answer about this Library item can replace that state.
+            guard let owner, let apiClient else { return }
+            do {
+                let owned = try await apiClient.getLibraryItem(itemID: initial.id)
+                guard owner == LiveServicesManager.currentUserID, owned.id == initial.id else { return }
+                // A pending, mismatched or source-unavailable DTO says nothing about revocation
+                // of the loaded edition. Never promote data from that response into the old copy.
+                guard owned.articleID == initial.articleID, owned.article.id == initial.articleID,
+                      owned.article.contentVersion == initial.contentVersion, owned.importStatus == .ready,
+                      owned.article.accessState == .paywallPreview,
+                      owned.article.fallbackReason == "owner_paywall_policy" else { return }
                 ownedEditionNoLongerReadable = true
+            } catch ReaderPodAPIError.serverError(let status, let error)
+                where status == 404 && error.code == "not_found" && error.message == "Library item not found." {
+                // Exact Django Library refusal, not a generic gateway or publisher 404.
+                ownedEditionNoLongerReadable = true
+            } catch {
+                return
             }
         }
         guard owner == LiveServicesManager.currentUserID,
@@ -2051,14 +2056,10 @@ public final class ReaderPodAppStore {
         if case .publisherRestricted = error, updated.sourceType == .web {
             updated.recordVerifiedPublisherRestriction()
             if ownedEditionNoLongerReadable {
-                // This is the authenticated Library decision, not a statement about the publisher.
                 updated.fallbackReason = "article_public_access_unverified"
             }
             items[idx] = updated
-            // Origin refusal alone cannot permanently revoke an existing saved edition.
-            if !preserveDurableSavedState || ownedEditionNoLongerReadable {
-                persist(updated, includeContent: false)
-            }
+            persist(updated, includeContent: false)
             if showBanner { bannerMessage = "Couldn't extract article: \(reason)" }
             return
         }

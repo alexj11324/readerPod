@@ -89,6 +89,47 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ]
     }
 
+    @MainActor
+    func testSavedSingleBlockSurvivesOriginRefusalWithoutLibraryReadTransport() async throws {
+        let body = [ContentBlock(
+            locatorID: "saved-edition", position: 0, blockType: "paragraph",
+            plainText: "A complete short article already saved in the Library."
+        )]
+        var item = makeSampleLibraryItem(
+            id: "saved-short-edition",
+            canonicalURL: "https://example.com/saved-short-edition",
+            sourceDomain: "example.com", title: "Saved short edition", authors: ["Example Author"],
+            accessState: .publicFull, blocks: body
+        )
+        item.bodyCompleteness = .full
+        item.importStatus = "ready"
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), seedItems: [item], apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        XCTAssertTrue(try XCTUnwrap(store.item(for: item.id)).hasVerifiedSavedWebBody)
+        await store.markExtractionFailed(
+            targetID: item.id, fallbackLocalID: item.id, error: .publisherRestricted, showBanner: false
+        )
+        let saved = try XCTUnwrap(store.item(for: item.id))
+        XCTAssertEqual(saved.importStatus, "ready")
+        XCTAssertEqual(saved.readerPresentationAccess, .publicFull)
+        XCTAssertEqual(saved.contentVersion, item.contentVersion)
+        XCTAssertEqual(saved.blocks, body)
+
+        item.bodyCompleteness = .partial
+        let partialStore = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), seedItems: [item], apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        await partialStore.markExtractionFailed(
+            targetID: item.id, fallbackLocalID: item.id, error: .publisherRestricted, showBanner: false
+        )
+        let restricted = try XCTUnwrap(partialStore.item(for: item.id))
+        XCTAssertTrue(restricted.suppressesReaderBody)
+        XCTAssertEqual(restricted.fallbackReason, "publisher_restricted")
+    }
+
     // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
 
     func testPaywallPreviewHandoffSectionSnapshot() throws {
