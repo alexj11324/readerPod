@@ -30,11 +30,18 @@ export interface ManualDiscoverCollectionJob {
 export type ManualDiscoverCollectionMessage = ManualDiscoverCollectionJob & { proof?: string };
 type Entry = { kind: "source" | "author"; reference: string };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
+type Settlement = Entry & {
+  outcome: "not_attempted" | "failed" | "zero" | "observed" | "unchanged" | "no_eligible_items";
+  stage: "admission" | "capture" | "catalog";
+};
 type Position = {
   cursor: number; offset: number; indexPage?: number; acknowledged: number; observed: number; unsuccessful: number;
   authorsAccepted: number; authorsSkipped: number;
+  settlements?: Settlement[];
+  pageEvidence?: { observed: boolean; failed: boolean };
+  pendingSettlement?: Entry & { stage: "catalog" };
 };
-type Capture = { outcome: string; items: DiscoverCatalogArticle[]; indexContinuation?: IndexCaptureContinuation };
+type Capture = { outcome: string; verifiedEmpty?: boolean; items: DiscoverCatalogArticle[]; indexContinuation?: IndexCaptureContinuation };
 const sourcePageKey = (cursor: number, page: number) => page ? cursor + "-index-" + page : String(cursor);
 type StopCheckpoint = {
   kind: "origin_authority_unavailable" | "expired_reconciled";
@@ -331,7 +338,7 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
     const stored = await bucket.get(location);
     if (stored && !stored.etag) throw new Error("manual_position_unbound");
     const position = await stored?.json<Position>() ??
-      { cursor: 0, offset: 0, acknowledged: 0, observed: 0, unsuccessful: 0, authorsAccepted: 0, authorsSkipped: 0 };
+      { cursor: 0, offset: 0, acknowledged: 0, observed: 0, unsuccessful: 0, authorsAccepted: 0, authorsSkipped: 0, settlements: [] };
     if (!Number.isSafeInteger(position.cursor) || position.cursor < 0 || position.cursor > plan.entries.length ||
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
     const page = position.indexPage ?? 0;
@@ -349,15 +356,30 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
       return "complete";
     }
     if (!resumeOpen(job)) return "expired";
+    const checkpoint = async (next: Position) => {
+      if (!await bucket.put(location, JSON.stringify(next), {
+        ...objectOptions, onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
+      })) throw new Error("manual_position_race");
+    };
+    const record = (outcome: Settlement["outcome"], stage: Settlement["stage"]) =>
+      position.settlements?.push({ ...entry, outcome, stage });
     let continuationDelay = 2;
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
         () => resumeOpen(job), () => authorizeFreshOrigin(env, job));
       if (result !== "continue") {
+        const outcome = result.outcome;
+        if (outcome === "origin_cooldown" || outcome === "not_attempted") record("not_attempted", "admission");
+        else if (outcome === "catalog_rejected") record("failed", "catalog");
+        else if (outcome === "unchanged") record("unchanged", "capture");
+        else if (outcome === "verified_empty_feed") record("zero", "capture");
+        else if (outcome === "no_recent_items") record("no_eligible_items", "capture");
+        else if (outcome === "processed") record("observed", "catalog");
+        else record("failed", "capture");
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
         position.authorsSkipped += result.skipped ?? 0;
-        if (!["processed","unchanged","no_recent_items"].includes(result.outcome)) position.unsuccessful++;
+        if (!["processed","unchanged","no_recent_items","verified_empty_feed"].includes(result.outcome)) position.unsuccessful++;
       }
     } else {
       const pageKey = sourcePageKey(position.cursor, page);
@@ -373,12 +395,17 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
       if (!Array.isArray(capture.items) || position.offset > capture.items.length) throw new Error("invalid_manual_capture");
+      const before = { ...position };
       if (position.offset === 0) position.observed += capture.items.length;
       const batch = capture.items.slice(position.offset, position.offset + 25);
       if (batch.length) {
         const key = syncKey(job.run_id, pageKey, position.offset);
         const completed = await readCatalogSyncSuccessRecord(env, key);
         if (!completed) {
+          if (position.settlements && !before.pendingSettlement) {
+            if (!resumeOpen(job)) return "expired";
+            await checkpoint({ ...before, pendingSettlement: { ...entry, stage: "catalog" } });
+          }
           const sentKey = prefix + "sent-" + pageKey + "-" + position.offset;
           if (!await bucket.get(sentKey)) {
             const sent = await enqueueDiscoverCatalogPgSync(env, {
@@ -393,15 +420,28 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
         }
         if (completed.run_date !== job.day || completed.item_count !== batch.length ||
             completed.items_fingerprint !== await catalogItemsFingerprint(batch)) throw new Error("manual_catalog_receipt_mismatch");
+        delete position.pendingSettlement;
         position.acknowledged += batch.length;
         position.offset += batch.length;
       }
       if (position.offset >= capture.items.length) {
+        const evidence = {
+          observed: !!position.pageEvidence?.observed || capture.items.length > 0,
+          failed: !!position.pageEvidence?.failed || (capture.outcome !== "captured" && capture.outcome !== "source_changed"),
+        };
         if (capture.indexContinuation?.pending.length) {
+          if (position.settlements) position.pageEvidence = evidence;
           position.indexPage = page + 1;
           if (!capture.items.length) continuationDelay = 45;
         } else {
-          if (capture.outcome !== "captured") position.unsuccessful++;
+          if (evidence.failed) record("failed", "capture");
+          else if (capture.outcome === "source_changed") {
+            record(page === 0 ? "not_attempted" : "failed", page === 0 ? "admission" : "capture");
+          } else if (evidence.observed) record("observed", "catalog");
+          else if (page === 0 && capture.verifiedEmpty) record("zero", "capture");
+          else record("no_eligible_items", "capture");
+          if (capture.outcome !== "captured" || evidence.failed) position.unsuccessful++;
+          delete position.pageEvidence;
           position.cursor++;
           delete position.indexPage;
         }
@@ -409,9 +449,7 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
       }
     }
     if (!resumeOpen(job)) return "expired";
-    if (!await bucket.put(location, JSON.stringify(position), {
-      ...objectOptions, onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
-    })) throw new Error("manual_position_race");
+    await checkpoint(position);
     await env.IMPORT_QUEUE.send(job, { delaySeconds: continuationDelay });
     return "advanced";
   } catch (error) {

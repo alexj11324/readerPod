@@ -177,8 +177,10 @@ test("a sealed operator run retains only its original scope after the assertion 
     if(jwks) { assert.equal(withdrawn,false,"no new identity check after admission");return jwks; }
     if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source,
       {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second",is_withdrawn:withdrawn},
+      {...source,slug:"failed-source",name:"Failed fixture journal",feed_url:feed+"?edition=failed"},
     ]});
     fetched.push(url);
+    if(url===feed+"?edition=failed") return new Response(null,{status:503});
     assert.equal(url,feed,"withdrawn source cannot be fetched");
     return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
   });
@@ -186,20 +188,26 @@ test("a sealed operator run retains only its original scope after the assertion 
   assert.deepEqual(await (await bucket.get(prefix+"request.json")).json(),job);
   assert.deepEqual(await (await bucket.get(root+"active.json")).json(),job);
   assert.ok(queued.every(x=>!x.proof));
-  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,2);
+  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,3);
   const firstOutcome=await (await bucket.get(prefix+"position.json")).json();
   t.mock.timers.setTime(now+16*60_000);
   withdrawn=true;
   assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
   assert.equal(await runManualDiscoverCollection(env,job),"complete");
-  assert.deepEqual(fetched,[feed]);
+  assert.deepEqual(fetched,[feed,feed+"?edition=failed"]);
   const complete=await (await bucket.get(prefix+"complete.json")).json();
-  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+1);
+  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+2);
+  assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
+    [["zero","capture"],["not_attempted","admission"],["failed","capture"]]);
+  const { inspectManualReceipt } = await import("../../../scripts/readerpod-manual-verify-receipt.mjs");
+  const proof=await inspectManualReceipt({day:job.day, run:job.run_id, read:async key=>(await bucket.get(key))?.json()});
+  assert.deepEqual(proof.settlements,complete.settlements);
   assert.equal(complete.paid_dispatches,0);
   assert.equal(complete.published_by_this_run,false);
 });
 
-test("a planned author starts only after fresh owner proof and keeps its scheduled compatibility across midnight", async t=>{
+for(const mode of ["ordinary","empty","unusable-entry","continued","continued-items"]) test("a planned author stays scoped across midnight: "+mode, async t=>{
   const {env,bucket,queued}=fixture();
   env.DISCOVER_DAILY_AUTHOR_RSS="true";
   const start=Date.parse(issued.slice(0,10)+"T23:59:20Z");
@@ -232,7 +240,14 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
     }
     assert.equal(url,authorUrl);
     authorReads++;
-    return new Response("<rss><channel><title>Fixture Writer</title>"+
+    if(mode!=="ordinary" && mode!=="continued-items") {
+      const shape=mode==="unusable-entry"?"<item><title>Actual entry has no link</title></item>":
+        mode==="continued"?'<atom:link rel="next" href="https://author.example.org/page2"/>':"";
+      return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture Writer</title>'+shape+'</channel></rss>',
+        {headers:{"content-type":"application/rss+xml"}});
+    }
+    const continuation=mode==="continued-items"?'<atom:link rel="next" href="https://author.example.org/page2"/>':"";
+    return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture Writer</title>'+continuation+
       "<item><title>Current synthetic author story</title><link>https://author.example.org/current</link><pubDate>"+
       new Date(Date.now()-3600_000).toUTCString()+"</pubDate></item>"+
       "<item><title>Older than eligible arrival window</title><link>https://author.example.org/old</link><pubDate>"+
@@ -245,9 +260,11 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
   assert.notEqual(today(),job.day);
   for(let i=0;i<6 && queued.length;i++) await runManualDiscoverCollection(env,queued.shift());
   const done=await (await bucket.get("discover/manual-collection/v1/"+job.day+"/"+job.run_id+"/complete.json")).json();
-  assert.equal(done.authorsAccepted,1);
+  assert.equal(done.authorsAccepted,(mode==="ordinary" || mode==="continued-items")?1:0);
   assert.equal(done.paid_dispatches,0);
-  assert.deepEqual([publisherReads,authorReads,authorPosts],[1,1,1]);
+  assert.deepEqual([publisherReads,authorReads,authorPosts],[1,1,(mode==="ordinary" || mode==="continued-items")?1:0]);
+  const outcome={ordinary:"observed",empty:"zero","unusable-entry":"no_eligible_items",continued:"failed","continued-items":"failed"}[mode];
+  assert.deepEqual(done.settlements.map(({outcome})=>outcome),["zero",outcome]);
 });
 
 for (const crossing of [false,true]) test(
@@ -336,7 +353,10 @@ for (const crossing of [false,true]) test(
   assert.equal(starterAck,1);
   assert.equal(starterRetries,0);
   assert.equal((await (await bucket.get(prefix+"capture-0.json")).json()).items.length,51);
-  assert.equal(await bucket.get(prefix+"position.json"),null);
+  const waiting = await (await bucket.get(prefix+"position.json")).json();
+  assert.deepEqual([waiting.cursor,waiting.offset,waiting.observed,waiting.acknowledged],[0,0,0,0]);
+  assert.equal(waiting.pendingSettlement.stage,"catalog");
+  assert.deepEqual(waiting.settlements,[]);
   assert.equal(inserted.size,0);
   if (crossing) {
     t.mock.timers.setTime(Date.parse(fixtureTime)+65_000);
@@ -364,6 +384,7 @@ for (const crossing of [false,true]) test(
   const receipt=await (await bucket.get(prefix+"complete.json")).json();
   assert.equal(receipt.observed,51);
   assert.equal(receipt.acknowledged,51);
+  assert.deepEqual(receipt.settlements.map(({outcome,stage})=>[outcome,stage]),[["observed","catalog"]]);
   assert.equal(receipt.published_by_this_run,false);
   assert.equal(receipt.paid_dispatches,0);
   assert.equal(origins,1);assert.equal(sent.size,3);assert.equal(posts,7);assert.equal(delivered,51);
@@ -375,7 +396,7 @@ for (const crossing of [false,true]) test(
   assert.equal(origins,1);
 });
 
-const indexedScenarios=["ordinary","withdrawn","expired"];
+const indexedScenarios=["ordinary","partial-sample","no-eligible-links","negative-resolve","withdrawn","expired"];
 if (process.env.READERPOD_TEST_LOCAL_INDEXED_D) indexedScenarios.push("paired-final","paired-unfinished");
 for(const scenario of indexedScenarios) test("manual index preserves exact page receipts; "+scenario, async t=>{
   const paired=scenario.startsWith("paired-");
@@ -409,10 +430,15 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
     if(proof)return proof;
     if(u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory"||
        u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states")return Response.json({sources:[{...source,is_withdrawn:withdraw}]});
-    if(u===index.feedUrl){samples++;return Response.json({feed:cards});}
+    if(u===index.feedUrl){
+      samples++;
+      if(scenario==="no-eligible-links") return Response.json({feed:[{...cards[0],post:{...cards[0].post,embed:{external:{title:"Other host",uri:"https://not-enrolled.example/story"}}}}]});
+      return Response.json({feed:scenario==="partial-sample"?[...cards,{post:{}}]:cards});
+    }
     if(shorts.includes(u)){
       assert.equal(init.method,"HEAD");assert.equal(init.redirect,"manual");
       calls.push(u);
+      if(scenario==="negative-resolve" && shorts.indexOf(u)>=12) return new Response(null,{status:404});
       return new Response(null,{status:302,headers:{location:resolved[shorts.indexOf(u)]}});
     }
     assert.equal(u,env.BACKEND_ORIGIN+"/v1/discover/catalog/upsert-batch","never fetch resolved publisher articles");
@@ -433,6 +459,15 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
     }
     return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
   });
+  if(scenario==="no-eligible-links"){
+    assert.equal(await runManualDiscoverCollection(env,authorized(req)),"advanced");
+    assert.equal(await runManualDiscoverCollection(env,req),"complete");
+    const done=await (await bucket.get(prefix+"complete.json")).json();
+    assert.deepEqual(done.settlements.map(({outcome,stage})=>[outcome,stage]),[["no_eligible_items","capture"]]);
+    assert.equal(done.unsuccessful,0);
+    assert.equal(persisted.size,0);
+    return;
+  }
   assert.equal(await runManualDiscoverCollection(env,authorized(req)),"awaiting_catalog");
   const staged=await (await bucket.get(prefix+"capture-0.json")).json();
   assert.equal(staged.items.length,direct.length+12);
@@ -492,6 +527,11 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
         assert.equal((await (await bucket.get(activeKey)).json()).run_id,newRun.run_id);
         const hold=await (await bucket.get(prefix+"hold.json")).json();
         assert.deepEqual([hold.kind,hold.cursor,hold.index_page],["expired_reconciled",0,1]);
+        assert.equal((await oldPosition.json()).pendingSettlement.stage,"catalog");
+        const {inspectManualReceipt}=await import("../../../scripts/readerpod-manual-verify-receipt.mjs");
+        const summary=await inspectManualReceipt({day:req.day,run:req.run_id,read:async key=>(await bucket.get(key))?.json()});
+        assert.equal(summary.state,"terminal_expired_reconciled");
+        assert.equal(summary.pendingSettlement,undefined,"settled expiry is never still waiting on an ACK");
         await worker.queue({queue:"readerpod-import-jobs",messages:[{
           body:req,attempts:1,ack(){ack++;},retry(){assert.fail("old replay must not retry");},
         }]},env,ctx);
@@ -550,8 +590,11 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
   }
   const complete=await (await bucket.get(prefix+"complete.json")).json();
   assert.deepEqual([complete.acknowledged,complete.observed,complete.paid_dispatches,complete.published_by_this_run],
-    [46,46,0,false]);
-  assert.deepEqual(persisted,new Set([...direct,...resolved]));
-  assert.equal(rows.size,3); assert.equal(samples,1); assert.deepEqual(calls,shorts);
+    scenario==="negative-resolve"?[43,43,0,false]:[46,46,0,false]);
+  assert.deepEqual(persisted,new Set([...direct,...(scenario==="negative-resolve"?resolved.slice(0,12):resolved)]));
+  assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
+    scenario==="partial-sample"?[["failed","capture"]]:[["observed","catalog"]]);
+  assert.equal(complete.unsuccessful,scenario==="partial-sample"?1:0);
+  assert.equal(rows.size,scenario==="negative-resolve"?2:3); assert.equal(samples,1); assert.deepEqual(calls,shorts);
   assert.strictEqual(await bucket.get(edition),unchanged[0]);assert.strictEqual(await bucket.get(daily),unchanged[1]);
 });
