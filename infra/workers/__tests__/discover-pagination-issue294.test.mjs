@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
@@ -490,10 +491,12 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
     try {
       setClerkJwtVerifierForTests(async token =>
         token === "clerk-local-fixture" ? { ok: true, sub: "reader_294" } : { ok: false, reason: "invalid" });
-      setContainerFetchForTests(async () => Response.json(
-        { section_key: "for_you", title: "For You", cards: items.slice(0, 10), next_cursor: null },
-        { headers: { "X-ReaderPod-Discover-Policy": "completed-v3" } },
-      ));
+      setContainerFetchForTests(async req =>
+        existingOwnerReceipt(req, "Bearer clerk-local-fixture") ?? Response.json(
+          { section_key: "for_you", title: "For You", cards: items.slice(0, 10), next_cursor: null },
+          { headers: { "X-ReaderPod-Discover-Policy": "completed-v3" } },
+        )
+      );
       const response = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/sections/for_you?limit=10", {
           headers: { Authorization: "Bearer clerk-local-fixture" },

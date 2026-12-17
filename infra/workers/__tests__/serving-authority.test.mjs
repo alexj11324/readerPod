@@ -304,3 +304,105 @@ test("physical retraction requires a typed current exact source+article revocati
   f.check = () => Response.json(page([a]),{headers:{...headers,Age:"10"}});
   await assert.rejects(() => explicitlyRevokedArticles(f.env,f.items), /invalid_reading_catalog_verification/);
 });
+
+test("servingAuthority shares one rss-only R2 read across mixed imported and daily lanes", async t => {
+  const { servingAuthority } = await import("../serving-authority.ts");
+  const { DISCOVER_CATALOG_R2_KEY } = await import("../discover-metadata.ts");
+  const { sourceStateDigest } = await import("../discover.ts");
+  const f = mounted(t, 2);
+  const dailyItem = f.items[1];
+  delete dailyItem.catalog_source_id;
+  const feedUrl = `https://${dailyItem.source_domain}/feed.xml`;
+  const sourceRow = {
+    slug: dailyItem.source_slug,
+    name: dailyItem.source_name,
+    domain: dailyItem.source_domain,
+    feed_url: feedUrl,
+    adapter: "rss",
+    source_category: "independent_blog",
+    topics: ["science"],
+    is_active: true,
+    is_withdrawn: false,
+  };
+  dailyItem.daily_feed_key = sourceStateDigest({
+    slug: sourceRow.slug,
+    name: sourceRow.name,
+    domain: sourceRow.domain,
+    feedUrl,
+    adapter: "rss",
+    isActive: true,
+  });
+  let rssOnlyReads = 0;
+  const origGet = f.env.CONTENT_BUCKET.get;
+  f.env.CONTENT_BUCKET.get = async key => {
+    if (key === "discover/rss-only/v1.json") {
+      rssOnlyReads += 1;
+      return { key, etag: '"e1"', json: async () => [] };
+    }
+    if (key === DISCOVER_CATALOG_R2_KEY) {
+      return {
+        key,
+        etag: '"raw-1"',
+        version: "v1",
+        size: 100,
+        uploaded: new Date(),
+        json: async () => ({
+          version: 1,
+          generated_at: f.snapshot.generated_at,
+          run_completed_at: f.snapshot.run_completed_at,
+          daily_run_date: f.snapshot.daily_run_date,
+          items: [dailyItem],
+        }),
+      };
+    }
+    return origGet(key);
+  };
+  const origCheck = f.check;
+  f.check = (input, init) => {
+    if (String(input).endsWith("/v1/discover/catalog/source-directory")) {
+      return Response.json({ ok: true, sources: [sourceRow] });
+    }
+    return origCheck(input, init);
+  };
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/v1/discover/catalog/reading-candidates") || url.endsWith("/v1/discover/catalog/source-directory")) {
+      return f.check(input, init);
+    }
+    f.unexpected++;
+    throw Error("Unexpected fetch: " + url);
+  };
+  const check = await servingAuthority(f.env, f.snapshot, f.items);
+  assert.ok(check);
+  assert.equal(check(f.items[0]), true);
+  assert.equal(check(f.items[1]), true);
+  assert.equal(rssOnlyReads, 1, "mixed imported + daily authority lanes must share one per-request rss-only read");
+});
+
+test("signed-in Discover refresh succeeds via traced verify POST, invalid token fails 401 before catalog POST, and signed-out #307 init denies 401", async t => {
+  const f = mounted(t, 4);
+  const signedRefresh = await f.request("discover/feed?limit_per_section=8&refresh=1", bearer);
+  assert.equal(signedRefresh.status, 200);
+  assert.equal(signedRefresh.data.home_read_policy, "completed-v3");
+  assert.equal(signedRefresh.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(signedRefresh.headers.get("Vary"), "Authorization");
+  assert.equal(f.grant.calls.length, 1);
+
+  let deniedBackendCalls = 0;
+  setContainerFetchForTests(async () => {
+    deniedBackendCalls++;
+    return Response.json({ code: "unexpected_private_backend" }, { status: 500 });
+  });
+  const callsBeforeDenied = f.grant.calls.length;
+  const invalidRefresh = await f.request("discover/feed?limit_per_section=8&refresh=1", {
+    Authorization: "Bearer invalid-token",
+  });
+  assert.equal(invalidRefresh.status, 401);
+  assert.equal(invalidRefresh.data.code, "UNAUTHORIZED");
+  assert.equal(f.grant.calls.length, callsBeforeDenied, "invalid auth must fail closed before catalog verify POST");
+
+  const signedOutInit = await f.request("users/session/initialize", {}, {});
+  assert.equal(signedOutInit.status, 401);
+  assert.deepEqual(signedOutInit.data, { code: "sign_in_required" });
+  assert.equal(deniedBackendCalls, 0, "invalid refresh and signed-out setup do not reach Django");
+});

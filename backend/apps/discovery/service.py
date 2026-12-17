@@ -1187,7 +1187,7 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
     if not pref.personalization_enabled:
         return []
     qs = _reader_signals(user).select_related("catalog_item").filter(
-        catalog_item_id__in=_active_discover_base_qs().values("id"),
+        Exists(_active_discover_base_qs().select_related(None).filter(pk=OuterRef("catalog_item_id"))),
     )
     if pref.last_reset_at is not None:
         qs = qs.filter(created_at__gt=pref.last_reset_at)
@@ -1584,7 +1584,7 @@ def _assemble_section_candidates(
         )
         platform_rows = (
             PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
+            .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(
                 Exists(current_quorum),
                 window_bucket=PlatformEngagementSignal.WindowBucket.HOURS_24,
@@ -1613,7 +1613,7 @@ def _assemble_section_candidates(
 
         ext_rows = (
             ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
+            .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(captured_at__gt=since, captured_at__lte=now)
             .order_by("external_rank", "-external_score", "-captured_at", "catalog_item_id")[:50]
         )

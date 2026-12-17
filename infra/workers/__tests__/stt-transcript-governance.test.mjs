@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
@@ -45,8 +46,14 @@ describe("Issue #7 Edge STT Proxy, Auth/Account Isolation, Feed Transcript Selec
     }));
     t.after(() => setClerkJwtVerifierForTests(null));
 
+    let ownerChecks = 0;
     let containerCalls = 0;
-    setContainerFetchForTests(async () => {
+    setContainerFetchForTests(async req => {
+      const admission = existingOwnerReceipt(req, "Bearer valid-alice-jwt");
+      if (admission) {
+        ownerChecks += 1;
+        return admission;
+      }
       containerCalls += 1;
       return Response.json({
         provider: "vercel_ai_gateway",
@@ -88,6 +95,7 @@ describe("Issue #7 Edge STT Proxy, Auth/Account Isolation, Feed Transcript Selec
     );
     assert.equal(authedResp.status, 200);
     await Promise.all(bg);
+    assert.equal(ownerChecks, 1);
     assert.equal(containerCalls, 1);
     assert.equal(bucket.putCalls, 1);
 
@@ -104,6 +112,7 @@ describe("Issue #7 Edge STT Proxy, Auth/Account Isolation, Feed Transcript Selec
     );
     assert.equal(unauthResp.status, 401);
     assert.equal(bucket.getCalls, getCallsBefore, "Unauthenticated request must not read R2 STT cache");
+    assert.equal(ownerChecks, 1, "Unauthenticated request must not reach the account backend");
     assert.equal(containerCalls, 1);
   });
 
