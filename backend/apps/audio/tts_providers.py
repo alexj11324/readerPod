@@ -29,8 +29,21 @@ import httpx
 from apps.core.provider_governance import (
     FISH_SHARED_CONCURRENCY_POOL,
     PROVIDER_POLICIES,
+    SKU_REGISTRY,
+    SharedConcurrencyPool,
     assert_billing_allowed,
+    microusd_to_usd_decimal,
 )
+
+
+def _estimate_sku_cost_usd(sku_id: str, units: int) -> float:
+    spec = SKU_REGISTRY.get(sku_id)
+    if spec is None:
+        return 0.0
+    micro = spec.estimate_cost_microusd(max(0, units))
+    if micro is None:
+        return 0.0
+    return float(microusd_to_usd_decimal(micro))
 
 TTSProvider = Literal["fish_audio", "xiaomi_mimo", "edge_tts"]
 _TTS_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
@@ -489,12 +502,20 @@ class UnifiedTTSService:
         timeout: float = 30.0,
         max_retries: int = 2,
         slot_context: Callable[[], AbstractContextManager[None]] | None = None,
+        concurrency_pool: SharedConcurrencyPool | None = None,
+        interactive: bool = True,
+        pool_timeout: float = 10.0,
     ) -> httpx.Response:
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
             retry_delay: float | None = None
             try:
-                ctx = slot_context() if slot_context is not None else nullcontext()
+                if slot_context is not None:
+                    ctx = slot_context()
+                elif concurrency_pool is not None:
+                    ctx = concurrency_pool.acquire(interactive=interactive, timeout=pool_timeout)
+                else:
+                    ctx = nullcontext()
                 with ctx:
                     resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
                 if resp.status_code in _TTS_RETRYABLE_STATUS_CODES and attempt < max_retries:
@@ -572,11 +593,14 @@ class UnifiedTTSService:
         *,
         language: str | None = None,
         allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
     ) -> Iterator[bytes]:
         """Official Fish Audio HTTP chunked streaming (`POST /v1/tts`, `Transfer-Encoding: chunked`)."""
         policy = assert_billing_allowed(
             "fish_audio:s3-pro-free",
             allow_paid_fallback=allow_paid_fallback,
+            estimated_cost_usd=_estimate_sku_cost_usd("fish_audio:s3-pro-free", len(text)),
+            budget_cap_usd=budget_cap_usd,
         )
         if not self.is_gateway_configured:
             raise RuntimeError(
@@ -604,10 +628,13 @@ class UnifiedTTSService:
         *,
         language: str | None = None,
         allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
     ) -> bytes:
         policy = assert_billing_allowed(
             "fish_audio:s3-pro-free",
             allow_paid_fallback=allow_paid_fallback,
+            estimated_cost_usd=_estimate_sku_cost_usd("fish_audio:s3-pro-free", len(text)),
+            budget_cap_usd=budget_cap_usd,
         )
         if not self.is_gateway_configured:
             raise RuntimeError(
@@ -1224,6 +1251,11 @@ class FishAudioSTTService:
 
         return FishSTTError(status_code=status_code, error_code=error_code, message=message)
 
+    @staticmethod
+    def _estimate_audio_seconds(audio_bytes: bytes) -> int:
+        # Conservative 128 kbps (~16 KB/sec) estimate clamped to [1, 7200] seconds
+        return max(1, min(7200, (len(audio_bytes) + 15_999) // 16_000))
+
     def _post_stt_with_retry(
         self,
         url: str,
@@ -1234,13 +1266,22 @@ class FishAudioSTTService:
         json_payload: dict | None = None,
         files: dict | None = None,
         data: dict[str, str | list[str]] | None = None,
+        concurrency_pool: SharedConcurrencyPool | None = None,
+        interactive: bool = False,
+        pool_timeout: float = 15.0,
     ) -> httpx.Response:
         for attempt in range(max_retries + 1):
+            slot_ctx = (
+                concurrency_pool.acquire(interactive=interactive, timeout=pool_timeout)
+                if concurrency_pool is not None
+                else nullcontext()
+            )
             try:
-                if json_payload is not None:
-                    resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
-                else:
-                    resp = httpx.post(url, headers=headers, files=files, data=data, timeout=timeout)
+                with slot_ctx:
+                    if json_payload is not None:
+                        resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
+                    else:
+                        resp = httpx.post(url, headers=headers, files=files, data=data, timeout=timeout)
             except httpx.TimeoutException as exc:
                 if attempt < max_retries:
                     delay = min(1.0 * (2**attempt) + random.uniform(0.05, 0.25), 8.0)
@@ -1286,9 +1327,13 @@ class FishAudioSTTService:
         allow_paid_fallback: bool,
         budget_cap_usd: float | None,
     ) -> dict:
+        est_seconds = self._estimate_audio_seconds(audio_bytes)
         policy = assert_billing_allowed(
             "vercel_ai_gateway:fish-audio/transcribe-2-pro",
             allow_paid_fallback=allow_paid_fallback,
+            estimated_cost_usd=_estimate_sku_cost_usd(
+                "vercel_ai_gateway:fish-audio/transcribe-2-pro", est_seconds
+            ),
             budget_cap_usd=budget_cap_usd,
         )
         normalized_lang = self._normalize_language_hint(language)
@@ -1339,9 +1384,11 @@ class FishAudioSTTService:
         allow_paid_fallback: bool,
         budget_cap_usd: float | None,
     ) -> dict:
+        est_seconds = self._estimate_audio_seconds(audio_bytes)
         policy = assert_billing_allowed(
             "fish_audio:transcribe-2-pro",
             allow_paid_fallback=allow_paid_fallback,
+            estimated_cost_usd=_estimate_sku_cost_usd("fish_audio:transcribe-2-pro", est_seconds),
             budget_cap_usd=budget_cap_usd,
         )
         normalized_lang = self._normalize_language_hint(language)
@@ -1359,15 +1406,17 @@ class FishAudioSTTService:
         if sanitized_keyterms:
             data["keyterms"] = sanitized_keyterms
 
-        with FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=False, timeout=15.0):
-            resp = self._post_stt_with_retry(
-                self.asr_endpoint(),
-                headers=self.asr_headers(),
-                files={"audio": (filename, audio_bytes, content_type)},
-                data=data,
-                timeout=STT_UPSTREAM_TIMEOUT,
-                max_retries=min(policy.max_retries, 2),
-            )
+        resp = self._post_stt_with_retry(
+            self.asr_endpoint(),
+            headers=self.asr_headers(),
+            files={"audio": (filename, audio_bytes, content_type)},
+            data=data,
+            timeout=STT_UPSTREAM_TIMEOUT,
+            max_retries=min(policy.max_retries, 2),
+            concurrency_pool=FISH_SHARED_CONCURRENCY_POOL,
+            interactive=False,
+            pool_timeout=15.0,
+        )
         return self._format_result(
             resp.json(),
             provider="fish_audio",
