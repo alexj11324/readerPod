@@ -40,3 +40,19 @@ import Testing
     #expect(try queue.acknowledge(key, owner: a))
     #expect(try queue.pending(owner: b) == [other])
 }
+
+@Test func ordinaryReceiptPreservesExactAccountAndNeverMatchesAnotherPendingURL() throws {
+    let db = try ReaderPodDatabase.inMemory()
+    let queue = OwnedOrdinaryImportOutbox(database: db)
+    let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
+    let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
+    let row = PendingImportRecord(idempotencyKey: "original-key", submittedURL: "https://example.org/same", note: "Private")
+    try queue.enqueue(row, owner: a)
+    try queue.enqueue(row, owner: b)
+    #expect(try queue.recordReceipt("remote-a", for: row.idempotencyKey, owner: a))
+    #expect(try queue.pending(owner: a).isEmpty)
+    #expect(try queue.receiptItemIDs(owner: a) == ["remote-a"])
+    #expect(try queue.receiptItemIDs(owner: b).isEmpty)
+    #expect(try queue.pending(owner: b) == [row])
+    #expect(try !queue.recordReceipt("other-item", for: row.idempotencyKey, owner: a))
+}

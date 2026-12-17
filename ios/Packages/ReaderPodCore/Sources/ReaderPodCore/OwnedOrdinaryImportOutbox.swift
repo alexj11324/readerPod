@@ -41,7 +41,7 @@ public struct OwnedOrdinaryImportOutbox: Sendable {
                 SELECT idempotencyKey, submittedURL, savedVia, tagsJSON, note, xSaveMode,
                        isFavorite, isArchived, createdAt, retryCount, lastError
                 FROM owned_ordinary_import_outbox
-                WHERE owner = ? ORDER BY createdAt, idempotencyKey
+                WHERE owner = ? AND remoteItemID IS NULL ORDER BY createdAt, idempotencyKey
                 """, arguments: [owner.value])
         }
     }
@@ -50,9 +50,34 @@ public struct OwnedOrdinaryImportOutbox: Sendable {
     public func acknowledge(_ idempotencyKey: String, owner: Owner) throws -> Bool {
         try database.dbWriter.write { db in
             try db.execute(sql: """
-                DELETE FROM owned_ordinary_import_outbox WHERE owner = ? AND idempotencyKey = ?
+                DELETE FROM owned_ordinary_import_outbox WHERE owner = ? AND idempotencyKey = ? AND remoteItemID IS NULL
                 """, arguments: [owner.value, idempotencyKey])
             return db.changesCount == 1
+        }
+    }
+
+    /// Records the backend item observed on the same lease and removes the pending
+    /// payload from projection. The exact item identity, not URL, is the handoff.
+    @discardableResult
+    public func recordReceipt(_ itemID: String, for idempotencyKey: String, owner: Owner) throws -> Bool {
+        guard !itemID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return try database.dbWriter.write { db in
+            try db.execute(sql: """
+                UPDATE owned_ordinary_import_outbox
+                SET remoteItemID = ?, submittedURL = '', note = '', tagsJSON = '[]', lastError = NULL
+                WHERE owner = ? AND idempotencyKey = ? AND remoteItemID IS NULL
+                """, arguments: [itemID, owner.value, idempotencyKey])
+            return db.changesCount == 1
+        }
+    }
+
+    public func receiptItemIDs(owner: Owner) throws -> Set<String> {
+        try database.dbWriter.read { db in
+            let ids = try String.fetchAll(db, sql: """
+                SELECT remoteItemID FROM owned_ordinary_import_outbox
+                WHERE owner = ? AND remoteItemID IS NOT NULL
+                """, arguments: [owner.value])
+            return Set(ids)
         }
     }
 }

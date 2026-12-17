@@ -745,6 +745,7 @@ public final class ReaderPodDatabase: Sendable {
                 t.column("createdAt", .datetime).notNull()
                 t.column("retryCount", .integer).notNull()
                 t.column("lastError", .text)
+                t.column("remoteItemID", .text)
                 t.primaryKey(["owner", "idempotencyKey"])
             }
             try db.create(index: "owned_ordinary_import_outbox_order",
