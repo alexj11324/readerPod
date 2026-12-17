@@ -291,6 +291,51 @@ def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch)
     assert not UserSignal.objects.filter(user=user, catalog_item=item).exists()
 
 
+@pytest.mark.django_db
+def test_recommendation_acknowledges_actual_owned_catalog_signal(monkeypatch) -> None:
+    now = timezone.now()
+    actor = UserProfile.objects.create(clerk_user_id="recommendation_a", email="recommendation-a@example.com")
+    peer = UserProfile.objects.create(clerk_user_id="recommendation_b", email="recommendation-b@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="recommendation-exact",
+            title="Specific recommendation",
+            domain="recommendation.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=2),
+        )
+    )
+    monkeypatch.setattr(
+        ClerkBearerAuth,
+        "authenticate",
+        lambda self, request, token: actor if token == "fixture-recommendation-a" else None,
+    )
+    server = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_bm25_recommendation_receipt")
+    server.add_router("/discover", discovery_router)
+    client = TestClient(server)
+    auth = {"Authorization": "Bearer fixture-recommendation-a"}
+
+    def recommend(url):
+        return client.post("/discover/signals", json={"item_url": url, "signal": "thumbs_up"}, headers=auth)
+
+    unknown = recommend("https://recommendation.example.org/absent")
+    assert unknown.status_code == 202
+    assert unknown.json() == {"accepted": False}
+    assert not UserSignal.objects.filter(user=actor).exists()
+
+    first = recommend(item.canonical_url)
+    assert first.status_code == 202
+    assert first.json() == {"accepted": True}
+    event = UserSignal.objects.get(user=actor, catalog_item=item, event_type=UserSignal.EventType.FAVORITE)
+    assert not event.is_anomaly_flagged
+    assert not UserSignal.objects.filter(user=peer, catalog_item=item).exists()
+
+    replay = recommend(item.canonical_url)
+    assert replay.status_code == 202
+    assert replay.json() == {"accepted": True}
+    assert list(UserSignal.objects.filter(user=actor, catalog_item=item).values_list("pk", flat=True)) == [event.pk]
+
+
 def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:
     terms = _ordered_lexical_query_terms(
         [

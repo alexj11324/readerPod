@@ -404,8 +404,6 @@ public struct DiscoverView: View {
 
     // MARK: - Helpers & Actions
 
-    private static func feedbackPreferenceKey(for cardID: String) -> String { "readerpod.discover.feedback.\(cardID)" }
-
     private func dismissedToastMessage(for target: NotInterestedTarget) -> String {
         switch target {
         case .article: return "Hid article"
@@ -416,9 +414,23 @@ public struct DiscoverView: View {
     }
 
     private func recordPositiveFeedback(for card: DiscoverCardItem, section: String) {
-        UserDefaults.standard.set("like", forKey: Self.feedbackPreferenceKey(for: card.id))
-        store.sendDiscoverSignal(itemURL: card.canonicalURL, signal: "thumbs_up", section: section)
-        showFeedbackToast("We'll show more like this")
+        guard let lease = LiveServicesManager.productReadLease else {
+            showFeedbackToast("Sign in to send a recommendation", isError: true)
+            return
+        }
+        Task { @MainActor in
+            let confirmed = await LiveDiscoverService.shared.recommendMore(
+                itemURL: card.canonicalURL, section: section, expectedLease: lease
+            )
+            guard !Task.isCancelled, LiveServicesManager.productReadLease == lease else { return }
+            if confirmed == true {
+                showFeedbackToast("Recommendation recorded")
+            } else if confirmed == false {
+                showFeedbackToast("Recommendation wasn't saved", isError: true)
+            } else {
+                showFeedbackToast("Couldn't confirm recommendation", isError: true)
+            }
+        }
     }
 
     private func showFeedbackToast(_ message: String, isError: Bool = false) {

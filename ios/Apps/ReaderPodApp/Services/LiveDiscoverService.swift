@@ -715,6 +715,35 @@ public actor LiveDiscoverService {
         }
     }
 
+    func recommendMore(
+        itemURL: String, section: String, expectedLease: LiveServicesManager.ProductReadLease
+    ) async -> Bool? {
+        struct Receipt: Decodable { let accepted: Bool; let receipt: String }
+        let item = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !item.isEmpty else { return nil }
+        var request = URLRequest(url: LiveServicesManager.apiBaseURL.appendingPathComponent("discover/signals"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let payload = LiveDiscoverSignalPayload(
+            itemURL: item, signal: "thumbs_up", section: section, userID: nil,
+            timestamp: Date().formatted(.iso8601)
+        )
+        guard let body = try? JSONEncoder().encode(payload) else { return nil }
+        request.httpBody = body
+        do {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .discoverRecommendation, expectedLease: expectedLease
+            )
+            guard (response as? HTTPURLResponse)?.statusCode == 202, data.count <= 1_024 else { return nil }
+            let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+            return receipt.receipt == "catalog_signal_v1" ? receipt.accepted : nil
+        } catch {
+            return nil
+        }
+    }
+
     /// Queries `GET <API_BASE_URL>/discover/related` for live `"More like this"` recommendations.
     public func fetchRelated(url: String, title: String, limit: Int = 6) async -> [LiveDiscoverCard] {
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/related")

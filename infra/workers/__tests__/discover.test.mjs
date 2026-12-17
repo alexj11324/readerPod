@@ -1057,6 +1057,58 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(badSection.status, 404);
   });
 
+  it("acknowledges explicit recommendation only after the signed owner Django write", async () => {
+    const auth = "Bearer fixture-recommend-a";
+    const actor = "fixture-a";
+    const item = "https://publisher.example/story/recommend";
+    for (const [mode, expectedStatus, expectedAccepted, project] of [
+      ["committed", 202, true, true],
+      ["refused", 202, false, false],
+      ["bad-receipt", 503, undefined, false],
+      ["transport", 503, undefined, false],
+    ]) {
+      const bucket = makeMemoryR2Bucket();
+      const background = [];
+      let djangoAttempts = 0;
+      try {
+        setClerkJwtVerifierForTests(async token =>
+          token === "fixture-recommend-a" ? {ok: true, sub: actor} : {ok: false, reason: "invalid"});
+        setContainerFetchForTests(async request => {
+          const owner = existingOwnerReceipt(request, auth);
+          if (owner) return owner;
+          assert.equal(new URL(request.url).pathname, "/v1/discover/signals");
+          assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"), actor);
+          const body = await request.json();
+          assert.deepEqual([body.user_id, body.item_url, body.signal], [actor, item, "thumbs_up"]);
+          djangoAttempts++;
+          assert.equal(await bucket.get("discover/signals/" + actor + ".json"), null);
+          if (mode === "transport") throw new Error("synthetic transport interrupted");
+          if (mode === "bad-receipt") return Response.json({accepted: "true"}, {status: 202});
+          return Response.json({accepted: mode === "committed"}, {status: 202});
+        });
+        const response = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/signals", {
+            method: "POST", headers: {"Content-Type": "application/json", Authorization: auth},
+            body: JSON.stringify({user_id: "wrong-actor", item_url: item, signal: "thumbs_up"}),
+          }),
+          {CONTENT_BUCKET: bucket},
+          {waitUntil(promise) { background.push(promise); }}
+        );
+        assert.equal(response.status, expectedStatus, mode);
+        const receipt = await response.json();
+        assert.equal(receipt.accepted, expectedAccepted, mode);
+        assert.equal(receipt.receipt, expectedStatus === 202 ? "catalog_signal_v1" : undefined, mode);
+        await Promise.all(background);
+        assert.equal(djangoAttempts, 1, mode);
+        assert.equal(Boolean(await bucket.get("discover/signals/" + actor + ".json")), project, mode);
+        assert.equal(await bucket.get("discover/signals/wrong-actor.json"), null, mode);
+      } finally {
+        setContainerFetchForTests(null);
+        setClerkJwtVerifierForTests(null);
+      }
+    }
+  });
+
   it("POST /v1/discover/signals records feedback into R2 and personalizes subsequent feeds", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));

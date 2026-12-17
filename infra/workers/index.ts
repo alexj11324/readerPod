@@ -4997,6 +4997,37 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       } catch {
         replicationPayload = null;
       }
+      if (typeof replicationPayload?.signal === "string" &&
+          replicationPayload.signal.trim().toLowerCase() === "thumbs_up") {
+        const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
+        if (!signalUserId || !(request.headers.get("Authorization") || "").trim()) {
+          return Response.json({ accepted: false }, { status: 401, headers });
+        }
+        if (env.DJANGO_BACKEND || containerFetchOverride) {
+          try {
+            const response = await fetchPairedDiscoverBackend(
+              env,
+              buildContainerForwardRequest(replicationRequest, {
+                verifiedApiUserId: signalUserId, workerSecret: getConfiguredWorkerSecret(env),
+              })
+            );
+            if (response?.status === 202) {
+              const receipt: unknown = await response.json();
+              if (receipt && typeof receipt === "object" && "accepted" in receipt &&
+                  typeof receipt.accepted === "boolean") {
+                if (receipt.accepted) {
+                  // Preserve the Edge projection without a second Django write.
+                  const projection = handleDiscoverSignals(effectiveRequest, env, ctx).catch(() => {});
+                  if (ctx?.waitUntil) ctx.waitUntil(projection);
+                  else await projection;
+                }
+                return Response.json({ accepted: receipt.accepted, receipt: "catalog_signal_v1" }, { status: 202, headers });
+              }
+            }
+          } catch { /* A lost receipt is unconfirmed, not a refusal or success. */ }
+        }
+        return Response.json({ code: "discover_feedback_unconfirmed" }, { status: 503, headers });
+      }
       const edgeResp = await handleDiscoverSignals(effectiveRequest, env, ctx);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       if (edgeResp.status < 300 && hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
