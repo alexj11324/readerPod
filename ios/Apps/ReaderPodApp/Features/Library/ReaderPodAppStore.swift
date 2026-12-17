@@ -413,7 +413,12 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        let previousOrdinaryLease = ordinaryPendingLease
         reloadOrdinaryPendingImports()
+        if authTokenProvider is ClerkAuthTokenProvider,
+           let lease = ordinaryPendingLease, previousOrdinaryLease != lease {
+            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports(expectedLease: lease) }
+        }
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -1105,8 +1110,11 @@ public final class ReaderPodAppStore {
     }
 
     // A signed product flush never selects unowned legacy ordinary intents.
-    private func flushOwnedOrdinaryImports() async -> OfflineFlushReport {
+    private func flushOwnedOrdinaryImports(
+        expectedLease: LiveServicesManager.ProductReadLease? = nil
+    ) async -> OfflineFlushReport {
         guard let database, let session = OrdinaryImportSession(database: database),
+              expectedLease == nil || expectedLease == session.lease,
               ordinaryFlushLease != session.lease else { return OfflineFlushReport() }
         ordinaryFlushLease = session.lease
         defer { if ordinaryFlushLease == session.lease { ordinaryFlushLease = nil } }
@@ -1438,7 +1446,7 @@ public final class ReaderPodAppStore {
             }
             reloadOrdinaryPendingImports()
             bannerMessage = "Queued to save."
-            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports() }
+            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports(expectedLease: session.lease) }
             return (newItem, false)
         }
 
