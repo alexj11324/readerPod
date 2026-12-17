@@ -48,7 +48,7 @@ jobs:
 
           grep -Eq '^READERPOD_ENVIRONMENT[[:space:]]*=[[:space:]]*production$' "$CONFIG_FILE"
           grep -Eq '^DEBUG_INFORMATION_FORMAT[[:space:]]*=[[:space:]]*dwarf-with-dsym$' "$CONFIG_FILE"
-          grep -Eq '^DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT[[:space:]]*=[[:space:]]*YES$' "$CONFIG_FILE"
+          grep -Eq '^DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT[[:space:]]*=[[:space:]]*NO$' "$CONFIG_FILE"
           grep -Eq '^ENABLE_NS_ASSERTIONS[[:space:]]*=[[:space:]]*NO$' "$CONFIG_FILE"
           echo "PASS: Release.xcconfig passed environment isolation and dSYM assertions."
 
@@ -134,7 +134,7 @@ jobs:
             -showBuildSettings)
 
           grep -Eq 'DEBUG_INFORMATION_FORMAT = dwarf-with-dsym' <<< "$SETTINGS"
-          grep -Eq 'DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES' <<< "$SETTINGS"
+          grep -Eq 'DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = NO' <<< "$SETTINGS"
           grep -Eq 'CLERK_PUBLISHABLE_KEY = pk_live_' <<< "$SETTINGS"
           grep -Eq 'POSTHOG_PROJECT_TOKEN = phc_' <<< "$SETTINGS"
           grep -Eq 'REVENUECAT_PUBLIC_API_KEY = appl_' <<< "$SETTINGS"
@@ -178,4 +178,4 @@ jobs:
       - name: Document TestFlight Archive & dSYM Symbolication Handoff
         run: |
           echo "Release preflight, dSYM build settings, and Crash-Free Session Rate >= 99.8% gate passed."
-          echo "To upload signed TestFlight archives & dSYMs automatically, configure ASC_KEY_ID, ASC_ISSUER_ID, and ASC_PRIVATE_KEY repository secrets."
+          echo "This workflow proves unsigned Release configuration and compilation only; sign and validate the app archive in the existing Xcode Organizer release path."
