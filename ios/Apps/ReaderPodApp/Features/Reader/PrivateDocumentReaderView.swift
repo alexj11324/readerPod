@@ -5,7 +5,9 @@ extension ArticleReaderView {
     @ViewBuilder
     public var body: some View {
         let current = liveItem
-        if current.savedVia == .fileImport || current.sourceType == .pdf || current.sourceType == .epub {
+        if !store.admitsOrdinaryReaderItem(item.id) {
+            ContentUnavailableView("Article Unavailable", systemImage: "lock.doc")
+        } else if current.savedVia == .fileImport || current.sourceType == .pdf || current.sourceType == .epub {
             PrivateDocumentReaderView(item: current, store: store) { readerBody }
         } else {
             readerBody

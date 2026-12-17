@@ -113,6 +113,7 @@ public final class ReaderPodAppStore {
     /// retain SwiftUI `@Observable` invalidation without linearly scanning `items`.
     internal var itemsRevision: Int = 0
     @ObservationIgnored internal var indexedItemsRevision: Int? = nil
+    @ObservationIgnored internal var indexedOrdinaryItemsVisible: Bool? = nil
     @ObservationIgnored internal var savedCanonicalURLKeys: Set<String> = []
     @ObservationIgnored internal var savedItemIDs: Set<String> = []
     @ObservationIgnored internal var savedArticleIDs: Set<String> = []
@@ -121,10 +122,28 @@ public final class ReaderPodAppStore {
     @ObservationIgnored internal var itemIndexByArticleID: [String: Int] = [:]
     @ObservationIgnored internal var itemIDsByArticleID: [String: [String]] = [:]
 
+    private var storedItems: [LibraryItemViewModel] = []
+
+    var ordinaryItemsVisible: Bool {
+        guard !visibleOrdinaryReceiptIDs.isEmpty else { return true }
+        guard let lease = ordinaryPendingLease else { return false }
+        return LiveServicesManager.productReadLease == lease
+    }
+
     public var items: [LibraryItemViewModel] {
-        didSet {
+        get {
+            guard !ordinaryItemsVisible else { return storedItems }
+            return storedItems.filter { !visibleOrdinaryReceiptIDs.contains($0.id) }
+        }
+        set {
+            storedItems = newValue
             itemsRevision &+= 1
         }
+    }
+
+    func admitsOrdinaryReaderItem(_ itemID: String) -> Bool {
+        guard managedOrdinaryReceiptIDs.contains(itemID) || nonPersistentOrdinaryItemIDs.contains(itemID) else { return true }
+        return ordinaryItemsVisible && visibleOrdinaryReceiptIDs.contains(itemID)
     }
     public var subscriptions: [FeedSubscriptionItem] {
         didSet {
@@ -1067,7 +1086,8 @@ public final class ReaderPodAppStore {
     }
 
     private func clearVisibleOrdinaryReceipts() {
-        items.removeAll { visibleOrdinaryReceiptIDs.contains($0.id) }
+        storedItems.removeAll { visibleOrdinaryReceiptIDs.contains($0.id) }
+        itemsRevision &+= 1
         if let selectedArticleID, visibleOrdinaryReceiptIDs.contains(selectedArticleID) {
             self.selectedArticleID = nil
         }
