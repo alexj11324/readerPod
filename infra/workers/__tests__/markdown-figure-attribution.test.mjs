@@ -55,6 +55,21 @@ test("optimizer rendition matching keeps the underlying source URL and ordinary 
   assert.deepEqual(actual[2], ["https://journal.example/ordinary.jpg", "Original alt", "Original caption"]);
 });
 
+test("rendition options alone do not identify an original figure", () => {
+  const values = [
+    ["/media?w=320&quality=80", "/media?w=640&quality=80"],
+    ["/_next/image?w=320&q=60&format=webp", "/_next/image?w=640&q=80&format=webp"],
+    ["/media?asset=&w=320", "/media?asset=&w=640"],
+    ["/media?asset=first&asset=second&w=320", "/media?asset=first&asset=second&w=640"],
+  ];
+  for (const [origin, target] of values) {
+    const actual = images(figure(origin, "Origin alt", "Origin caption"), [target, origin]);
+    assert.equal(actual.length, 2);
+    assert.deepEqual(actual[0].slice(1), [undefined, undefined], target);
+    assert.deepEqual(actual[1].slice(1), ["Origin alt", "Origin caption"]);
+  }
+});
+
 test("SVG fragments selecting distinct views are not figure aliases", () => {
   const source = figure("/plate.svg#view-a", "View A alternative", "View A caption");
   const actual = images(source, ["/plate.svg#view-b", "/plate.svg#view-a"]);

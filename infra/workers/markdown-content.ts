@@ -356,9 +356,14 @@ function figureRenditionKey(rawUrl: string): string | null {
       const values = url.searchParams.getAll(name);
       if (values.length === 1 && /^[1-9][0-9]{0,5}$/.test(values[0])) url.searchParams.delete(name);
     }
-    // Without a remaining source identifier or a concrete image path, a
-    // generic image endpoint is not evidence that two differently sized URLs match.
-    if (!url.search && !/\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(url.pathname)) return null;
+    // Query residue like quality or output format does not identify the asset.
+    // Optimizers need their source URL, even when a rendition has extra options.
+    const selectors = optimizer ? ["url"] : ["asset", "id", "src", "url"];
+    const hasSource = selectors.some(name => {
+      const values = url.searchParams.getAll(name);
+      return values.length === 1 && values[0].trim().length > 0;
+    });
+    if (!hasSource && (optimizer || !/\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(url.pathname))) return null;
     return url.href;
   } catch {
     return null;
