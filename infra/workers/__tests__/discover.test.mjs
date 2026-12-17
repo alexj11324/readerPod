@@ -4412,3 +4412,71 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
     }
   });
 });
+
+describe("#504 ordinary signed Discover first screen", () => {
+  it("does not return an already-completed work on either pull and offers previously unseen cards", async (t) => {
+    const { readingDigest } = await import("../public-reading.ts");
+    resetDiscoverCacheForTests();
+    const snapshot = buildVariedSnapshot(72);
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+    const auth = "Bearer clerk-504-home-fixture";
+    const headers = { Authorization: auth };
+    const completed = new Set();
+    const eligiblePool = new Set(snapshot.items.map(row => canonicalizeUrl(row.canonical_url)));
+    let requestSeed = 34;
+    const random = crypto.getRandomValues.bind(crypto);
+    t.mock.method(crypto, "getRandomValues", value => {
+      if (value instanceof Uint32Array && value.length === 1) {
+        value[0] = requestSeed;
+        return value;
+      }
+      return random(value);
+    });
+    const get = async (refresh = false) => {
+      const response = await worker.fetch(new Request(
+        "https://api.readerpod.app/v1/discover/feed?limit_per_section=4" + (refresh ? "&refresh=1" : ""),
+        { headers }), { CONTENT_BUCKET: bucket }, { waitUntil() {} });
+      assert.equal(response.status, 200);
+      const p = await response.json();
+      const items = p.sections.flatMap(s => s.cards.map(c => canonicalizeUrl(c.canonical_url)));
+      assert.ok(items.length > 1);
+      assert.equal(new Set(items).size, items.length);
+      assert.ok(items.every(u => eligiblePool.has(u)));
+      return items;
+    };
+    try {
+      setClerkJwtVerifierForTests(async token => token === "clerk-504-home-fixture"
+        ? { ok: true, sub: "fixture-user-504" } : { ok: false, reason: "invalid" });
+      setContainerFetchForTests(async req => {
+        const validation = existingOwnerReceipt(req, auth);
+        if (validation) return validation;
+        const window = req.headers.get("X-ReaderPod-Discover-Window");
+        assert.ok(window, "ordinary Home requests the existing completed-reading proof");
+        const keys = window.split(",");
+        const hits = keys.flatMap((key,index) => completed.has(key) ? [index] : []);
+        return Response.json({ sections: [], personalization_state: "personalized" }, {
+          headers: {
+            "X-ReaderPod-Discover-Policy": "completed-v3",
+            "X-ReaderPod-Discover-Completed-V3": hits.join(",") || "-",
+          },
+        });
+      });
+      const initial = await get();
+      const read = initial[0];
+      completed.add(readingDigest(read));
+      requestSeed = 2102;
+      const first = await get(true);
+      requestSeed = 88012;
+      const second = await get(true);
+      assert.ok(!first.includes(read) && !second.includes(read), "completion is durable reader state, not an impression");
+      const previouslyOffered = new Set([...initial, ...first]);
+      assert.ok(first.some(u => !initial.includes(u)), "first pull offers unseen work with adequate frozen supply");
+      assert.ok(second.some(u => !previouslyOffered.has(u)), "second pull offers new work, not just reordering prior cards");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetDiscoverCacheForTests();
+    }
+  });
+});
