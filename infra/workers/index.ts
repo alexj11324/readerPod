@@ -737,26 +737,9 @@ export function buildContainerForwardRequest(
   return new Request(targetUrl.toString(), init);
 }
 
-async function resolveDiscoverSignalUserId(
-  request: Request,
-  env: Env,
-  verifiedApiUserId?: string
-): Promise<string | undefined> {
-  if (verifiedApiUserId) return verifiedApiUserId;
-  const authHeader = (request.headers.get("Authorization") || "").trim();
-  const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
-  if (!match) return undefined;
-  const token = match[1].trim();
-  if (isPersonalApiTokenValue(token)) return undefined;
-  const verified = await verifyClerkJWT(token, env);
-  return verified.ok && verified.sub ? verified.sub : undefined;
-}
-
-
-async function handleReadingEvent(request: Request, env: Env, verifiedApiUserId?: string): Promise<Response> {
+async function handleReadingEvent(request: Request, env: Env, actor?: string): Promise<Response> {
   const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
   const reject = (status: number) => Response.json({ code: "reading_event_not_confirmed" }, { status, headers });
-  const actor = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
   if (!actor) return reject(401);
   const secret = getConfiguredWorkerSecret(env);
   if (!secret || !(env.DJANGO_BACKEND || containerFetchOverride)) return reject(503);
@@ -4665,17 +4648,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleSendTemplateEmail(request, env);
     }
     if (request.method === "GET" && (url.pathname === "/v1/library" || url.pathname === "/v1/library/")) {
-      const hasWorkerSecret = hasValidWorkerSecret(request, env);
-      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
-      if (!hasWorkerSecret && !hasAuthHeader) {
-        return Response.json(
-          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
-          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
-        );
-      }
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
-
       if (!env.DJANGO_BACKEND && !containerFetchOverride) {
         return Response.json(
           {
@@ -4688,7 +4660,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
       const forwarded = buildContainerForwardRequest(request, {
         pathname: "/v1/library/items",
-        verifiedApiUserId: auth.authType === "personal_api_token" ? auth.userId : undefined,
+        verifiedApiUserId,
         workerSecret: getConfiguredWorkerSecret(env),
       });
       try {
@@ -4704,22 +4676,21 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
     }
     if (request.method === "GET" && url.pathname === "/v1/quota/me") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
-      const ledgerKey = auth.userId
-        ? `user:${auth.userId}`
+      // Product requests use the admitted subject, never a caller-supplied tier.
+      const ledgerKey = productSubject
+        ? `user:${productSubject}`
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
       if (!stub) {
         return Response.json(
           {
-            effective_tier: auth.userId ? "trial" : "free",
+            effective_tier: productSubject ? "trial" : "free",
             paid_tier: "free",
-            trial_active: Boolean(auth.userId),
+            trial_active: Boolean(productSubject),
             trial_started_at: null,
             trial_expires_at: null,
-            trial_days_remaining: auth.userId ? 7 : 0,
-            frontier_tts_allowed: Boolean(auth.userId),
+            trial_days_remaining: productSubject ? 7 : 0,
+            frontier_tts_allowed: Boolean(productSubject),
           },
           { status: 200, headers: { "Cache-Control": "no-store" } }
         );
@@ -4727,15 +4698,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const paidTier = await resolveAuthoritativePaidTier({
         env,
         stub,
-        userId: auth.userId,
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
       });
       const statusResp = await stub.fetch("https://quota-do.internal/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(auth.userId) }),
+        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
       });
       if (!statusResp.ok) {
         return Response.json(
@@ -4768,8 +4736,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4778,11 +4744,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
+        userId: productSubject,
         clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4797,8 +4760,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4807,11 +4768,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
+        userId: productSubject,
         clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4829,8 +4787,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4839,11 +4795,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
+        userId: productSubject,
         clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -4861,8 +4814,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4871,11 +4822,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
+        userId: productSubject,
         clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -4909,11 +4857,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "tts");
       if (limited) return limited;
-      return synthesizeAuthorizedClip(request, auth.userId);
+      return synthesizeAuthorizedClip(request, productSubject);
     }
     if (
       request.method === "GET" &&
@@ -4965,8 +4911,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleAuthorColdStartRun(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "authors");
       if (limited) return limited;
       return handleAuthorEnrichRequest(request, ctx, env);
@@ -5012,36 +4956,26 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePublisherAssetServe(request, assetKey, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/publishers/brand/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "publishers");
       if (limited) return limited;
       return handlePublisherBrandEnrichPost(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "entities");
       if (limited) return limited;
       return handleEntityResolve(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleWebExtract(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/feeds/fetch") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
       return handleFeedFetch(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "classify");
       if (limited) return limited;
       // A legacy request supplies untrusted Library text and no verifiable
@@ -5051,16 +4985,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       });
     }
     if (url.pathname.startsWith("/v1/integrations/")) {
-      const normalizedPath = url.pathname.replace(/\/+$/, "");
-      const isPublicOAuthCallback =
-        request.method === "GET" && normalizedPath === "/v1/integrations/gmail/callback";
-      if (!isPublicOAuthCallback) {
-        const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-        if (!auth.ok) return auth.response;
-      }
       const limited = checkEdgeRateLimit(request, env, "integrations");
       if (limited) return limited;
-      const integrationResp = await handleIntegrationsRoute(request, env);
+      const integrationResp = await handleIntegrationsRoute(request, env, {
+        admitted: verifiedApiUserId ? { userId: verifiedApiUserId, source: "personal_api_token" }
+          : productSubject ? { userId: productSubject, source: "jwt" } : undefined,
+      });
       if (integrationResp) return integrationResp;
     }
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
@@ -5227,7 +5157,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx, completion);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/reading-events") {
-      return handleReadingEvent(request, env, verifiedApiUserId);
+      return handleReadingEvent(request, env, productSubject);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
       const signalUserId = productSubject;
@@ -5358,20 +5288,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/stt/transcribe" || url.pathname === "/v1/reader-audio/audio/transcribe")
     ) {
-      const hasWorkerSecret = hasValidWorkerSecret(request, env);
-      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
-      if (!hasWorkerSecret && !hasAuthHeader) {
-        return Response.json(
-          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
-          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
-        );
-      }
-      const sttAuthEnv =
-        env.CLERK_JWKS_URL || env.CLERK_ISSUER
-          ? Object.assign(Object.create(env) as Env, { EDGE_REQUIRE_AUTH: "true" })
-          : env;
-      const auth = await verifyOptionalEdgeAuth(request, sttAuthEnv, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "stt");
       if (limited) return limited;
       return handleCachedSttTranscribe(request, env, ctx, (forwarded) =>
@@ -5379,7 +5295,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
+            verifiedApiUserId: productSubject,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )
