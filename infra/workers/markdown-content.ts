@@ -345,6 +345,26 @@ export function sanitizeMediaUrl(rawUrl: string | null | undefined, baseUrl?: st
   }
 }
 
+// Figure metadata may follow a rendition of the same asset, not just another
+// image on the same CDN path. Keep all unrecognized query values and URL order.
+function figureRenditionKey(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    const optimizer = url.pathname === "/.netlify/images" || url.pathname === "/_next/image";
+    const dimensions = optimizer ? ["w", "width", "h", "height", "q", "quality"] : ["w", "width", "h", "height"];
+    for (const name of dimensions) {
+      const values = url.searchParams.getAll(name);
+      if (values.length === 1 && /^[1-9][0-9]{0,5}$/.test(values[0])) url.searchParams.delete(name);
+    }
+    // Without a remaining source identifier or a concrete image path, a
+    // generic image endpoint is not evidence that two differently sized URLs match.
+    if (!url.search && !/\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(url.pathname)) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
 function cleanWhitespace(raw: string): string {
   return raw
     .replace(/\u00a0/g, " ")
@@ -1791,13 +1811,29 @@ export function htmlToCanonicalMarkdown(
     tightenCjkSpacing: options?.tightenCjkSpacing,
   });
 
+  // Index the exact original figure entries once, preserving legacy map aliases
+  // used by other consumers. A rendition shared by distinct figures is ambiguous.
+  const captionsByRendition = new Map<string, FigureCaptionEntry | null>();
+  for (const fig of new Set(figureMap.values())) {
+    const key = figureRenditionKey(fig.url);
+    if (!key) continue;
+    if (!captionsByRendition.has(key)) {
+      captionsByRendition.set(key, fig);
+    } else {
+      const previous = captionsByRendition.get(key);
+      if (previous && (previous.caption !== fig.caption || previous.alt !== fig.alt)) {
+        captionsByRendition.set(key, null);
+      }
+    }
+  }
+
   // Enrich image sidecar blocks with captured original `alt` / `caption` from `<figure>`
   for (let i = 0; i < parsed.blocks.length; i += 1) {
     const blk = parsed.blocks[i];
     const sb = parsed.sidecar.blocks[i];
     if (blk.block_type === "image" && blk.media_ref && sb) {
-      const fig =
-        figureMap.get(blk.media_ref) || figureMap.get(normalizeImageLookupKey(blk.media_ref));
+      const rendition = figureRenditionKey(blk.media_ref);
+      const fig = figureMap.get(blk.media_ref) || (rendition ? captionsByRendition.get(rendition) : null);
       if (fig) {
         if (fig.alt && fig.alt !== blk.plain_text) {
           sb.alt = fig.alt;
