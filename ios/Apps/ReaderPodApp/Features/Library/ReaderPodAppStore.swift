@@ -39,6 +39,8 @@ public final class ReaderPodAppStore {
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
+    private var privateDocumentVersions: [String: Int] = [:]
+    private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
         didSet {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
@@ -636,6 +638,8 @@ public final class ReaderPodAppStore {
     private func reconcilePrivateDocuments(with lease: LiveServicesManager.ProductReadLease?) {
         if privateDocumentLease != lease {
             items.removeAll { $0.savedVia == .fileImport }
+            privateDocumentVersions.removeAll()
+            privateDocumentRefreshSequence &+= 1
             privateDocumentLease = lease
         }
     }
@@ -660,12 +664,16 @@ public final class ReaderPodAppStore {
     }
 
     func loadPrivateDocumentBody(for item: LibraryItemViewModel) async throws {
-        guard canReadPrivateDocument(item), let lease = privateDocumentLease else { throw CancellationError() }
+        guard canReadPrivateDocument(item), let lease = privateDocumentLease,
+              let version = privateDocumentVersions[item.id] else { throw CancellationError() }
         guard item.blocks.isEmpty else { return }
         let content = try await PrivateFileTransfer.content(for: item.id, lease: lease)
-        guard content.articleID == item.articleID, canReadPrivateDocument(item), !Task.isCancelled,
+        guard canReadPrivateDocument(item), !Task.isCancelled, privateDocumentVersions[item.id] == version,
               let index = items.firstIndex(where: { $0.id == item.id && $0.articleID == item.articleID })
         else { throw CancellationError() }
+        guard content.articleID == item.articleID, content.contentVersion == version else {
+            throw URLError(.cannotDecodeContentData)
+        }
         if item.sourceType == .epub,
            !content.blocks.contains(where: { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
             throw URLError(.cannotDecodeContentData)
@@ -675,15 +683,28 @@ public final class ReaderPodAppStore {
     }
 
     private func refreshPrivateDocumentRows(lease: LiveServicesManager.ProductReadLease?) async {
-        guard let lease, let files = try? await PrivateFileTransfer.libraryFiles(lease: lease),
-              LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
+        guard let lease, LiveServicesManager.hasProductAdmission(lease) else { return }
+        privateDocumentRefreshSequence &+= 1
+        let sequence = privateDocumentRefreshSequence
+        let initialIDs = Set(items.lazy.filter { $0.savedVia == .fileImport }.map(\.id))
+        guard let files = try? await PrivateFileTransfer.libraryFiles(lease: lease),
+              LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled,
+              sequence == privateDocumentRefreshSequence,
+              initialIDs == Set(items.lazy.filter { $0.savedVia == .fileImport }.map(\.id))
+        else { return }
         let existing = Dictionary(items.filter { $0.savedVia == .fileImport }.map { ($0.id, $0) },
                                   uniquingKeysWith: { first, _ in first })
-        let restored = files.map { dto in
+        var versions: [String: Int] = [:]
+        let restored = files.compactMap { dto -> LibraryItemViewModel? in
+            guard versions[dto.id] == nil else { return nil }
+            let version = dto.article.contentVersion
+            versions[dto.id] = version
             let old = existing[dto.id]
             let currentEdition = old?.articleID == dto.articleID && old?.canonicalURL == dto.article.canonicalURL
+                && privateDocumentVersions[dto.id] == version
             return makeViewModel(from: dto, blocks: currentEdition ? old?.blocks ?? [] : [])
         }
+        privateDocumentVersions = versions
         items.removeAll { $0.savedVia == .fileImport }
         items.append(contentsOf: restored)
     }
@@ -706,6 +727,8 @@ public final class ReaderPodAppStore {
         }
         guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
         reconcilePrivateDocuments(with: lease)
+        privateDocumentRefreshSequence &+= 1
+        privateDocumentVersions[item.id] = dto.article.contentVersion
         items.removeAll { $0.id == item.id || $0.canonicalURL == item.canonicalURL }
         items.append(item)
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
