@@ -127,6 +127,10 @@ deny outside-result run a "$ONE" -resultBundlePath "$qa/out.xcresult"
 deny traversal-result run a "$ONE" -resultBundlePath "$base/TestResults/../private.xcresult"
 deny missing-result run a "$ONE" -resultBundlePath
 deny output-override build -derivedDataPath "$qa/override"
+deny module-cache build CLANG_MODULE_CACHE_PATH="$qa/override"
+deny output-setting build BUILD_PRODUCTS_DIR="$qa/override"
+deny test-products build -testProductsPath "$qa/override"
+[[ ! -e "$base" && ! -e "$lease" && ! -e "$qa/override" ]]
 
 mkdir -p "$base/TestResults" "$qa/unmanaged"
 ln -s "$qa/unmanaged" "$base/TestResults/linked"
@@ -159,6 +163,10 @@ scratch_dirs=("$scratch"/run-*)
 [[ "${#scratch_dirs[@]}" == 5 && -d "$scratch/run-OopsX12345" && -d "$scratch/run-Mount12345" ]]
 grep -Fx -- "$base" "$qa/managed-paths" >/dev/null
 grep -Fx -- "$pin" "$qa/managed-paths" >/dev/null
+grep -Fx -- "$base/SourcePackages" "$qa/managed-paths" >/dev/null
+grep -Fx -- "$base/PackageCache" "$qa/managed-paths" >/dev/null
+[[ "$(grep -Fc -- '-clonedSourcePackagesDirPath' "$qa/managed-paths")" == 1 ]]
+[[ "$(grep -Fc -- '-packageCachePath' "$qa/managed-paths")" == 1 ]]
 [[ "$(grep -Fc -- '-derivedDataPath' "$qa/managed-paths")" == 1 && -f "$lease" ]]
 mkdir "$pin"
 deny existing-result run a "$ONE" -resultBundlePath "$pin"
@@ -170,6 +178,17 @@ scratch_dirs=("$scratch"/run-*)
 OUT="$qa/nonempty" KEEP_SCRATCH=1 RECORD_TMP="$qa/nonempty-dir" build
 [[ ! -e "$(cat "$qa/nonempty-dir")" ]]
 printf 'original-user-bytes' > "$qa/user-bytes"
+fallback() { bash "$qa/a/scripts/readerpod-xcodebuild.sh" --reap-completed; }
+OUT="$qa/deferred-xcode" KEEP_SCRATCH=1 SCRATCH_PROBE=busy RECORD_TMP="$qa/deferred-dir" build
+deferred="$(cat "$qa/deferred-dir")"
+[[ -f "${deferred}nested/fixture" ]]
+[[ "$(fallback)" == *'reclaimed 0 completed runs' ]]
+/usr/bin/perl -e 'utime(time-3700, time-3700, $ARGV[0]) == 1 or die $!' "${deferred}.readerpod-drained-v1"
+[[ "$(SCRATCH_PROBE=unavailable fallback)" == *'reclaimed 0 completed runs' ]]
+[[ -f "${deferred}nested/fixture" ]]
+[[ "$(fallback)" == *'reclaimed 1 completed runs' ]]
+[[ ! -e "$deferred" && -d "$scratch/run-DeadX12345" && -d "$scratch/run-OopsX12345" ]]
+[[ -d "$pin" && -f "$base/ArchiveFixture.xcarchive/keep" && "$(cat "$qa/user-bytes")" == original-user-bytes ]]
 for canary in busy unavailable; do
   OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_PROBE="$canary" RECORD_TMP="$qa/$canary-dir" build
   [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]

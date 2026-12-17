@@ -16,10 +16,11 @@ our $process_scan_deadline;
 
 die "Managed Xcode build refuses an inherited XCODE_XCCONFIG_FILE\n" if length($ENV{XCODE_XCCONFIG_FILE} // "");
 my ($root, $cache, $result, @command) = @ARGV;
-die "Expected managed Xcode command\n" unless @command >= 5 && $command[0] eq '/usr/bin/xcodebuild' &&
+my $maintenance = @command == 1 && $command[0] eq '--reap-completed' && !length($result);
+die "Expected managed Xcode command\n" unless (abs_path($root) // "") eq $root &&
+    ($maintenance || (@command >= 5 && $command[0] eq '/usr/bin/xcodebuild' &&
     $command[1] eq '-project' && $command[2] eq "$root/ios/ReaderPod.xcodeproj" &&
-    $command[3] eq '-derivedDataPath' && $command[4] eq "$root/DerivedData" &&
-    (abs_path($root) // "") eq $root;
+    $command[3] eq '-derivedDataPath' && $command[4] eq "$root/DerivedData"));
 my $derived = "$root/DerivedData";
 my $scratch = "$derived/.readerpod-scratch-v1";
 my $account_home = abs_path((getpwuid($>))[7] // "") // "";
@@ -54,7 +55,7 @@ sub nearest_volume {
 }
 sub volumes_have_headroom {
     my @paths = ($derived, "$derived/Build/Products", "$derived/Build/Intermediates.noindex",
-                 "$derived/SourcePackages", $scratch, "$cache/CompilationCache.noindex");
+                 "$derived/SourcePackages", "$derived/PackageCache", $scratch, "$cache/CompilationCache.noindex");
     if (length($result)) {
         my $parent = $result;
         $parent =~ s{/[^/]+\z}{};
@@ -451,6 +452,7 @@ sub marker {
 }
 my $owned = '.readerpod-managed-v1';
 my $closed = '.readerpod-completed-v1';
+my $drained = '.readerpod-drained-v1';
 sub run_stamp {
     my ($run, $scratch_id, $pid) = @_;
     return unless $run =~ m{/run-([a-zA-Z0-9_]{10})\z};
@@ -465,10 +467,9 @@ sub reap_completed_empty {
     my $stamp = run_stamp($run, $scratch_id, $pid) // return;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
-    # No recursive deletion. Unknown or nonempty Xcode scratch is retained
-    # even after normal exit. rmdir cannot erase a newly appearing file.
+    # rmdir cannot erase a newly appearing file.
     opendir(my $dir, $run) or return;
-    my %allowed = map { $_ => 1 } ('.', '..', $owned, $closed);
+    my %allowed = map { $_ => 1 } ('.', '..', $owned, $closed, $drained);
     my $safe = 1;
     while (defined(my $entry = readdir($dir))) {
         if (!$allowed{$entry}) { $safe = 0; last; }
@@ -477,8 +478,8 @@ sub reap_completed_empty {
     return unless $safe && (run_stamp($run, $scratch_id, $pid) // "") eq $stamp;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
-    unlink "$run/$closed", "$run/$owned";
-    rmdir $run;
+    unlink "$run/$drained", "$run/$closed", "$run/$owned";
+    return rmdir $run;
 }
 
 # Walk only this invocation's scratch, using directory handles to keep all
@@ -491,7 +492,7 @@ sub disposable_tree {
     opendir(my $list, '.') or return;
     my @entries = grep { $_ ne '.' && $_ ne '..' } readdir($list);
     closedir($list) or return;
-    @entries = sort grep { !$root_level || ($_ ne $owned && $_ ne $closed) } @entries;
+    @entries = sort grep { !$root_level || ($_ ne $owned && $_ ne $closed && $_ ne $drained) } @entries;
     my $listing = join("\0", @entries);
     if ($apply) {
         return unless exists($inventory->{"D:$relative"}) && $inventory->{"D:$relative"} eq $listing;
@@ -502,7 +503,7 @@ sub disposable_tree {
         return if --$$remaining < 0 || $entry =~ /[\r\n]/;
         # Result bundles/archives are never discarded, even if a tool places
         # them in TMPDIR rather than the normal, separately fenced output.
-        return if $entry =~ /\.(?:xcresult|xcarchive|ips|crash|trace)\z/i;
+        return if $entry =~ /\.(?:xcresult|xcarchive|ipa|dsym|ips|crash|trace)\z/i;
         my @seen = lstat($entry);
         return unless @seen && $seen[0] == $device && $seen[4] == $>;
         my $key = "$relative/$entry";
@@ -537,13 +538,11 @@ sub disposable_tree {
 }
 
 sub reclaim_current_disposable {
-    my ($run, $scratch_id, $supervisor, $child) = @_;
+    my ($run, $scratch_id, $supervisor) = @_;
     my $stamp = run_stamp($run, $scratch_id, $supervisor) // return;
     return unless (marker($run, $owned) // "") eq $stamp &&
-                  (marker($run, $closed) // "") eq $stamp;
-    # Normal waitpid status is not proof that the owned process group drained.
-    local $! = 0;
-    return if kill(0, -$child) || $! != ESRCH;
+                  (marker($run, $closed) // "") eq $stamp &&
+                  (marker($run, $drained) // "") eq $stamp;
     # lsof returns 1 for no files. Any warning, failure, timeout or partial
     # observation is not an idle receipt; existing bounded probe reaps its child.
     my $quiet = capture_probe('/bin/sh', '-c',
@@ -559,12 +558,47 @@ sub reclaim_current_disposable {
     my $eligible = disposable_tree($directory, $pin[0], \$limit, 0, 0, '', \%inventory);
     chdir($origin) or refuse('cannot restore worktree during scratch reclamation');
     return unless $eligible && (run_stamp($run, $scratch_id, $supervisor) // "") eq $stamp &&
-        (marker($run, $owned) // "") eq $stamp && (marker($run, $closed) // "") eq $stamp;
+        (marker($run, $owned) // "") eq $stamp && (marker($run, $closed) // "") eq $stamp &&
+        (marker($run, $drained) // "") eq $stamp;
     $limit = 20000;
     my $cleaned = disposable_tree($directory, $pin[0], \$limit, 0, 1, '', \%inventory);
     chdir($origin) or refuse('cannot restore worktree after scratch reclamation');
     return unless $cleaned;
-    reap_completed_empty($run, $scratch_id, $supervisor);
+    return reap_completed_empty($run, $scratch_id, $supervisor);
+}
+
+if ($maintenance) {
+    # Only this worktree, never create a build, cache tree or scratch directory.
+    exit 0 unless -e $scratch || -l $scratch;
+    safe_id($derived, 0) // refuse("unowned/writable DerivedData");
+    my $scratch_id = safe_id($scratch, 1) // refuse("scratch root must be private and owned");
+    my $root_identity = safe_id($root, 0) // refuse("unowned/writable worktree root");
+    $cache_id = cache_identity();
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + 5;
+    my @leases = (
+        lock_handle("$cache/managed-build-v1.lock", LOCK_SH, $deadline),
+        lock_handle("$cache/output-" . sha256_hex($root_identity) . ".lock", LOCK_EX, $deadline),
+    );
+    opendir(my $listing, $scratch) or refuse("cannot list owned scratch");
+    my @runs = sort grep { /\Arun-[A-Za-z0-9_]{10}\z/ } readdir($listing);
+    closedir($listing);
+    my $removed = 0;
+    for my $name (@runs) {
+        last if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+        my $run = "$scratch/$name";
+        next unless safe_id($run, 1);
+        my $receipt = marker($run, $drained) // next;
+        my ($supervisor) = $receipt =~ / ([1-9][0-9]{0,9})\n\z/;
+        next unless defined($supervisor);
+        my @attested = lstat("$run/$drained");
+        next unless @attested && time - $attested[9] >= 3600;
+        local $! = 0;
+        next if kill(0, $supervisor) || $! != ESRCH;
+        local $process_scan_deadline = $deadline;
+        ++$removed if reclaim_current_disposable($run, $scratch_id, $supervisor);
+    }
+    print "ReaderPod scratch fallback: reclaimed $removed completed runs\n";
+    exit 0;
 }
 
 # Preflight also runs in the wrapper: there's no mutable command-line/env floor.
@@ -716,7 +750,11 @@ exit 75 if $stopped;
 
 if ($status == 0 && (run_stamp($run, $scratch_id, $$) // "") eq $stamp &&
     marker($run, $closed, $stamp)) {
-    reclaim_current_disposable($run, $scratch_id, $$, $child);
+    # A successful waitpid is not proof that the child process group drained.
+    local $! = 0;
+    if (!kill(0, -$child) && $! == ESRCH && marker($run, $drained, $stamp)) {
+        reclaim_current_disposable($run, $scratch_id, $$);
+    }
 }
 # Failed or interrupted runs cannot be declared quiescent; retain scratch.
 exit 1 if $status < 0;

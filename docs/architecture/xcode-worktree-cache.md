@@ -16,7 +16,7 @@ scripts/readerpod-xcodebuild.sh -scheme ReaderPodApp -configuration Debug \
 ```
 
 Use the equivalent path to the script from a subdirectory. The wrapper
-always passes the exact DerivedData location. For direct Xcode GUI builds, run
+always passes the exact DerivedData, SwiftPM checkout, and SwiftPM package-cache locations. Unknown build-setting arguments are refused; the existing signing selectors do not redirect output. For direct Xcode GUI builds, run
 `scripts/readerpod-xcodebuild.sh --configure-xcode` once in each checkout before
 opening `ios/ReaderPod.xcodeproj`. Xcode can ignore shared DerivedData preferences
 when resolving local locations, so the command applies only the two relative
@@ -43,10 +43,15 @@ successful exit, a drained child process group, matching filesystem identity
 and completion markers, and an unambiguous bounded no-open-files observation.
 An attested tree may contain rebuildable output; linked entries, nested mounts,
 special files, retained result/archive/trace evidence and changed or unknown
-paths stop reclamation. There is no startup sweep: failed, interrupted,
-active, unmarked and prior directories stay for explicit review. It never
-purges existing DerivedData products, result bundles, signed archives,
-unmanaged files, or CAS. A low
+paths stop reclamation. No build automatically sweeps other runs. An existing
+authorized scheduler can invoke `scripts/readerpod-xcodebuild.sh --reap-completed`
+**hourly, per owned worktree**, as a fallback for deferred immediate cleanup.
+The command does not install a schedule or start Xcode. It uses the same
+worktree lease and bounded open-file/identity checks and only reaps private
+scratch whose successful run and drained process group were attested at least
+one hour ago. Unattested old scratch, failed/interrupted runs, and ambiguous
+observations are retained. It never purges existing DerivedData products,
+result bundles, signed archives, unmanaged files, or CAS. A low
 disk refusal never starts a build or cleanup. A second refusal under the
 lease may leave only canonical cache/lock bookkeeping created after the
 initial successful preflight. A nonempty inherited XCODE_XCCONFIG_FILE is

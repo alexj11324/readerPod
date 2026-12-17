@@ -4,6 +4,12 @@ set -euo pipefail
 root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 project="$root/ios/ReaderPod.xcodeproj"
+maintenance=0
+if [[ "${1:-}" == --reap-completed ]]; then
+  [[ "$#" == 1 ]] || { echo 'Usage: readerpod-xcodebuild.sh --reap-completed' >&2; exit 2; }
+  maintenance=1
+  shift
+fi
 if [[ "$#" == 1 && ( "$1" == -version || "$1" == -showsdks ) ]]; then
   exec /usr/bin/xcodebuild "$1"
 fi
@@ -69,6 +75,12 @@ for arg in "$@"; do
   coverage_flag=0
   case "$arg" in
     -enableCodeCoverage) coverage_flag=1 ;;
+    CODE_SIGNING_ALLOWED=*|CODE_SIGN_IDENTITY=*|DEVELOPMENT_TEAM=*) ;;
+    [A-Z]*=*)
+      if [[ "${arg%%=*}" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+        printf 'Managed build setting override refused: %s\n' "${arg%%=*}" >&2
+        exit 2
+      fi ;;
     -derivedDataPath|-derivedDataPath=*|-project|-project=*|-workspace|-workspace=*|-xcconfig|-xcconfig=*|-clonedSourcePackagesDirPath|-clonedSourcePackagesDirPath=*|-packageCachePath|-packageCachePath=*|SYMROOT=*|OBJROOT=*|DSTROOT=*|BUILD_DIR=*|BUILD_ROOT=*|CONFIGURATION_BUILD_DIR=*|CONFIGURATION_TEMP_DIR=*|COMPILATION_CACHE_*=*|SWIFT_OTHER_PREFIX_MAPPINGS=*|CLANG_OTHER_PREFIX_MAPPINGS=*|SWIFT_ENABLE_*PREFIX_MAPPING=*|CLANG_ENABLE_*PREFIX_MAPPING=*|READERPOD_WORKTREE_ROOT=*|READERPOD_PREFIX_MAPPING=*|READERPOD_LOCAL_CACHE=*)
       printf 'Build path/cache settings are managed by %s: %s\n' "$0" "$arg" >&2
       exit 2 ;;
@@ -91,7 +103,7 @@ for arg in "$@"; do
     -resultBundlePath)
       [[ -z "$result_path" ]] || { echo 'Duplicate result path.' >&2; exit 2; }
       wants_result=1 ;;
-    -resultBundlePath=*|-resultStreamPath*|-archivePath*|-exportPath*|-exportArchive|archive|clean|-exportNotarizedApp|-create-xcframework|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-exportPlatform)
+    -resultBundlePath=*|-resultStreamPath*|-testProductsPath*|-xctestrun*|-archivePath*|-exportPath*|-exportArchive|archive|clean|-exportNotarizedApp|-create-xcframework|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-exportPlatform)
       echo 'This local test/build wrapper does not manage that output or release action.' >&2
       exit 2 ;;
   esac
@@ -113,10 +125,15 @@ for dir in "$account_home/Library" "$account_home/Library/Caches" "$cache" "$cac
     exit 2
   fi
 done
+if (( maintenance )); then
+  exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" "$root" "$cache" '' --reap-completed
+fi
+
 # The platform Perl runtime supplies flock; no additional tool or service.
 # The helper repeats capacity/process checks while holding the local lease.
 exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" \
-  "$root" "$cache" "$result_path" /usr/bin/xcodebuild -project "$project" -derivedDataPath "$derived" "$@" \
+  "$root" "$cache" "$result_path" /usr/bin/xcodebuild -project "$project" -derivedDataPath "$derived" \
+  -clonedSourcePackagesDirPath "$derived/SourcePackages" -packageCachePath "$derived/PackageCache" "$@" \
   "READERPOD_WORKTREE_ROOT=$root" "READERPOD_PREFIX_MAPPING=$mapping" READERPOD_LOCAL_CACHE=YES \
   COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES \
   "COMPILATION_CACHE_CAS_PATH=$cache/CompilationCache.noindex" \
