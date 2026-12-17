@@ -28,6 +28,7 @@ public struct DiscoverView: View {
         return trimmedSummary
     }
 
+    @State private var needsFirstFeed = true
     @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var failedCoverCardIDs: Set<String> = []
     @State private var pushedArticle: LibraryItemViewModel? = nil
@@ -51,8 +52,8 @@ public struct DiscoverView: View {
     }
 
     private var visibleLiveSections: [LiveDiscoverSectionModel] {
-        let mayShowTrending = store.hasCurrentDiscoverFeedLease
-        return store.visibleLiveDiscoverSections.filter { $0.slug != "trending" || mayShowTrending }
+        guard store.hasCurrentDiscoverFeedLease else { return [] }
+        return store.visibleLiveDiscoverSections
     }
 
     private var allVisibleCards: [DiscoverCardItem] {
@@ -109,7 +110,7 @@ public struct DiscoverView: View {
 
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
-                    if store.isLoadingDiscover && allVisibleCards.isEmpty {
+                    if needsFirstFeed || (store.isLoadingDiscover && allVisibleCards.isEmpty) {
                         discoverLoadingSkeleton
                     } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
                         ContentUnavailableView {
@@ -173,16 +174,17 @@ public struct DiscoverView: View {
                 .padding(.bottom, 112)
             }
             .task {
-                if store.liveDiscoverSections.isEmpty {
-                    await store.fetchDiscoverFromCloud(forceRefresh: false)
-                }
+                await store.fetchDiscoverFromCloud(forceRefresh: false)
+                if !Task.isCancelled { needsFirstFeed = false }
             }
+            .onDisappear { needsFirstFeed = true }
             .refreshable {
                 failedCoverCardIDs.removeAll()
                 let refreshTask = Task {
                     await store.fetchDiscoverFromCloud(forceRefresh: true)
                 }
                 await refreshTask.value
+                if !Task.isCancelled { needsFirstFeed = false }
                 if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }
