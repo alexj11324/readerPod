@@ -587,6 +587,8 @@ public final class AudioPlayerController: NSObject {
             let currentVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
             if !currentVoice.supports(languageCode: lang) {
                 selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: lang).displayName
+            } else if currentVoice.displayName != selectedVoiceName {
+                selectedVoiceName = currentVoice.displayName
             }
         }
     }
@@ -609,14 +611,21 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func selectVoice(_ voice: TTSVoiceOption) {
+        let resolvedVoice: TTSVoiceOption
+        if TTSVoiceCatalog.isVoiceAvailable(voice) {
+            resolvedVoice = voice
+        } else {
+            let fallbackLang = voice.languageCodes.first ?? activeSpokenLanguageCode
+            resolvedVoice = TTSVoiceCatalog.defaultVoice(forLanguageCode: fallbackLang)
+        }
         stopVoicePreview()
         let shouldResume = isPlaying || wasPlayingBeforePreview
         wasPlayingBeforePreview = false
-        selectedVoiceName = voice.displayName
+        selectedVoiceName = resolvedVoice.displayName
         let activeLang = activeSpokenLanguageCode
-        TTSVoiceCatalog.setDefaultVoice(voice, forLanguageCode: activeLang)
-        UserDefaults.standard.set(voice.displayName, forKey: Self.voicePreferenceDefaultsKey)
-        lastAppliedVoicePreference = voice.displayName
+        TTSVoiceCatalog.setDefaultVoice(resolvedVoice, forLanguageCode: activeLang)
+        UserDefaults.standard.set(resolvedVoice.displayName, forKey: Self.voicePreferenceDefaultsKey)
+        lastAppliedVoicePreference = resolvedVoice.displayName
         // Always discard any stale old-voice player/utterance/prefetch even when paused,
         // so both immediate switch and subsequent Resume use the newly selected voice.
         cancelAllPrefetches()
@@ -634,6 +643,10 @@ public final class AudioPlayerController: NSObject {
 
     /// Issue #6: Cached voice preview — replays from in-memory cache on repeat taps (zero duplicate TTS calls).
     public func previewVoice(_ voice: TTSVoiceOption) {
+        guard TTSVoiceCatalog.isVoiceAvailable(voice) else {
+            stopVoicePreview()
+            return
+        }
         if previewingVoiceID == voice.id {
             stopVoicePreview()
             return
@@ -1877,6 +1890,8 @@ public final class AudioPlayerController: NSObject {
         let currentVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
         if !currentVoice.supports(languageCode: normalized) {
             selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: normalized).displayName
+        } else if currentVoice.displayName != selectedVoiceName {
+            selectedVoiceName = currentVoice.displayName
         }
     }
 
@@ -1933,12 +1948,15 @@ public final class AudioPlayerController: NSObject {
     private func resolvedCloudVoice(for text: String) -> TTSVoiceOption {
         let baseVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
         let articleLang = activeSpokenLanguageCode
-        let allowFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? true
+        let allowFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
         if baseVoice.supports(languageCode: articleLang) {
             if baseVoice.provider.tier == .premium && !allowFrontier {
                 let standardFallback = TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: articleLang)
                 selectedVoiceName = standardFallback.displayName
                 return standardFallback
+            }
+            if selectedVoiceName != baseVoice.displayName {
+                selectedVoiceName = baseVoice.displayName
             }
             return baseVoice
         }
