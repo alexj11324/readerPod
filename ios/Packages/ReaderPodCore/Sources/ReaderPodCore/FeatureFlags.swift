@@ -20,6 +20,12 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     case externalAppImportEnabled = "external_app_import_enabled"
     /// Remote-controlled App Store Offer Code / Redeem Code visibility across Paywall, Subscription Status, and Promo Popup.
     case offerCodeRedemptionEnabled = "offer_code_redemption_enabled"
+    /// Remote-controlled Gmail OAuth newsletter sync visibility (kept off until Google CASA Tier 2 verification completes).
+    case gmailNewsletterSyncEnabled = "gmail_newsletter_sync_enabled"
+    /// Remote-controlled Export Data & note-app export UI visibility (Obsidian/Roam/Logseq/JSON/Markdown).
+    case dataExportEnabled = "data_export_enabled"
+    /// Remote-controlled Xiaomi MiMo TTS voice visibility (kept off while EDGE_MIMO_TTS_APPROVED is disabled).
+    case mimoVoicesEnabled = "mimo_voices_enabled"
 
     /// Fail-safe local default used when PostHog is unconfigured, offline,
     /// or has not defined a remote value for this flag.
@@ -48,6 +54,15 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
             return false
         case .offerCodeRedemptionEnabled:
             return true
+        case .gmailNewsletterSyncEnabled:
+            // Restricted Google OAuth scope stays hidden until CASA verification completes.
+            return false
+        case .dataExportEnabled:
+            // Export Data / Obsidian / Roam / Logseq UI stays hidden by default until re-enabled remotely.
+            return false
+        case .mimoVoicesEnabled:
+            // Xiaomi MiMo voices stay hidden while server billing approval is off.
+            return false
         }
     }
 }

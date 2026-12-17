@@ -38,6 +38,9 @@ struct FeatureFlagsTests {
         #expect(evaluator.isEnabled(.externalAppImportEnabled) == false)
         #expect(evaluator.isEnabled(.offerCodeRedemptionEnabled) == true)
         #expect(ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue == "offer_code_redemption_enabled")
+        #expect(evaluator.isEnabled(.gmailNewsletterSyncEnabled) == false)
+        #expect(evaluator.isEnabled(.dataExportEnabled) == false)
+        #expect(evaluator.isEnabled(.mimoVoicesEnabled) == false)
     }
 
     @Test func remoteKillSwitchDisablesEveryFlagWhenOff() {
@@ -51,7 +54,10 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.promoPopupEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.autoFreeTrialEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.externalAppImportEnabled.rawValue: .bool(false),
-            ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(false)
+            ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(false),
+            ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(false),
+            ReaderPodFeatureFlag.dataExportEnabled.rawValue: .bool(false),
+            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(false)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 
@@ -71,7 +77,10 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.promoPopupEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.autoFreeTrialEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.externalAppImportEnabled.rawValue: .bool(true),
-            ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(true)
+            ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.dataExportEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(true)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 
