@@ -43,6 +43,13 @@ final class ReaderFontCache {
 
     func cascadeKey(for font: UIFont) -> String? { cascadeTagByFontID[ObjectIdentifier(font)] }
 
+    private static func safeRoundedInt(_ value: CGFloat, scale: CGFloat = 1, fallback: Int = 0) -> Int {
+        let scaled = value * scale
+        guard scaled.isFinite else { return fallback }
+        let clamped = min(max(scaled.rounded(), -1_000_000), 1_000_000)
+        return Int(clamped)
+    }
+
     func pairedFont(
         family: ReaderFontFamily, chineseFont: ReaderChineseFontFamily, size: CGFloat,
         italic: Bool, bold: Bool, isTitle: Bool, cjkOpticalScale: CGFloat, builder: () -> UIFont
@@ -50,9 +57,9 @@ final class ReaderFontCache {
         let category = Self.activeContentSizeCategory
         invalidateIfCategoryChanged(category)
         let key = PairedKey(
-            family: family, chineseFont: chineseFont, sizeTenths: Int((size * 10).rounded()),
+            family: family, chineseFont: chineseFont, sizeTenths: Self.safeRoundedInt(size, scale: 10),
             italic: italic, bold: bold, isTitle: isTitle,
-            opticalScaleThousandths: Int((cjkOpticalScale * 1000).rounded()), contentSizeCategory: category
+            opticalScaleThousandths: Self.safeRoundedInt(cjkOpticalScale, scale: 1000), contentSizeCategory: category
         )
         if let cached = pairedCache[key] { return cached }
         if pairedCache.count >= Self.maxEntries {
@@ -70,8 +77,8 @@ final class ReaderFontCache {
         let category = Self.activeContentSizeCategory
         invalidateIfCategoryChanged(category)
         let key = ChineseKey(
-            chineseFont: chineseFont, sizeTenths: Int((size * 10).rounded()),
-            bold: bold, opticalScaleThousandths: Int((opticalScale * 1000).rounded()), contentSizeCategory: category
+            chineseFont: chineseFont, sizeTenths: Self.safeRoundedInt(size, scale: 10),
+            bold: bold, opticalScaleThousandths: Self.safeRoundedInt(opticalScale, scale: 1000), contentSizeCategory: category
         )
         if let cached = chineseCache[key] { return cached }
         if chineseCache.count >= Self.maxEntries { chineseCache.removeAll(keepingCapacity: true) }
@@ -323,9 +330,11 @@ final class TextKit2LayoutCache {
     private init() { heightCache.countLimit = 400; attributedCache.countLimit = 250 }
 
     func cachedHeight(for metrics: TextKit2LayoutMetricsKey, width: CGFloat) -> CGFloat? {
-        heightCache.object(forKey: KeyBox(SizedLayoutKey(metrics: metrics, widthHalfPoints: Int((width * 2).rounded()))))?.height
+        guard width.isFinite, width > 0, width <= 16_384 else { return nil }
+        return heightCache.object(forKey: KeyBox(SizedLayoutKey(metrics: metrics, widthHalfPoints: Int((width * 2).rounded()))))?.height
     }
     func storeHeight(_ height: CGFloat, for metrics: TextKit2LayoutMetricsKey, width: CGFloat) {
+        guard width.isFinite, width > 0, width <= 16_384, height.isFinite, height > 0 else { return }
         heightCache.setObject(HeightBox(height), forKey: KeyBox(SizedLayoutKey(metrics: metrics, widthHalfPoints: Int((width * 2).rounded()))))
     }
     func cachedAttributedString(for key: TextKit2AttributedKey) -> NSAttributedString? { attributedCache.object(forKey: KeyBox(key)) }
@@ -683,11 +692,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let metricsKey = TextKit2LayoutMetricsKey(
             text: text,
             fontName: font.fontName,
-            fontSizeTenths: Int((font.pointSize * 10).rounded()),
+            fontSizeTenths: Self.safeMetricInt(font.pointSize, scale: 10),
             cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font),
             cjkFontName: cjkFont?.fontName,
-            cjkFontSizeTenths: cjkFont.map { Int(($0.pointSize * 10).rounded()) } ?? 0,
-            lineSpacingTenths: Int((lineSpacing * 10).rounded()),
+            cjkFontSizeTenths: cjkFont.map { Self.safeMetricInt($0.pointSize, scale: 10) } ?? 0,
+            lineSpacingTenths: Self.safeMetricInt(lineSpacing, scale: 10),
             richSpans: richSpans
         )
         let primaryRGBA = Self.colorKey(primaryColor)
@@ -827,14 +836,35 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         uiView textView: UITextView,
         context: Context
     ) -> CGSize? {
-        let targetWidth = proposal.width ?? 350
-        guard targetWidth > 0 else { return nil }
+        let rawWidth = proposal.width ?? 350
+        guard rawWidth > 0, !rawWidth.isNaN else { return nil }
+
+        // SwiftUI HStack probes children with `.infinity` width (e.g. list_item / blockquote).
+        // Never convert `.infinity` to Int or cache an unbounded probe.
+        guard rawWidth.isFinite else {
+            let previousContainerSize = textView.textContainer.size
+            textView.textContainer.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+            defer { textView.textContainer.size = previousContainerSize }
+            if let textLayoutManager = textView.textLayoutManager {
+                textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
+                let bounds = textLayoutManager.usageBoundsForTextContainer
+                let finiteWidth = bounds.width.isFinite ? max(ceil(bounds.width), 1) : 350
+                let finiteHeight = bounds.height.isFinite ? max(ceil(bounds.height), ceil(font.lineHeight)) : ceil(font.lineHeight)
+                return CGSize(width: finiteWidth, height: finiteHeight)
+            }
+            let fitted = textView.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+            let finiteWidth = fitted.width.isFinite ? max(ceil(fitted.width), 1) : 350
+            let finiteHeight = fitted.height.isFinite ? max(ceil(fitted.height), ceil(font.lineHeight)) : ceil(font.lineHeight)
+            return CGSize(width: finiteWidth, height: finiteHeight)
+        }
+        let targetWidth = rawWidth
 
         let coordinator = context.coordinator
         if let currentKey = coordinator.lastBaseKey,
            currentKey == coordinator.lastMeasuredBaseKey,
            let lastWidth = coordinator.lastMeasuredWidth,
            abs(lastWidth - targetWidth) < 0.5,
+           abs(textView.textContainer.size.width - targetWidth) < 0.5,
            let cachedSize = coordinator.lastMeasuredSize {
             return cachedSize
         }
@@ -888,6 +918,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         return size
     }
 
+    private static func safeMetricInt(_ value: CGFloat, scale: CGFloat) -> Int {
+        let scaled = value * scale
+        guard scaled.isFinite else { return 0 }
+        let clamped = min(max(scaled.rounded(), -1_000_000), 1_000_000)
+        return Int(clamped)
+    }
+
     private static func colorKey(_ color: UIColor) -> UInt32 {
         var r: CGFloat = 0
         var g: CGFloat = 0
@@ -896,10 +933,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         if !color.getRed(&r, green: &g, blue: &b, alpha: &a) {
             color.resolvedColor(with: UITraitCollection.current).getRed(&r, green: &g, blue: &b, alpha: &a)
         }
-        let rb = UInt32(max(0, min(255, Int((r * 255).rounded()))))
-        let gb = UInt32(max(0, min(255, Int((g * 255).rounded()))))
-        let bb = UInt32(max(0, min(255, Int((b * 255).rounded()))))
-        let ab = UInt32(max(0, min(255, Int((a * 255).rounded()))))
+        let rb = UInt32(max(0, min(255, safeMetricInt(r, scale: 255))))
+        let gb = UInt32(max(0, min(255, safeMetricInt(g, scale: 255))))
+        let bb = UInt32(max(0, min(255, safeMetricInt(b, scale: 255))))
+        let ab = UInt32(max(0, min(255, safeMetricInt(a, scale: 255))))
         return (rb << 24) | (gb << 16) | (bb << 8) | ab
     }
 

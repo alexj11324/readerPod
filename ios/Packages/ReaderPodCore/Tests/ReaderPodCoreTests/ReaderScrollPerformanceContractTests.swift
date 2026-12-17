@@ -190,9 +190,12 @@ struct ReaderScrollPerformanceContractTests {
         #expect(sizeThatFitsBody.contains("!coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil"))
         #expect(updateUIViewBody.contains("!resolvedHighlights.isEmpty || context.coordinator.yellowBackdropLayer != nil"))
 
-        // Pure TextKit 2 & file-size hygiene
+        // Pure TextKit 2, non-finite proposal safety & file-size hygiene
         #expect(source.contains("UITextView(usingTextLayoutManager: true)"))
         #expect(!source.contains("textView.layoutManager"), "Must never fall back to TextKit 1 layoutManager")
+        #expect(sizeThatFitsBody.contains("guard rawWidth.isFinite else"), "sizeThatFits must guard against .infinity/.nan proposals from SwiftUI HStack probes")
+        let cacheBody = try extractBlock(containing: "final class TextKit2LayoutCache", in: source)
+        #expect(cacheBody.contains("guard width.isFinite"), "TextKit2LayoutCache must never convert non-finite CGFloat widths to Int")
         #expect(source.components(separatedBy: .newlines).count <= 1200, "TextKit2ParagraphView.swift must remain <= 1200 lines")
     }
 

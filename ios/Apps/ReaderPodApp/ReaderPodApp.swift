@@ -129,6 +129,9 @@ struct ReaderPodApp: App {
             let screen = launchArguments[screenIdx + 1]
             if screen == "queue" {
                 initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
+            } else if screen == "inbox" || screen == "discover" {
+                initialStore.isDebugProOverrideEnabled = true
+                initialStore.applyPaidSubscriptionTier(.pro)
             } else if (screen == "subscriptions" || screen == "discover_writers"),
                       initialStore.subscriptions.isEmpty {
                 initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
