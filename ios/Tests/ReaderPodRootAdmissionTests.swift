@@ -22,7 +22,7 @@ final class ReaderPodRootAdmissionTests: XCTestCase {
 
 private final class MountedRootAdmissionState: ObservableObject {
     @Published var lease: Int? = 1
-    @Published var wantsProductPresentation = true
+    @Published var wantsProductPresentation = false
     var productVisible = false
     var presentationVisible = false
     var inlineSignInVisible = false
@@ -39,15 +39,17 @@ private struct MountedRootAdmissionWitness: View {
                     .onAppear { state.productVisible = true }
                     .onDisappear { state.productVisible = false }
             }
-            ReaderPodRootPresentationGate(isAdmitted: surface == .product && state.wantsProductPresentation) {
-                Text("Synthetic product presentation")
-                    .onAppear { state.presentationVisible = true }
-                    .onDisappear { state.presentationVisible = false }
-            }
             if surface == .signIn {
                 Text("Synthetic inline sign-in")
                     .onAppear { state.inlineSignInVisible = true }
                     .onDisappear { state.inlineSignInVisible = false }
+            }
+        }
+        .sheet(isPresented: $state.wantsProductPresentation) {
+            ReaderPodRootPresentationGate(isAdmitted: state.lease != nil) {
+                Text("Synthetic product presentation")
+                    .onAppear { state.presentationVisible = true }
+                    .onDisappear { state.presentationVisible = false }
             }
         }
         .onChange(of: state.lease) { previous, current in
@@ -63,11 +65,22 @@ extension ReaderPodRootAdmissionTests {
     func testMountedRootAdmissionRemovesProductAndDoesNotReplayPresentationOnRecovery() async throws {
         let state = MountedRootAdmissionState()
         let host = UIHostingController(rootView: MountedRootAdmissionWitness(state: state))
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
         window.rootViewController = host
-        window.isHidden = false
-        defer { window.isHidden = true }
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previousWindow?.makeKey()
+        }
 
+        let productMounted = try await observeMountedState { state.productVisible }
+        XCTAssertTrue(productMounted)
+        guard productMounted else { return }
+        state.wantsProductPresentation = true
         let mounted = try await observeMountedState { state.productVisible && state.presentationVisible }
         XCTAssertTrue(mounted, "The initial product and presentation must actually mount")
 
@@ -82,6 +95,10 @@ extension ReaderPodRootAdmissionTests {
         XCTAssertTrue(recovered)
         XCTAssertFalse(state.wantsProductPresentation, "A stale route must not replay")
         XCTAssertFalse(state.presentationVisible)
+
+        state.wantsProductPresentation = true
+        let newPresentation = try await observeMountedState { state.presentationVisible }
+        XCTAssertTrue(newPresentation, "A fresh product presentation must work for the new lease")
     }
 
     @MainActor
