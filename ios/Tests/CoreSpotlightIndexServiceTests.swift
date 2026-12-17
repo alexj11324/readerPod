@@ -644,6 +644,37 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertNil(store.selectedArticleID)
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
 
+        // Real reconciliation of warm A data on a direct switch and when the
+        // first active B launch sees the old persisted A Spotlight domain.
+        for previous in ["acct-alpha", nil] as [String?] {
+            _ = await service.reindexLibrary(
+                candidates: store.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
+                accountID: "acct-alpha",
+                isAuthorized: true
+            )
+            XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+            let deletesBefore = client.snapshot().deleteAllCallCount
+            store.scheduleSpotlightAccountReconciliation(
+                previousAccountID: previous, currentAccountID: "acct-beta", isAuthorized: true
+            )
+            for _ in 0..<100 {
+                if client.snapshot().deleteAllCallCount > deletesBefore,
+                   await service.lastReport().didDeleteAll { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let replacementReport = await service.lastReport()
+            XCTAssertGreaterThan(client.snapshot().deleteAllCallCount, deletesBefore,
+                                 "The real replacement transition must run")
+            XCTAssertTrue(replacementReport.didDeleteAll)
+            XCTAssertEqual(replacementReport.indexedItemsCount, 0,
+                           "A local row is not proof that the newly active account owns it")
+            XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
+            XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+            let staleOpen = await store.handleSpotlightIdentifier("article:art-fts-2")
+            XCTAssertEqual(staleOpen, .denied(reason: .articleNotAuthorizedOrMissing, staleSpotlightIdentifier: nil))
+            XCTAssertNil(store.selectedArticleID)
+        }
+
         // Restore acct-alpha & re-index for delete / clear / signOut checks.
         activeAccount.withLock { $0 = "acct-alpha" }
         _ = await service.reindexLibrary(

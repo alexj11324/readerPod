@@ -209,14 +209,14 @@ public extension ReaderPodAppStore {
             return
         }
 
-        // Account switched A -> B in-session -> immediate wipe of A + bounded re-index of B if opted in
+        // A session change does not authenticate the warm Library snapshot as B's.
         if let previousAccountID, previousAccountID != currentAccountID {
             Task {
                 _ = await service.handleAccountSwitch(
                     previousAccountID: previousAccountID,
                     newAccountID: currentAccountID,
                     isAuthorized: true,
-                    newCandidates: candidates
+                    newCandidates: []
                 )
             }
             return
@@ -232,7 +232,7 @@ public extension ReaderPodAppStore {
                         previousAccountID: nil,
                         newAccountID: currentAccountID,
                         isAuthorized: true,
-                        newCandidates: candidates
+                        newCandidates: []
                     )
                 } else if await service.currentSettings().isSpotlightIndexingEnabled, !candidates.isEmpty {
                     _ = await service.reindexLibrary(
@@ -253,6 +253,12 @@ public extension ReaderPodAppStore {
     func handleSpotlightIdentifier(_ identifier: String) async -> SpotlightDeepLinkResolution {
         let indexedDomain = await spotlightIndexService.currentIndexedDomainIdentifier()
         let policy = await spotlightIndexService.currentPolicy()
+        // An OS result arriving after removal is not proof of current Library ownership.
+        if isAuthorizedForSpotlight, indexedDomain == nil {
+            return await applySpotlightOpenDecision(
+                .deny(.articleNotAuthorizedOrMissing), fallbackStaleIdentifier: nil
+            )
+        }
         let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: items)
 
         let decision = policy.evaluateOpenRequest(
