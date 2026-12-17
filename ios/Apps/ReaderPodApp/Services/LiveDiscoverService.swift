@@ -2,7 +2,7 @@ import Foundation
 import os
 import ReaderPodCore
 
-// MARK: - Live Discover API DTOs (`GET /v1/discover/feed`, `GET /v1/discover/related`, `POST /v1/discover/signals`)
+// MARK: - Live Discover API DTOs (`GET /v1/discover/feed`, `GET /v1/discover/related`, `POST /v1/discover/signals`, `POST /v1/discover/preferences/reset`)
 
 public struct LiveDiscoverFeedResponse: Codable, Equatable, Sendable {
     public let personalizationState: String?
@@ -572,6 +572,10 @@ private struct LiveDiscoverSignalPayload: Encodable, Sendable {
     }
 }
 
+private struct LiveDiscoverResetPreferencesPayload: Encodable, Sendable {
+    let scope: String
+}
+
 private struct CachedDiscoverFeedEnvelope: Codable, Sendable {
     let cachedAt: Date
     let topicsKey: String
@@ -712,6 +716,44 @@ public actor LiveDiscoverService {
             }
         } catch {
             Self.logger.debug("Discover signal '\(signal, privacy: .public)' skipped: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Resets server-side Discover hidden/dismissed preferences via
+    /// `POST <API_BASE_URL>/discover/preferences/reset`.
+    /// Returns `true` when the backend confirms the reset (HTTP 2xx).
+    @discardableResult
+    public func resetHiddenPreferences(scope: String = "dismissals") async -> Bool {
+        guard let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
+            Self.logger.debug("Skipping server Discover preference reset: no active bearer token")
+            return false
+        }
+
+        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/preferences/reset")
+        guard let body = try? JSONEncoder().encode(LiveDiscoverResetPreferencesPayload(scope: scope)) else {
+            return false
+        }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+
+        do {
+            let (_, response) = try await httpClient.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                Self.logger.warning("Discover preferences reset returned HTTP \(status)")
+                return false
+            }
+            return true
+        } catch {
+            Self.logger.warning("Discover preferences reset failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 

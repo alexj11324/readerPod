@@ -29,8 +29,8 @@ public struct DiscoverView: View {
         return trimmedSummary
     }
 
-    @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var failedCoverCardIDs: Set<String> = []
+    @State private var isRestoringHiddenPicks: Bool = false
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
     @State private var feedbackToastMessage: String? = nil
@@ -52,9 +52,6 @@ public struct DiscoverView: View {
 
     private var surfaceBackground: Color { ReaderPodPalette.surfaceBackground(for: colorScheme) }
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
-    private var shouldShowTranslatedCards: Bool {
-        store.languagePreferences.translateDiscoverCards && store.languagePreferences.preferredReadLanguage != .en
-    }
 
     private func isQualifiedVisualCard(_ card: DiscoverCardItem) -> Bool {
         card.hasValidCoverImageURL && !failedCoverCardIDs.contains(card.id)
@@ -147,9 +144,10 @@ public struct DiscoverView: View {
                                     Task { await store.fetchDiscoverFromCloud() }
                                 }
                             } else {
-                                primaryCapsuleButton("Restore Hidden Picks") {
-                                    store.resetPersonalization()
+                                primaryCapsuleButton(isRestoringHiddenPicks ? "Restoring…" : "Restore Hidden Picks") {
+                                    Task { await restoreHiddenPicks() }
                                 }
+                                .disabled(isRestoringHiddenPicks)
                             }
                         }
                         .padding(.top, 48)
@@ -371,15 +369,11 @@ public struct DiscoverView: View {
             style: style,
             sectionSlug: sectionSlug,
             isSaved: store.isDiscoverCardSaved(card),
-            showTranslation: shouldShowTranslatedCards && !revealedOriginalCardIDs.contains(card.id),
-            canToggleTranslation: shouldShowTranslatedCards,
-            targetLanguage: store.languagePreferences.preferredReadLanguage,
             onOpen: { openCard(card, section: sectionSlug) },
             onSave: {
                 let saved = store.toggleDiscoverCardInQueue(card, section: sectionSlug, suppressBanner: true)
                 showFeedbackToast(saved ? "Saved to Queue" : "Removed from Queue")
             },
-            onToggleOriginal: { toggleOriginalReveal(for: card.id) },
             onLike: { recordPositiveFeedback(for: card, section: sectionSlug) },
             onShowSimilar: { similarArticlesSeed = card },
             onNotInterested: { target in
@@ -457,8 +451,25 @@ public struct DiscoverView: View {
         }
     }
 
-    private func toggleOriginalReveal(for cardID: String) {
-        if revealedOriginalCardIDs.remove(cardID) == nil { revealedOriginalCardIDs.insert(cardID) }
+    private func restoreHiddenPicks() async {
+        guard !isRestoringHiddenPicks else { return }
+        isRestoringHiddenPicks = true
+        defer { isRestoringHiddenPicks = false }
+
+        failedCoverCardIDs.removeAll()
+        store.resetPersonalization()
+        store.bannerMessage = nil
+
+        let resetSucceeded = await LiveDiscoverService.shared.resetHiddenPreferences()
+        await store.fetchDiscoverFromCloud(forceRefresh: true)
+
+        if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
+            showFeedbackToast(errorMessage, isError: true)
+        } else if resetSucceeded {
+            showFeedbackToast("Restored hidden picks")
+        } else {
+            showFeedbackToast("Restored hidden picks locally")
+        }
     }
 
     private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -496,33 +507,8 @@ public struct SimilarArticlesSheet: View {
         (liveCandidates ?? candidates).filter(\.hasValidCoverImageURL)
     }
 
-    private var shouldTranslate: Bool {
-        store.languagePreferences.translateDiscoverCards
-            && store.languagePreferences.preferredReadLanguage != .en
-    }
-
-    private func displayedTitle(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        guard shouldTranslate && hasTranslation else { return card.title }
-        if targetLanguage == .zhHans, let zh = card.translatedTitle {
-            return zh
-        }
-        return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
-    }
-
     private func displayedSummary(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        let raw: String
-        if shouldTranslate && hasTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            raw = zh
-        } else {
-            raw = card.summary
-        }
-        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle(for: card))
+        DiscoverView.nonDuplicatedSummary(card.summary, title: card.title)
     }
 
     public init(seedTitle: String, seedURL: String? = nil, candidates: [DiscoverCardItem], store: ReaderPodAppStore, onOpen: @escaping (DiscoverCardItem) -> Void) {
@@ -555,7 +541,7 @@ public struct SimilarArticlesSheet: View {
                             ForEach(activeCandidates) { card in
                                 SimilarArticleTileButton(
                                     card: card,
-                                    title: displayedTitle(for: card),
+                                    title: card.title,
                                     summary: displayedSummary(for: card),
                                     onOpen: { onOpen(card) }
                                 )
