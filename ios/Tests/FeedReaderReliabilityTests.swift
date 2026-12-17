@@ -5,6 +5,96 @@ import XCTest
 
 @MainActor
 final class FeedReaderReliabilityTests: XCTestCase {
+    func testLibraryRefreshReusesOnlyTheCurrentSignedBody() async throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let first = LibraryItemViewModel.BodyContext(
+            lease: .init(subject: "alice", session: "session-a", generation: 1), preferMarkdown: true
+        )
+        let second = LibraryItemViewModel.BodyContext(
+            lease: .init(subject: "bob", session: "session-b", generation: 2), preferMarkdown: true
+        )
+        let articleID = UUID().uuidString
+        func listed(_ version: Int, id: String = "item", access: AccessState = .publicFull, title: String = "Title") -> LibraryItemDTO {
+            LibraryItemDTO(
+                id: id, articleID: articleID, state: .queue,
+                article: ArticleSummaryDTO(
+                    id: articleID, sourceType: .web, canonicalURL: "https://example.org/article",
+                    sourceDomain: "example.org", title: title, accessState: access, contentVersion: version
+                )
+            )
+        }
+        var reads = 0
+        func refresh(_ dto: LibraryItemDTO, as context: LibraryItemViewModel.BodyContext) async throws -> LibraryItemViewModel {
+            try await store.hydrateLibraryRow(dto, context: context) {
+                reads += 1
+                return ArticleContentPayload(
+                    articleID: articleID, contentVersion: dto.article.contentVersion, detectedLanguage: "en",
+                    blocks: [ContentBlock(locatorID: "p", position: 0, blockType: "paragraph", plainText: "Body \(reads)")]
+                )
+            }
+        }
+        let original = try await refresh(listed(4), as: first)
+        store.items = [original]
+        let refreshed = try await refresh(listed(4, title: "Edited title"), as: first)
+        XCTAssertEqual(refreshed.blocks, original.blocks)
+        XCTAssertEqual(refreshed.title, "Edited title")
+        XCTAssertEqual(reads, 1, "The second sync must not request the same body")
+        let other = try await refresh(listed(4), as: second)
+        XCTAssertEqual(other.blocks.first?.plainText, "Body 2", "A different account cannot inherit a same-size projection")
+        _ = try await refresh(listed(5), as: first)
+        _ = try await refresh(listed(4, id: "other"), as: first)
+        let restricted = try await refresh(listed(4, access: .paywallPreview), as: first)
+        XCTAssertNil(restricted.bodyContext)
+        XCTAssertEqual(reads, 5)
+        store.items[0].blocks = []
+        _ = try await refresh(listed(4), as: first)
+        XCTAssertEqual(reads, 6)
+        let stale = try await store.hydrateLibraryRow(listed(5), context: first) {
+            ArticleContentPayload(articleID: articleID, contentVersion: 4, detectedLanguage: "en", blocks: original.blocks)
+        }
+        XCTAssertTrue(stale.blocks.isEmpty)
+        XCTAssertNil(stale.bodyContext)
+    }
+
+    func testCopyUsesTheDisplayedSignedLibraryEditionOnly() async throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let articleID = UUID().uuidString
+        let first = LibraryItemViewModel.BodyContext(
+            lease: .init(subject: "alice", session: "session-a", generation: 1), preferMarkdown: true
+        )
+        let block = ContentBlock(locatorID: "code", position: 0, blockType: "code", plainText: "\tprint(42)  \n")
+        func row(id: String = "item", article: String) async throws -> LibraryItemViewModel {
+            let dto = LibraryItemDTO(
+                id: id, articleID: article, state: .queue,
+                article: ArticleSummaryDTO(
+                    id: article, sourceType: .web, canonicalURL: "https://example.org/article",
+                    sourceDomain: "example.org", title: "Sample", contentVersion: 3
+                )
+            )
+            return try await store.hydrateLibraryRow(dto, context: first) {
+                ArticleContentPayload(articleID: article, contentVersion: 3, detectedLanguage: "en", blocks: [block])
+            }
+        }
+        let visible = try await row(article: articleID)
+        XCTAssertEqual(visible.copyableCode(block, displayedIn: visible), block.plainText)
+        let otherArticle = try await row(article: UUID().uuidString)
+        let otherItem = try await row(id: "other", article: articleID)
+        XCTAssertNil(otherArticle.copyableCode(block, displayedIn: visible))
+        XCTAssertNil(otherItem.copyableCode(block, displayedIn: visible))
+        var changed = visible
+        changed.bodyContext = .init(lease: .init(subject: "bob", session: "session-b", generation: 2), preferMarkdown: true)
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        changed = visible
+        changed.contentVersion += 1
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        changed = visible
+        changed.accessState = .paywallPreview
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        changed = visible
+        changed.blocks = [block]
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible), "Unscoped replacements do not inherit the previous signed read")
+    }
+
     func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
         let sspaiSnippet = """
         <?xml version="1.0" encoding="UTF-8"?>

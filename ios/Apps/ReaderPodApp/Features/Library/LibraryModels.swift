@@ -205,7 +205,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var savedAt: Date
     public var progressLocatorID: String?
     public var progressRatio: Double
-    public var blocks: [ContentBlock]
+    public var blocks: [ContentBlock] { didSet { bodyContext = nil } }
     public var transcriptMetadata: TranscriptMetadata?
     public var transcriptSegments: [TranscriptSegment]
     public var authorID: String? = nil
@@ -213,7 +213,23 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
-    public var contentVersion: Int = 1
+    public var contentVersion: Int = 1 { didSet { if contentVersion != oldValue { bodyContext = nil } } }
+
+    // Only the signed Library read that supplied these blocks can make them reusable.
+    // Never reconstructed from an unscoped row on disk.
+    struct BodyContext: Equatable, Sendable {
+        let lease: LiveServicesManager.ProductReadLease
+        let preferMarkdown: Bool
+    }
+    var bodyContext: BodyContext?
+
+    func copyableCode(_ block: ContentBlock, displayedIn displayed: Self) -> String? {
+        guard let bodyContext, bodyContext == displayed.bodyContext,
+              id == displayed.id, articleID == displayed.articleID, contentVersion == displayed.contentVersion,
+              accessState == displayed.accessState, accessState == .publicFull || accessState == .authorizedFull,
+              importStatus == "ready", bodyCompleteness == .full else { return nil }
+        return FencedCodeCopy.matchingText(for: block, in: blocks)
+    }
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -352,7 +368,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
             lhs.savedVia == rhs.savedVia &&
             lhs.bodyCompleteness == rhs.bodyCompleteness &&
-            lhs.contentVersion == rhs.contentVersion
+            lhs.contentVersion == rhs.contentVersion &&
+            lhs.bodyContext == rhs.bodyContext
     }
 
     public func hash(into hasher: inout Hasher) {

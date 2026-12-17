@@ -1011,3 +1011,22 @@ struct InlineVideoBlockView: View {
         }
     }
 }
+
+extension ArticleReaderView {
+    func copyCodeAction(for block: ContentBlock, item: LibraryItemViewModel) -> (() -> Void)? {
+        #if canImport(UIKit)
+        guard block.blockType == "code", let context = item.bodyContext else { return nil }
+        return {
+            guard isPresentingCopySource, store.isAuthenticated, liveItem.id == item.id,
+                  LiveServicesManager.hasProductAdmission(context.lease),
+                  let current = store.item(for: item.id),
+                  let text = current.copyableCode(block, displayedIn: item) else { return }
+            UIPasteboard.general.string = text
+            showToast(icon: "doc.on.doc", message: "Code copied")
+            UIAccessibility.post(notification: .announcement, argument: "Code copied")
+        }
+        #else
+        return nil
+        #endif
+    }
+}

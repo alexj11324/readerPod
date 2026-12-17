@@ -157,7 +157,7 @@ public struct ArticleReaderView: View {
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
-    var displayBlocks: [ContentBlock] {
+    private var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -376,7 +376,7 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
-                                    onCopyCode: copyCodeAction(for: block, item: currentItem, contentVersion: articleContentVersion),
+                                    onCopyCode: copyCodeAction(for: block, item: currentItem),
                                     onAskFolio: { selectedQuote in
                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
                                     },
