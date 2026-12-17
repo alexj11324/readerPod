@@ -17,6 +17,7 @@ import UniformTypeIdentifiers
 public struct ProfileSheetView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @Environment(\.requestReview) private var requestReview
     @Environment(\.colorScheme) private var colorScheme
 
@@ -64,8 +65,8 @@ public struct ProfileSheetView: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Compact editorial PRO banner (hidden when Pro is active per Figma 34:1672)
-                if !store.isProEntitled {
+                // Compact editorial Plus / Pro banner (hidden when Pro is active)
+                if store.paidSubscriptionTier != .pro {
                     Section {
                         proMembershipCard
                             .listRowInsets(EdgeInsets())
@@ -95,7 +96,13 @@ public struct ProfileSheetView: View {
                     NavigationLink {
                         SubscriptionStatusView(store: store) { activeNestedSheet = .paywall }
                     } label: {
-                        ProfileSettingsRow(icon: "creditcard", title: "Subscription", subtitle: store.isProEntitled ? "Pro" : "Free")
+                        ProfileSettingsRow(
+                            icon: "creditcard",
+                            title: "Subscription",
+                            subtitle: store.paidSubscriptionTier.isPaid
+                                ? store.paidSubscriptionTier.displayName
+                                : (store.isReverseTrialActive ? "Trial · \(store.trialDaysRemaining)d left" : "Free")
+                        )
                     }
                 }
 
@@ -115,10 +122,15 @@ public struct ProfileSheetView: View {
                     }
                 }
 
-                // Section 3: Imports & Connections
+                // Section 3: Connections (or Imports & Connections when external import is enabled)
                 Section {
                     NavigationLink { ConnectionsSettingsView(store: store) } label: {
-                        ProfileSettingsRow(icon: "powerplug", title: "Imports & Connections")
+                        ProfileSettingsRow(
+                            icon: "powerplug",
+                            title: LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+                                ? "Imports & Connections"
+                                : "Connections"
+                        )
                     }
                 }
 
@@ -127,7 +139,23 @@ public struct ProfileSheetView: View {
                     Button { activeNestedSheet = .feedback } label: {
                         ProfileSettingsRow(icon: "text.bubble", title: "Help & Feedback")
                     }
-                    Button { requestReview() } label: {
+                    Button {
+                        if let writeReviewURL = InAppReviewPolicyEngine.writeReviewURL(
+                            appStoreID: LiveServicesManager.appStoreID
+                        ) {
+                            LiveServicesManager.track(
+                                "settings_write_review_tapped",
+                                properties: ["mode": "app_store_url"]
+                            )
+                            openURL(writeReviewURL)
+                        } else {
+                            LiveServicesManager.track(
+                                "settings_write_review_tapped",
+                                properties: ["mode": "storekit_fallback"]
+                            )
+                            requestReview()
+                        }
+                    } label: {
                         ProfileSettingsRow(icon: "star", title: "Rate ReaderPod")
                     }
                     if let shareURL = URL(string: "https://getreaderpod.app") {
@@ -195,9 +223,10 @@ public struct ProfileSheetView: View {
                     SendFeedbackSheet()
                 case .paywall:
                     ProPaywallView(
-                        isProEntitled: store.isProEntitled,
-                        onActivatePro: {
-                            store.isProEntitled = true
+                        currentPaidTier: store.paidSubscriptionTier,
+                        initialTier: store.paidSubscriptionTier == .plus ? .pro : (store.paywallPreferredTier == .plus ? .plus : .pro),
+                        onActivateTier: { tier in
+                            store.applyPaidSubscriptionTier(tier)
                             activeNestedSheet = nil
                             if !store.hasCompletedOnboarding { store.completeOnboarding() }
                         },
@@ -244,11 +273,23 @@ public struct ProfileSheetView: View {
     private var proMembershipCard: some View {
         HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("ReaderPod Pro")
+                Text(
+                    store.paidSubscriptionTier == .plus
+                        ? "Upgrade to Pro"
+                        : (store.isReverseTrialActive ? "ReaderPod Trial" : "ReaderPod Plus & Pro")
+                )
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(.white)
 
-                Text("Natural audio, translation & AI reading tools")
+                Text(
+                    store.paidSubscriptionTier == .plus
+                        ? "Unlock access to frontier TTS models"
+                        : (
+                            store.isReverseTrialActive
+                                ? "\(store.trialDaysRemaining == 1 ? "1 day" : "\(store.trialDaysRemaining) days") left · Ends automatically with no charge"
+                                : "Discover, Inbox, unlimited TTS, frontier voices & translation"
+                        )
+                )
                     .font(DesignTokens.Typography.footnote)
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(2)
@@ -260,7 +301,7 @@ public struct ProfileSheetView: View {
             Button {
                 activeNestedSheet = .paywall
             } label: {
-                Text("Upgrade")
+                Text(store.isReverseTrialActive ? "Plans" : "Upgrade")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
                     .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -275,329 +316,6 @@ public struct ProfileSheetView: View {
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - 06B · Subscription Status (`33:1848`)
-
-struct SubscriptionStatusView: View {
-    private struct ProHighlight: Identifiable {
-        let id: String
-        let icon: String
-        let title: String
-    }
-
-    @Bindable var store: ReaderPodAppStore
-    var onRequestProPaywall: (() -> Void)? = nil
-    @Environment(\.openURL) private var openURL
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var planLabel: String = ""
-    @State private var isTrialPeriod: Bool = false
-    @State private var renewalDetail: String? = nil
-    @State private var isLoadingStatus: Bool = true
-    @State private var didFailStatusVerification: Bool = false
-    @State private var isRestoring: Bool = false
-    @State private var alertTitle: String = ""
-    @State private var alertMessage: String = ""
-    @State private var canRetryRestore: Bool = false
-    @State private var isPresentingAlert: Bool = false
-
-    private static let proHighlights: [ProHighlight] = [
-        ProHighlight(id: "translate", icon: "globe", title: "Side-by-side article translation"),
-        ProHighlight(id: "audio", icon: "waveform", title: "Natural AI voices & synced audio"),
-        ProHighlight(id: "ai", icon: "text.alignleft", title: "Article summaries & Q&A")
-    ]
-
-    private var statusBadgeTitle: String? {
-        guard store.isProEntitled else { return nil }
-        return isTrialPeriod ? "Trial" : "Active"
-    }
-
-    private var billingSummaryCopy: String? {
-        if let renewalDetail {
-            return renewalDetail
-        }
-        if store.isProEntitled {
-            return "All Pro features are unlocked on your account."
-        }
-        return "Current plan: Free · Unlock natural audio, translation, and AI reading tools."
-    }
-
-    private var isDarkCard: Bool {
-        colorScheme == .dark
-    }
-
-    private var cardPrimaryText: Color {
-        isDarkCard ? .white : DesignTokens.Colors.textPrimary
-    }
-
-    private var cardSecondaryText: Color {
-        isDarkCard ? .white.opacity(0.72) : DesignTokens.Colors.textSecondary
-    }
-
-    private var planCardBackground: some View {
-        ZStack(alignment: .top) {
-            if isDarkCard {
-                LinearGradient(
-                    colors: [DesignTokens.Colors.obsidianSurface, DesignTokens.Colors.obsidianCanvas],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            } else {
-                DesignTokens.Colors.groupedSurface
-            }
-
-            RadialGradient(
-                colors: [
-                    DesignTokens.Colors.accent.opacity(isDarkCard ? 0.22 : 0.12),
-                    DesignTokens.Colors.accent.opacity(isDarkCard ? 0.06 : 0.03),
-                    Color.clear
-                ],
-                center: .topLeading,
-                startRadius: isDarkCard ? 12 : 8,
-                endRadius: isDarkCard ? 280 : 260
-            )
-
-            LinearGradient(
-                colors: isDarkCard
-                    ? [Color.white.opacity(0.26), DesignTokens.Colors.accent.opacity(0.32), Color.white.opacity(0.06)]
-                    : [DesignTokens.Colors.accent.opacity(0.26), DesignTokens.Colors.accent.opacity(0.08), Color.clear],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(height: 1)
-        }
-    }
-
-    var body: some View {
-        List {
-            Section {
-                planSummaryCard
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(planCardBackground)
-            }
-
-            Section {
-                if didFailStatusVerification {
-                    Button {
-                        isLoadingStatus = true
-                        Task { await refreshEntitlementDetails() }
-                    } label: {
-                        SettingsActionRow(icon: "exclamationmark.triangle", title: "Couldn't verify subscription status · Retry", isLoading: isLoadingStatus)
-                    }
-                    .disabled(isLoadingStatus)
-                }
-                if store.isProEntitled {
-                    Button {
-                        if let url = URL(string: "https://apps.apple.com/account/subscriptions") { openURL(url) }
-                    } label: {
-                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription", subtitle: "App Store", trailingSystemImage: "arrow.up.right")
-                    }
-                }
-                Button { restorePurchases() } label: {
-                    SettingsActionRow(icon: "arrow.clockwise", title: isRestoring ? "Restoring…" : "Restore Purchases", isLoading: isRestoring)
-                }
-                .disabled(isRestoring)
-            } footer: {
-                Text("Subscriptions are billed and managed through your Apple Account in App Store settings.")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("Subscription")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await refreshEntitlementDetails() }
-        .refreshable { await refreshEntitlementDetails() }
-        .onChange(of: store.isProEntitled) { _, _ in Task { await refreshEntitlementDetails() } }
-        .alert(alertTitle, isPresented: $isPresentingAlert) {
-            if canRetryRestore {
-                Button("Try Again") { restorePurchases() }
-                Button("Cancel", role: .cancel) {}
-            } else {
-                Button("OK", role: .cancel) {}
-            }
-        } message: { Text(alertMessage) }
-    }
-
-    private var planSummaryCard: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                Image("BrandAppIcon")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
-                            .strokeBorder(
-                                isDarkCard
-                                    ? Color.white.opacity(0.18)
-                                    : DesignTokens.Colors.hairlineBorder(for: colorScheme),
-                                lineWidth: DesignTokens.Border.hairline
-                            )
-                    )
-                    .accessibilityHidden(true)
-
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    Text("ReaderPod")
-                        .font(DesignTokens.Typography.sectionHeader)
-                        .foregroundStyle(cardPrimaryText)
-
-                    LiquidMetalProBadge(label: "PRO", isAnimated: !reduceMotion)
-                }
-
-                Spacer(minLength: DesignTokens.Spacing.sm)
-
-                if isLoadingStatus {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(isDarkCard ? .white : nil)
-                } else if let statusBadgeTitle {
-                    Text(statusBadgeTitle)
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(DesignTokens.Colors.success)
-                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
-                        .background(
-                            DesignTokens.Colors.success.opacity(isDarkCard ? 0.20 : 0.14),
-                            in: Capsule()
-                        )
-                }
-            }
-
-            if let billingSummaryCopy {
-                Text(billingSummaryCopy)
-                    .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(cardSecondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Rectangle()
-                .fill(isDarkCard ? Color.white.opacity(0.12) : DesignTokens.Colors.hairlineBorder(for: colorScheme))
-                .frame(height: DesignTokens.Border.hairline)
-
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                ForEach(Self.proHighlights) { feature in
-                    HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                        ZStack {
-                            Circle()
-                                .fill(DesignTokens.Colors.accent.opacity(isDarkCard ? 0.20 : 0.12))
-                                .frame(width: 28, height: 28)
-
-                            Image(systemName: feature.icon)
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(DesignTokens.Colors.accent)
-                        }
-                        .accessibilityHidden(true)
-
-                        Text(feature.title)
-                            .font(DesignTokens.Typography.subheadline)
-                            .foregroundStyle(cardPrimaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            if !store.isProEntitled {
-                Button {
-                    openProPaywall()
-                } label: {
-                    Text("Upgrade to Pro")
-                        .font(DesignTokens.Typography.subheadlineSemibold)
-                        .foregroundStyle(isDarkCard ? DesignTokens.Colors.obsidianCanvas : .white)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(
-                            isDarkCard ? Color.white : DesignTokens.Colors.accent,
-                            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
-                        )
-                        .shadow(
-                            color: DesignTokens.Colors.accent.opacity(isDarkCard ? 0.30 : 0.24),
-                            radius: 12,
-                            y: 4
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.top, DesignTokens.Spacing.xs)
-                .accessibilityLabel("Upgrade to Pro")
-            }
-        }
-        .padding(DesignTokens.Spacing.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func openProPaywall() {
-        if let onRequestProPaywall {
-            onRequestProPaywall()
-        } else {
-            store.isPresentingProPaywall = true
-            store.isPresentingProfileSheet = false
-        }
-    }
-
-    @MainActor
-    private func refreshEntitlementDetails() async {
-        defer { isLoadingStatus = false }
-        didFailStatusVerification = false
-        LiveServicesManager.configureIfNeeded()
-        guard Purchases.isConfigured else {
-            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free"
-            isTrialPeriod = false
-            renewalDetail = nil
-            return
-        }
-        do {
-            let info = try await Purchases.shared.customerInfo()
-            if let activeEntitlement = info.entitlements.active.values.first {
-                store.isProEntitled = true
-                isTrialPeriod = activeEntitlement.periodType == .trial
-                planLabel = "ReaderPod Pro"
-                if let expDate = activeEntitlement.expirationDate {
-                    let formatted = expDate.formatted(date: .abbreviated, time: .omitted)
-                    renewalDetail = activeEntitlement.willRenew ? "Renews \(formatted)" : "Ends \(formatted)"
-                } else {
-                    renewalDetail = nil
-                }
-            } else {
-                store.isProEntitled = false
-                isTrialPeriod = false
-                planLabel = "Free"
-                renewalDetail = nil
-            }
-        } catch {
-            didFailStatusVerification = true
-            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free"
-            isTrialPeriod = false
-            renewalDetail = nil
-        }
-    }
-
-    private func restorePurchases() {
-        guard !isRestoring else { return }
-        isRestoring = true
-        Task { @MainActor in
-            defer { isRestoring = false }
-            do {
-                let restored = try await LiveServicesManager.restoreProPurchases()
-                canRetryRestore = false
-                if restored {
-                    store.isProEntitled = true
-                    await refreshEntitlementDetails()
-                    alertTitle = "Purchases Restored"
-                    alertMessage = "Your ReaderPod Pro subscription is now active."
-                } else {
-                    alertTitle = "No Active Subscription"
-                    alertMessage = "We didn't find an active ReaderPod Pro subscription for this Apple Account."
-                }
-                isPresentingAlert = true
-            } catch {
-                canRetryRestore = true
-                alertTitle = "Restore Failed"
-                alertMessage = "Couldn’t restore your purchases. Check your connection and try again."
-                isPresentingAlert = true
-            }
-        }
     }
 }
 

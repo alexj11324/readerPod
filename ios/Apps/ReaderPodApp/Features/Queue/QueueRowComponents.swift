@@ -62,15 +62,17 @@ public struct MatterOverflowMenu: View {
 
     public var body: some View {
         Menu {
-            Section("Add & Import") {
+            Section(LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled) ? "Add & Import" : "Add") {
                 Button {
                     store.isPresentingSaveLinkSheet = true
                 } label: {
                     Label("Save Link", systemImage: "plus")
                 }
 
-                Button(action: onOpenImport) {
-                    Label("Import", systemImage: "square.and.arrow.down")
+                if LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled) {
+                    Button(action: onOpenImport) {
+                        Label("Import", systemImage: "square.and.arrow.down")
+                    }
                 }
             }
 

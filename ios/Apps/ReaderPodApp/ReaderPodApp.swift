@@ -1,5 +1,6 @@
 import Network
 import ReaderPodCore
+import StoreKit
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -40,6 +41,7 @@ struct ReaderPodApp: App {
         case paywallNotice(LibraryItemViewModel)
         case paywallSafari(URL)
         case proPaywall
+        case promoOffer(ResolvedStoreKitPromoOffer)
         case subscriptions
         case signIn(reauthenticate: Bool)
 
@@ -51,6 +53,8 @@ struct ReaderPodApp: App {
                 return "paywallSafari-\(url.absoluteString)"
             case .proPaywall:
                 return "proPaywall"
+            case .promoOffer(let offer):
+                return "promoOffer-\(offer.id)"
             case .subscriptions:
                 return "subscriptions"
             case .signIn(let reauthenticate):
@@ -73,6 +77,47 @@ struct ReaderPodApp: App {
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
+        if launchArguments.contains("--marketing-mode") {
+            initialStore.isDebugProOverrideEnabled = true
+            initialStore.hasCompletedOnboarding = true
+            initialStore.isGetStartedDismissed = true
+            initialStore.applyPaidSubscriptionTier(.pro)
+            initialStore.items = ReaderPodAppStore.sampleItems
+            initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
+            initialStore.languagePreferences.preferredReadLanguage = .en
+            initialStore.languagePreferences.preferredAudioLanguage = .en
+            initialStore.languagePreferences.ttsFollowsReadingLanguage = false
+            if let first = ReaderPodAppStore.sampleItems.first {
+                initialStore.audioPlayer.activeItem = first
+                initialStore.audioPlayer.audioMode = .original
+                initialStore.audioPlayer.targetLanguage = .en
+                initialStore.audioPlayer.selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
+                let b2 = first.blocks.count > 3 ? first.blocks[3] : first.blocks.last
+                let b4 = first.blocks.count > 5 ? first.blocks[5] : first.blocks.last
+                initialStore.folioThreads[first.id] = [
+                    FolioMessage(
+                        isUser: true,
+                        text: "What's the core reason we forget most non-fiction books?"
+                    ),
+                    FolioMessage(
+                        isUser: false,
+                        text: "Matuschak argues the bottleneck isn't reader discipline — it's the **passive transmission medium** itself.\n\n- Books deliver dense ideas like a long linear lecture, creating an *illusion of fluency* that fades within days.\n- Lasting comprehension requires active retrieval, testing edge cases, and revisiting concepts on an expanding schedule.",
+                        evidenceKind: .inArticle,
+                        citations: [
+                            b2.map { FolioCitation(index: 1, locatorID: $0.locatorID, quotedSnippet: "passive exposure creates an illusion of fluency—everything makes sense as you read it", verified: true) },
+                            b4.map { FolioCitation(index: 2, locatorID: $0.locatorID, quotedSnippet: "When learners are asked to reconstruct an argument from memory, retention jumps dramatically.", verified: true) }
+                        ].compactMap { $0 },
+                        suggestedFollowUps: [
+                            "How would an active reading medium work?",
+                            "What role does spaced repetition play?"
+                        ]
+                    )
+                ]
+            }
+            Task {
+                await initialStore.fetchDiscoverFromCloud(forceRefresh: false)
+            }
+        }
         if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
@@ -112,8 +157,13 @@ struct ReaderPodApp: App {
                 .onChange(of: keepScreenAwake) { _, _ in
                     updateIdleTimer()
                 }
-                .onChange(of: store.activeReaderDepth) { _, _ in
+                .onChange(of: store.activeReaderDepth) { oldDepth, newDepth in
                     updateIdleTimer()
+                    if oldDepth > 0 && newDepth == 0 {
+                        scheduleCalmGrowthEvaluation(delayMilliseconds: 900)
+                    } else if newDepth > 0 {
+                        store.growthCoordinator.cancelScheduledEvaluation()
+                    }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     isSceneActive = (newPhase == .active)
@@ -121,11 +171,15 @@ struct ReaderPodApp: App {
                         updateIdleTimer()
                         store.reconcileAuthenticationState()
                         store.ingestSharedPendingImports()
+                        LiveServicesManager.reloadFeatureFlags {
+                            scheduleCalmGrowthEvaluation(delayMilliseconds: 1_500)
+                        }
                         Task {
                             _ = await store.flushPendingImports()
                             await store.healIncompleteQueueItems()
                         }
                     } else if newPhase == .background {
+                        store.growthCoordinator.cancelScheduledEvaluation()
                         Task { @MainActor in
                             await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
                         }
@@ -137,6 +191,7 @@ struct ReaderPodApp: App {
                     scheduleSignInPresentation(reauthenticate: reauth)
                 }
                 .task {
+                    store.growthCoordinator.recordAppLaunch()
                     await LiveServicesManager.syncAuthenticatedIdentity()
                     store.reconcileAuthenticationState()
                     // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
@@ -146,12 +201,14 @@ struct ReaderPodApp: App {
                     }
                     // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
                     // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
-                    let activePro = await LiveServicesManager.refreshProEntitlementWithReinstallRepair()
-                    if activePro {
-                        store.isProEntitled = true
+                    let paidTier = await LiveServicesManager.refreshSubscriptionTierWithReinstallRepair()
+                    store.applyPaidSubscriptionTier(paidTier)
+                    LiveServicesManager.reloadFeatureFlags {
+                        store.syncSilentAutoTrial()
+                        scheduleCalmGrowthEvaluation(delayMilliseconds: 1_800)
                     }
-                    await LiveServicesManager.observeProEntitlementUpdates { isPro in
-                        store.isProEntitled = isPro
+                    await LiveServicesManager.observeSubscriptionTierUpdates { tier in
+                        store.applyPaidSubscriptionTier(tier)
                     }
                 }
                 .task {
@@ -210,6 +267,8 @@ struct ReaderPodApp: App {
                     store.pendingPaywallNoticeItem = nil
                     store.isPresentingProfileSheet = false
                     store.isPresentingProPaywall = false
+                    store.growthCoordinator.cancelScheduledEvaluation()
+                    store.growthCoordinator.pendingPromoOffer = nil
                     store.isPresentingSubscriptions = false
                     store.isPresentingSaveLinkSheet = false
                     store.isPresentingOnboardingReplay = false
@@ -316,6 +375,21 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
+                .onChange(of: store.growthCoordinator.pendingPromoOffer) { _, newOffer in
+                    if let newOffer {
+                        presentSheet(.promoOffer(newOffer))
+                    } else {
+                        if case .promoOffer = pendingSheetAfterDismiss {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if case .promoOffer = pendingSheetAfterCoverDismiss {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if case .promoOffer = activeSheet {
+                            activeSheet = nil
+                        }
+                    }
+                }
                 .onChange(of: store.isPresentingSubscriptions) { _, isPresenting in
                     if isPresenting {
                         presentSheet(.subscriptions)
@@ -385,17 +459,34 @@ struct ReaderPodApp: App {
                                 .ignoresSafeArea()
                         case .proPaywall:
                             ProPaywallView(
-                                isProEntitled: store.isProEntitled,
-                                onActivatePro: {
-                                    store.isProEntitled = true
+                                currentPaidTier: store.paidSubscriptionTier,
+                                initialTier: store.paywallPreferredTier == .plus ? .plus : .pro,
+                                onActivateTier: { tier in
+                                    store.applyPaidSubscriptionTier(tier)
                                     store.isPresentingProPaywall = false
                                     activeSheet = nil
+                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
                                     if !store.hasCompletedOnboarding {
                                         store.completeOnboarding()
                                     }
                                 },
                                 onDismiss: {
                                     store.isPresentingProPaywall = false
+                                    activeSheet = nil
+                                }
+                            )
+                        case .promoOffer(let promoOffer):
+                            PromotionalOfferPopupView(
+                                offer: promoOffer,
+                                isProEntitled: store.paidSubscriptionTier == .pro,
+                                onActivateTier: { tier in
+                                    store.applyPaidSubscriptionTier(tier)
+                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
+                                    store.growthCoordinator.handlePromoPurchased(offer: promoOffer)
+                                    activeSheet = nil
+                                },
+                                onDismiss: {
+                                    store.growthCoordinator.handlePromoDismissed(offer: promoOffer)
                                     activeSheet = nil
                                 }
                             )
@@ -462,9 +553,38 @@ struct ReaderPodApp: App {
             presentSheet(.paywallNotice(paywallItem))
         } else if store.isPresentingProPaywall {
             presentSheet(.proPaywall)
+        } else if let promoOffer = store.growthCoordinator.pendingPromoOffer {
+            presentSheet(.promoOffer(promoOffer))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
         }
+    }
+
+    private var isCalmGrowthSurface: Bool {
+        isSceneActive
+            && store.hasCompletedOnboarding
+            && store.activeReaderDepth == 0
+            && activeSheet == nil
+            && lastPresentedSheet == nil
+            && activeFullScreenCover == nil
+            && lastPresentedCover == nil
+            && !store.isPresentingSaveLinkSheet
+            && !store.isPresentingProfileSheet
+            && !store.isPresentingProPaywall
+            && !store.isPresentingSubscriptions
+            && !store.isPresentingOnboardingReplay
+            && !store.isPresentingRootAudioSheet
+            && store.pendingPaywallNoticeItem == nil
+            && invalidLinkErrorMessage == nil
+    }
+
+    private func scheduleCalmGrowthEvaluation(delayMilliseconds: Int) {
+        store.growthCoordinator.scheduleCalmSurfaceEvaluation(
+            hasCompletedOnboarding: { store.hasCompletedOnboarding },
+            isProEntitled: { store.hasProAccess },
+            isCalmSurface: { isCalmGrowthSurface },
+            delayMilliseconds: delayMilliseconds
+        )
     }
 
     private func scheduleSignInPresentation(reauthenticate: Bool) {
@@ -590,6 +710,10 @@ struct ReaderPodApp: App {
         case .proPaywall:
             if pendingSheetAfterDismiss != .proPaywall {
                 store.isPresentingProPaywall = false
+            }
+        case .promoOffer(let dismissedOffer):
+            if store.growthCoordinator.pendingPromoOffer?.id == dismissedOffer.id {
+                store.growthCoordinator.handlePromoDismissed(offer: dismissedOffer)
             }
         case .subscriptions:
             if pendingSheetAfterDismiss != .subscriptions {
@@ -759,6 +883,7 @@ private struct AdaptiveRootView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.requestReview) private var requestReview
 
     #if DEBUG
     @State private var debugRoute: String? = {
@@ -822,6 +947,10 @@ private struct AdaptiveRootView: View {
         .onChange(of: colorScheme) { _, newScheme in
             store.syncThemeForSystemColorScheme(newScheme)
         }
+        .onChange(of: store.growthCoordinator.reviewRequestNonce) { oldValue, newValue in
+            guard newValue > oldValue else { return }
+            requestReview()
+        }
         .task(id: store.bannerMessage) {
             guard let message = store.bannerMessage else { return }
             try? await Task.sleep(for: .seconds(3))
@@ -883,6 +1012,8 @@ private struct AdaptiveRootView: View {
         store.pendingPaywallNoticeItem = nil
         store.isPresentingProfileSheet = false
         store.isPresentingProPaywall = false
+        store.growthCoordinator.cancelScheduledEvaluation()
+        store.growthCoordinator.pendingPromoOffer = nil
         store.isPresentingSubscriptions = false
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
@@ -891,26 +1022,31 @@ private struct AdaptiveRootView: View {
 
     private func applyDebugTabScreen(_ screen: String) {
         store.hasCompletedOnboarding = true
-        store.selectedArticleID = nil
         store.activeReaderDepth = 0
         store.isPresentingProfileSheet = false
+        let isMarketingRegular = store.isDebugProOverrideEnabled && horizontalSizeClass == .regular
         switch screen {
         case "discover":
             store.selectedPrimaryTab = .discover
             store.selectedSidebarDestination = .primary(.discover)
+            store.selectedArticleID = isMarketingRegular ? "item-queue-3" : nil
         case "inbox":
             store.selectedPrimaryTab = .inbox
             store.selectedSidebarDestination = .primary(.inbox)
+            store.selectedArticleID = isMarketingRegular ? "item-inbox-1" : nil
         case "search":
             store.selectedPrimaryTab = .search
             store.selectedSidebarDestination = .primary(.search)
+            store.selectedArticleID = nil
         case "profile":
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
+            store.selectedArticleID = nil
             store.isPresentingProfileSheet = true
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
+            store.selectedArticleID = isMarketingRegular ? "item-queue-1" : nil
             if screen == "queue" {
                 store.ensureDeterministicAcceptanceQueueItemIfNeeded()
             }
@@ -927,6 +1063,39 @@ private struct AdaptiveRootView: View {
                 onExplorePro: { store.isPresentingProPaywall = true },
                 onImportEntries: { entries in _ = store.importParsedEntries(entries) }
             )
+        case "marketing_pro":
+            Color.clear
+                .onAppear {
+                    store.isDebugProOverrideEnabled = true
+                    store.hasCompletedOnboarding = true
+                    store.isGetStartedDismissed = true
+                    store.applyPaidSubscriptionTier(.pro)
+                    if store.items.count < 4 {
+                        let existingIDs = Set(store.items.map(\.id))
+                        for sample in ReaderPodAppStore.sampleItems where !existingIDs.contains(sample.id) {
+                            store.items.append(sample)
+                        }
+                    }
+                    if store.subscriptions.isEmpty {
+                        store.subscriptions = ReaderPodAppStore.sampleSubscriptions
+                    }
+                    Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
+                }
+        case "voices":
+            VoicePickerSheet(controller: store.audioPlayer)
+                .onAppear {
+                    store.audioPlayer.audioMode = .original
+                    store.audioPlayer.targetLanguage = .en
+                    store.audioPlayer.activeItem = firstItem
+                    store.languagePreferences.preferredReadLanguage = .en
+                    store.languagePreferences.preferredAudioLanguage = .en
+                    store.languagePreferences.ttsFollowsReadingLanguage = false
+                    store.audioPlayer.selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
+                }
+        case "discover_full":
+            NavigationStack {
+                DiscoverView(store: store)
+            }
         case "queue", "discover", "inbox", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
@@ -955,6 +1124,9 @@ private struct AdaptiveRootView: View {
             if let bilingualItem {
                 NavigationStack {
                     ArticleReaderView(item: bilingualItem, store: store, initialLanguageMode: .bilingual)
+                }
+                .onAppear {
+                    store.languagePreferences.preferredReadLanguage = .zhHans
                 }
                 .id(screen)
             }
@@ -1050,10 +1222,41 @@ private struct AdaptiveRootView: View {
             }
         case "paywall":
             ProPaywallView(
-                isProEntitled: store.isProEntitled,
-                onActivatePro: { store.isProEntitled = true },
+                currentPaidTier: store.paidSubscriptionTier,
+                initialTier: .pro,
+                onActivateTier: { store.applyPaidSubscriptionTier($0) },
                 onDismiss: {}
             )
+        case "paywall_plus":
+            ProPaywallView(
+                currentPaidTier: store.paidSubscriptionTier,
+                initialTier: .plus,
+                onActivateTier: { store.applyPaidSubscriptionTier($0) },
+                onDismiss: {}
+            )
+        case "paywall_compare":
+            ProPaywallView(
+                currentPaidTier: store.paidSubscriptionTier,
+                initialTier: .pro,
+                initialShowComparison: true,
+                onActivateTier: { store.applyPaidSubscriptionTier($0) },
+                onDismiss: {}
+            )
+        case "promo_popup":
+            PromotionalOfferPopupView(
+                offer: ResolvedStoreKitPromoOffer.debugPreviewFixture(),
+                isProEntitled: store.paidSubscriptionTier == .pro,
+                onActivateTier: { store.applyPaidSubscriptionTier($0) },
+                onDismiss: {}
+            )
+        case "inbox_locked":
+            NavigationStack {
+                InboxListView(store: store, forceProGatePreview: true)
+            }
+        case "discover_locked":
+            NavigationStack {
+                DiscoverView(store: store, forceProGatePreview: true)
+            }
         case "subscriptions":
             NavigationStack {
                 SubscriptionsView(store: store)
@@ -1153,6 +1356,8 @@ private struct ReaderPodCommands: Commands {
     private func dismissModals() {
         store.isPresentingProfileSheet = false
         store.isPresentingProPaywall = false
+        store.growthCoordinator.cancelScheduledEvaluation()
+        store.growthCoordinator.pendingPromoOffer = nil
         store.isPresentingSubscriptions = false
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false

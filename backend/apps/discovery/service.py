@@ -76,7 +76,7 @@ PROVIDER_DISPLAY_NAMES: dict[str, str] = {
 }
 
 SECTION_META: dict[str, tuple[str, str | None, str]] = {
-    "top_picks": ("Top Picks", "Curated long-form essays and reports", "carousel_hero"),
+    "top_picks": ("Top Stories", "Curated long-form essays and reports", "carousel_hero"),
     "for_you": ("For You", "Tailored to your reading interests", "carousel_standard"),
     "because_you_read": ("Because You Read", None, "carousel_standard"),
     "trending": ("Trending", "Widely read right now", "carousel_standard"),

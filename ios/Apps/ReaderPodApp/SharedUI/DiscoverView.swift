@@ -11,6 +11,7 @@ import SwiftUI
 public struct DiscoverView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
+    public let forceProGatePreview: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -35,9 +36,18 @@ public struct DiscoverView: View {
     @State private var feedbackToastMessage: String? = nil
     @State private var feedbackToastIsError: Bool = false
 
-    public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
+    public init(
+        store: ReaderPodAppStore,
+        usesSplitDetailSelection: Bool = false,
+        forceProGatePreview: Bool = false
+    ) {
         self.store = store
         self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.forceProGatePreview = forceProGatePreview
+    }
+
+    private var isDiscoverLocked: Bool {
+        forceProGatePreview || !store.hasProAccess
     }
 
     private var surfaceBackground: Color { ReaderPodPalette.surfaceBackground(for: colorScheme) }
@@ -144,10 +154,10 @@ public struct DiscoverView: View {
                         }
                         .padding(.top, 48)
                     } else {
-                        // 1. Top Picks (Lead wide feature + adaptive 2-up / wide mix)
+                        // 1. Top Stories (Lead wide feature + adaptive 2-up / wide mix)
                         if !visibleTopPicks.isEmpty {
                             adaptiveSectionView(
-                                title: "Top Picks",
+                                title: "Top Stories",
                                 sectionSlug: "top_picks",
                                 cards: visibleTopPicks
                             )
@@ -206,6 +216,16 @@ public struct DiscoverView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .proFeatureGate(
+            isLocked: isDiscoverLocked,
+            title: "Discover is a Pro feature",
+            subtitle: "A daily feed of curated picks,\npersonalized recommendations, and more.",
+            onUpgrade: { store.isPresentingProPaywall = true },
+            onGoToQueue: {
+                store.selectedPrimaryTab = .queue
+                store.selectedSidebarDestination = .primary(.queue)
+            }
+        )
         .navigationTitle("Discover")
         .toolbarTitleDisplayMode(.inlineLarge)
         .navigationDestination(item: $pushedArticle) { article in
@@ -243,7 +263,7 @@ public struct DiscoverView: View {
     private var discoverLoadingSkeleton: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Text("Top Picks")
+                Text("Top Stories")
                     .font(.title2.weight(.bold))
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                     .fill(Color.primary.opacity(0.08))

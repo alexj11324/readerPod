@@ -77,6 +77,10 @@ struct OnboardingPostCarouselFlow: View {
         isValidEmailAddress(cleanEmail)
     }
 
+    private var isExternalAppImportEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+    }
+
     private var onboardingForwardingAddress: String {
         ReaderPodAppStore.current?.newsletterForwardingAddress
             ?? ReaderPodAppStore.loadOrCreateForwardingAddress()
@@ -477,7 +481,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 Button {
                     UserDefaults.standard.set(Array(selectedUseCases), forKey: "readerpod.onboarding.useCases")
-                    step = .importLibrary
+                    step = isExternalAppImportEnabled ? .importLibrary : .linkSaving
                 } label: {
                     Text("Continue")
                         .font(.system(size: 16, weight: .semibold))
@@ -612,7 +616,7 @@ struct OnboardingPostCarouselFlow: View {
             VStack(spacing: 0) {
                 HStack {
                     circularBackButton {
-                        step = .importLibrary
+                        step = isExternalAppImportEnabled ? .importLibrary : .survey
                     }
                     Spacer()
                 }
@@ -865,7 +869,9 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: 16 · Pro Intro (Figma 31:1744)
 
     private var proIntroScreen: some View {
-        ZStack(alignment: .top) {
+        let isAutoTrialEnabled = LiveServicesManager.isFeatureEnabled(.autoFreeTrialEnabled)
+        let trialDays = LiveServicesManager.reverseTrialRemoteConfig().trialDays
+        return ZStack(alignment: .top) {
             proTopGlow
 
             onboardingScrollContainer {
@@ -879,18 +885,22 @@ struct OnboardingPostCarouselFlow: View {
 
                     Spacer(minLength: 20)
 
-                    Text("PRO")
+                    Text(isAutoTrialEnabled ? "PRO · \(trialDays)-DAY TRIAL" : "PRO")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                    Text("Basic ReaderPod is free to use")
+                    Text(isAutoTrialEnabled ? "Your \(trialDays)-day Pro trial is active" : "Basic ReaderPod is free to use")
                         .font(.subheadline)
                         .foregroundStyle(Color.white.opacity(0.75))
 
-                    Text("But we'd love for you to\ntry ReaderPod Pro too")
+                    Text(
+                        isAutoTrialEnabled
+                            ? "All Pro features are unlocked —\nno card required"
+                            : "But we'd love for you to\ntry ReaderPod Pro too"
+                    )
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
@@ -899,9 +909,13 @@ struct OnboardingPostCarouselFlow: View {
 
                     VStack(spacing: 12) {
                         Button {
-                            onExplorePro()
+                            if isAutoTrialEnabled {
+                                onComplete()
+                            } else {
+                                onExplorePro()
+                            }
                         } label: {
-                            Text("Explore ReaderPod Pro")
+                            Text(isAutoTrialEnabled ? "Start Reading" : "Explore ReaderPod Pro")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                                 .frame(maxWidth: .infinity)
@@ -911,9 +925,13 @@ struct OnboardingPostCarouselFlow: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            onComplete()
+                            if isAutoTrialEnabled {
+                                onExplorePro()
+                            } else {
+                                onComplete()
+                            }
                         } label: {
-                            Text("Continue Free")
+                            Text(isAutoTrialEnabled ? "View Pro Plans" : "Continue Free")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.white.opacity(0.72))
                                 .frame(maxWidth: .infinity)

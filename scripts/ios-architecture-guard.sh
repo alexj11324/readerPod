@@ -110,6 +110,7 @@ for target_file in \
   "$APP_DIR/Features/Queue/QueueSheetsView.swift" \
   "$APP_DIR/Features/Profile/ProfileConnectionsView.swift" \
   "$APP_DIR/SharedUI/ProPaywallView.swift" \
+  "$APP_DIR/SharedUI/PromotionalOfferPopupView.swift" \
   "$EXT_DIR/ShareViewController.swift"; do
   [[ -f "$target_file" ]] || continue
   while IFS=: read -r line content; do
@@ -209,7 +210,7 @@ for path in swift_files:
 # Rule 17-25 & 28-30: Per-line static checks
 deprecated_re = re.compile(r"\.(foregroundColor|cornerRadius|accentColor|tabItem|navigationBarHidden|autocapitalization|disableAutocorrection)\(|\.(navigationBarLeading|navigationBarTrailing)\b|\bPreviewProvider\b|@(EnvironmentObject|Published)\b")
 legacy_onchange_re = re.compile(r"\.onChange\s*\(\s*of:[^)]+\)\s*\{\s*[A-Za-z_][A-Za-z0-9_]*\s+in\b")
-legacy_storekit_re = re.compile(r"\b(SKProductsRequest|SKPaymentQueue|SKProduct|SKPaymentTransaction)\b")
+legacy_storekit_re = re.compile(r"\b(SKProductsRequest|SKPaymentQueue|SKProduct|SKPaymentTransaction|SKStoreReviewController)\b")
 secrets_ud_re = re.compile(r"(UserDefaults|@AppStorage).*(token|password|secret|credential|api.?key|jwt|bearer|refreshToken)", re.I)
 hardcoded_key_re = re.compile(r'"(sk_live_|pk_live_|AIza[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{20,}|xoxb-|eyJ[A-Za-z0-9_-]{20,})')
 fatal_re = re.compile(r"\b(fatalError|preconditionFailure)\(|\btry!")
@@ -287,8 +288,14 @@ if os.path.exists(paywall_path):
     ptxt = open(paywall_path, encoding="utf-8").read()
     if "introductoryDiscount" in ptxt and "checkTrialOrIntroDiscountEligibility" not in ptxt:
         emit("REQUIRE_FAIL_CLOSED_TRIAL_ELIGIBILITY", paywall_path, 1, "ProPaywallView must verify trial eligibility via checkTrialOrIntroDiscountEligibility (fail-closed)")
-    if "restoreProPurchases" not in ptxt or "/privacy" not in ptxt or "/terms" not in ptxt:
+    if ("restoreProPurchases" not in ptxt and "restoreSubscriptionTier" not in ptxt) or "/privacy" not in ptxt or "/terms" not in ptxt:
         emit("REQUIRE_PAYWALL_RESTORE_AND_LEGAL_LINKS", paywall_path, 1, "ProPaywallView must retain Restore Purchases, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
+
+promo_popup_path = os.path.join(app_dir, "SharedUI", "PromotionalOfferPopupView.swift")
+if os.path.exists(promo_popup_path):
+    pmtxt = open(promo_popup_path, encoding="utf-8").read()
+    if "restoreProPurchases" not in pmtxt or "/privacy" not in pmtxt or "/terms" not in pmtxt or "offerCodeRedemption" not in pmtxt:
+        emit("REQUIRE_PROMO_POPUP_COMPLIANCE_LINKS", promo_popup_path, 1, "PromotionalOfferPopupView must retain Restore Purchases, Offer Code Redemption, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 services_path = os.path.join(app_dir, "Services", "LiveServicesManager.swift")
 if os.path.exists(services_path):
@@ -439,14 +446,15 @@ for path in swift_files:
             cstrip = candidate.strip()
             if not enclosing_func_line and enclosing_func_re.match(candidate):
                 enclosing_func_line = candidate
+                func_prefix = candidate.split("func ", 1)[0]
                 prev_attr = lines[j - 1].strip() if j > 0 else ""
-                if "@MainActor" in candidate or "@MainActor" in prev_attr:
+                if "@MainActor" in func_prefix or (not prev_attr.startswith("//") and "@MainActor" in prev_attr):
                     enclosing_func_has_mainactor = True
             tm = enclosing_type_re.match(candidate)
             if tm:
                 prev_attr = lines[j - 1].strip() if j > 0 else ""
                 rest = tm.group(3)
-                if "@MainActor" in candidate or "@MainActor" in prev_attr or re.search(r":\s*[^{]*\bView\b", rest):
+                if "@MainActor" in candidate or (not prev_attr.startswith("//") and "@MainActor" in prev_attr) or re.search(r":\s*[^{]*\bView\b", rest):
                     enclosing_type_is_mainactor_or_view = True
                 break
         is_explicit_nonisolated_func = "nonisolated" in enclosing_func_line
@@ -456,6 +464,46 @@ for path in swift_files:
                 path,
                 i + 1,
                 "UIPasteboard.detectPatterns/detectValues invokes its completionHandler on a UIKit background queue — calling it from a SwiftUI View or @MainActor context traps with Swift 6 _dispatch_assert_queue_fail (SIGTRAP). Wrap it in an explicit 'nonisolated static func' outside any @MainActor/View type."
+            )
+
+# R36b: Swift 6 PostHog reloadFeatureFlags Background-Queue Isolation Guard
+# PostHogSDK.shared.reloadFeatureFlags(_ callback:) invokes its completion callback on a background serial queue.
+# Calling it with a trailing/closure callback inside a @MainActor type or SwiftUI View causes Swift 6 to infer
+# @MainActor isolation on the callback and trap with _dispatch_assert_queue_fail (SIGTRAP).
+posthog_reload_cb_re = re.compile(r"PostHogSDK\.shared\.reloadFeatureFlags\s*(?:\([^)]+\)|\{)")
+for path in swift_files:
+    lines = open(path, encoding="utf-8").readlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("*"):
+            continue
+        if not posthog_reload_cb_re.search(line):
+            continue
+        enclosing_func_line = ""
+        enclosing_func_has_mainactor = False
+        enclosing_type_is_mainactor_or_view = False
+        for j in range(i - 1, -1, -1):
+            candidate = lines[j]
+            if not enclosing_func_line and enclosing_func_re.match(candidate):
+                enclosing_func_line = candidate
+                func_prefix = candidate.split("func ", 1)[0]
+                prev_attr = lines[j - 1].strip() if j > 0 else ""
+                if "@MainActor" in func_prefix or (not prev_attr.startswith("//") and "@MainActor" in prev_attr):
+                    enclosing_func_has_mainactor = True
+            tm = enclosing_type_re.match(candidate)
+            if tm:
+                prev_attr = lines[j - 1].strip() if j > 0 else ""
+                rest = tm.group(3)
+                if "@MainActor" in candidate or (not prev_attr.startswith("//") and "@MainActor" in prev_attr) or re.search(r":\s*[^{]*\bView\b", rest):
+                    enclosing_type_is_mainactor_or_view = True
+                break
+        is_explicit_nonisolated_func = "nonisolated" in enclosing_func_line
+        if enclosing_type_is_mainactor_or_view or enclosing_func_has_mainactor or not is_explicit_nonisolated_func:
+            emit(
+                "NO_MAINACTOR_POSTHOG_RELOAD_CALLBACK",
+                path,
+                i + 1,
+                "PostHogSDK.shared.reloadFeatureFlags(_:) invokes its callback on a background DispatchQueue — calling it from a @MainActor type or SwiftUI View traps with Swift 6 _dispatch_assert_queue_fail (SIGTRAP). Route through a nonisolated helper outside any @MainActor/View type."
             )
 
 # R37: Ratchet — Raw Color(red:/#) / UIColor(red:) literals outside DesignTokens.swift (baseline cap: 209)
@@ -500,7 +548,7 @@ if len(hardcoded_font_hits) > R38_FONT_SIZE_BASELINE:
 
 # R39: Apple iOS 26 HIG — No Content-Layer Liquid Glass cards (.readerPodGlassRoundedRect)
 # Banned in ProPaywallView, InboxListView, ReaderContentBlockView, and inside any List / LazyVStack content row.
-content_glass_banned_files = ("ProPaywallView.swift", "InboxListView.swift", "ReaderContentBlockView.swift")
+content_glass_banned_files = ("ProPaywallView.swift", "PromotionalOfferPopupView.swift", "InboxListView.swift", "ReaderContentBlockView.swift")
 list_container_re = re.compile(r'\b(List|LazyVStack)\s*(\(|\{)')
 for path in swift_files:
     if path.endswith("DesignSystem/LiquidGlassModifiers.swift"):

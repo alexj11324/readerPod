@@ -124,7 +124,7 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 
     public static func defaultTitle(for key: String) -> String {
         switch key {
-        case "top_picks": return "Top Picks"
+        case "top_picks": return "Top Stories"
         case "for_you": return "For You"
         case "deep_reads": return "Deep Reads"
         case "five_min_reads": return "5-Min Reads"

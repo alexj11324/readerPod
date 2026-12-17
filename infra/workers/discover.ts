@@ -292,7 +292,7 @@ export const SECTION_METADATA: Record<
   }
 > = {
   top_picks: {
-    title: "Top Picks",
+    title: "Top Stories",
     subtitle: "Editorial standouts across flagship publications",
     layout: "carousel_hero",
   },

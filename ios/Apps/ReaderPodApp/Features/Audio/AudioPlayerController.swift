@@ -1870,11 +1870,19 @@ public final class AudioPlayerController: NSObject {
     private func resolvedCloudVoice(for text: String) -> TTSVoiceOption {
         let baseVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
         let articleLang = activeSpokenLanguageCode
+        let allowFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? true
         if baseVoice.supports(languageCode: articleLang) {
+            if baseVoice.provider.tier == .premium && !allowFrontier {
+                let standardFallback = TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: articleLang)
+                selectedVoiceName = standardFallback.displayName
+                return standardFallback
+            }
             return baseVoice
         }
         let targetLang = detectedLanguageCode(for: text) ?? articleLang
-        let fallback = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLang)
+        let fallback = allowFrontier
+            ? TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLang)
+            : TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: targetLang)
         if selectedVoiceName != fallback.displayName {
             selectedVoiceName = fallback.displayName
         }

@@ -9,15 +9,15 @@ public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .premium: return "Premium"
-        case .enhanced: return "Enhanced"
+        case .premium: return "Frontier · Pro"
+        case .enhanced: return "Standard"
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .premium: return "Premium"
-        case .enhanced: return "Enhanced"
+        case .premium: return "PRO"
+        case .enhanced: return "Standard"
         }
     }
 }
@@ -704,6 +704,32 @@ public enum TTSVoiceCatalog {
         return allVoices.first(where: { $0.id == fallbackID }) ?? allVoices[0]
     }
 
+    /// Always returns a zero-cost standard (Edge Neural) voice for the requested language — used for
+    /// Plus subscribers and expired trials so audio playback never breaks when frontier voices are gated.
+    @MainActor
+    public static func defaultStandardVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
+        let normalized = normalizedLanguageCode(langCode)
+        let remoteStandard = RemoteVoiceCatalog.shared.voices(forLanguageCode: normalized, provider: .edgeTTS)
+        if let firstRemote = remoteStandard.first {
+            return firstRemote
+        }
+        let fallbackID: String
+        switch normalized {
+        case "zh-Hans": fallbackID = "edge_zh_xiaoxiao"
+        case "ja": fallbackID = "edge_ja_nanami"
+        case "ko": fallbackID = "edge_ko_sunhi"
+        case "es": fallbackID = "edge_es_elvira"
+        case "fr": fallbackID = "edge_fr_denise"
+        default: fallbackID = "edge_en_aria"
+        }
+        if let exact = allVoices.first(where: { $0.id == fallbackID }) {
+            return exact
+        }
+        return allVoices.first(where: { $0.provider == .edgeTTS && $0.languageCodes.contains(normalized) })
+            ?? allVoices.first(where: { $0.provider == .edgeTTS })
+            ?? allVoices[0]
+    }
+
     public static func setDefaultVoice(_ voice: TTSVoiceOption, forLanguageCode langCode: String) {
         let normalized = normalizedLanguageCode(langCode)
         UserDefaults.standard.set(voice.displayName, forKey: "readerpod.audio.defaultVoice.\(normalized)")
@@ -961,11 +987,20 @@ public struct VoicePickerSheet: View {
                                 let isSelected = controller.selectedVoiceName == voice.displayName
                                 let isLoadingPreview = controller.previewState == .loading(voice.id)
                                 let isPlayingPreview = controller.previewState == .playing(voice.id)
+                                let isFrontierVoice = voice.provider.tier == .premium
+                                let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? true
+                                let isFrontierLocked = isFrontierVoice && !canUseFrontier
 
                                 HStack(spacing: 12) {
                                     Button {
-                                        controller.selectVoice(voice)
-                                        dismiss()
+                                        if isFrontierLocked {
+                                            controller.stopVoicePreview()
+                                            dismiss()
+                                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                        } else {
+                                            controller.selectVoice(voice)
+                                            dismiss()
+                                        }
                                     } label: {
                                         HStack(spacing: 14) {
                                             VoiceOrbView(
@@ -977,6 +1012,7 @@ public struct VoicePickerSheet: View {
                                                 seed: voice.orbSeed,
                                                 isAnimating: isSelected && controller.isPlaying
                                             )
+                                            .opacity(isFrontierLocked ? 0.65 : 1.0)
 
                                             VStack(alignment: .leading, spacing: 3) {
                                                 HStack(spacing: 6) {
@@ -984,17 +1020,22 @@ public struct VoicePickerSheet: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
-                                                    let isPremium = voice.provider.tier == .premium
-                                                    Text(voice.provider.badgeLabel)
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(isPremium ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(
-                                                            isPremium ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
-                                                            in: Capsule()
-                                                        )
-                                                        .lineLimit(1)
+                                                    HStack(spacing: 3) {
+                                                        if isFrontierLocked {
+                                                            Image(systemName: "lock.fill")
+                                                                .font(.caption2.weight(.semibold))
+                                                        }
+                                                        Text(voice.provider.badgeLabel)
+                                                            .font(.caption2.weight(.semibold))
+                                                    }
+                                                    .foregroundStyle(isFrontierVoice ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        isFrontierVoice ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
+                                                        in: Capsule()
+                                                    )
+                                                    .lineLimit(1)
                                                 }
 
                                                 Text("\(voice.languageTag) · \(voice.subtitle)")

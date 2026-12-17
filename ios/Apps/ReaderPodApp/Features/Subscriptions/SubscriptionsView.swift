@@ -327,9 +327,19 @@ public struct SubscriptionsView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .proFeatureGate(
+            isLocked: !store.hasProAccess,
+            title: "Following is a Pro feature",
+            subtitle: "Follow writers, newsletters, and RSS feeds\nin one place.",
+            onUpgrade: { store.isPresentingProPaywall = true },
+            onGoToQueue: {
+                store.selectedPrimaryTab = .queue
+                store.selectedSidebarDestination = .primary(.queue)
+            }
+        )
         .navigationTitle("Following")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(ConditionalSearchableModifier(isEnabled: hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
+        .modifier(ConditionalSearchableModifier(isEnabled: store.hasProAccess && hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .confirmationDialog(
@@ -360,7 +370,8 @@ public struct SubscriptionsView: View {
             Text("New issues from this feed will stop appearing in your Inbox.")
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            if store.hasProAccess {
+                ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Menu {
                         Button {
@@ -389,6 +400,7 @@ public struct SubscriptionsView: View {
                 }
                 .accessibilityLabel("Add newsletters or feeds")
                 .accessibilityIdentifier("subscriptions.addButton")
+                }
             }
         }
         .navigationDestination(isPresented: $isPushingDiscoverWriters) {

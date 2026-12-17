@@ -18,6 +18,19 @@ private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
     }
 }
 
+/// Nonisolated bridge for PostHog completion callbacks invoked on PostHog's internal background serial queue.
+/// Calling `PostHogSDK.shared.reloadFeatureFlags(_:)` directly inside a `@MainActor` type causes Swift 6 to infer
+/// `@MainActor` isolation on the callback closure and trap with `_dispatch_assert_queue_fail` (`SIGTRAP`).
+private enum PostHogBackgroundCallbackBridge {
+    nonisolated static func reloadFeatureFlags(_ onLoaded: @escaping @MainActor @Sendable () -> Void) {
+        PostHogSDK.shared.reloadFeatureFlags {
+            Task { @MainActor in
+                onLoaded()
+            }
+        }
+    }
+}
+
 /// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
 @MainActor
 public enum LiveServicesManager {
@@ -26,6 +39,7 @@ public enum LiveServicesManager {
     private static var isClerkConfigured = false
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
+    private static var featureFlagPayloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
@@ -233,19 +247,58 @@ public enum LiveServicesManager {
         func rawFlagValue(forKey key: String) -> FeatureFlagValue? {
             FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(key))
         }
+
+        func rawPayloadData(forKey key: String) -> Data? {
+            let payload = PostHogSDK.shared.getFeatureFlagResult(key, sendFeatureFlagEvent: false)?.payload
+            return FeatureFlagEvaluator.serializePayloadObject(payload)
+        }
+    }
+
+    private static func makeFeatureFlagEvaluator() -> FeatureFlagEvaluator {
+        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
+            ? PostHogFeatureFlagProvider()
+            : nil
+        return FeatureFlagEvaluator(
+            provider: provider,
+            overrides: featureFlagOverrides,
+            payloadOverrides: featureFlagPayloadOverrides
+        )
     }
 
     /// Evaluates a remote PostHog feature flag / kill-switch with fail-safe local defaults.
     /// Honors local QA overrides first, then PostHog remote value when configured, then `flag.defaultValue`.
     public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
-        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
-            ? PostHogFeatureFlagProvider()
-            : nil
-        let evaluator = FeatureFlagEvaluator(
-            provider: provider,
-            overrides: featureFlagOverrides
-        )
-        return evaluator.isEnabled(flag)
+        makeFeatureFlagEvaluator().isEnabled(flag)
+    }
+
+    /// Decodes a remote PostHog JSON feature-flag payload into a strongly typed config model.
+    public static func featureFlagPayload<T: Decodable>(_ type: T.Type, for flag: ReaderPodFeatureFlag) -> T? {
+        makeFeatureFlagEvaluator().decodePayload(type, for: flag)
+    }
+
+    /// Remote-controlled App Store native review configuration (PostHog JSON payload with safe local defaults).
+    public static func inAppReviewRemoteConfig() -> InAppReviewRemoteConfig {
+        featureFlagPayload(InAppReviewRemoteConfig.self, for: .inAppReviewPromptEnabled) ?? .default
+    }
+
+    /// Remote-controlled promotional discount popup configuration (PostHog JSON payload with safe local defaults).
+    public static func promoPopupRemoteConfig() -> PromoPopupRemoteConfig {
+        featureFlagPayload(PromoPopupRemoteConfig.self, for: .promoPopupEnabled) ?? .default
+    }
+
+    /// Remote-controlled silent 7-day complimentary trial configuration (PostHog JSON payload with safe local defaults).
+    public static func reverseTrialRemoteConfig() -> ReverseTrialRemoteConfig {
+        featureFlagPayload(ReverseTrialRemoteConfig.self, for: .autoFreeTrialEnabled) ?? .default
+    }
+
+    /// Numeric App Store Connect ID resolved from Info.plist (`APP_STORE_ID`) or PostHog remote config payload.
+    public static var appStoreID: String? {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "APP_STORE_ID") as? String,
+           let clean = InAppReviewRemoteConfig.sanitizedAppStoreID(raw)
+        {
+            return clean
+        }
+        return inAppReviewRemoteConfig().appStoreID
     }
 
     /// Sets or clears a local in-memory override for QA / debug verification.
@@ -253,10 +306,26 @@ public enum LiveServicesManager {
         featureFlagOverrides[flag] = value
     }
 
+    /// Sets or clears a local in-memory JSON payload override for QA / debug verification.
+    public static func setFeatureFlagPayloadOverride<T: Encodable>(_ flag: ReaderPodFeatureFlag, payload: T?) {
+        if let payload, let data = try? JSONEncoder().encode(payload) {
+            featureFlagPayloadOverrides[flag] = data
+        } else {
+            featureFlagPayloadOverrides.removeValue(forKey: flag)
+        }
+    }
+
     /// Triggers an asynchronous PostHog feature flag refresh when PostHog is configured.
-    public static func reloadFeatureFlags() {
-        guard isPostHogConfigured else { return }
-        PostHogSDK.shared.reloadFeatureFlags()
+    public static func reloadFeatureFlags(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
+        guard isPostHogConfigured else {
+            onLoaded?()
+            return
+        }
+        if let onLoaded {
+            PostHogBackgroundCallbackBridge.reloadFeatureFlags(onLoaded)
+        } else {
+            PostHogSDK.shared.reloadFeatureFlags()
+        }
     }
 
     /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
@@ -293,6 +362,7 @@ public enum LiveServicesManager {
         guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
             PostHogSDK.shared.identify(userID)
+            PostHogSDK.shared.reloadFeatureFlags()
         }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logIn(userID)
@@ -440,18 +510,31 @@ public enum LiveServicesManager {
         return false
     }
 
-    /// Checks RevenueCat Pro entitlement and repairs reinstall anonymous-ID drift via StoreKit 2 `Transaction.currentEntitlements` + `syncPurchases()`.
-    public static func refreshProEntitlementWithReinstallRepair() async -> Bool {
+    /// Resolves the highest active paid subscription tier (`.free`, `.plus`, `.pro`) from RevenueCat `CustomerInfo`.
+    public static func resolvePaidSubscriptionTier(from info: CustomerInfo) -> SubscriptionTier {
+        let activeKeys = Set(info.entitlements.active.keys)
+        let activeProducts = Set(info.entitlements.active.values.map(\.productIdentifier))
+        return ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: activeKeys,
+            activeProductIDs: activeProducts
+        )
+    }
+
+    /// Checks RevenueCat Plus/Pro entitlements and repairs reinstall anonymous-ID drift via StoreKit 2 `Transaction.currentEntitlements` + `syncPurchases()`.
+    public static func refreshSubscriptionTierWithReinstallRepair() async -> SubscriptionTier {
         configureIfNeeded()
-        guard Purchases.isConfigured else { return false }
+        guard Purchases.isConfigured else { return .free }
         let knownProductIDs: Set<String> = [
+            "app.readerpod.plus.annual",
+            "app.readerpod.plus.monthly",
             "app.readerpod.pro.annual",
             "app.readerpod.pro.monthly"
         ]
         do {
             let info = try await Purchases.shared.customerInfo()
-            if !info.entitlements.active.isEmpty {
-                return true
+            let currentTier = resolvePaidSubscriptionTier(from: info)
+            if currentTier.isPaid {
+                return currentTier
             }
             // Reinstall safeguard: if StoreKit 2 already holds a verified active entitlement for our products,
             // silently sync purchases with RevenueCat without prompting a StoreKit login sheet.
@@ -466,12 +549,88 @@ public enum LiveServicesManager {
             }
             if hasVerifiedStoreKitEntitlement {
                 let synced = try await Purchases.shared.syncPurchases()
-                return !synced.entitlements.active.isEmpty
+                return resolvePaidSubscriptionTier(from: synced)
             }
-            return false
+            return .free
         } catch {
-            return false
+            return .free
         }
+    }
+
+    /// Backwards-compatible wrapper returning `true` when any paid tier (Plus or Pro) is active.
+    public static func refreshProEntitlementWithReinstallRepair() async -> Bool {
+        await refreshSubscriptionTierWithReinstallRepair().isPaid
+    }
+
+    /// Reads verified, non-revoked StoreKit 2 `Transaction.currentEntitlements` for known ReaderPod subscription
+    /// products and resolves the highest active tier (`.free`, `.plus`, or `.pro`).
+    private static func resolveVerifiedStoreKitSubscriptionTier() async -> SubscriptionTier {
+        var verifiedProductIDs: Set<String> = []
+        for await result in Transaction.currentEntitlements {
+            if case .verified(let transaction) = result,
+               ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
+               transaction.revocationDate == nil
+            {
+                verifiedProductIDs.insert(transaction.productID)
+            }
+        }
+        return ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: [],
+            activeProductIDs: verifiedProductIDs
+        )
+    }
+
+    /// Syncs StoreKit 2 and RevenueCat immediately after Apple's `.offerCodeRedemption` sheet completes,
+    /// resolving the exact active tier (`.free`, `.plus`, or `.pro`) so redeeming either a Plus or Pro
+    /// App Store Offer Code (including upgrading from Plus to Pro) updates entitlements accurately.
+    public static func refreshSubscriptionTierAfterOfferCodeRedemption() async -> SubscriptionTier {
+        configureIfNeeded()
+        // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2 before reconciling RevenueCat.
+        try? await AppStore.sync()
+
+        let storeKitTier = await resolveVerifiedStoreKitSubscriptionTier()
+
+        guard Purchases.isConfigured else {
+            return storeKitTier
+        }
+
+        // Invalidate cached CustomerInfo so a Plus -> Pro offer-code upgrade never returns stale `.plus`.
+        Purchases.shared.invalidateCustomerInfoCache()
+
+        if storeKitTier.isPaid {
+            do {
+                let synced = try await Purchases.shared.syncPurchases()
+                let revenueCatTier = resolvePaidSubscriptionTier(from: synced)
+                return max(revenueCatTier, storeKitTier)
+            } catch {
+                logger.warning("RevenueCat sync after offer code redemption failed: \(error.localizedDescription, privacy: .public)")
+                let repaired = await refreshSubscriptionTierWithReinstallRepair()
+                return max(repaired, storeKitTier)
+            }
+        }
+
+        return await refreshSubscriptionTierWithReinstallRepair()
+    }
+
+    /// Returns `true` when StoreKit 2 holds a verified, non-revoked `.code` offer transaction signed or
+    /// purchased around or after `referenceDate` (distinguishes a same-tier Plus/Pro offer-code renewal
+    /// from cancelling the redemption sheet while already subscribed).
+    public static func hasVerifiedOfferCodeTransaction(since referenceDate: Date) async -> Bool {
+        let cutoff = referenceDate.addingTimeInterval(-15)
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let transaction) = result,
+                  ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
+                  transaction.revocationDate == nil
+            else {
+                continue
+            }
+            if transaction.offer?.type == .code,
+               max(transaction.signedDate, transaction.purchaseDate) >= cutoff
+            {
+                return true
+            }
+        }
+        return false
     }
 
     public static func signOut() async {
@@ -647,57 +806,52 @@ public enum LiveServicesManager {
         await syncAuthenticatedIdentity()
     }
 
-    // MARK: - RevenueCat Pro Entitlements
+    // MARK: - RevenueCat Plus & Pro Entitlements
 
-    public static func observeProEntitlementUpdates(
-        _ onUpdate: @escaping @MainActor (Bool) -> Void
+    public static func observeSubscriptionTierUpdates(
+        _ onUpdate: @escaping @MainActor (SubscriptionTier) -> Void
     ) async {
         #if canImport(RevenueCat)
         guard Purchases.isConfigured else { return }
         for await info in Purchases.shared.customerInfoStream {
             if Task.isCancelled { break }
-            onUpdate(!info.entitlements.active.isEmpty)
+            onUpdate(resolvePaidSubscriptionTier(from: info))
         }
         #endif
     }
 
-    public static func refreshProEntitlement() async -> Bool {
-        guard Purchases.isConfigured else { return false }
+    public static func observeProEntitlementUpdates(
+        _ onUpdate: @escaping @MainActor (Bool) -> Void
+    ) async {
+        await observeSubscriptionTierUpdates { tier in
+            onUpdate(tier.isPaid)
+        }
+    }
+
+    public static func refreshSubscriptionTier() async -> SubscriptionTier {
+        guard Purchases.isConfigured else { return .free }
         do {
             let info = try await Purchases.shared.customerInfo()
-            return !info.entitlements.active.isEmpty
+            return resolvePaidSubscriptionTier(from: info)
         } catch {
-            return false
+            return .free
         }
     }
 
-    public static func purchasePro(isAnnual: Bool) async throws -> Bool {
-        guard Purchases.isConfigured else {
-            throw ProPurchaseError.notConfigured
-        }
-        let offerings = try await Purchases.shared.offerings()
-        guard let currentOffering = offerings.current else {
-            throw ProPurchaseError.noOfferingAvailable
-        }
-        let targetPackage: Package? = isAnnual
-            ? (currentOffering.annual ?? currentOffering.availablePackages.first(where: { $0.packageType == .annual }))
-            : (currentOffering.monthly ?? currentOffering.availablePackages.first(where: { $0.packageType == .monthly }))
-        guard let package = targetPackage else {
-            throw ProPurchaseError.packageUnavailable
-        }
-        let result = try await Purchases.shared.purchase(package: package)
-        if result.userCancelled {
-            return false
-        }
-        return !result.customerInfo.entitlements.active.isEmpty
+    public static func refreshProEntitlement() async -> Bool {
+        await refreshSubscriptionTier().isPaid
     }
 
-    public static func restoreProPurchases() async throws -> Bool {
+    public static func restoreSubscriptionTier() async throws -> SubscriptionTier {
         guard Purchases.isConfigured else {
             throw ProPurchaseError.notConfigured
         }
         let info = try await Purchases.shared.restorePurchases()
-        return !info.entitlements.active.isEmpty
+        return resolvePaidSubscriptionTier(from: info)
+    }
+
+    public static func restoreProPurchases() async throws -> Bool {
+        try await restoreSubscriptionTier().isPaid
     }
 
     private static func isUserNotFoundError(_ error: Error) -> Bool {

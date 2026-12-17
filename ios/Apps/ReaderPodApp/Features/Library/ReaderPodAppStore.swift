@@ -37,14 +37,70 @@ public final class ReaderPodAppStore {
 
     private var isHydratingPersistedState: Bool = true
 
+    private static let reverseTrialStateDefaultsKey = "readerpod.growth.reverseTrialState.v1"
+
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     public var hasCompletedOnboarding: Bool {
         didSet {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
         }
     }
+    /// Active verified StoreKit 2 / RevenueCat paid tier (`.free`, `.plus`, or `.pro`).
+    public var paidSubscriptionTier: SubscriptionTier = .free {
+        didSet {
+            let paid = paidSubscriptionTier.isPaid
+            if isProEntitled != paid {
+                isProEntitled = paid
+            }
+        }
+    }
+    /// Preferred tier tab to pre-select when opening the subscription paywall (e.g., `.pro` from Frontier TTS).
+    public var paywallPreferredTier: SubscriptionTier = .pro
+    /// True when the user holds any verified StoreKit 2 / RevenueCat paid subscription (Plus or Pro).
     public var isProEntitled: Bool = false
+    /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
     public var trialDaysRemaining: Int = 0
+    /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
+    public var reverseTrialExpiresAt: Date? = nil
+    /// Whether the user's silent 7-day complimentary trial is currently active.
+    public var isReverseTrialActive: Bool {
+        !paidSubscriptionTier.isPaid && trialDaysRemaining > 0
+    }
+    /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
+    public var hasPlusAccess: Bool {
+        paidSubscriptionTier >= .plus || isReverseTrialActive
+    }
+    /// Unlocks Frontier TTS models (Fish Audio, MiMo) — Pro tier or active 7-day complimentary trial.
+    public var hasFrontierTTSAccess: Bool {
+        paidSubscriptionTier == .pro || isReverseTrialActive
+    }
+    /// Effective paid/trial feature access for Discover, Inbox, and Following surfaces.
+    public var hasProAccess: Bool {
+        hasPlusAccess
+    }
+
+    /// Presents the subscription paywall pre-selected to the requested tier (`.plus` or `.pro`).
+    public func openSubscriptionPaywall(preferredTier: SubscriptionTier = .pro) {
+        paywallPreferredTier = preferredTier == .free ? .plus : preferredTier
+        isPresentingProPaywall = true
+    }
+
+    #if DEBUG
+    /// Debug-only override used during App Store marketing capture to keep Pro unlocked across live RevenueCat stream ticks.
+    public var isDebugProOverrideEnabled: Bool = false
+    #endif
+
+    /// Updates the live verified subscription tier from RevenueCat and reconciles trial state.
+    public func applyPaidSubscriptionTier(_ tier: SubscriptionTier) {
+        #if DEBUG
+        if isDebugProOverrideEnabled && tier != .pro {
+            return
+        }
+        #endif
+        paidSubscriptionTier = tier
+        isProEntitled = tier.isPaid
+        syncSilentAutoTrial()
+    }
     public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
         didSet {
             UserDefaults.standard.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
@@ -182,6 +238,7 @@ public final class ReaderPodAppStore {
         }
     }
     public var audioPlayer = AudioPlayerController()
+    public var growthCoordinator = GrowthEngagementCoordinator()
     public var folioThreads: [String: [FolioMessage]] = [:]
     public var isOfflineMode: Bool = false
     public var pendingJumpLocatorID: String? = nil
@@ -367,6 +424,65 @@ public final class ReaderPodAppStore {
         } else {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
         }
+        syncSilentAutoTrial()
+    }
+
+    /// Silently activates a one-time 7-day complimentary Pro trial when a user signs in (Gmail / Apple / Email),
+    /// and silently stops it after expiration with zero billing prompts or charges.
+    public func syncSilentAutoTrial(now: Date = Date()) {
+        var state = Self.loadReverseTrialState()
+        let cachedEmail = UserDefaults.standard.string(forKey: "readerpod.account.email")
+        let accountKey = ReverseTrialPolicyEngine.normalizedAccountKey(
+            userID: LiveServicesManager.currentUserID,
+            email: LiveServicesManager.currentUserEmail ?? cachedEmail
+        )
+        let config = LiveServicesManager.reverseTrialRemoteConfig()
+        let isEnabled = LiveServicesManager.isFeatureEnabled(.autoFreeTrialEnabled)
+
+        let evaluation = ReverseTrialPolicyEngine.reconcile(
+            state: &state,
+            accountKey: accountKey,
+            isAuthenticated: isAuthenticated,
+            isPaidSubscriber: isProEntitled,
+            isFeatureEnabled: isEnabled,
+            config: config,
+            now: now
+        )
+
+        switch evaluation {
+        case .active(let daysRemaining, let expiresAt, let newlyActivated):
+            trialDaysRemaining = daysRemaining
+            reverseTrialExpiresAt = expiresAt
+            if newlyActivated {
+                Self.saveReverseTrialState(state)
+                LiveServicesManager.track(
+                    "reverse_trial_activated",
+                    properties: [
+                        "trial_days": config.trialDays,
+                        "expires_at": expiresAt.formatted(.iso8601),
+                        "source": "auto_sign_in"
+                    ]
+                )
+            }
+        case .paidSubscriptionActive, .notSignedIn, .expired, .disabled:
+            trialDaysRemaining = 0
+            reverseTrialExpiresAt = nil
+        }
+    }
+
+    private static func loadReverseTrialState() -> ReverseTrialStoreState {
+        guard let data = UserDefaults.standard.data(forKey: reverseTrialStateDefaultsKey),
+              let decoded = try? JSONDecoder().decode(ReverseTrialStoreState.self, from: data)
+        else {
+            return ReverseTrialStoreState()
+        }
+        return decoded
+    }
+
+    private static func saveReverseTrialState(_ state: ReverseTrialStoreState) {
+        if let encoded = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(encoded, forKey: reverseTrialStateDefaultsKey)
+        }
     }
 
     public func completeSignIn() {
@@ -394,7 +510,10 @@ public final class ReaderPodAppStore {
         dismissUndo()
         await LiveServicesManager.signOut()
         isAuthenticated = false
+        paidSubscriptionTier = .free
         isProEntitled = false
+        trialDaysRemaining = 0
+        reverseTrialExpiresAt = nil
         hasCompletedOnboarding = false
         try? database?.wipeAllTables()
         items = []
@@ -476,7 +595,11 @@ public final class ReaderPodAppStore {
         isGetStartedDismissed = false
         hasEnabledSaveFromPhone = false
         hasCompletedOnboarding = false
+        paidSubscriptionTier = .free
         isProEntitled = false
+        trialDaysRemaining = 0
+        reverseTrialExpiresAt = nil
+        UserDefaults.standard.removeObject(forKey: Self.reverseTrialStateDefaultsKey)
         isAuthenticated = false
     }
 
@@ -1104,6 +1227,7 @@ public final class ReaderPodAppStore {
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
+        growthCoordinator.recordArticleSaved()
         let localID = newItem.id
         activeSaveCount += 1
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
@@ -2279,11 +2403,15 @@ public final class ReaderPodAppStore {
         if clamped > previousRatio || (clamped > 0 && lastReadTimestamps[itemID] == nil) {
             lastReadTimestamps[itemID] = Date().timeIntervalSince1970
         }
+        if previousRatio < 0.90 && clamped >= 0.90 {
+            growthCoordinator.recordArticleCompleted(itemID: itemID)
+        }
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
     }
 
     public func setReadStatus(itemID: String, isRead: Bool) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let wasAlreadyRead = items[index].progressRatio >= 0.90
         recordUndo(actionLabel: isRead ? "Marked as read" : "Marked as unread")
         let newRatio = isRead ? 1.0 : 0.0
         let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
@@ -2291,6 +2419,9 @@ public final class ReaderPodAppStore {
         items[index].progressLocatorID = newLocator
         if isRead {
             lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+            if !wasAlreadyRead {
+                growthCoordinator.recordArticleCompleted(itemID: itemID)
+            }
         } else {
             lastReadTimestamps.removeValue(forKey: itemID)
             lastReadTimestamps.removeValue(forKey: items[index].articleID)

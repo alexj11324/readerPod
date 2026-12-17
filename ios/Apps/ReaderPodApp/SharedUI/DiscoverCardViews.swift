@@ -249,7 +249,7 @@ public struct DiscoverEditorialCardView: View {
             return ("sparkle", trimmed, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
-            return ("star.fill", "Top Pick", .purple)
+            return ("star.fill", "Top Story", .purple)
         }
         return nil
     }

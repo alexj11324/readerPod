@@ -73,6 +73,16 @@ import {
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import {
+  enforceEdgeUserQuota,
+  reconcileEdgeUserQuota,
+  resolveAuthoritativePaidTier,
+  resolveQuotaStub,
+  UserQuotaLedgerDO,
+  utf8ByteLength,
+  type QuotaLedgerEnv,
+  type QuotaStatusResponse,
+} from "./user-quota-do";
+import {
   parseMarkdownToCanonicalDocument,
   verifyMarkdownMarkerIntegrity,
   type MarkdownSidecar,
@@ -96,7 +106,8 @@ import {
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
     Omit<IntegrationsEnv, "CONTENT_BUCKET">,
-    CostGuardEnv {
+    CostGuardEnv,
+    QuotaLedgerEnv {
   IMPORT_QUEUE: Queue<
     ImportJobQueueMessage | AuthorEnrichQueueMessage | PublisherBrandEnrichQueueMessage
   >;
@@ -167,6 +178,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   extract: 30,
   translation: 40,
   coreader: 25,
+  tts: 60,
   entities: 40,
   classify: 40,
   integrations: 40,
@@ -188,7 +200,12 @@ function getClientIp(request: Request): string {
   return "unknown";
 }
 
-export { resetClerkJwksCacheForTests, setClerkJwtVerifierForTests, verifyClerkJWT };
+export {
+  resetClerkJwksCacheForTests,
+  setClerkJwtVerifierForTests,
+  UserQuotaLedgerDO,
+  verifyClerkJWT,
+};
 
 type ContainerFetchHook = (request: Request, env: Env) => Promise<Response>;
 let containerFetchOverride: ContainerFetchHook | null = null;
@@ -575,6 +592,7 @@ export function checkEdgeRateLimit(
     | "extract"
     | "translation"
     | "coreader"
+    | "tts"
     | "entities"
     | "classify"
     | "integrations"
@@ -3299,7 +3317,8 @@ export async function handleCachedTtsSynthesize(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  upstreamFetcher?: (req: Request) => Promise<Response>
+  upstreamFetcher?: (req: Request) => Promise<Response>,
+  authenticatedUserId?: string
 ): Promise<Response> {
   const rawBody = await request.text();
   interface TtsProxyBody {
@@ -3433,9 +3452,30 @@ export async function handleCachedTtsSynthesize(
   //     2. Same-voice Fish Audio `s3-pro` via Vercel AI Gateway (`POST custom-vercel-ai-gateway/v4/ai/speech-model`, unsplit)
   //     NEVER falls back to `edge_tts` or any other voice. Returns explicit 503 JSON on failure.
   if (requestedProvider === "fish_audio" && rawText) {
+    const utf8Bytes = utf8ByteLength(rawText);
+    const quotaGate = await enforceEdgeUserQuota({
+      env,
+      userId: authenticatedUserId,
+      clientIp: getClientIp(request),
+      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: utf8Bytes,
+      cacheHit: false,
+    });
+    if (!quotaGate.allowed) {
+      return quotaGate.response;
+    }
+
     if (env.CF_AIG_TOKEN) {
       const winner = await openHedgedFishAudioTts(env, rawText, requestedVoice, lang);
       if (winner) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         if (winner.kind === "stream") {
           return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
         }
@@ -3449,11 +3489,16 @@ export async function handleCachedTtsSynthesize(
       });
       const upstreamResp = await fetchUpstream(sameVoiceReq);
       if (upstreamResp.ok && upstreamResp.body) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         const contentType = upstreamResp.headers.get("Content-Type") || "audio/mpeg";
         return streamAndCacheResponse(upstreamResp.body, contentType, "fish_audio_stream", upstreamResp.status);
       }
     }
 
+    await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
     return Response.json(
       {
         code: "TTS_UPSTREAM_UNAVAILABLE",
@@ -3467,11 +3512,33 @@ export async function handleCachedTtsSynthesize(
 
   // `xiaomi_mimo`: stream directly via Cloudflare AI Gateway BYOK (ZERO fallback to edge_tts)
   if (requestedProvider === "xiaomi_mimo" && rawText) {
+    const utf8Bytes = utf8ByteLength(rawText);
+    const quotaGate = await enforceEdgeUserQuota({
+      env,
+      userId: authenticatedUserId,
+      clientIp: getClientIp(request),
+      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null,
+      skuId: "xiaomi_mimo:mimo-v2.6-tts",
+      capability: "tts_frontier",
+      estimatedUnits: utf8Bytes,
+      cacheHit: false,
+    });
+    if (!quotaGate.allowed) {
+      return quotaGate.response;
+    }
+
     if (env.CF_AIG_TOKEN) {
       const mimoStream = await openXiaomiMimoStream(env, rawText, requestedVoice);
       if (mimoStream) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         return streamAndCacheResponse(mimoStream.stream, mimoStream.contentType, "xiaomi_mimo_stream");
       }
+      await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
       return Response.json(
         {
           code: "TTS_UPSTREAM_UNAVAILABLE",
@@ -3482,6 +3549,7 @@ export async function handleCachedTtsSynthesize(
         { status: 503, headers: { "Cache-Control": "no-store" } }
       );
     }
+    await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
   }
 
   // `edge_tts` (or explicit container fallback when CF_AIG_TOKEN is absent): stream from Django StreamingHttpResponse
@@ -3701,19 +3769,127 @@ export default {
         );
       }
     }
+    if (request.method === "GET" && url.pathname === "/v1/quota/me") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const ledgerKey = auth.userId
+        ? `user:${auth.userId}`
+        : `anon:${getClientIp(request)}`;
+      const stub = resolveQuotaStub(env, ledgerKey);
+      if (!stub) {
+        return Response.json(
+          {
+            effective_tier: auth.userId ? "trial" : "free",
+            paid_tier: "free",
+            trial_active: Boolean(auth.userId),
+            trial_started_at: null,
+            trial_expires_at: null,
+            trial_days_remaining: auth.userId ? 7 : 0,
+            frontier_tts_allowed: Boolean(auth.userId),
+          },
+          { status: 200, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const paidTier = await resolveAuthoritativePaidTier({
+        env,
+        stub,
+        userId: auth.userId,
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+      });
+      const statusResp = await stub.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(auth.userId) }),
+      });
+      if (!statusResp.ok) {
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const snap = (await statusResp.json()) as QuotaStatusResponse;
+      return Response.json(
+        {
+          effective_tier: snap.effectiveTier,
+          paid_tier: snap.paidTier,
+          trial_active: snap.trialActive,
+          trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
+          trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
+          trial_days_remaining: snap.trialDaysRemaining,
+          frontier_tts_allowed: snap.frontierTtsAllowed,
+          daily_remaining_ratio:
+            snap.dailyCapMicroUsd > 0
+              ? Math.max(0, Number(((snap.dailyCapMicroUsd - snap.dailyUsedMicroUsd) / snap.dailyCapMicroUsd).toFixed(4)))
+              : 0,
+          monthly_remaining_ratio:
+            snap.monthlyCapMicroUsd > 0
+              ? Math.max(0, Number(((snap.monthlyCapMicroUsd - snap.monthlyUsedMicroUsd) / snap.monthlyCapMicroUsd).toFixed(4)))
+              : 0,
+          period: snap.period,
+          reset_at: snap.resetAtIso,
+        },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslationStream(request, env, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveBlockTranslationStream(request, env, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveBlockTranslation(request, env, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (
       request.method === "POST" &&
@@ -3723,7 +3899,29 @@ export default {
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, false, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: 1024,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveCoReaderAsk(request, env, false, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (
       request.method === "POST" &&
@@ -3733,13 +3931,39 @@ export default {
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, true, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: 1024,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveCoReaderAsk(request, env, true, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "tts");
+      if (limited) return limited;
+      return handleCachedTtsSynthesize(request, env, ctx, undefined, auth.userId);
     }
     if (
       request.method === "GET" &&

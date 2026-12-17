@@ -821,6 +821,7 @@ public extension ReaderPodAppStore {
             viewLanguage: viewLanguage
         )
         annotations.insert(created, at: 0)
+        growthCoordinator.recordHighlightCreated()
         return created
     }
 
@@ -873,6 +874,7 @@ public extension ReaderPodAppStore {
         )
         history.append(response)
         folioThreads[item.id] = history
+        growthCoordinator.recordFolioAnswered()
     }
 
     func clearFolioThread(for itemID: String) {

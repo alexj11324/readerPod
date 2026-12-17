@@ -30,6 +30,12 @@ export class WorkflowEntrypoint {
     this.env = env;
   }
 }
+export class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
 `;
 
 registerHooks({

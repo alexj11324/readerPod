@@ -15,6 +15,23 @@ private struct StoreKitIntroOffer: Decodable, Equatable, Sendable {
     let subscriptionPeriod: String
 }
 
+private struct StoreKitAdHocOffer: Decodable, Equatable, Sendable {
+    let internalID: String
+    let offerID: String
+    let displayPrice: String
+    let paymentMode: String
+    let subscriptionPeriod: String
+}
+
+private struct StoreKitCodeOffer: Decodable, Equatable, Sendable {
+    let internalID: String
+    let referenceName: String
+    let displayPrice: String
+    let eligibility: [String]
+    let paymentMode: String
+    let subscriptionPeriod: String
+}
+
 private struct StoreKitSubscriptionItem: Decodable, Equatable, Sendable {
     let productID: String
     let displayPrice: String
@@ -23,6 +40,8 @@ private struct StoreKitSubscriptionItem: Decodable, Equatable, Sendable {
     let subscriptionGroupID: String
     let type: String
     let introductoryOffer: StoreKitIntroOffer?
+    let adHocOffers: [StoreKitAdHocOffer]?
+    let codeOffers: [StoreKitCodeOffer]?
 }
 
 private struct StoreKitSubscriptionGroup: Decodable, Equatable, Sendable {
@@ -309,15 +328,34 @@ struct StoreKitPricingContractTests {
 
         let subscriptions = try #require(config.subscriptionGroups.first?.subscriptions)
         let productIDs = Set(subscriptions.map(\.productID))
-        #expect(productIDs == ["app.readerpod.pro.annual", "app.readerpod.pro.monthly"])
+        #expect(
+            productIDs == [
+                "app.readerpod.plus.annual",
+                "app.readerpod.plus.monthly",
+                "app.readerpod.pro.annual",
+                "app.readerpod.pro.monthly"
+            ]
+        )
 
         let annual = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.annual" }))
         let monthly = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.monthly" }))
+        let plusAnnual = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.plus.annual" }))
+        let plusMonthly = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.plus.monthly" }))
         #expect(annual.recurringSubscriptionPeriod == "P1Y")
         #expect(monthly.recurringSubscriptionPeriod == "P1M")
+        #expect(plusAnnual.recurringSubscriptionPeriod == "P1Y")
+        #expect(plusMonthly.recurringSubscriptionPeriod == "P1M")
+        #expect(annual.displayPrice == "143.99")
+        #expect(monthly.displayPrice == "19.99")
+        #expect(plusAnnual.displayPrice == "83.99")
+        #expect(plusMonthly.displayPrice == "9.99")
         #expect(annual.type == "RecurringSubscription")
         #expect(monthly.type == "RecurringSubscription")
+        #expect(plusAnnual.type == "RecurringSubscription")
+        #expect(plusMonthly.type == "RecurringSubscription")
         #expect(annual.introductoryOffer?.paymentMode == "free")
+        #expect(annual.adHocOffers?.contains(where: { $0.offerID == "readerpod_pro_annual_promo_30" }) == true)
+        #expect(annual.codeOffers?.contains(where: { $0.referenceName == "READERPOD30" }) == true)
 
         // Verify exact product ID parity with LiveServicesManager.swift
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
@@ -342,6 +380,21 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 
+        // Must reflect Matter-aligned Pro entitlements + Side-by-side translation + frontier TTS copy (zero hour promises, zero Co-Reader)
+        #expect(src.contains("Unlimited standard text-to-speech"))
+        #expect(src.contains("Access to frontier TTS models"))
+        #expect(src.contains("Side-by-side translation"))
+        #expect(src.contains("Folio AI reader"))
+        #expect(!src.contains("Co-Reader"))
+
+        // Discover and Inbox must enforce the blurred Pro gate for non-Pro / expired-trial users
+        let inboxSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxListView.swift"), encoding: .utf8)
+        let discoverSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/DiscoverView.swift"), encoding: .utf8)
+        let voiceCatalogSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift"), encoding: .utf8)
+        #expect(inboxSrc.contains(".proFeatureGate("))
+        #expect(discoverSrc.contains(".proFeatureGate("))
+        #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
+
         // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))
         #expect(src.contains("https://getreaderpod.app/privacy"))
@@ -360,6 +413,104 @@ struct StoreKitPricingContractTests {
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedPriceSample) == true)
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedYenSample) == true)
         #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: injectedFakeDiscountSample) == true)
+    }
+
+    @Test func promotionalOfferPopupAndReviewSettingsComplyWithAppleGuidelines() throws {
+        let iosDir = iosDirectoryURL()
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+
+        // Must retain Restore Purchases, Offer Code Redemption, Privacy, Terms, and dynamic renewal disclosure
+        #expect(promoSrc.contains("Restore Purchases"))
+        #expect(promoSrc.contains("offerCodeRedemption"))
+        #expect(promoSrc.contains("https://getreaderpod.app/privacy"))
+        #expect(promoSrc.contains("https://getreaderpod.app/terms"))
+        #expect(promoSrc.contains("presentation.renewalDisclosureText"))
+
+        // Zero hardcoded currency literals or hardcoded discount percentages
+        let hardcodedPricePattern = #""[^"\\\n]*[\$€£¥]\s*[0-9]+(?:\.[0-9]{1,2})?"#
+        let hardcodedFakeDiscountPattern = #""Save\s+[0-9]+%""#
+        #expect(try containsRegexMatch(hardcodedPricePattern, in: promoSrc) == false)
+        #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: promoSrc) == false)
+
+        // Settings "Rate ReaderPod" button must use Apple's write-review URL builder when App Store ID is configured
+        let profileURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift")
+        let profileSrc = try String(contentsOf: profileURL, encoding: .utf8)
+        #expect(profileSrc.contains("InAppReviewPolicyEngine.writeReviewURL"))
+        #expect(!profileSrc.contains("SKStoreReviewController"))
+
+        // All build configurations must embed ReaderPod's verified App Store Connect numeric ID (6844244508)
+        for cfg in ["Debug.xcconfig", "Staging.xcconfig", "Release.xcconfig"] {
+            let cfgURL = iosDir.appendingPathComponent("Config/\(cfg)")
+            let cfgSrc = try String(contentsOf: cfgURL, encoding: .utf8)
+            #expect(cfgSrc.contains("APP_STORE_ID = 6844244508"), "\(cfg) missing APP_STORE_ID = 6844244508")
+        }
+    }
+
+    @Test func offerCodeRedemptionIsCompliantAndTierAwareAcrossAllSurfaces() throws {
+        let iosDir = iosDirectoryURL()
+
+        // 1. LiveServicesManager must sync StoreKit 2 + RevenueCat and resolve exact Plus/Pro SubscriptionTier
+        let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
+        let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        #expect(liveServicesSrc.contains("func refreshSubscriptionTierAfterOfferCodeRedemption() async -> SubscriptionTier"))
+        #expect(liveServicesSrc.contains("AppStore.sync()"))
+        #expect(liveServicesSrc.contains("Purchases.shared.invalidateCustomerInfoCache()"))
+        #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
+        #expect(liveServicesSrc.contains("ReaderPodSubscriptionCatalog.allKnownProductIDs"))
+        #expect(liveServicesSrc.contains("transaction.offer?.type == .code"))
+
+        // 2. ProPaywallView must expose feature-flagged Redeem Code, wire .offerCodeRedemption, track PostHog events,
+        //    and activate exact Plus/Pro SubscriptionTier
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        #expect(paywallSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(paywallSrc.contains("\"Redeem Code\""))
+        #expect(paywallSrc.contains(".offerCodeRedemption(isPresented:"))
+        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(paywallSrc.contains("onActivateTier("))
+        #expect(paywallSrc.contains("\"offer_code_sheet_opened\""))
+        #expect(paywallSrc.contains("\"offer_code_redeemed\""))
+        #expect(paywallSrc.contains("\"offer_code_redemption_failed\""))
+
+        // 3. ProfileSubscriptionStatusView must gate Redeem Offer Code by feature flag and apply exact tier (never legacy isProEntitled = true)
+        let profileSubURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileSubscriptionStatusView.swift")
+        let profileSubSrc = try String(contentsOf: profileSubURL, encoding: .utf8)
+        #expect(profileSubSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(profileSubSrc.contains(".offerCodeRedemption(isPresented:"))
+        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(profileSubSrc.contains("store.applyPaidSubscriptionTier(resolvedTier)"))
+        #expect(!profileSubSrc.contains("store.isProEntitled = true"))
+
+        // 4. PromotionalOfferPopupView must gate Redeem Code by feature flag, use tier-aware redemption refresh, and pass exact tier
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+        #expect(promoSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(promoSrc.contains("onActivateTier(resolvedTier)"))
+
+        // 5. Tier resolution distinguishes Plus vs Pro offer code redemptions accurately (including Plus -> Pro upgrade)
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [],
+                activeProductIDs: [ReaderPodSubscriptionCatalog.plusAnnualProductID]
+            ) == .plus
+        )
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [],
+                activeProductIDs: [ReaderPodSubscriptionCatalog.proAnnualProductID]
+            ) == .pro
+        )
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: ["plus"],
+                activeProductIDs: [
+                    ReaderPodSubscriptionCatalog.plusAnnualProductID,
+                    ReaderPodSubscriptionCatalog.proAnnualProductID
+                ]
+            ) == .pro
+        )
     }
 
     @Test func paywallPricingFailsClosedWhenProductsUnavailableAndHidesIneligibleTrials() {

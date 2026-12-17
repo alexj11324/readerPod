@@ -4,8 +4,8 @@
   "main": "workers/index.ts",
   "compatibility_date": "2026-12-01",
   "vars": {
-    "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
-    "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
+    "CLERK_ISSUER": "https://clerk.getreaderpod.app",
+    "CLERK_JWKS_URL": "https://clerk.getreaderpod.app/.well-known/jwks.json",
     "CLOUDFLARE_R2_BUCKET": "readerpod-content",
     "CLOUDFLARE_R2_ENDPOINT": "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com",
     "CF_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
@@ -50,6 +50,10 @@
       {
         "name": "RSSHUB_CONTAINER",
         "class_name": "RssHubContainer"
+      },
+      {
+        "name": "USER_QUOTA_LEDGER",
+        "class_name": "UserQuotaLedgerDO"
       }
     ]
   },
@@ -61,6 +65,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["RssHubContainer"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["UserQuotaLedgerDO"]
     }
   ],
   "r2_buckets": [

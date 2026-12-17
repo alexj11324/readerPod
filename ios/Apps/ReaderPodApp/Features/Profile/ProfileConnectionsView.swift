@@ -193,24 +193,26 @@ struct ConnectionsSettingsView: View {
                 }
             }
 
-            // Section 4: Import
-            Section("Import") {
-                NavigationLink {
-                    ImportLibraryView(store: store, forwardingAddress: forwardingAddress)
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "tray.and.arrow.down")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Import a Library")
-                                .font(DesignTokens.Typography.body)
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            Text("Instapaper, Readwise, Kindle, and files")
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(1)
+            // Section 4: Import (gated behind external_app_import_enabled; underlying code preserved)
+            if LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled) {
+                Section("Import") {
+                    NavigationLink {
+                        ImportLibraryView(store: store, forwardingAddress: forwardingAddress)
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            ConnectionBrandIcon(assetName: nil, fallbackSymbol: "tray.and.arrow.down")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Import a Library")
+                                    .font(DesignTokens.Typography.body)
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                Text("Instapaper, Readwise, Kindle, and files")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
             }
 
@@ -231,7 +233,11 @@ struct ConnectionsSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(DesignTokens.Spacing.md)
-        .navigationTitle("Imports & Connections")
+        .navigationTitle(
+            LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+                ? "Imports & Connections"
+                : "Connections"
+        )
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             refreshConnectionBadges()
