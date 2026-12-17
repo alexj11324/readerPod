@@ -1,4 +1,5 @@
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+import { OWNER_PAYWALL_INTERNAL_PATH } from "../discover-owner-paywall.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,6 +25,13 @@ const APPLE_NEWS_WSJ_FIXTURE = fs.readFileSync(
   path.join(__dirname, "fixtures", "apple-news-wsj-interstitial.html"),
   "utf8"
 );
+
+function emptyOwnerRevision(request, secret) {
+  assert.equal(request.method, "GET");
+  assert.equal(request.headers.get("X-Worker-Secret"), secret);
+  assert.equal(request.headers.get("Authorization"), null);
+  return Response.json({ revision: 17, domains: [] }, { headers: { "Cache-Control": "private, no-store" } });
+}
 
 function createMemoryR2Bucket() {
   const store = new Map();
@@ -307,8 +315,13 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(request.url).pathname;
       containerPaths.push(path);
+      if (path === OWNER_PAYWALL_INTERNAL_PATH) return emptyOwnerRevision(request, "fixture-import-secret");
       assert.equal(path, "/v1/library/imports");
-      assert.equal((await request.json()).url, APPLE_NEWS_WSJ_URL);
+      // At timeout the Worker forwards no verdict; Django decides afresh.
+      assert.equal(request.headers.get("X-ReaderPod-Owner-Paywall-Revision"), null);
+      const forwarded = await request.json();
+      assert.equal(forwarded.url, APPLE_NEWS_WSJ_URL);
+      assert.equal(forwarded.preextracted_content, undefined);
       return Response.json({ deduplicated: false }, { status: 201 });
     });
     try {
@@ -334,7 +347,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       assert.equal((await pending).status, 201);
       releaseWrapper();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, [OWNER_PAYWALL_INTERNAL_PATH, "/v1/library/imports"]);
       assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
     } finally {
       releaseWrapper();
@@ -369,9 +382,11 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(req.url).pathname;
       containerPaths.push(path);
+      if (path === OWNER_PAYWALL_INTERNAL_PATH) return emptyOwnerRevision(req, "real-edge-secret-999");
       assert.equal(path, "/v1/library/imports", "known wrapper must resolve normally without attempting stored replay");
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
+        ownerRevision: req.headers.get("X-ReaderPod-Owner-Paywall-Revision"),
         body: JSON.parse(await req.text()),
       });
       return Response.json({ deduplicated: false, import_job_id: "job-apple-wsj" }, { status: 201 });
@@ -396,8 +411,9 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 201);
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, [OWNER_PAYWALL_INTERNAL_PATH, "/v1/library/imports"]);
       assert.equal(captured.length, 1);
+      assert.equal(captured[0].ownerRevision, "17");
       const forwarded = captured[0].body;
       assert.equal(forwarded.url, EXPECTED_WSJ_URL);
       assert.equal(forwarded.original_url, APPLE_NEWS_WSJ_URL);

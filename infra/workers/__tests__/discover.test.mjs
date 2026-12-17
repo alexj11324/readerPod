@@ -1,4 +1,5 @@
 import { servingFixture } from "./fixtures/serving-authority.mjs";
+import { OWNER_PAYWALL_INTERNAL_PATH } from "../discover-owner-paywall.ts";
 import { existingOwnerReceipt, useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -824,6 +825,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       cards: [backendCard],
     };
     const seen = [];
+    let privateOwnerReads = 0;
     const readerToken = "clerk-test-token";
     const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
     try {
@@ -832,6 +834,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         const admitted = ownerReceipt(request);
         if (admitted) return admitted;
         const path = new URL(request.url).pathname;
+        if (path === OWNER_PAYWALL_INTERNAL_PATH) {
+          assert.equal(request.headers.get("Authorization"), null);
+          assert.equal(request.headers.get("X-Worker-Secret"), "test-worker");
+          privateOwnerReads++;
+          return Response.json({ revision: 23, domains: [] }, { headers: { "Cache-Control": "private, no-store" } });
+        }
         seen.push({
           path,
           authorization: request.headers.get("Authorization"),
@@ -897,6 +905,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(sectionPayload.cards[0].catalog_item_id, backendStableId);
       assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
       assert.equal(seen[1]?.projection, null);
+      assert.equal(privateOwnerReads, 2);
 
       setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(

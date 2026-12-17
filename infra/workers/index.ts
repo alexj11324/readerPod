@@ -419,6 +419,10 @@ function loadOwnerPaywallForOperation(env: Env) {
 }
 
 function needsOwnerPaywall(path: string): boolean {
+  // Generic operating-policy administration is separately authenticated and
+  // never reads or changes the owner's paywall policy.
+  const operatingPolicy = "/v1/discover/catalog/operating-policy";
+  if (path === operatingPolicy || path.startsWith(operatingPolicy + "/")) return false;
   return path === "/v1/extract" || path === "/v1/library/imports" ||
     path === "/v1/discover" || path.startsWith("/v1/discover/") ||
     path.startsWith("/v1/ops/discover/") || path.startsWith("/v1/ops/publisher-observations");

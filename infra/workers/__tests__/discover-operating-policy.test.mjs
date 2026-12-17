@@ -371,7 +371,9 @@ test("source_overrides pause and redirect endpoints while strictly preserving #3
   );
   // 4. #341 paywall overlay stays "policy_hold" even if source_override says is_active: true!
   assert.equal(
-    sourcePollingDisposition(bySlug.get("ft-home"), applied.lifecycleStates.get("https://www.ft.com/rss/home"), true),
+    sourcePollingDisposition(
+      bySlug.get("ft-home"), applied.lifecycleStates.get("https://www.ft.com/rss/home"), true, new Set(["ft.com"]),
+    ),
     "policy_hold"
   );
 });

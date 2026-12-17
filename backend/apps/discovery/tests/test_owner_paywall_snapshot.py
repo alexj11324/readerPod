@@ -108,3 +108,124 @@ def test_live_revision_removal_unavailable_and_private_library(monkeypatch):
 def test_snapshot_invalidity_cannot_be_an_approved_empty_policy(rev, domains):
     with pytest.raises(OwnerPaywallUnavailable):
         parse_owner_paywall_snapshot(rev, domains)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("retry_mode", ["same_key", "new_key", "native"])
+@pytest.mark.parametrize("stored_edition", [True, False])
+def test_held_import_recovers_original_item_on_approved_removal(retry_mode, stored_edition, monkeypatch):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.service import ContentExtractionService
+
+    owner = UserProfile.objects.create(clerk_user_id="hold-owner")
+    other = UserProfile.objects.create(clerk_user_id="hold-other")
+    identities = {user.clerk_user_id: user for user in (owner, other)}
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "local-hold-service")
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda self, request, token: identities.get(token))
+    origin_calls = []
+
+    def no_publisher_fetch(*args, **kwargs):
+        origin_calls.append(True)
+        raise AssertionError("Do not fetch a real publisher or retry an Edge terminal result")
+
+    monkeypatch.setattr(ContentExtractionService, "extract", no_publisher_fetch)
+    client = Client()
+    row = create_approved_fixture(["held.example"])
+    url = "https://edition.held.example/synthetic-first-save"
+    original_key = "original-owner-hold-key"
+    retry_key = original_key if retry_mode == "same_key" else "new-key-for-same-article"
+    ordinary_text = "Complete authorized synthetic body from an ordinary publisher response."
+    private_text = "Unchanged private saved body for this same URL, separate from the public edition."
+    stored_text = "Existing verified synthetic public edition from an earlier ordinary save."
+    extracted = {
+        "title": "Synthetic first save after approval removal",
+        "access_state": "public_full",
+        "blocks": [{"block_type": "paragraph", "plain_text": ordinary_text, "position": 0}],
+    }
+
+    def submit(key, receipt=None, *, revision=None, trusted=True, actor="hold-owner"):
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {actor}", "HTTP_IDEMPOTENCY_KEY": key}
+        if trusted:
+            headers["HTTP_X_WORKER_SECRET"] = "local-hold-service"
+        if revision:
+            headers["HTTP_X_READERPOD_OWNER_PAYWALL_REVISION"] = str(revision)
+        payload = {"url": url, "saved_via": "share_extension", "tags": ["unchanged-tag"]}
+        if receipt is not None:
+            payload["preextracted_content"] = receipt
+        return client.post("/v1/library/imports", payload, content_type="application/json", **headers)
+
+    held = submit(original_key, extracted, revision=1)
+    assert held.status_code == 201, held.content
+    saved = held.json()
+    item_id = saved["library_item"]["id"]
+    content_path = f"/v1/library/items/{item_id}/content"
+    assert saved["library_item"]["import_status"] == "fallback"
+    assert saved["library_item"]["article"]["fallback_reason"] == "owner_paywall_policy"
+    assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 404
+    item = LibraryItem.objects.get(pk=item_id)
+    article = item.article
+    assert article_content_repo.read_article_content(article, requesting_user_id=owner.id) is None
+    private = CanonicalArticle.objects.create(
+        canonical_url=article.canonical_url, url_hash=article.url_hash, visibility_zone="private",
+        owner_user=owner, source_type="web", source_domain=article.source_domain,
+        title="Private copy", access_state="authorized_full",
+    )
+    private_item = LibraryItem.objects.create(user=owner, article=private, import_status="ready")
+    block = {"locator_id": "blk_v1_0000_1111aaaa", "position": 0, "block_type": "paragraph"}
+    article_content_repo.write_article_content(private, blocks=[{**block, "plain_text": private_text}])
+
+    DiscoverRecommendationSnapshot.objects.filter(pk=row.pk).update(payload_json={"revision": 2, "domains": []})
+    stale = submit(retry_key, extracted, revision=1)
+    assert stale.status_code == 503
+    assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-other").status_code == 404
+    injected = submit(retry_key, extracted, trusted=False)
+    assert injected.status_code == 200
+    assert injected.json()["library_item"]["import_status"] == "fallback"
+    assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 404
+    if stored_edition:
+        article_content_repo.write_article_content(article, blocks=[{**block, "plain_text": stored_text}])
+    else:
+        denied = submit(retry_key, {
+            "access_state": "fetch_failed", "fallback_reason": "publisher_restricted", "blocks": [],
+        }, revision=2)
+        assert denied.status_code == 200
+        body = denied.json()["library_item"]
+        assert body["article"]["fallback_reason"] == "publisher_restricted"
+        assert body["article"]["access_state"] == "fetch_failed"
+        assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 404
+
+    if retry_mode == "native":
+        from apps.extraction.locators import build_content_blocks
+        from apps.extraction.service import ExtractedContent
+
+        def native_success(service, candidate):
+            origin_calls.append(candidate)
+            return ExtractedContent(
+                canonical_url=candidate, source_type="web", source_domain=article.source_domain,
+                title=extracted["title"], authors=[], published_at=None, detected_language="en",
+                access_state="public_full", fallback_reason=None, word_count=8, provider_used="synthetic",
+                blocks=build_content_blocks(extracted["blocks"]),
+            )
+
+        with monkeypatch.context() as direct:
+            direct.setattr(ContentExtractionService, "extract", native_success)
+            released = submit(retry_key, trusted=False)
+    else:
+        released = submit(retry_key, extracted, revision=2)
+    assert released.status_code == 200, released.content
+    assert released.json()["deduplicated"] is True
+    assert released.json()["import_job_id"] == saved["import_job_id"]
+    assert released.json()["library_item"]["id"] == item_id
+    assert released.json()["library_item"]["import_status"] == "ready"
+    assert released.json()["library_item"]["tags"] == ["unchanged-tag"]
+    assert released.json()["library_item"]["article"]["access_state"] == "public_full"
+    content = client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner")
+    assert content.status_code == 200, content.content
+    assert content.json()["blocks"][0]["plain_text"] == (stored_text if stored_edition else ordinary_text)
+    assert content.json()["content_version"] == article.content_version
+    private_content = client.get(f"/v1/library/items/{private_item.id}/content", HTTP_AUTHORIZATION="Bearer hold-owner")
+    assert private_content.json()["blocks"][0]["plain_text"] == private_text
+    assert ImportJob.objects.filter(user_id=owner.id).count() == 1
+    job = ImportJob.objects.get(pk=saved["import_job_id"])
+    assert (job.status, job.error_category) == ("completed", "")
+    assert origin_calls == ([article.canonical_url] if retry_mode == "native" and not stored_edition else [])

@@ -785,6 +785,115 @@ def find_existing_readable_import(request: Any,
     )
 
 
+_OWNER_PAYWALL_HOLD_PROVIDER = "owner_paywall_policy"
+
+
+def _recover_owner_held_import(
+    request: Any,
+    payload: ImportRequestSchema,
+    item: LibraryItem,
+    canonical_url: str,
+    url_hash: str,
+) -> ImportJob | None:
+    """Retry only the original owner-policy hold, not unrelated deduplicated imports."""
+    if (
+        item.import_status not in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED)
+        or not item.idempotency_key
+        or payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
+        or item.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
+        or item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
+        or item.article.source_type != CanonicalArticle.SourceType.WEB
+        or item.article.canonical_url != canonical_url
+        or item.article.url_hash != url_hash
+        or _owner_paywall_holds_public_article(item.article)
+    ):
+        return None
+    original_jobs = ImportJob.objects.filter(
+        user_id=item.user_id, idempotency_key=item.idempotency_key, submitted_url=canonical_url,
+        provider_used=_OWNER_PAYWALL_HOLD_PROVIDER,
+        status__in=(ImportJob.Status.FALLBACK, ImportJob.Status.FAILED),
+    )
+    if not original_jobs.exists():
+        return None
+
+    receipt = payload.preextracted_content
+    if receipt is not None and (not _get_worker_shared_secret() or not _can_trust_preextracted_content(request)):
+        return None
+    if receipt is None and not _article_has_stored_content(item.article):
+        from apps.extraction.service import ContentExtractionService
+
+        # Resolve ordinary origin access before holding either database row lock.
+        try:
+            native = ContentExtractionService().extract(canonical_url)
+            if canonicalize_url(native.canonical_url) != (canonical_url, url_hash):
+                return None
+            receipt = PreextractedContentSchema(
+                title=native.title, authors=native.authors, published_at=native.published_at,
+                detected_language=native.detected_language, access_state=native.access_state,
+                fallback_reason=native.fallback_reason, word_count=native.word_count,
+                extractor_provider=native.provider_used, blocks=[block.to_dict() for block in native.blocks],
+            )
+        except Exception:
+            return None
+
+    article = CanonicalArticle.objects.select_for_update().filter(
+        pk=item.article_id, visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user__isnull=True, canonical_url=canonical_url, url_hash=url_hash,
+    ).first()
+    if article is None:
+        return None
+    locked_item = LibraryItem.objects.select_for_update().filter(
+        pk=item.pk, user_id=item.user_id, article_id=article.pk,
+        idempotency_key=item.idempotency_key,
+    ).first()
+    if locked_item is None:
+        return None
+    if locked_item.import_status not in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED):
+        item.import_status = locked_item.import_status
+        item.article = article
+        return None
+    job = original_jobs.select_for_update().first()
+    if job is None:
+        return None
+
+    try:
+        with transaction.atomic():
+            if _article_has_stored_content(article):
+                # Reuse an independently verified edition, never write over its bytes.
+                mark_import_job_extracted(article=article, item=locked_item, job=job)
+            elif receipt is not None and receipt.access_state == CanonicalArticle.AccessState.PUBLIC_FULL:
+                if not _apply_preextracted_content(article, locked_item, job, receipt):
+                    return None
+            elif receipt is not None and receipt.access_state == CanonicalArticle.AccessState.FETCH_FAILED:
+                # A truthful denial is metadata, not an empty stored edition that
+                # would make a future otherwise-authorized recovery impossible.
+                reason = (receipt.fallback_reason or "fetch_failed")[:64]
+                article.access_state = CanonicalArticle.AccessState.FETCH_FAILED
+                article.fallback_reason = reason
+                article.save(update_fields=["access_state", "fallback_reason", "updated_at"])
+                finish_unreadable_web_import(
+                    locked_item, job, (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, reason),
+                    provider=_OWNER_PAYWALL_HOLD_PROVIDER,
+                )
+            else:
+                return None
+    except Exception:
+        # Keep the original hold recoverable after a transient storage error.
+        return None
+
+    if locked_item.import_status == LibraryItem.ImportStatus.READY:
+        job.error_category = ""
+        job.save(update_fields=["error_category"])
+    else:
+        # Preserve the initial reason for recovery; the article reports any
+        # different access verdict separately and no incomplete reply is a body.
+        job.provider_used = _OWNER_PAYWALL_HOLD_PROVIDER
+        job.save(update_fields=["provider_used"])
+    item.import_status = locked_item.import_status
+    item.article = article
+    return job
+
+
 @router.post(
     "/imports",
     response={200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema},
@@ -830,6 +939,8 @@ def import_content_url(
                     .first()
                 )
             if existing_item is not None:
+                if existing_job.submitted_url == canonical_url:
+                    _recover_owner_held_import(request, payload, existing_item, canonical_url, url_hash)
                 return Status(
                     200,
                     ImportResponseSchema(
@@ -879,11 +990,12 @@ def import_content_url(
             .first()
         )
         if existing_item is not None:
+            recovered = _recover_owner_held_import(request, payload, existing_item, canonical_url, url_hash)
             return Status(
                 200,
                 ImportResponseSchema(
                     deduplicated=True,
-                    import_job_id=None,
+                    import_job_id=recovered.id if recovered else None,
                     library_item=_serialize_library_item(existing_item),
                 ),
             )
@@ -921,7 +1033,7 @@ def import_content_url(
         finish_unreadable_web_import(
             item, job,
             (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, "owner_paywall_policy"),
-            provider="owner_paywall_policy",
+            provider=_OWNER_PAYWALL_HOLD_PROVIDER,
         )
         return Status(201, ImportResponseSchema(
             deduplicated=False, import_job_id=job.id, library_item=_serialize_library_item(item),
