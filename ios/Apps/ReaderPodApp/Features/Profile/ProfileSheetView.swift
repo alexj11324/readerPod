@@ -1176,10 +1176,10 @@ struct AccountSettingsView: View {
                     defer { isDeletingAccount = false }
                     do {
                         let outcome = try await LiveServicesManager.deleteCurrentAccount(confirmedLease: confirmedLease)
-                        // The existing on-device wipe is not bound to this owner receipt.
-                        // Never remove a different account's files.
+                        if outcome.appleManualRevocationRequired { await waitForAlertTransitionIfNeeded(since: startedAt) }
+                        guard !Task.isCancelled, LiveServicesManager.currentUserID == nil
+                                || LiveServicesManager.productReadLease == confirmedLease else { return }
                         if outcome.appleManualRevocationRequired {
-                            await waitForAlertTransitionIfNeeded(since: startedAt)
                             activeInfoAlert = .appleRevocationGuidance
                         } else {
                             activeInfoAlert = .message(
@@ -1189,6 +1189,7 @@ struct AccountSettingsView: View {
                         }
                     } catch {
                         await waitForAlertTransitionIfNeeded(since: startedAt)
+                        guard !Task.isCancelled, LiveServicesManager.productReadLease == confirmedLease else { return }
                         let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
                         activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount(confirmedLease))
                     }
