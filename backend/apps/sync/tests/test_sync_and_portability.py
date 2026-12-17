@@ -1322,6 +1322,7 @@ def test_public_erasure_endpoints_never_auto_provision_missing_profile(sync_user
                 "iss": settings.CLERK_ISSUER,
                 "aud": settings.CLERK_AUDIENCE,
                 "sub": subject,
+                "sid": f"session-{subject}",
                 "exp": int(timezone.now().timestamp()) + 300,
             },
             key,

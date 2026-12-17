@@ -1045,10 +1045,6 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Check non-destructively so `SharedCaptures/*.html` remains intact for Edge `/v1/extract`
-        // inside `LiveWebArticleExtractor.fetchAndExtractResult(url:)`.
-        let hasSafariCapture = LiveWebArticleExtractor.hasCapturedSafariHTML(for: parsed)
-
         if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
@@ -1073,8 +1069,7 @@ public final class ReaderPodAppStore {
                 persist(updated, includeContent: false)
             }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = hasSafariCapture
-                || updated.accessState != .publicFull
+            let needsReExtract = updated.accessState != .publicFull
                 || existingTextBlocks < 2
                 || updated.importStatus != "ready"
             if needsReExtract {
@@ -1090,9 +1085,7 @@ public final class ReaderPodAppStore {
                 }
             }
             if !silentDuplicateBanner {
-                if hasSafariCapture {
-                    bannerMessage = "Updating from Safari…"
-                } else if needsReExtract {
+                if needsReExtract {
                     bannerMessage = "Re-extracting article in Queue…"
                 } else if wasInQueue {
                     bannerMessage = "Already in your Queue."
@@ -1237,8 +1230,7 @@ public final class ReaderPodAppStore {
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                    if hasSafariCapture
-                        || backendTextCount < 2
+                    if backendTextCount < 2
                         || synced.accessState != .publicFull
                         || (synced.sourceType == .web && !backendHasCover) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
@@ -1248,7 +1240,7 @@ public final class ReaderPodAppStore {
                             let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
                             let improvesMedia = (extractedHasCover && !backendHasCover)
                                 || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
-                            if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
+                            if backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
                         case .failure(let error):
@@ -1267,7 +1259,7 @@ public final class ReaderPodAppStore {
                             xSaveMode: coreXSaveMode
                         )
                     }
-                    // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast (including Safari capture).
+                    // The native extractor separately checks the same active product account before any fallback.
                     switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
@@ -1298,7 +1290,7 @@ public final class ReaderPodAppStore {
             }
         }
         let resolvedItem = items.first(where: { $0.id == localID }) ?? newItem
-        bannerMessage = hasSafariCapture ? "Saving from Safari…" : "Saved to your Queue."
+        bannerMessage = "Saved to your Queue."
         return (resolvedItem, false)
     }
 
@@ -1520,6 +1512,7 @@ public final class ReaderPodAppStore {
         guard !isHealingIncompleteQueueItems else { return }
         isHealingIncompleteQueueItems = true
         defer { isHealingIncompleteQueueItems = false }
+        guard let lease = try? await LiveServicesManager.requireProductAdmission() else { return }
 
         purgePoisonedGmailItems()
         deduplicateLibraryItems()
@@ -1542,6 +1535,7 @@ public final class ReaderPodAppStore {
             return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape || isVideoArticleMissingVideoBlock
         }
         for candidate in candidates.prefix(6) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             healQueueAttemptedItemIDs.insert(candidate.id)
             await ensureExtractedIfPlaceholder(for: candidate.id)
         }
@@ -1557,12 +1551,14 @@ public final class ReaderPodAppStore {
         }
         var didUpdateArtwork = false
         for pod in podcastsMissingArtwork.prefix(12) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             podcastArtworkAttemptedItemIDs.insert(pod.id)
             if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
                 title: pod.title,
                 author: pod.authorsDisplay,
                 canonicalURL: pod.canonicalURL
             ) {
+                guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
                 PodcastArtworkCache.store(
                     url: artworkURL,
                     itemID: pod.id,
@@ -1584,6 +1580,7 @@ public final class ReaderPodAppStore {
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
             var resolvedAuthorID = candidate.authorID

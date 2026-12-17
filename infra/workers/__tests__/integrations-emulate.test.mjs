@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
@@ -474,6 +475,15 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     });
   }
 
+  async function fetchAsClerkFixture(request, env, ctx) {
+    const authorization = "Bearer " + await signValidClerkJwt("fixture-emulator-reader");
+    setContainerFetchForTests(async proof => existingOwnerReceipt(proof,authorization) ??
+      assert.fail("Unexpected private backend work during provider algorithm fixture"));
+    const headers = new Headers(request.headers);
+    headers.set("Authorization", authorization);
+    return worker.fetch(new Request(request,{headers}), env, ctx);
+  }
+
   // Retired Kindle routes are covered by retired-integrations.test.mjs.
 
   // --------------------------------------------------------------------------
@@ -482,7 +492,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("GET /v1/integrations/gmail/connect supports Google OAuth2, Emulator, and Unconfigured modes", async () => {
     // Google OAuth2 mode
-    const oauthResp = await worker.fetch(
+    const oauthResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect?redirect_uri=readerpod://oauth/gmail&state=st_123"),
       buildEnv({ GMAIL_CLIENT_ID: "12345.apps.googleusercontent.com" }),
       createFakeCtx()
@@ -496,7 +506,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.ok(oauthData.auth_url.includes("state=st_123"));
 
     // Emulator mode (no GMAIL_CLIENT_ID, has GMAIL_API_BASE_URL)
-    const emuResp = await worker.fetch(
+    const emuResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect"),
       buildEnv({ GMAIL_CLIENT_ID: undefined }),
       createFakeCtx()
@@ -508,7 +518,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.ok(emuData.auth_url.startsWith(`${emulator.baseUrl}/gmail/v1/oauth2/v2/auth?`));
 
     // Unconfigured mode
-    const noneResp = await worker.fetch(
+    const noneResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect"),
       buildEnv({ GMAIL_CLIENT_ID: undefined, GMAIL_API_BASE_URL: undefined }),
       createFakeCtx()
@@ -519,7 +529,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(noneData.auth_url, null);
 
     // Invalid redirect_uri rejected
-    const badRedirect = await worker.fetch(
+    const badRedirect = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect?redirect_uri=javascript:alert(1)"),
       buildEnv(),
       createFakeCtx()
@@ -685,7 +695,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("POST /v1/integrations/gmail/sync fetches and normalizes English + CJK newsletters from Gmail emulator", async () => {
     const env = buildEnv();
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -723,7 +733,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
   it("POST /v1/integrations/gmail/sync handles missing token (401), expired token (401), and 429 rate limit", async () => {
     const env = buildEnv();
 
-    const missingResp = await worker.fetch(
+    const missingResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -734,7 +744,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(missingResp.status, 401);
 
-    const expiredResp = await worker.fetch(
+    const expiredResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -745,7 +755,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(expiredResp.status, 401);
 
-    const throttledResp = await worker.fetch(
+    const throttledResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -762,7 +772,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     const env = buildEnv();
 
     // Missing token (even with empty body) returns 401 GMAIL_TOKEN_REQUIRED
-    const missingResp = await worker.fetch(
+    const missingResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", { method: "POST" }),
       env,
       createFakeCtx()
@@ -770,7 +780,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(missingResp.status, 401);
     assert.equal((await missingResp.json()).code, "GMAIL_TOKEN_REQUIRED");
 
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -821,7 +831,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     });
 
     // 1. Expired access_token triggers refresh on 401 in /gmail/senders
-    const sendersResp = await worker.fetch(
+    const sendersResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -848,7 +858,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // 2. Empty access_token + valid refresh_token proactively refreshes in /gmail/sync
     emulator.reset();
-    const syncResp = await worker.fetch(
+    const syncResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -870,7 +880,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(syncData.items[0].sender_email, "lenny@substack.com");
 
     // 3. Revoked refresh_token returns 401 GMAIL_UNAUTHORIZED
-    const revokedResp = await worker.fetch(
+    const revokedResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -888,7 +898,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("POST /v1/integrations/gmail/sync filters by followed_senders and parses clean structured HTML blocks", async () => {
     const env = buildEnv();
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1002,6 +1012,9 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     setContainerFetchForTests(async (req) => {
       backendCalls += 1;
       const u = new URL(req.url);
+      // Minting Alice's scoped CLI token still requires an existing owner.
+      const admission = existingOwnerReceipt(req, `Bearer ${aliceJwt}`);
+      if (admission) return admission;
 
       if (req.method === "POST" && u.pathname === "/v1/extended/internal/newsletters/inbound") {
         assert.equal(req.headers.get("Authorization"), `Bearer ${emailSecret}`);
@@ -1401,7 +1414,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
   it("POST /v1/integrations/sync/readwise syncs highlights with Token auth via Readwise emulator and handles 401/429", async () => {
     const env = buildEnv();
 
-    const okResp = await worker.fetch(
+    const okResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1433,7 +1446,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(emulator.recorded.readwise[0].body.highlights[0].source_type, "readerpod");
 
     // P1 #8: Coerce numeric string locations ("42" -> 42), zero ("0" -> 0), block locators, and numeric values
-    const locResp = await worker.fetch(
+    const locResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1469,7 +1482,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(sanitizeReadwiseSourceUrl("readwise://book/99"), null);
     assert.equal(sanitizeReadwiseSourceUrl("javascript:alert(1)"), null);
 
-    const schemeResp = await worker.fetch(
+    const schemeResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1499,7 +1512,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(schemeHighlights[4].source_url, "https://stratechery.com/2026/edge-reading/");
 
     // 400 empty highlights
-    const emptyResp = await worker.fetch(
+    const emptyResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1511,7 +1524,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(emptyResp.status, 400);
 
     // 401 unauthorized
-    const unauthResp = await worker.fetch(
+    const unauthResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1523,7 +1536,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(unauthResp.status, 401);
 
     // 429 rate limited
-    const rateResp = await worker.fetch(
+    const rateResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1735,7 +1748,14 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(noAuthOwner.ok, false);
     if (!noAuthOwner.ok) assert.equal(noAuthOwner.response.status, 401);
 
-    // 2. Spoofed X-ReaderPod-User-Id NEVER overrides cryptographically verified JWT sub claim
+    const existingClerkOwners = async request => {
+      const authorization = request.headers.get("Authorization");
+      assert.ok([aliceJwt, bobJwt].some(jwt => authorization === `Bearer ${jwt}`));
+      return existingOwnerReceipt(request,authorization) ?? assert.fail("Unexpected origin call");
+    };
+    setContainerFetchForTests(existingClerkOwners);
+
+    // 2. A request-supplied owner hint never changes the verified JWT identity.
     const createResp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/integrations/tokens", {
         method: "POST",
@@ -1818,6 +1838,12 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     // 4c. With Django container mock: GET /v1/library forwards to /v1/library/items with X-Worker-Secret + verified X-ReaderPod-Api-User-Id
     const capturedForwardRequests = [];
     setContainerFetchForTests(async (forwardedReq) => {
+      const receipt=existingOwnerReceipt(forwardedReq,`Bearer ${created.secret}`);
+      if(receipt){
+        assert.equal(forwardedReq.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
+        assert.equal(forwardedReq.headers.get("X-Worker-Secret"),env.WORKER_SHARED_SECRET);
+        return receipt;
+      }
       capturedForwardRequests.push(forwardedReq);
       return Response.json(
         {
@@ -1849,7 +1875,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(capturedForwardRequests[0].headers.get("X-Worker-Secret"), env.WORKER_SHARED_SECRET);
 
     // 4d. P1 #8: NEVER swallow Django 401 into fake HTTP 200 { items: [] }!
-    setContainerFetchForTests(async () => Response.json({ detail: "Unauthorized" }, { status: 401 }));
+    setContainerFetchForTests(async req => existingOwnerReceipt(req,`Bearer ${created.secret}`) ??
+      Response.json({ detail: "Unauthorized" }, { status: 401 }));
     const upstream401Resp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/library", {
         headers: { Authorization: `Bearer ${created.secret}` },
@@ -1878,7 +1905,14 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(badLib.status, 401);
 
-    // Valid rp_live_* also authenticates /v1/integrations/tokens isolated to Alice (ignoring spoofed X-ReaderPod-User-Id)
+    // Token management still requires the existing authenticated owner.
+    setContainerFetchForTests(async request => {
+      if (request.headers.get("Authorization") === `Bearer ${created.secret}`) {
+        assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
+        return existingOwnerReceipt(request,`Bearer ${created.secret}`) ?? assert.fail("Unexpected origin call");
+      }
+      return existingClerkOwners(request);
+    });
     const tokenListWithApiKey = await worker.fetch(
       new Request("https://getreaderpod.app/v1/integrations/tokens", {
         headers: {
@@ -1951,6 +1985,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // Real RS256-signed Clerk JWT succeeds up to rate limit, then 429
     const validJwt = await signValidClerkJwt("user_rate_limit_1");
+    setContainerFetchForTests(async req=>existingOwnerReceipt(req,`Bearer ${validJwt}`) ??
+      assert.fail("Unexpected Django request in rate limit fixture"));
     const authedReq = () =>
       new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
         headers: {

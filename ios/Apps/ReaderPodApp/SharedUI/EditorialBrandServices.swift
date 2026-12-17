@@ -538,16 +538,14 @@ public actor PublisherBrandRegistryClient {
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "PublisherBrandRegistry")
 
-    private let httpClient: ResilientHTTPClient
     private let baseURLProvider: @Sendable () -> URL
     private var inFlight: [String: Task<PublisherBrandProfile?, Never>] = [:]
     private var sessionCache: [String: SessionCacheState] = [:]
+    private var cacheLease: LiveServicesManager.ProductReadLease?
 
     public init(
-        httpClient: ResilientHTTPClient = .shared,
         baseURLProvider: @escaping @Sendable () -> URL = { LiveServicesManager.apiBaseURL }
     ) {
-        self.httpClient = httpClient
         self.baseURLProvider = baseURLProvider
     }
 
@@ -578,6 +576,13 @@ public actor PublisherBrandRegistryClient {
             return nil
         }
 
+        guard let lease = await LiveServicesManager.productReadLease else { return nil }
+        if cacheLease != lease {
+            inFlight.values.forEach { $0.cancel() }
+            inFlight.removeAll()
+            sessionCache.removeAll()
+            cacheLease = lease
+        }
         if !forceRefresh, let cached = sessionCache[domain] {
             switch cached {
             case .found(let profile):
@@ -588,7 +593,9 @@ public actor PublisherBrandRegistryClient {
         }
 
         if let existingTask = inFlight[domain] {
-            return await existingTask.value
+            let existing = await existingTask.value
+            guard await LiveServicesManager.productReadLease == lease, cacheLease == lease else { return nil }
+            return existing
         }
 
         let resolvedThemeColor = EditorialBrandMetadataCache.normalizedChromaticHex(themeColorHint)
@@ -597,17 +604,17 @@ public actor PublisherBrandRegistryClient {
         let resolvedSiteName = (trimmedSiteHint?.isEmpty == false ? trimmedSiteHint : nil)
             ?? EditorialBrandMetadataCache.siteName(for: domain)
 
-        let task = Task<PublisherBrandProfile?, Never> { [httpClient, baseURLProvider] in
+        let task = Task<PublisherBrandProfile?, Never> { [baseURLProvider] in
             await Self.fetchFromEdge(
                 domain: domain,
                 themeColorHint: resolvedThemeColor,
                 siteNameHint: resolvedSiteName,
-                baseURL: baseURLProvider(),
-                httpClient: httpClient
+                baseURL: baseURLProvider()
             )
         }
         inFlight[domain] = task
         let profile = await task.value
+        guard await LiveServicesManager.productReadLease == lease, cacheLease == lease else { return nil }
         inFlight.removeValue(forKey: domain)
 
         if let profile {
@@ -627,8 +634,7 @@ public actor PublisherBrandRegistryClient {
         domain: String,
         themeColorHint: String?,
         siteNameHint: String?,
-        baseURL: URL,
-        httpClient: ResilientHTTPClient
+        baseURL: URL
     ) async -> PublisherBrandProfile? {
         let endpoint = baseURL
             .appendingPathComponent("publishers")
@@ -653,7 +659,7 @@ public actor PublisherBrandRegistryClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await httpClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .publisher)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.debug("Publisher brand lookup returned HTTP \(status) for \(domain, privacy: .public)")

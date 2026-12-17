@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker, {
@@ -505,6 +506,8 @@ function buildAcceptanceFixture(t, { extraSingles = 0 } = {}) {
     token === "acceptance-token" ? { ok: true, sub: "reader-acceptance" } : { ok: false, reason: "invalid" },
   );
   setContainerFetchForTests(async req => {
+    const admission = existingOwnerReceipt(req, "Bearer acceptance-token");
+    if (admission) return admission;
     const endpoint = new URL(req.url);
     const windowHeader = req.headers.get("X-ReaderPod-Discover-Window");
     const completedPositions =

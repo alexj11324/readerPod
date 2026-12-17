@@ -17,6 +17,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.auth import active_product_profile
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -729,9 +730,12 @@ def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
     )
     if token_obj is None:
         return None
+    owner = active_product_profile(token_obj.user.clerk_user_id)
+    if owner is None:
+        return None
     token_obj.last_used_at = timezone.now()
     token_obj.save(update_fields=["last_used_at"])
-    return token_obj.user
+    return owner
 
 
 def import_from_browser_extension(

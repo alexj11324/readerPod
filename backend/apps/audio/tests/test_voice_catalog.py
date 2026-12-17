@@ -130,7 +130,7 @@ def test_official_voice_preview_caches_in_store_with_zero_repeat_tts_calls(
     resp1 = get_official_voice_preview(req1, voice_id="edge_zh_xiaoxiao")
     assert resp1.status_code == 200
     assert resp1["Content-Type"] == "audio/mpeg"
-    assert resp1["Cache-Control"] == "public, max-age=86400"
+    assert resp1["Cache-Control"] == "private, no-store"
     assert resp1["X-ReaderPod-Cache"] == "MISS"
     assert resp1["X-ReaderPod-Voice-Id"] == "edge_zh_xiaoxiao"
     assert resp1.content == b"ID3\x00\x01\x02preview-bytes"
