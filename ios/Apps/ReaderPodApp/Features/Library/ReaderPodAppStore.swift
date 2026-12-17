@@ -744,7 +744,8 @@ public final class ReaderPodAppStore {
     ) async throws -> LibraryItemViewModel {
         let article = dto.article
         guard article.id == dto.articleID else { return makeViewModel(from: dto, blocks: []) }
-        let cached = items.first { $0.id == dto.id && $0.articleID == dto.articleID }
+        func currentRow() -> LibraryItemViewModel? { items.first { $0.id == dto.id && $0.articleID == dto.articleID } }
+        let cached = currentRow()
         let recovering = cached?.needsConfirmedOwnerPaywallRemoval == true
         if article.ownerPaywallDecision == "held" || dto.ownerPaywallRecoveryPending
             || (recovering && (article.ownerPaywallDecision != "not_listed" || dto.importStatus != .ready
@@ -757,7 +758,7 @@ public final class ReaderPodAppStore {
             && (article.accessState == .publicFull || article.accessState == .authorizedFull)
         // The signed list includes the globally unique, owner-scoped LibraryItem ID.
         // A URL, article ID or locally inferred paragraph count alone is not a match.
-        func cachedRow(afterOutage: Bool) -> LibraryItemViewModel? {
+        func cachedRow(_ cached: LibraryItemViewModel?, afterOutage: Bool) -> LibraryItemViewModel? {
             var receipt = context
             receipt.isCacheFallback = afterOutage
             guard readable, !recovering, let cached, cached.contentVersion == article.contentVersion,
@@ -770,7 +771,7 @@ public final class ReaderPodAppStore {
             row.bodyContext = receipt
             return row
         }
-        if let cached = cachedRow(afterOutage: false) { return cached }
+        if let row = cachedRow(cached, afterOutage: false) { return row }
         let payload: ArticleContentPayload?
         do {
             payload = try await fetch()
@@ -786,7 +787,7 @@ public final class ReaderPodAppStore {
             default:
                 transient = false
             }
-            if transient, let cached = cachedRow(afterOutage: true) { return cached }
+            if transient, let row = cachedRow(currentRow(), afterOutage: true) { return row }
             payload = nil
         }
         guard let payload, payload.articleID == dto.articleID,

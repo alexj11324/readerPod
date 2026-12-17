@@ -115,6 +115,12 @@ final class FeedReaderReliabilityTests: XCTestCase {
         store.items = [offline]
         let timeout = try await store.hydrateLibraryRow(listed(4), context: first) { throw URLError(.timedOut) }
         XCTAssertEqual(timeout.blocks, original.blocks)
+        let interrupted = try await store.hydrateLibraryRow(listed(4), context: first) {
+            store.reconcileLibraryReads(for: first.lease, with: nil)
+            throw unavailable
+        }
+        XCTAssertTrue(interrupted.blocks.isEmpty)
+        XCTAssertNil(interrupted.bodyContext)
         for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
             store.items = [timeout]
             store.reconcileLibraryReads(for: first.lease, with: page)
