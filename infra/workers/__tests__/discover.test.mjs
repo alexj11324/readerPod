@@ -4334,8 +4334,11 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       assert.equal(card.canonical_url, article.canonical_url);
       bucket.head = async () => { throw Error("HEAD is not full body proof"); };
       const listStart = lists;
-      setClerkJwtVerifierForTests(async token => token === "validated-reader"
-        ? {ok:true, sub:"bound-reader"} : {ok:false, reason:"invalid"});
+      let verifications = 0;
+      setClerkJwtVerifierForTests(async token => {
+        verifications++;
+        return token === "validated-reader" ? {ok:true, sub:"bound-reader"} : {ok:false, reason:"invalid"};
+      });
       let mode = "positive";
       setContainerFetchForTests(async request => {
         const body = await request.json();
@@ -4348,7 +4351,9 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       });
       const sample = { item_url:card.canonical_url, event_type:"completion", dwell_seconds:42 };
       for (const event_type of ["completion", "valid_read"]) {
+        const before = verifications;
         assert.deepEqual(await post({...sample,event_type}), {status:202,body:{accepted:true,event_type}});
+        assert.equal(verifications - before, 1, "verify the signed reader once per Worker request");
         const last = requests.at(-1);
         assert.equal(last.url.search, "");
         assert.equal(last.url.pathname, "/v1/discover/reading-receipts-v1");

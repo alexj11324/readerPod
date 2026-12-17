@@ -2260,10 +2260,15 @@ export async function verifyPersonalApiToken(
   return { ok: true, userId, tokenId: record.id, scopes };
 }
 
+type AdmittedOwner = { userId: string; source: "personal_api_token" | "jwt" };
+
 export async function resolveAuthenticatedTokenOwner(
   request: Request,
-  env: IntegrationsEnv
+  env: IntegrationsEnv,
+  admitted?: AdmittedOwner
 ): Promise<AuthenticatedTokenOwnerResult> {
+  // Only the Worker router supplies this identity, never a caller-controlled header.
+  if (admitted?.userId) return { ok: true, userKey: sanitizeUserKey(admitted.userId), source: admitted.source };
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const bearerMatch = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -2383,11 +2388,11 @@ async function writeUserTokens(bucket: R2Bucket, userKey: string, records: Store
   await bucket.put(key, payload);
 }
 
-export async function handleListApiTokens(request: Request, env: IntegrationsEnv): Promise<Response> {
+export async function handleListApiTokens(request: Request, env: IntegrationsEnv, admitted?: AdmittedOwner): Promise<Response> {
   if (!env.CONTENT_BUCKET) {
     return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
   }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
+  const owner = await resolveAuthenticatedTokenOwner(request, env, admitted);
   if (!owner.ok) return owner.response;
   const records = await readUserTokens(env.CONTENT_BUCKET, owner.userKey);
   const activeTokens = records.filter((r) => !r.revoked_at).map(toPublicToken);
@@ -2397,11 +2402,11 @@ export async function handleListApiTokens(request: Request, env: IntegrationsEnv
   });
 }
 
-export async function handleCreateApiToken(request: Request, env: IntegrationsEnv): Promise<Response> {
+export async function handleCreateApiToken(request: Request, env: IntegrationsEnv, admitted?: AdmittedOwner): Promise<Response> {
   if (!env.CONTENT_BUCKET) {
     return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
   }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
+  const owner = await resolveAuthenticatedTokenOwner(request, env, admitted);
   if (!owner.ok) return owner.response;
   const userKey = owner.userKey;
 
@@ -2490,12 +2495,13 @@ export async function handleCreateApiToken(request: Request, env: IntegrationsEn
 export async function handleRevokeApiToken(
   request: Request,
   env: IntegrationsEnv,
-  tokenId: string
+  tokenId: string,
+  admitted?: AdmittedOwner
 ): Promise<Response> {
   if (!env.CONTENT_BUCKET) {
     return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
   }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
+  const owner = await resolveAuthenticatedTokenOwner(request, env, admitted);
   if (!owner.ok) return owner.response;
   const userKey = owner.userKey;
 
@@ -2530,7 +2536,7 @@ export async function handleRevokeApiToken(
 export async function handleIntegrationsRoute(
   request: Request,
   env: IntegrationsEnv,
-  forwardingOptions?: ForwardingInboxOptions
+  forwardingOptions?: ForwardingInboxOptions & { admitted?: AdmittedOwner }
 ): Promise<Response | null> {
   const url = new URL(request.url);
   let path: string;
@@ -2568,14 +2574,14 @@ export async function handleIntegrationsRoute(
     return handleReadwiseSync(request, env);
   }
   if (request.method === "GET" && path === "/v1/integrations/tokens") {
-    return handleListApiTokens(request, env);
+    return handleListApiTokens(request, env, forwardingOptions?.admitted);
   }
   if (request.method === "POST" && path === "/v1/integrations/tokens") {
-    return handleCreateApiToken(request, env);
+    return handleCreateApiToken(request, env, forwardingOptions?.admitted);
   }
   if (request.method === "DELETE" && path.startsWith("/v1/integrations/tokens/")) {
     const tokenId = path.slice("/v1/integrations/tokens/".length);
-    return handleRevokeApiToken(request, env, tokenId);
+    return handleRevokeApiToken(request, env, tokenId, forwardingOptions?.admitted);
   }
 
   return null;
