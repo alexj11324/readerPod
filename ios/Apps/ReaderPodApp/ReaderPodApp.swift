@@ -875,9 +875,16 @@ struct ReaderPodApp: App {
             return
         }
         store.reconcileAuthenticationState()
+        guard let lease = activeProductLease, rootAdmission == .product else {
+            store.bannerMessage = "Sign in to open saved articles from Spotlight."
+            return
+        }
         Task { @MainActor in
-            let resolution = await store.handleSpotlightIdentifier(identifier)
-            if case .openArticle = resolution {
+            let isCurrent = { @MainActor in
+                self.activeProductLease == lease && self.rootAdmission == .product
+            }
+            let resolution = await store.handleSpotlightIdentifier(identifier, while: isCurrent)
+            if isCurrent(), case .openArticle = resolution {
                 dismissTransientOverlaysForNavigation()
             }
         }
@@ -885,9 +892,16 @@ struct ReaderPodApp: App {
 
     private func handleSpotlightDeepLinkURL(_ url: URL) {
         store.reconcileAuthenticationState()
+        guard let lease = activeProductLease, rootAdmission == .product else {
+            store.bannerMessage = "Sign in to open saved articles from Spotlight."
+            return
+        }
         Task { @MainActor in
-            let resolution = await store.handleSpotlightDeepLinkURL(url)
-            if case .openArticle = resolution {
+            let isCurrent = { @MainActor in
+                self.activeProductLease == lease && self.rootAdmission == .product
+            }
+            let resolution = await store.handleSpotlightDeepLinkURL(url, while: isCurrent)
+            if isCurrent(), case .openArticle = resolution {
                 dismissTransientOverlaysForNavigation()
             }
         }

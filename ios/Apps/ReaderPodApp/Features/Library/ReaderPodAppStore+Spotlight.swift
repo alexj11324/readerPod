@@ -250,9 +250,13 @@ public extension ReaderPodAppStore {
     /// Routes a Spotlight `CSSearchableItemActivityIdentifier` (`article:<id>`) strictly into existing
     /// SwiftUI article navigation after verifying account authorization and local library membership.
     @discardableResult
-    func handleSpotlightIdentifier(_ identifier: String) async -> SpotlightDeepLinkResolution {
+    func handleSpotlightIdentifier(
+        _ identifier: String, while isCurrent: @MainActor () -> Bool = { true }
+    ) async -> SpotlightDeepLinkResolution {
+        guard isCurrent(), !Task.isCancelled else { return .notHandled }
         let indexedDomain = await spotlightIndexService.currentIndexedDomainIdentifier()
         let policy = await spotlightIndexService.currentPolicy()
+        guard isCurrent(), !Task.isCancelled else { return .notHandled }
         let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: items)
 
         let decision = policy.evaluateOpenRequest(
@@ -267,9 +271,13 @@ public extension ReaderPodAppStore {
 
     /// Routes an incoming `readerpod://article/<id>` URL using the exact same fail-closed authorization gate.
     @discardableResult
-    func handleSpotlightDeepLinkURL(_ url: URL) async -> SpotlightDeepLinkResolution {
+    func handleSpotlightDeepLinkURL(
+        _ url: URL, while isCurrent: @MainActor () -> Bool = { true }
+    ) async -> SpotlightDeepLinkResolution {
+        guard isCurrent(), !Task.isCancelled else { return .notHandled }
         let indexedDomain = await spotlightIndexService.currentIndexedDomainIdentifier()
         let policy = await spotlightIndexService.currentPolicy()
+        guard isCurrent(), !Task.isCancelled else { return .notHandled }
         let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: items)
 
         let resolution = SpotlightActivityRouter.resolveNavigationTarget(
