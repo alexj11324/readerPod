@@ -210,18 +210,31 @@ public actor OfflineImportSyncEngine {
 // receive a fresh signed row, rather than inherit a previous receipt.
 public struct ShareQueueOwnership<Lease: Equatable> {
     private var confirmed: [String: Lease] = [:]
+    private var deletedIDs: Set<String> = []
+
+    public static func mayHydrateLocal(savedVia: String) -> Bool {
+        savedVia != SavedVia.shareExtension.rawValue
+    }
 
     public init() {}
 
     public mutating func confirm(_ id: String, for expected: Lease, current: Lease?) -> Bool {
-        guard expected == current else { return false }
+        guard expected == current, !wasDeleted(id) else { return false }
         confirmed[id] = expected
         return true
     }
 
+    public mutating func confirmDeletion(_ id: String, for expected: Lease, current: Lease?) -> Bool {
+        guard current == expected, confirmed[id] == expected else { return false }
+        deletedIDs.insert(id)
+        return true
+    }
+
+    public func wasDeleted(_ id: String) -> Bool { deletedIDs.contains(id) }
     public func isScoped(_ id: String) -> Bool { confirmed[id] != nil }
 
     public func allows(_ id: String, current: Lease?) -> Bool {
+        guard !wasDeleted(id) else { return false }
         guard let expected = confirmed[id] else { return true }
         return current == expected
     }

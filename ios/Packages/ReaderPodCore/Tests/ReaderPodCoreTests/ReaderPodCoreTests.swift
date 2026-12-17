@@ -408,6 +408,13 @@ struct ReaderPodCoreTests {
         #expect(ownership.allows("alice", current: "alice-2"))
         #expect(!ownership.confirm("alice", for: "alice-1", current: "alice-2"))
         #expect(ownership.allows("ordinary", current: "bob-1"))
+        #expect(!ShareQueueOwnership<String>.mayHydrateLocal(savedVia: SavedVia.shareExtension.rawValue))
+        #expect(ShareQueueOwnership<String>.mayHydrateLocal(savedVia: SavedVia.manual.rawValue))
+        #expect(!ownership.confirmDeletion("alice", for: "alice-1", current: "alice-2"))
+        #expect(ownership.confirmDeletion("alice", for: "alice-2", current: "alice-2"))
+        #expect(!ownership.allows("alice", current: "alice-2"))
+        #expect(!ownership.confirm("alice", for: "alice-3", current: "alice-3"))
+        #expect(ownership.confirm("new-server-item-id", for: "alice-3", current: "alice-3"))
     }
 
     // MARK: - ReaderPodAPIClient Contract Compliance
