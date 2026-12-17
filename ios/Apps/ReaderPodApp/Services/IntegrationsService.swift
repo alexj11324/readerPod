@@ -725,7 +725,7 @@ public enum IntegrationCredentialKey: String, Sendable {
 }
 
 public enum IntegrationCredentialStore {
-    private static let serviceName = "app.readerpod.integrations"
+    private static let serviceName = ReaderPodLocalStorage.current.integrationCredentialServiceName
 
     public static func load(_ key: IntegrationCredentialKey) -> String? {
         let query: [String: Any] = [
@@ -1517,10 +1517,10 @@ public actor IntegrationsService {
         return decoded.items ?? decoded.newsletters ?? []
     }
 
-    private static let gmailSessionExpiredKey = "readerpod.gmail.sessionExpired"
-    private static let notionAuthInvalidKey = "readerpod.notion.authInvalid"
-    private static let readwiseAuthInvalidKey = "readerpod.readwise.authInvalid"
-    private static let kindleVerifiedKey = "readerpod.kindle.deliveryVerified"
+    private static let gmailSessionExpiredKey = ReaderPodLocalStorage.current.gmailSessionExpiredDefaultsKey
+    private static let notionAuthInvalidKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.notion.authInvalid")
+    private static let readwiseAuthInvalidKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.readwise.authInvalid")
+    private static let kindleVerifiedKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.kindle.deliveryVerified")
 
     /// Returns `true` when either a Gmail access token or refresh token is stored in Keychain.
     public static func hasGmailCredentials() -> Bool {

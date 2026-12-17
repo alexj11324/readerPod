@@ -1,6 +1,62 @@
 import Foundation
 import GRDB
 
+/// Stable, disjoint local paths for the existing development and production apps.
+public enum ReaderPodLocalStorage: Equatable, Sendable {
+    case development
+    case production
+
+    public static var current: Self {
+        #if DEBUG
+        .development
+        #else
+        .production
+        #endif
+    }
+
+    public var directoryName: String {
+        self == .development ? "ReaderPod" : "ReaderPod-production"
+    }
+
+    public var databaseFilename: String {
+        self == .development ? "readerpod.sqlite" : "readerpod-production.sqlite"
+    }
+
+    public var readingActivityDefaultsKey: String {
+        self == .development ? "readerpod.readingActivity.lastReadAt.v1" : "readerpod.production.readingActivity.lastReadAt.v1"
+    }
+
+    /// The known private keys use this policy; general display/language preferences are not copied.
+    public func privateDefaultsKey(_ original: String) -> String {
+        guard self == .production, original.hasPrefix("readerpod.") else { return original }
+        return "readerpod.production." + original.dropFirst("readerpod.".count)
+    }
+
+    public func ownsPrivateDefaultsKey(_ key: String) -> Bool {
+        if self == .production { return key.hasPrefix("readerpod.production.") }
+        return key.hasPrefix("readerpod.") && !key.hasPrefix("readerpod.production.")
+    }
+
+    public var canReadLegacyDevelopmentDefaults: Bool { self == .development }
+
+    public var gmailSessionExpiredDefaultsKey: String {
+        self == .development ? "readerpod.gmail.sessionExpired" : "readerpod.production.gmail.sessionExpired"
+    }
+
+    /// nil keeps the SDK's original bundle-identifier service for development.
+    public var clerkKeychainServiceName: String? {
+        self == .development ? nil : "app.readerpod.ios.clerk.production"
+    }
+
+    public var integrationCredentialServiceName: String {
+        self == .development ? "app.readerpod.integrations" : "app.readerpod.integrations.production"
+    }
+
+    public var authorAvatarDefaultsKey: String {
+        self == .development ? AuthorAvatarCacheStore.defaultStorageKey : "readerpod.production.author_avatar_cache.v2"
+    }
+}
+
 public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
     case appGroupContainerUnavailable(identifier: String)
     case itemNotFound(id: String)
@@ -500,7 +556,7 @@ public final class ReaderPodDatabase: Sendable {
     /// Opens the shared App Group SQLite WAL database for Main App + Share Extension concurrency.
     public static func appGroup(
         identifier: String,
-        filename: String = "readerpod.sqlite",
+        filename: String = ReaderPodLocalStorage.current.databaseFilename,
         containerURLProvider: (String) -> URL? = {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
         }

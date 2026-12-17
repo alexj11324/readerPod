@@ -118,7 +118,7 @@ struct IntegrationHeroHeader: View {
 // MARK: - Opt-In Followed Senders Store
 
 enum GmailFollowedSendersStore {
-    static let storageKey = "readerpod.gmail.followedSendersJSON"
+    static let storageKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.followedSendersJSON")
 
     static func decode(_ json: String) -> Set<String> {
         guard let data = json.data(using: .utf8),
@@ -318,8 +318,8 @@ struct GmailConnectionDetailView: View {
     @State private var alertTitle: String = ""
     @State private var alertMessage: String?
 
-    @AppStorage("readerpod.gmail.lastSyncTimestamp") private var lastSyncTimestamp: Double = 0
-    @AppStorage("readerpod.gmail.lastSyncCount") private var lastSyncCount: Int = 0
+    @AppStorage(ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.lastSyncTimestamp")) private var lastSyncTimestamp: Double = 0
+    @AppStorage(ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.lastSyncCount")) private var lastSyncCount: Int = 0
     @AppStorage(GmailFollowedSendersStore.storageKey) private var followedSendersJSON: String = "[]"
 
     private var effectiveConnected: Bool {
