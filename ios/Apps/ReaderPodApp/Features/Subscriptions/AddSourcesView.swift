@@ -239,20 +239,23 @@ public struct AddSourcesView: View {
     // MARK: - Tab 1: Feeds & Writers (Search, Direct RSS/URL, Category Carousels)
 
     private var feedsAndWritersContent: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
-                if trimmedQuery.isEmpty {
-                    ForEach(WriterCategory.allCases) { category in
-                        categoryCarouselSection(category)
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
+                    if trimmedQuery.isEmpty {
+                        ForEach(WriterCategory.allCases) { category in
+                            categoryCarouselSection(category)
+                        }
+                    } else {
+                        searchResultsContent
                     }
-                } else {
-                    searchResultsContent
                 }
+                .padding(.top, DesignTokens.Spacing.sm)
+                .padding(.bottom, DesignTokens.Spacing.xxxl)
             }
-            .padding(.top, DesignTokens.Spacing.sm)
-            .padding(.bottom, DesignTokens.Spacing.xxxl)
+            .background(DesignTokens.Colors.canvas(for: colorScheme))
+            .accessibilityIdentifier("addSources.feedsAndWritersContent")
         }
-        .background(DesignTokens.Colors.canvas(for: colorScheme))
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
@@ -263,7 +266,6 @@ public struct AddSourcesView: View {
                 followCustomFeedURL(normalizedEnteredFeedURL, host: enteredHostDisplay)
             }
         }
-        .accessibilityIdentifier("addSources.feedsAndWritersContent")
     }
 
     private func categoryCarouselSection(_ category: WriterCategory) -> some View {
