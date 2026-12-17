@@ -817,13 +817,15 @@ public final class ReaderPodAppStore {
         }
     }
 
-    // A partial list or a transport failure cannot establish removal. Even a confirmed
-    // removal clears only the session's reuse eligibility, not the local document.
+    // Only an authoritative denial or complete list can revoke the readable
+    // edition. Keep its stored blocks, but don't present them as a local grant.
     func reconcileLibraryReads(for lease: LiveServicesManager.ProductReadLease, with page: LibraryItemListResponseDTO?) {
         guard page?.nextCursor == nil else { return }
         let listed = Set(page?.items.map(\.id) ?? [])
         for index in items.indices where items[index].bodyContext?.lease == lease && !listed.contains(items[index].id) {
             items[index].bodyContext = nil
+            items[index].bodyCompleteness = .empty
+            persist(items[index])
         }
     }
 
