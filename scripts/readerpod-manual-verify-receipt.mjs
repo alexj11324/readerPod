@@ -66,7 +66,7 @@ export async function inspectManualReceipt({ day, run, read }) {
   }
   return {
     ...(settlements ? { settlements: settlements.map(({kind,reference,stage,outcome})=>({kind,reference,stage,outcome})) } : {}),
-    ...(pending ? { pendingSettlement: {kind:pending.kind,reference:pending.reference,stage:pending.stage} } : {}),
+    ...(pending && !reconciled ? { pendingSettlement: {kind:pending.kind,reference:pending.reference,stage:pending.stage} } : {}),
     state:complete ? "catalog_stage_complete" : terminal ? terminalState : "in_progress_or_held",
     admitted:true,planned,complete:Boolean(complete),
     entriesReconciled:receipt.cursor,entriesRemaining:plan.entries.length-receipt.cursor,
