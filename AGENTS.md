@@ -72,6 +72,7 @@ When product or technical requirements change, **update `spec.md` and acceptance
    git fetch origin main
    git worktree add -b <type>/<short-topic> <worktree-path> origin/main
    ```
+   - **Xcode worktree builds (binding):** Use `scripts/readerpod-xcodebuild.sh` for local ReaderPod Xcode builds. Keep `DerivedData/` inside the current worktree; share only the per-user Xcode CAS using native Swift/Clang prefix mappings, including the worktree root. See [build and cache verification](docs/architecture/xcode-worktree-cache.md).
    - **One task = one worktree = one branch = one PR.** Never mix unrelated tasks in the same branch or worktree, never push unrelated fixes onto another open PR's branch, and never share a working tree across concurrent agents/sessions.
    - Remove the temporary worktree (`git worktree remove <worktree-path>`) once its PR is merged.
 3. Run the formal SDD flow via your coding agent starting with `/speckit-specify`, followed by `/speckit-clarify` -> `/speckit-plan` -> `/speckit-checklist` -> `/speckit-tasks` -> `/speckit-analyze`.
