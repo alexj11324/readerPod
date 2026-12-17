@@ -13,6 +13,7 @@ import {
   type DiscoverRequestProofCache,
   type ReadingFilter,
 } from "./public-reading";
+import { rssOnlyOrigins } from "./rss-only";
 
 type Card = Parameters<ReadingFilter>[0];
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -47,13 +48,15 @@ function authorityEvidenceKey(snapshot: Snapshot, row: Item): string {
 
 function requestActiveReadingSources(
   env: DiscoverEnv,
+  loadFacts: () => Promise<ReadonlySet<string>>,
   requestCache?: DiscoverRequestProofCache,
 ): Promise<ActiveReadingSourcesCheck> {
+  const fetchOnce = () => loadFacts().then(facts => activeReadingSources(env, "active", facts)).then(check => {
+    if (!check) throw new Error("reading_sources_unavailable");
+    return check;
+  });
   if (!requestCache) {
-    return activeReadingSources(env).then(check => {
-      if (!check) throw new Error("reading_sources_unavailable");
-      return check;
-    });
+    return fetchOnce();
   }
   const existing = requestCache.activeSources;
   if (existing) {
@@ -62,13 +65,7 @@ function requestActiveReadingSources(
       return check;
     });
   }
-  const pending = activeReadingSources(env).then(check => {
-    if (!check) {
-      if (requestCache.activeSources === pending) requestCache.activeSources = undefined;
-      throw new Error("reading_sources_unavailable");
-    }
-    return check;
-  }).catch(error => {
+  const pending = fetchOnce().catch(error => {
     if (requestCache.activeSources === pending) requestCache.activeSources = undefined;
     throw error;
   });
@@ -105,7 +102,7 @@ export async function servingAuthority(
       }
     }
     const approved = new Set<string>();
-    const daily: Item[] = [], imported: Item[] = [], episodes: Item[] = [];
+    const daily: Item[] = [], imported: Item[] = [], episodes: Item[] = [], pendingArticles: Item[] = [];
     for (const row of selected.values()) {
       if (!row) continue;
       const cacheKey = requestCache ? authorityEvidenceKey(snapshot, row) : "";
@@ -128,10 +125,17 @@ export async function servingAuthority(
         if (requestCache) requestCache.authorityDecisions.set(cacheKey, false);
         continue;
       }
-      if (await matchesCatalogJevEvidence(row, row)) {
-        (row.catalog_source_id ? imported : daily).push(row);
-      } else if (requestCache) {
-        requestCache.authorityDecisions.set(cacheKey, false);
+      pendingArticles.push(row);
+    }
+    if (pendingArticles.length) {
+      const matched = await Promise.all(pendingArticles.map(row => matchesCatalogJevEvidence(row, row)));
+      for (let idx = 0; idx < pendingArticles.length; idx += 1) {
+        const row = pendingArticles[idx];
+        if (matched[idx]) {
+          (row.catalog_source_id ? imported : daily).push(row);
+        } else if (requestCache) {
+          requestCache.authorityDecisions.set(authorityEvidenceKey(snapshot, row), false);
+        }
       }
     }
     // Intake can advance its raw day before publication catches up. Never
@@ -139,18 +143,32 @@ export async function servingAuthority(
     // make an independently provable work disappear. The checks share no
     // authority: the directory cannot clear an imported row or vice versa.
     const day = snapshot.daily_run_date || "";
+    let sharedFacts: Promise<ReadonlySet<string>> | undefined;
+    const loadFacts = (): Promise<ReadonlySet<string>> => {
+      if (requestCache?.rssOnlyFacts) return requestCache.rssOnlyFacts;
+      if (!sharedFacts) {
+        const p = rssOnlyOrigins(env.CONTENT_BUCKET).catch(err => {
+          if (requestCache && requestCache.rssOnlyFacts === p) requestCache.rssOnlyFacts = undefined;
+          sharedFacts = undefined;
+          throw err;
+        });
+        sharedFacts = p;
+        if (requestCache) requestCache.rssOnlyFacts = p;
+      }
+      return sharedFacts;
+    };
     type Lane = { items: Item[]; response: Promise<Set<string>> };
     const lanes: Lane[] = [];
     if (imported.length) {
       lanes.push({
         items: imported,
-        response: revalidateArticles(env, day, imported, undefined, true, requestCache),
+        response: loadFacts().then(facts => revalidateArticles(env, day, imported, undefined, true, requestCache, facts)),
       });
     }
     if (daily.length || episodes.length) {
-      const directory = requestActiveReadingSources(env, requestCache);
+      const directory = requestActiveReadingSources(env, loadFacts, requestCache);
       if (daily.length) {
-        const lane: Lane = { items: daily, response: directory.then(check => {
+        const lane: Lane = { items: daily, response: Promise.all([directory, loadFacts()]).then(([check, facts]) => {
           // A current directory denial is definitive even if the old day’s
           // raw witness is unavailable. Only the remaining rows can be unknown.
           const allowedDaily: Item[] = [];
@@ -159,7 +177,7 @@ export async function servingAuthority(
             else if (requestCache) requestCache.authorityDecisions.set(authorityEvidenceKey(snapshot, item), false);
           }
           lane.items = allowedDaily;
-          return revalidateArticles(env, day, lane.items, check, false, requestCache);
+          return revalidateArticles(env, day, lane.items, check, false, requestCache, facts);
         }) };
         lanes.push(lane);
       }
