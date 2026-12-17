@@ -1021,6 +1021,10 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        #if targetEnvironment(simulator)
+        case "reader_header_actions_isolated":
+            ReaderHeaderActionsAcceptanceView()
+        #endif
         case "reader_native_highlights":
             let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
                 ?? ReaderNativeAcceptanceSeed.makeSeedItem()

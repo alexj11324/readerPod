@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// Deterministic UI & Accessibility verification for Issue #47 / ADR-0047:
@@ -129,6 +130,42 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         )).firstMatch.waitForExistence(timeout: 5))
         // Translation activation is deliberately not triggered by this fixture:
         // it has not parked a verified synthetic translation transport.
+    }
+
+
+    func testReaderHeaderAX5TranslateTogglesVisibleSyntheticContent() throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--acceptance-screen", "reader_header_actions_isolated",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ]
+        app.launch()
+        let summary = app.buttons["reader.header.summary"]
+        let translate = app.buttons["reader.header.translate"]
+        let original = app.staticTexts["reader.headerFixture.original"]
+        let translated = app.staticTexts["reader.headerFixture.translated"]
+        XCTAssertTrue(original.waitForExistence(timeout: 8))
+        XCTAssertTrue(summary.isHittable && translate.isHittable)
+        XCTAssertGreaterThanOrEqual(translate.frame.minY, summary.frame.maxY)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let sidebar = app.staticTexts["reader.headerFixture.sidebar"]
+            XCTAssertTrue(sidebar.isHittable, "iPad must show the sidebar and the detail simultaneously")
+            XCTAssertLessThan(sidebar.frame.maxX, summary.frame.minX)
+        }
+        translate.tap()
+        XCTAssertTrue(translated.waitForExistence(timeout: 5))
+        XCTAssertFalse(original.exists)
+        XCTAssertEqual(translate.label, "Turn off translation")
+        XCTAssertTrue(translate.isHittable, "The active label must remain tappable at AX5")
+        translate.tap()
+        XCTAssertTrue(original.waitForExistence(timeout: 5))
+        XCTAssertFalse(translated.exists)
+        summary.tap()
+        XCTAssertTrue(app.staticTexts["reader.headerFixture.summaryResult"].waitForExistence(timeout: 5))
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = UIDevice.current.userInterfaceIdiom == .pad ? "490 AX5 iPad split" : "490 AX5 isolated phone actions"
+        image.lifetime = .keepAlways
+        add(image)
     }
 
 }

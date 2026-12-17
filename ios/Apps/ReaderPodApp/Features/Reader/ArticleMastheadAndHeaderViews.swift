@@ -504,7 +504,6 @@ struct ArticleReaderHeaderView: View {
     var onToggleTranslate: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
@@ -610,56 +609,130 @@ struct ArticleReaderHeaderView: View {
                         .frame(maxWidth: .infinity)
                 }
 
-                let offersInlineTranslate = onToggleTranslate != nil
-                    && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
-                if onTapSummary != nil || offersInlineTranslate {
-                    let actionLayout = dynamicTypeSize.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(spacing: 10))
-                        : AnyLayout(HStackLayout(spacing: 10))
-                    actionLayout {
-                        if let onTapSummary {
-                            Button(action: onTapSummary) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "text.alignleft")
-                                        .font(.footnote.weight(.semibold))
-                                    Text("Summary")
-                                        .font(.subheadline.weight(.medium))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                                }
-                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
-                            .accessibilityIdentifier("reader.header.summary")
-                        }
-
-                        if offersInlineTranslate, let onToggleTranslate {
-                            ReaderHeaderTranslatePill(
-                                languageMode: languageMode,
-                                isTranslating: isTranslating,
-                                primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
-                                secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
-                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
-                                onToggleTranslate: onToggleTranslate
-                            )
-                        }
-                    }
-                    .padding(.top, 4)
-                }
+                ReaderHeaderActionStrip(
+                    languageMode: languageMode,
+                    isSummaryExpanded: isSummaryExpanded,
+                    isTranslating: isTranslating,
+                    primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
+                    secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    onTapSummary: onTapSummary,
+                    onToggleTranslate: LanguagePreferences.needsTranslation(
+                        from: detectedArticleLanguage, to: targetLanguage
+                    ) ? onToggleTranslate : nil
+                )
             }
             .padding(.top, 20)
         }
         .padding(.bottom, 8)
     }
 }
+
+struct ReaderHeaderActionStrip: View {
+    let languageMode: ReaderLanguageMode
+    let isSummaryExpanded: Bool
+    let isTranslating: Bool
+    let primaryTextColor: Color
+    let secondaryTextColor: Color
+    let surfaceColor: Color
+    let onTapSummary: (() -> Void)?
+    let onToggleTranslate: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if onTapSummary != nil || onToggleTranslate != nil {
+            let actionLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 10))
+                : AnyLayout(HStackLayout(spacing: 10))
+            actionLayout {
+                if let onTapSummary {
+                    Button(action: onTapSummary) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.alignleft")
+                                .font(.footnote.weight(.semibold))
+                            Text("Summary")
+                                .font(.subheadline.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(secondaryTextColor)
+                        }
+                        .foregroundStyle(primaryTextColor)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(surfaceColor, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
+                    .accessibilityIdentifier("reader.header.summary")
+                }
+
+                if let onToggleTranslate {
+                    ReaderHeaderTranslatePill(
+                        languageMode: languageMode,
+                        isTranslating: isTranslating,
+                        primaryTextColor: primaryTextColor,
+                        secondaryTextColor: secondaryTextColor,
+                        surfaceColor: surfaceColor,
+                        onToggleTranslate: onToggleTranslate
+                    )
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+}
+
+#if DEBUG && targetEnvironment(simulator)
+/// Isolated UI witness for the shared Reader actions. Translation is a local
+/// mode change here; this view never instantiates a translator or a Library.
+struct ReaderHeaderActionsAcceptanceView: View {
+    @State private var mode: ReaderLanguageMode = .original
+    @State private var summaryExpanded = false
+
+    var body: some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            NavigationSplitView {
+                List { Text("Synthetic fixture").accessibilityIdentifier("reader.headerFixture.sidebar") }
+            } detail: {
+                detail
+            }
+            .navigationSplitViewStyle(.balanced)
+        } else {
+            detail
+        }
+    }
+
+    private var detail: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                ReaderHeaderActionStrip(
+                    languageMode: mode,
+                    isSummaryExpanded: summaryExpanded,
+                    isTranslating: false,
+                    primaryTextColor: .primary,
+                    secondaryTextColor: .secondary,
+                    surfaceColor: Color(uiColor: .secondarySystemBackground),
+                    onTapSummary: { summaryExpanded.toggle() },
+                    onToggleTranslate: { mode = mode == .original ? .bilingual : .original }
+                )
+                if summaryExpanded {
+                    Text("Synthetic summary expanded").accessibilityIdentifier("reader.headerFixture.summaryResult")
+                }
+                Text(mode == .original ? "Original synthetic prose" : "原文 · 合成译文")
+                    .accessibilityIdentifier(mode == .original
+                        ? "reader.headerFixture.original" : "reader.headerFixture.translated")
+            }
+            .frame(maxWidth: 320)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
+        }
+        .accessibilityIdentifier("reader.headerFixture.detail")
+    }
+}
+#endif
 
 struct ReaderMoreOptionsMenu: View {
     let canonicalURL: String
