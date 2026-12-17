@@ -49,7 +49,8 @@ authorized scheduler can invoke `scripts/readerpod-xcodebuild.sh --reap-complete
 The command does not install a schedule or start Xcode. It uses the same
 worktree lease and bounded open-file/identity checks and only reaps private
 scratch whose successful run and drained process group were attested at least
-one hour ago. Unattested old scratch, failed/interrupted runs, and ambiguous
+one hour ago. A cancellation stops further deletion; previously reclaimed bytes
+are not restored. Unattested old scratch, failed builds, and ambiguous
 observations are retained. It never purges existing DerivedData products,
 result bundles, signed archives, unmanaged files, or CAS. A low
 disk refusal never starts a build or cleanup. A second refusal under the

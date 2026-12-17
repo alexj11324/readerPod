@@ -55,6 +55,10 @@ if [[ "$*" == -nP\ -t\ +D\ * ]]; then
   case "${SCRATCH_PROBE:-quiet}" in
     busy) printf '12345\n'; exit 0 ;;
     unavailable) printf 'observation failed\n' >&2; exit 1 ;;
+    wait_interrupt)
+      printf ready > "$SCRATCH_READY"
+      while [[ ! -e "$SCRATCH_RELEASE" ]]; do sleep .04; done
+      exit 1 ;;
     quiet) exit 1 ;;
   esac
 fi
@@ -128,6 +132,7 @@ deny traversal-result run a "$ONE" -resultBundlePath "$base/TestResults/../priva
 deny missing-result run a "$ONE" -resultBundlePath
 deny output-override build -derivedDataPath "$qa/override"
 deny module-cache build CLANG_MODULE_CACHE_PATH="$qa/override"
+CLANG_MODULE_CACHE_PATH="$qa/override" deny inherited-module-cache build
 deny output-setting build BUILD_PRODUCTS_DIR="$qa/override"
 deny test-products build -testProductsPath "$qa/override"
 [[ ! -e "$base" && ! -e "$lease" && ! -e "$qa/override" ]]
@@ -189,6 +194,16 @@ deferred="$(cat "$qa/deferred-dir")"
 [[ "$(fallback)" == *'reclaimed 1 completed runs' ]]
 [[ ! -e "$deferred" && -d "$scratch/run-DeadX12345" && -d "$scratch/run-OopsX12345" ]]
 [[ -d "$pin" && -f "$base/ArchiveFixture.xcarchive/keep" && "$(cat "$qa/user-bytes")" == original-user-bytes ]]
+OUT="$qa/interrupted-xcode" KEEP_SCRATCH=1 RECORD_TMP="$qa/interrupted-dir" \
+  SCRATCH_PROBE=wait_interrupt SCRATCH_READY="$qa/interrupt-ready" SCRATCH_RELEASE="$qa/interrupt-release" \
+  bash "$qa/a/scripts/readerpod-xcodebuild.sh" build &
+interrupt_pid=$!
+wait_for_write "$qa/interrupt-ready"
+kill -TERM "$interrupt_pid"
+touch "$qa/interrupt-release"
+wait "$interrupt_pid"
+interrupted="$(cat "$qa/interrupted-dir")"
+[[ -f "${interrupted}nested/fixture" && -f "${interrupted}.readerpod-drained-v1" ]]
 for canary in busy unavailable; do
   OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_PROBE="$canary" RECORD_TMP="$qa/$canary-dir" build
   [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]

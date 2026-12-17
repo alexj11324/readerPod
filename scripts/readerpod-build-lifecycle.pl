@@ -13,6 +13,11 @@ use POSIX qw(WNOHANG setpgid);
 use IO::Select;
 use Errno qw(EAGAIN EWOULDBLOCK EINTR ESRCH);
 our $process_scan_deadline;
+our ($cleanup_interrupted, $cleanup_deadline);
+sub can_reclaim {
+    return !$cleanup_interrupted &&
+        (!defined($cleanup_deadline) || clock_gettime(CLOCK_MONOTONIC) < $cleanup_deadline);
+}
 
 die "Managed Xcode build refuses an inherited XCODE_XCCONFIG_FILE\n" if length($ENV{XCODE_XCCONFIG_FILE} // "");
 my ($root, $cache, $result, @command) = @ARGV;
@@ -478,8 +483,10 @@ sub reap_completed_empty {
     return unless $safe && (run_stamp($run, $scratch_id, $pid) // "") eq $stamp;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
-    unlink "$run/$drained", "$run/$closed", "$run/$owned";
-    return rmdir $run;
+    for my $name ($drained, $closed, $owned) {
+        return unless can_reclaim() && unlink("$run/$name");
+    }
+    return can_reclaim() && rmdir $run;
 }
 
 # Walk only this invocation's scratch, using directory handles to keep all
@@ -488,7 +495,7 @@ sub reap_completed_empty {
 sub disposable_tree {
     my ($directory, $device, $remaining, $depth, $apply, $relative, $inventory) = @_;
     my $root_level = $relative eq '';
-    return unless $depth <= 32 && chdir($directory);
+    return unless can_reclaim() && $depth <= 32 && chdir($directory);
     opendir(my $list, '.') or return;
     my @entries = grep { $_ ne '.' && $_ ne '..' } readdir($list);
     closedir($list) or return;
@@ -500,10 +507,10 @@ sub disposable_tree {
         $inventory->{"D:$relative"} = $listing;
     }
     for my $entry (@entries) {
-        return if --$$remaining < 0 || $entry =~ /[\r\n]/;
+        return if !can_reclaim() || --$$remaining < 0 || $entry =~ /[\r\n]/;
         # Result bundles/archives are never discarded, even if a tool places
         # them in TMPDIR rather than the normal, separately fenced output.
-        return if $entry =~ /\.(?:xcresult|xcarchive|ipa|dsym|ips|crash|trace)\z/i;
+        return if $entry =~ /\.(?:xcresult|xcarchive|ipa|dsym|ips|crash|trace|p12|pem|cer|mobileprovision)\z/i;
         my @seen = lstat($entry);
         return unless @seen && $seen[0] == $device && $seen[4] == $>;
         my $key = "$relative/$entry";
@@ -523,14 +530,14 @@ sub disposable_tree {
             if ($apply) {
                 my @again = lstat($entry);
                 return unless @again && S_ISDIR($again[2]) &&
-                    $again[0] == $seen[0] && $again[1] == $seen[1] && rmdir($entry);
+                    $again[0] == $seen[0] && $again[1] == $seen[1] && can_reclaim() && rmdir($entry);
             }
         } else {
             return unless S_ISREG($seen[2]) && $seen[3] == 1;
             if ($apply) {
                 my @again = lstat($entry);
                 return unless @again && S_ISREG($again[2]) && $again[3] == 1 &&
-                    $again[0] == $seen[0] && $again[1] == $seen[1] && unlink($entry);
+                    $again[0] == $seen[0] && $again[1] == $seen[1] && can_reclaim() && unlink($entry);
             }
         }
     }
@@ -539,6 +546,7 @@ sub disposable_tree {
 
 sub reclaim_current_disposable {
     my ($run, $scratch_id, $supervisor) = @_;
+    return unless can_reclaim();
     my $stamp = run_stamp($run, $scratch_id, $supervisor) // return;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp &&
@@ -548,7 +556,7 @@ sub reclaim_current_disposable {
     my $quiet = capture_probe('/bin/sh', '-c',
         'out=$("$1" -nP -t +D "$2" 2>&1); rc=$?; [ "$rc" -eq 1 ] && [ -z "$out" ] && printf QUIET',
         'readerpod-scratch-idle', '/usr/sbin/lsof', $run);
-    return unless defined($quiet) && $quiet eq 'QUIET';
+    return unless can_reclaim() && defined($quiet) && $quiet eq 'QUIET';
     sysopen(my $origin, '.', O_RDONLY | O_NOFOLLOW) or return;
     sysopen(my $directory, $run, O_RDONLY | O_NOFOLLOW) or return;
     my @pin = stat($directory);
@@ -575,16 +583,21 @@ if ($maintenance) {
     my $root_identity = safe_id($root, 0) // refuse("unowned/writable worktree root");
     $cache_id = cache_identity();
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + 5;
+    local $cleanup_deadline = $deadline;
+    local $SIG{INT} = local $SIG{TERM} = sub { $cleanup_interrupted = 1 };
     my @leases = (
         lock_handle("$cache/managed-build-v1.lock", LOCK_SH, $deadline),
         lock_handle("$cache/output-" . sha256_hex($root_identity) . ".lock", LOCK_EX, $deadline),
     );
     opendir(my $listing, $scratch) or refuse("cannot list owned scratch");
-    my @runs = sort grep { /\Arun-[A-Za-z0-9_]{10}\z/ } readdir($listing);
+    my @runs;
+    while (can_reclaim() && defined(my $name = readdir($listing))) {
+        push @runs, $name if $name =~ /\Arun-[A-Za-z0-9_]{10}\z/;
+    }
     closedir($listing);
     my $removed = 0;
-    for my $name (@runs) {
-        last if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+    for my $name (sort @runs) {
+        last unless can_reclaim();
         my $run = "$scratch/$name";
         next unless safe_id($run, 1);
         my $receipt = marker($run, $drained) // next;
@@ -598,7 +611,7 @@ if ($maintenance) {
         ++$removed if reclaim_current_disposable($run, $scratch_id, $supervisor);
     }
     print "ReaderPod scratch fallback: reclaimed $removed completed runs\n";
-    exit 0;
+    exit($cleanup_interrupted ? 75 : 0);
 }
 
 # Preflight also runs in the wrapper: there's no mutable command-line/env floor.
@@ -672,8 +685,7 @@ while (1) {
 refuse("selected simulator is no longer booted")
     if $device && $device->[0] eq 'iOS Simulator' && !selected_simulator_is_booted($device->[1]);
 my $requested_stop = 0;
-local $SIG{INT} = sub { $requested_stop = 1 };
-local $SIG{TERM} = sub { $requested_stop = 1 };
+local $SIG{INT} = local $SIG{TERM} = sub { $requested_stop = $cleanup_interrupted = 1 };
 pipe(my $exec_read, my $exec_write) or refuse("cannot create managed launch handshake");
 fcntl($exec_write, F_SETFD, FD_CLOEXEC) or refuse("cannot protect managed launch handshake");
 my $child = fork();

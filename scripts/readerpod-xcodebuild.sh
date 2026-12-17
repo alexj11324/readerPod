@@ -65,6 +65,13 @@ if [[ -n "${XCODE_XCCONFIG_FILE:-}" ]]; then
   echo 'Managed Xcode build refuses an inherited XCODE_XCCONFIG_FILE.' >&2
   exit 2
 fi
+for key in DERIVED_DATA_DIR BUILD_DIR BUILD_ROOT BUILD_PRODUCTS_DIR CONFIGURATION_BUILD_DIR \
+           CONFIGURATION_TEMP_DIR SYMROOT OBJROOT DSTROOT CLANG_MODULE_CACHE_PATH SWIFT_MODULE_CACHE_PATH; do
+  if [[ -n "${!key-}" ]]; then
+    printf 'Managed build refuses inherited output setting: %s\n' "$key" >&2
+    exit 2
+  fi
+done
 
 # Command-line settings reach SwiftPM build nodes as well as the app.
 # Use the same native switches and CAS as the project's xcconfig.
