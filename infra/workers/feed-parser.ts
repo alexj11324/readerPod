@@ -613,12 +613,12 @@ export interface AuthorFeedDocument {
 
 // Walk the byte-bounded representation once. Keep ordinary preview bodies
 // only up to the caller's existing budget; observe public metadata separately.
-export function observeFeed(text: string, feedUrl: string, previewEntries: number) {
+export function observeFeed(text: string, feedUrl: string, previewEntries: number, onRawEntryCount?: (count: number) => void) {
   if (text.length > MAX_FEED_INPUT_CHARS || !Number.isSafeInteger(previewEntries) ||
       previewEntries < 0 || previewEntries > 1000) return null;
   const entries: AuthorFeedEntry[] = [];
   const preview: CanonicalFeedEntry[] = [];
-  const doc = parseFeedDocument(text, feedUrl, { includeGenerator: true }, entry => {
+  const doc = parseFeedDocument(text, feedUrl, { includeGenerator: true, onRawEntryCount }, entry => {
     if (preview.length < previewEntries) preview.push(entry);
     entries.push({ url: entry.url, title: entry.title, published_at: entry.published_at,
       primary_author: entry.primary_author, has_explicit_authorship: entry.has_explicit_authorship,

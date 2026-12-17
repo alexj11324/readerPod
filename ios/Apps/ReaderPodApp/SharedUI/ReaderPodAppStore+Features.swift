@@ -467,8 +467,13 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             importStatus: item.importStatus,
             proseBlockCount: proseCount,
-            isTranscriptOrMedia: item.isTranscriptItem
+            isTranscriptOrMedia: item.isTranscriptItem,
+            transcriptSegmentCount: item.transcriptSegments.count
         )
+        if item.isTranscriptItem
+            && TranscriptReusePolicy.hasCompletedTranscript(segmentCount: item.transcriptSegments.count) {
+            return item
+        }
         let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
         let hasLegacyInterstitialBlocks = item.blocks.contains(where: {
             LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)

@@ -39,6 +39,7 @@ export async function generateBlockTranslationsStructured(params: {
     model: createReaderPodLanguageModel(params.env, {
       action: "translation:blocks_structured",
       trigger: "user_tap_translate",
+      omitLogPayload: true,
       preAdmission: params.preAdmission,
       requestTimeoutMs: TRANSLATION_TIMEOUT_MS,
     }),
@@ -68,6 +69,7 @@ export function streamBlockTranslationsStructured(params: {
     model: createReaderPodLanguageModel(params.env, {
       action: "translation:blocks_structured_stream",
       trigger: "user_tap_translate",
+      omitLogPayload: true,
       preAdmission: params.preAdmission,
       requestTimeoutMs: TRANSLATION_TIMEOUT_MS,
     }),

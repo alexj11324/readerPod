@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime, timedelta
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from django.test import Client
@@ -1163,7 +1164,10 @@ def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isol
         document_id = upload.json()["document_id"]
         document = ExtendedDocument.objects.get(id=document_id)
         assert document.r2_binary_key.startswith(f"private/{users['alice'].id}/")
-        service.document_binary_store.put_bytes(document.r2_binary_key, payload)
+        stage = unquote(urlsplit(upload.json()["upload_url"]).path.lstrip("/"))
+        assert stage == service.document_upload_key(document)
+        assert stage != document.r2_binary_key
+        service.document_binary_store.put_bytes(stage, payload)
 
         complete_endpoint = f"/v1/extended/documents/{document_id}/complete"
         assert auth_client.post(complete_endpoint).status_code == 401
@@ -1359,7 +1363,7 @@ def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isol
     assert bob_doc_id != documents["pdf"]["document_id"]
     bob_doc = ExtendedDocument.objects.get(id=bob_doc_id)
     assert bob_doc.r2_binary_key.startswith(f"private/{users['bob'].id}/")
-    service.document_binary_store.put_bytes(bob_doc.r2_binary_key, pdf_bytes)
+    service.document_binary_store.put_bytes(service.document_upload_key(bob_doc), pdf_bytes)
     assert auth_client.post(f"/v1/extended/documents/{bob_doc_id}/complete", **_headers("tok-bob")).status_code == 202
     assert auth_client.get(f"/v1/extended/documents/{bob_doc_id}/download", **_headers("tok-alice")).status_code == 404
     bob_dl = auth_client.get(f"/v1/extended/documents/{bob_doc_id}/download", **_headers("tok-bob"))
@@ -1406,7 +1410,9 @@ def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, user
     assert up.status_code == 201
     doc_id = up.json()["document_id"]
     doc = ExtendedDocument.objects.get(id=doc_id)
-    service.document_binary_store.put_bytes(doc.r2_binary_key, scanned_pdf)
+    stage = unquote(urlsplit(up.json()["upload_url"]).path.lstrip("/"))
+    assert stage == service.document_upload_key(doc)
+    service.document_binary_store.put_bytes(stage, scanned_pdf)
     comp = auth_client.post(f"/v1/extended/documents/{doc_id}/complete", **_headers("tok-alice"))
     assert comp.status_code == 202
     assert comp.json()["status"] == "fallback_original_only"
@@ -1472,9 +1478,12 @@ def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, user
     ],
 )
 def test_saved_article_projects_policy_without_inventing_origin_restriction(
-    url, state, reason, expected_state, expected_reason,
+    url, state, reason, expected_state, expected_reason, monkeypatch,
 ):
+    from apps.discovery import metadata_policy
     from apps.library.api import _serialize_article
+
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
 
     article = CanonicalArticle(
         canonical_url=url,

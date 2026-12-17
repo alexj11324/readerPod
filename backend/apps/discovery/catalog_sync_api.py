@@ -43,6 +43,17 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
+from apps.discovery.operating_policy import OperatingPolicyUnavailable, read_operating_policy
+from apps.discovery.operating_policy_api import (
+    DiscoverOperatingPolicySchema,
+)
+from apps.discovery.operating_policy_api import (
+    router as operating_policy_router,
+)
+from apps.discovery.owner_paywall_snapshot import (
+    OwnerPaywallUnavailable,
+    load_current_owner_paywall,
+)
 from apps.discovery.public_metadata import (
     directory_feed_key,
     feed_identity_key,
@@ -82,6 +93,7 @@ from apps.library.models import CanonicalArticle
 
 router = Router(tags=["discovery-catalog-sync"])
 router.add_router("", viewport_history_router)
+router.add_router("", operating_policy_router)
 logger = logging.getLogger(__name__)
 
 MAX_CATALOG_SYNC_BATCH = 100
@@ -223,6 +235,7 @@ class DiscoverCatalogSourceDirectoryResponseSchema(Schema):
     ok: bool
     purpose: Literal["acquisition"] | None = None
     sources: list[DiscoverCatalogSourceDirectoryEntrySchema]
+    operating_policy: DiscoverOperatingPolicySchema | None = None
 
 
 def _aware_datetime(value: datetime) -> datetime:
@@ -604,11 +617,23 @@ def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False)
 @router.get(
     "/catalog/source-directory",
     auth=worker_secret_auth,
-    response={200: DiscoverCatalogSourceDirectoryResponseSchema},
+    response={200: DiscoverCatalogSourceDirectoryResponseSchema, 503: ErrorResponseSchema},
     operation_id="getDiscoverCatalogSourceDirectory",
 )
 def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquisition"] | None = None):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
+    operating_policy_schema: DiscoverOperatingPolicySchema | None = None
+    if purpose != "acquisition":
+        try:
+            operating_policy_schema = DiscoverOperatingPolicySchema(**read_operating_policy().to_dict())
+        except OperatingPolicyUnavailable:
+            return Status(
+                503,
+                ErrorResponseSchema(
+                    code="discover_operating_policy_unavailable",
+                    message="Discover operating policy authority is unavailable or corrupted.",
+                ),
+            )
     grouped_sources: dict[str, list[DiscoverySource]] = {}
     source_domains: set[str] = set()
     for row in _polling_sources(acquisition=purpose == "acquisition"):
@@ -618,7 +643,15 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
             source_domains.add(norm_domain)
 
     if not grouped_sources:
-        return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=[], purpose=purpose)
+        return Status(
+            200,
+            DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
+                ok=True,
+                sources=[],
+                purpose=purpose,
+                operating_policy=operating_policy_schema,
+            ),
+        )
 
     source_hosts = source_domains | {f"www.{domain}" for domain in source_domains}
     substack_identity_filter = Q(platform="substack") & (
@@ -732,8 +765,14 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 is_withdrawn=lifecycle_is_withdrawn,
             )
         )
-    return DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
-        ok=True, sources=entries, purpose=purpose
+    return Status(
+        200,
+        DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
+            ok=True,
+            sources=entries,
+            purpose=purpose,
+            operating_policy=operating_policy_schema,
+        ),
     )
 
 
@@ -1471,3 +1510,28 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             blocked_items=blocked,
         ),
     )
+
+
+
+class OwnerPaywallSnapshotReadSchema(Schema):
+    revision: int
+    domains: list[str]
+
+
+@router.get(
+    "/owner-paywall-snapshot",
+    response={200: OwnerPaywallSnapshotReadSchema, 503: ErrorResponseSchema},
+    auth=worker_secret_auth,
+    include_in_schema=False,
+)
+def read_owner_paywall_snapshot_for_worker(request: Any, response: HttpResponse):
+    response["Cache-Control"] = "private, no-store"
+    try:
+        snapshot = load_current_owner_paywall()
+    except OwnerPaywallUnavailable:
+        return Status(503, ErrorResponseSchema(
+            code="owner_paywall_snapshot_unavailable", message="Owner paywall snapshot unavailable.",
+        ))
+    return Status(200, OwnerPaywallSnapshotReadSchema(
+        revision=snapshot.revision, domains=sorted(snapshot.domains),
+    ))

@@ -2201,7 +2201,7 @@ def test_removing_owner_paywall_membership_cannot_write_source_lifecycle(catalog
     before = {s.feed_url: (s.is_active, s.is_withdrawn, s.updated_at) for s in sources}
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
     for domains, held in ((frozenset({domain}), True), (frozenset(), False)):
-        monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", domains)
+        monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: domains)
         assert metadata_policy.discover_owner_paywall_held(domain) is held
         for path in ("/discover/catalog/source-states", "/discover/catalog/source-directory?purpose=acquisition"):
             response = catalog_sync_client.get(path, headers=headers)
@@ -2298,7 +2298,7 @@ def test_django_source_disposition_and_manual_sync_restore_only_active_paywall_o
         )
 
     # While excluded: active sources are blocked without mutating is_active.
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", held)
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: held)
     for idx, (src, host) in enumerate(((active_matched, domain), (active_by_feed, open_domain))):
         resp = manual_batch(f"held-{idx}", src, host, f"held-{idx}")
         assert resp.status_code == 200
@@ -2308,7 +2308,7 @@ def test_django_source_disposition_and_manual_sync_restore_only_active_paywall_o
         assert src.is_active is True
 
     # After removal: both active sources automatically succeed; paused, withdrawn, and alias-vetoed stay blocked.
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", removed)
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: removed)
     for idx, (src, host) in enumerate(((active_matched, domain), (active_by_feed, open_domain))):
         resp = manual_batch(f"restored-{idx}", src, host, f"restored-{idx}")
         assert resp.status_code == 200
@@ -2372,8 +2372,8 @@ def test_django_source_disposition_and_manual_sync_restore_only_active_paywall_o
 
     monkeypatch.setattr(
         metadata_policy,
-        "DISCOVER_OWNER_PAYWALL_DOMAINS",
-        frozenset({author_domain, paused_author_domain}),
+        "current_owner_paywall_domains",
+        lambda: frozenset({author_domain, paused_author_domain}),
     )
     assert author_feed_directory().feeds == []
     pending_held = catalog_sync_client.get(
@@ -2382,7 +2382,7 @@ def test_django_source_disposition_and_manual_sync_restore_only_active_paywall_o
     assert pending_held.status_code == 200
     assert pending_held.json()["items"] == []
 
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", removed)
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: removed)
     assert [f.source_domain for f in author_feed_directory().feeds] == [author_domain]
     pending_restored = catalog_sync_client.get(
         "/discover/catalog/author-pending?since=2020-01-01T00:00:00Z", headers=_AUTH,
@@ -2454,7 +2454,8 @@ def test_source_directory_bounds_author_and_substack_lookups_while_keeping_colli
         response = catalog_sync_client.get("/discover/catalog/source-directory", headers=_AUTH)
 
     assert response.status_code == 200
-    assert len(queries) <= 3
+    # 1 operating_policy PK read (#301) + 1 DiscoverySource query + 2 bounded IN lookups (#292)
+    assert len(queries) <= 4
     author_sql = next(q["sql"] for q in queries if "discovery_author_profile" in q["sql"])
     assert " IN (" in author_sql
     by_domain = {row["domain"]: row for row in response.json()["sources"]}
@@ -2510,7 +2511,10 @@ def test_signed_in_recent_signals_uses_correlated_exists_not_full_catalog_in_sub
     with CaptureQueriesContext(connection) as queries:
         signals = _get_user_recent_signals(user, pref)
 
-    assert len(queries) == 1
+    policy_queries = [q for q in queries if "owner_paywall:current" in q["sql"]]
+    assert len(policy_queries) == 1
+    signal_queries = [q for q in queries if q not in policy_queries]
+    assert len(signal_queries) == 1
     assert [s.catalog_item_id for s in signals] == [active_item.id]
-    assert "EXISTS(" in queries[0]["sql"]
+    assert "EXISTS(" in signal_queries[0]["sql"]
     assert '"catalog_item_id" IN (SELECT' not in queries[0]["sql"]

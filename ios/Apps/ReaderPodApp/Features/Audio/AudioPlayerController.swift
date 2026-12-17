@@ -667,6 +667,10 @@ public final class AudioPlayerController: NSObject {
         previewSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
+            guard let lease = LiveServicesManager.productReadLease else {
+                self.previewState = .failed(voice.id, "Sign in to preview this voice.")
+                return
+            }
             self.configureAudioSession()
 
             if let cached = self.previewAudioCache[voice.id] {
@@ -695,13 +699,27 @@ public final class AudioPlayerController: NSObject {
                 return
             }
 
-            let request = self.buildCloudTTSRequest(text: sampleText, voice: voice, language: previewLang)
+            let original = self.buildCloudTTSRequest(text: sampleText, voice: voice, language: previewLang)
+            let request: URLRequest
+            do {
+                let (authorized, authorizedLease) = try await LiveServicesManager.signedProductRequest(original, purpose: .synthesis)
+                guard authorizedLease == lease, self.previewState == .loading(voice.id), !Task.isCancelled else { return }
+                request = authorized
+            } catch {
+                if self.previewState == .loading(voice.id), !Task.isCancelled {
+                    self.previewState = .failed(voice.id, "Unable to verify your session. Sign in and try again.")
+                }
+                return
+            }
             self.previewStreamingPlayer.playStream(
                 request: request,
                 rate: 1.0,
+                httpClient: LiveServicesManager.productHTTP,
                 onHeaderValidation: { http in
-                    Self.validateCloudTTSHeaders(http, requestedVoice: voice)
+                    guard http.url == request.url else { return "Unexpected ReaderPod audio response." }
+                    return Self.validateCloudTTSHeaders(http, requestedVoice: voice)
                 },
+                canContinue: { LiveServicesManager.productReadLease == lease },
                 onFirstAudio: { [weak self] in
                     guard let self, self.previewState == .loading(voice.id) else { return }
                     self.previewState = .playing(voice.id)
@@ -1139,7 +1157,11 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func generateTranscriptForActiveItem() {
-        guard !isGeneratingTranscript, let targetItem = activeItem else { return }
+        guard let targetItem = activeItem,
+              TranscriptReusePolicy.canStartTranscription(
+                  existingSegmentCount: targetItem.transcriptSegments.count,
+                  isTranscribing: isGeneratingTranscript
+              ) else { return }
         transcriptGenerationError = nil
         isActiveItemUntranscribable = false
         activeTranscriptTask?.cancel()
@@ -1151,6 +1173,9 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func performTranscriptGeneration(for item: LibraryItemViewModel) async {
+        guard !TranscriptReusePolicy.shouldPreserveExistingTranscript(
+            existingSegmentCount: item.transcriptSegments.count
+        ) else { return }
         let rawURLString = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsedURL = URL(string: rawURLString),
               let scheme = parsedURL.scheme?.lowercased(),
@@ -1326,6 +1351,13 @@ public final class AudioPlayerController: NSObject {
         metadata: TranscriptMetadata,
         for itemID: String
     ) {
+        if let store = ReaderPodAppStore.current,
+           let idx = store.items.firstIndex(where: { $0.id == itemID }),
+           TranscriptReusePolicy.shouldPreserveExistingTranscript(
+               existingSegmentCount: store.items[idx].transcriptSegments.count
+           ) {
+            return
+        }
         if activeItem?.id == itemID {
             activeItem?.transcriptSegments = segments
             activeItem?.transcriptMetadata = metadata
@@ -1571,13 +1603,37 @@ public final class AudioPlayerController: NSObject {
         isBuffering = true
         configureAudioSession()
 
-        let request = buildCloudTTSRequest(text: text, voice: voice, language: language)
+        let original = buildCloudTTSRequest(text: text, voice: voice, language: language)
+        activeSynthTask = Task { @MainActor [weak self] in
+            guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+            do {
+                let (request, lease) = try await LiveServicesManager.signedProductRequest(original, purpose: .synthesis)
+                guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                self.playAuthorizedSpeech(request: request, lease: lease,
+                                          text: text, blockIdx: blockIdx, voice: voice, language: language, attempt: attempt)
+            } catch {
+                guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                self.isBuffering = false
+                self.isPlaying = false
+                self.playbackErrorMessage = "Unable to verify your session. Sign in and try again."
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    private func playAuthorizedSpeech(
+        request: URLRequest, lease: LiveServicesManager.ProductReadLease,
+        text: String, blockIdx: Int, voice: TTSVoiceOption, language: String, attempt: Int
+    ) {
         streamingPlayer.playStream(
             request: request,
             rate: playbackRate,
+            httpClient: LiveServicesManager.productHTTP,
             onHeaderValidation: { http in
-                Self.validateCloudTTSHeaders(http, requestedVoice: voice)
+                guard http.url == request.url else { return "Unexpected ReaderPod audio response." }
+                return Self.validateCloudTTSHeaders(http, requestedVoice: voice)
             },
+            canContinue: { LiveServicesManager.productReadLease == lease },
             onFirstAudio: { [weak self] in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 self.isBuffering = false
@@ -1683,7 +1739,7 @@ public final class AudioPlayerController: NSObject {
     private func fetchCloudTTSAudio(text: String, voice: TTSVoiceOption, language: String? = nil) async -> Data? {
         let request = buildCloudTTSRequest(text: text, voice: voice, language: language)
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .synthesis)
             guard let http = response as? HTTPURLResponse else {
                 Self.logger.warning("Cloud TTS invalid HTTP response for voice \(voice.id, privacy: .public)")
                 return nil

@@ -1,4 +1,4 @@
-import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection } from "../discover-owner-paywall.ts";
+import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection, withOwnerPaywallSnapshot } from "../discover-owner-paywall.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, sourceStateDigest } from "../discover.ts";
@@ -12,6 +12,8 @@ const old = [
 ];
 const overlaps = ["wsj.com","washingtonpost.com","ft.com","bloomberg.com","barrons.com","scmp.com"];
 const policyEnv = {};
+const fixturePolicy = { revision: 1, domains: new Set(["ft.com"]) };
+const testWithApproval = (name, run) => test(name, () => withOwnerPaywallSnapshot(fixturePolicy, run));
 const sample = (domain, host=domain) => ({
   canonical_url: `https://${host}/article/longform-observation`,
   source_domain: host.replace(/^www\./, ""),
@@ -19,7 +21,7 @@ const sample = (domain, host=domain) => ({
   content_kind: "article", rights_state: "metadata_only"
 });
 
-test("the former extraction roster has no separate policy authority", ()=>{
+testWithApproval("the former extraction roster has no separate policy authority", ()=>{
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
@@ -46,7 +48,7 @@ test("the former extraction roster has no separate policy authority", ()=>{
   assert.match(wired.advisoryNote,/WIRED.*some links require/);
 });
 
-test("explicit current feed pauses preserve ordinary admission on neighboring endpoints",async()=>{
+testWithApproval("explicit current feed pauses preserve ordinary admission on neighboring endpoints",async()=>{
   const legacy=CURATED_DISCOVER_SOURCES.filter(x=>overlaps.includes(x.domain));
   assert.equal(new Set(legacy.map(x=>x.domain)).size,6);
   assert.ok(legacy.every(x=>x.isActive!==false));
@@ -84,7 +86,7 @@ test("explicit current feed pauses preserve ordinary admission on neighboring en
   } finally {globalThis.fetch=orig;}
 });
 
-test("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
+testWithApproval("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
   const orig=globalThis.fetch;
   const calls=[];
   const expectedIDs=[16,2,4].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);

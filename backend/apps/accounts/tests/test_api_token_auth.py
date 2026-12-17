@@ -69,7 +69,7 @@ def test_valid_worker_secret_and_api_user_header_authenticates_library_items(see
 
 @pytest.mark.django_db
 @override_settings(WORKER_SHARED_SECRET="super-secret-edge-key-123", CLERK_JWKS_URL="")
-def test_valid_worker_secret_provisions_new_user_profile_cleanly():
+def test_valid_worker_secret_cannot_provision_new_owner_on_a_product_read():
     client = Client()
     assert not UserProfile.objects.filter(clerk_user_id="user_new_pat_99").exists()
 
@@ -78,9 +78,8 @@ def test_valid_worker_secret_provisions_new_user_profile_cleanly():
         HTTP_X_WORKER_SECRET="super-secret-edge-key-123",
         HTTP_X_READERPOD_API_USER_ID="user_new_pat_99",
     )
-    assert resp.status_code == 200
-    assert resp.json()["items"] == []
-    assert UserProfile.objects.filter(clerk_user_id="user_new_pat_99").exists()
+    assert resp.status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id="user_new_pat_99").exists()
 
 
 @pytest.mark.django_db
@@ -130,6 +129,7 @@ def test_empty_configured_worker_secret_fails_closed(seed_library):
 @pytest.mark.django_db
 @override_settings(WORKER_SHARED_SECRET="direct-secret-456", CLERK_JWKS_URL="")
 def test_clerk_bearer_auth_authenticate_method_directly():
+    UserProfile.objects.create(clerk_user_id="user_direct_1")
     rf = RequestFactory()
     auth = ClerkBearerAuth()
 

@@ -26,6 +26,7 @@ import { classifyArticleTopics, type ClassifyEnv } from "./classify";
 import {
   convertLegacyBlocksToMarkdown,
   extractFigureCaptionsFromDom,
+  figureRenditionKey,
   htmlToCanonicalMarkdown,
   isDirectMarkdownResponse,
   joinMarkdownFragments,
@@ -1658,7 +1659,11 @@ function extractOpaqueMediaId(urlString: string): { host: string; mediaId: strin
 function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
   const keyA = normalizeImageLookupKey(urlA);
   const keyB = normalizeImageLookupKey(urlB);
-  if (keyA === keyB) return true;
+  if (urlA === urlB) return true;
+  const renditionA = figureRenditionKey(urlA);
+  if (renditionA !== null && renditionA === figureRenditionKey(urlB)) return true;
+  // A shared endpoint is not proof that its query-selected images match.
+  if (keyA.split("?")[0] === keyB.split("?")[0]) return false;
   // Filename heuristics would collapse unrelated files behind the same optimizer.
   if (keyA.includes("?url=") || keyB.includes("?url=")) return false;
   const stemA = normalizedEditorialAssetStem(urlA);
@@ -1789,7 +1794,7 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
   for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
     const resolved = resolveImgElementSrc(img, baseUrl);
     if (!resolved || isNoiseImage(img, resolved)) continue;
-    seen.add(normalizeImageLookupKey(resolved));
+    seen.add(figureRenditionKey(resolved) ?? resolved);
   }
   return seen.size;
 }
@@ -1868,7 +1873,7 @@ function convertArticleHtmlToFilteredBlocks(
 
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizeImageLookupKey(b.media_ref);
+      const key = figureRenditionKey(b.media_ref) ?? b.media_ref;
       if (seenImageKeys.has(key)) continue;
       seenImageKeys.add(key);
 
@@ -3232,7 +3237,7 @@ async function buildExtractResponseFromMarkdown(params: {
   for (const b of parsedDoc.blocks) {
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizeImageLookupKey(b.media_ref);
+      const key = figureRenditionKey(b.media_ref) ?? b.media_ref;
       if (seenImages.has(key)) continue;
       seenImages.add(key);
 

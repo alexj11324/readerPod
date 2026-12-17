@@ -22,7 +22,6 @@ public struct TranscriptReaderView: View {
     @State private var isSourceUntranscribable: Bool = false
     @State private var untranscribableReason: String? = nil
     @State private var transcriptionTask: Task<Void, Never>? = nil
-    @State private var isConfirmingRetranscribe: Bool = false
     @State private var isConfirmingDelete: Bool = false
     @State private var toastState: TranscriptToastState? = nil
 
@@ -413,18 +412,6 @@ public struct TranscriptReaderView: View {
             Text(alert.message)
         }
         .confirmationDialog(
-            "Replace transcript?",
-            isPresented: $isConfirmingRetranscribe,
-            titleVisibility: .visible
-        ) {
-            Button("Transcribe Again", role: .destructive) {
-                startTranscription()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This replaces the current transcript with a new transcription.")
-        }
-        .confirmationDialog(
             "Delete item?",
             isPresented: $isConfirmingDelete,
             titleVisibility: .visible
@@ -560,29 +547,23 @@ public struct TranscriptReaderView: View {
                     .accessibilityLabel(captionText)
             }
 
-            if hasDirectAudioStream || !displayedSegments.isEmpty {
+            if hasDirectAudioStream {
                 HStack(spacing: 10) {
-                    if hasDirectAudioStream {
-                        Button {
-                            toggleAudioPlayback()
-                        } label: {
-                            contentCapsuleStyle(prominent: isPlayingThisAudioItem) {
-                                Label(
-                                    isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
-                                    systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
-                                )
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 44)
-                            }
-                            .contentShape(Capsule())
+                    Button {
+                        toggleAudioPlayback()
+                    } label: {
+                        contentCapsuleStyle(prominent: isPlayingThisAudioItem) {
+                            Label(
+                                isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
+                                systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
                         }
-                        .buttonStyle(.plain)
+                        .contentShape(Capsule())
                     }
-
-                    if !displayedSegments.isEmpty {
-                        transcribeButton(title: "Transcribe Again", prominent: false, requiresConfirmation: true)
-                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.top, 4)
             }
@@ -593,14 +574,10 @@ public struct TranscriptReaderView: View {
     }
 
     @ViewBuilder
-    private func transcribeButton(title: String, prominent: Bool, requiresConfirmation: Bool = false) -> some View {
+    private func transcribeButton(title: String, prominent: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
-                if requiresConfirmation {
-                    isConfirmingRetranscribe = true
-                } else {
-                    startTranscription()
-                }
+                startTranscription()
             } label: {
                 contentCapsuleStyle(prominent: prominent) {
                     HStack(spacing: 8) {
@@ -659,7 +636,10 @@ public struct TranscriptReaderView: View {
     }
 
     private func startTranscription() {
-        guard !isTranscribing else { return }
+        guard TranscriptReusePolicy.canStartTranscription(
+            existingSegmentCount: displayedSegments.count,
+            isTranscribing: isTranscribing
+        ) else { return }
         transcriptionTask?.cancel()
         transcriptionTask = Task { @MainActor in
             await transcribeWithCloudSTT()
@@ -722,6 +702,12 @@ public struct TranscriptReaderView: View {
 
     @MainActor
     private func applyTranscribedSegments(_ segments: [TranscriptSegment], metadata: TranscriptMetadata) {
+        if let idx = store.items.firstIndex(where: { $0.id == liveItem.id }),
+           TranscriptReusePolicy.shouldPreserveExistingTranscript(
+               existingSegmentCount: store.items[idx].transcriptSegments.count
+           ) {
+            return
+        }
         isSourceUntranscribable = false
         untranscribableReason = nil
         transcribedSegments = segments
@@ -739,7 +725,10 @@ public struct TranscriptReaderView: View {
 
     @MainActor
     private func transcribeWithCloudSTT() async {
-        guard !isTranscribing else { return }
+        guard TranscriptReusePolicy.canStartTranscription(
+            existingSegmentCount: displayedSegments.count,
+            isTranscribing: isTranscribing
+        ) else { return }
         let rawURLString = liveItem.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsedURL = URL(string: rawURLString),
               let scheme = parsedURL.scheme?.lowercased(),

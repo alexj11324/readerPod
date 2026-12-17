@@ -224,13 +224,49 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
     public init(
         baseURL: URL,
         tokenProvider: any AuthTokenProvider,
-        transport: any HTTPTransport = URLSession.shared,
+        transport: any HTTPTransport = ReaderPodURLSessions.api,
         requireAuthToken: Bool = true
     ) {
         self.baseURL = baseURL
         self.tokenProvider = tokenProvider
         self.transport = transport
         self.requireAuthToken = requireAuthToken
+    }
+
+    /// Explicit first-use setup with the verified Clerk session and no client-proposed identity.
+    public func initializeProductAccount() async throws {
+        struct Receipt: Decodable {
+            let policy: String
+            let ready: Bool
+        }
+        var request = try await buildRequest(
+            method: "POST", path: "/users/session/initialize", body: Data("{}".utf8)
+        )
+        guard request.value(forHTTPHeaderField: "Authorization") != nil else {
+            throw ReaderPodAPIError.missingAuthToken
+        }
+        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        try Task.checkCancellation()
+        let (data, response) = try await transport.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              data.count <= 1_024 else { throw ReaderPodAPIError.invalidHTTPResponse }
+        let cache = Set((http.value(forHTTPHeaderField: "Cache-Control") ?? "")
+            .lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+        let vary = (http.value(forHTTPHeaderField: "Vary") ?? "")
+            .lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cache.contains("private"), cache.contains("no-store"), !cache.contains("public"),
+              vary.contains("authorization") else { throw ReaderPodAPIError.invalidHTTPResponse }
+        guard http.statusCode == 200 else {
+            throw ReaderPodAPIError.unexpectedStatusCode(statusCode: http.statusCode, body: "")
+        }
+        guard let value = try? Self.makeDecoder().decode(Receipt.self, from: data),
+              value.policy == "readerpod-account-v1", value.ready else {
+            throw ReaderPodAPIError.invalidHTTPResponse
+        }
     }
 
     // MARK: - Imports

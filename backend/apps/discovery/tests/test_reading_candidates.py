@@ -85,6 +85,14 @@ def make_articles(count, domain="journal.example", *, start=1):
     return source
 
 
+def catalog_queries(captured):
+    # One committed policy read per request, independent of page or source count.
+    owner = [q for q in captured if "owner_paywall:current" in q["sql"]]
+    assert len(owner) <= 1
+    return [q for q in captured if q not in owner]
+
+
+
 def test_worker_auth_and_openapi(client):
     from readerpod.api import api
 
@@ -134,7 +142,7 @@ def test_paging_is_stable_bounded_metadata_only_and_read_only(client):
     source = make_articles(251)
     with CaptureQueriesContext(connection) as queries:
         first = page(client, limit=250)
-    assert len(queries) <= 4
+    assert len(catalog_queries(queries)) <= 4
     assert all(q["sql"].lstrip().startswith("SELECT") for q in queries)
     assert not any("content_json" in q["sql"] or "r2_markdown_key" in q["sql"] for q in queries)
     assert first["scanned"] == 250 and ids(first) == list(range(1, 251))
@@ -216,7 +224,7 @@ def test_recent_refusal_keeps_one_eligible_link_per_host_before_the_global_limit
         limited = page(client, "recent", limit=4, limited_domains=["www.large.example"])
     assert ids(page(client, "recent", limit=4, purpose="metadata",
                     limited_domains=["www.large.example"])) == ids(page(client, "recent", limit=4))
-    assert len(queries) <= 4
+    assert len(catalog_queries(queries)) <= 4
     assert ids(limited) == [5, 10, 11, 20]
     assert limited["scanned"] == 4 and not limited["next_cursor"]
     assert ids(page(client, "recent", limited_domains=["large.example", "other.example"])) == [
@@ -402,7 +410,10 @@ def test_host_provenance_and_untrusted_url_rejection_advances_empty_page(client)
     assert not page(client, "verify", ids=[str(UUID(int=14))])["items"]
 
 
-def test_source_exclusions_are_additive_and_apply_to_subdomains(client):
+def test_source_exclusions_are_additive_and_apply_to_subdomains(client, monkeypatch):
+    from apps.discovery import metadata_policy
+
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
     make_articles(1, "retired.example")
     make_articles(1, "blog.retired.example", start=2)
     make_articles(1, "wired.com", start=3)
@@ -458,8 +469,9 @@ def test_d_a01_inventory_survives_head_pressure_without_serving_or_disclosing_te
     with CaptureQueriesContext(connection) as queries:
         first = review_inventory_page(limit=150)
     # One narrow keyset, one bounded authority query, up to three registry lookups.
-    assert len(queries) <= 5
-    assert "LIMIT 151" in queries[0]["sql"] and " IN " in queries[1]["sql"]
+    assert len(catalog_queries(queries)) <= 5
+    product_queries = catalog_queries(queries)
+    assert "LIMIT 151" in product_queries[0]["sql"] and " IN " in product_queries[1]["sql"]
     assert first.scanned == 150 and first.next_cursor == str(UUID(int=150))
     tail = review_inventory_page(cursor=first.next_cursor, limit=150)
     assert ids(tail.model_dump(mode="json")) == [151, 152]
@@ -590,7 +602,7 @@ def test_d_a04_accounting_private_age_independent_and_exhaustive(client):
     for i in range(10):
         with CaptureQueriesContext(connection) as queries:
             result = review_inventory_coverage(cursor=cursor, limit=3, discovered_through=NOW)
-        assert len(queries) <= 5
+        assert len(catalog_queries(queries)) <= 5
         assert all("SELECT" in q["sql"] and "content_json" not in q["sql"] for q in queries)
         assert sum(result.counts.values()) == result.scanned <= 3
         assert all(v >= 0 for v in result.counts.values())
@@ -635,7 +647,7 @@ def test_d_a06_empty_public_windows_advance_without_projecting_withheld_rows(cli
             batch = review_inventory_page(cursor=cursor, limit=64, discovered_through=NOW)
         assert batch.scanned == 64 and not batch.items
         assert batch.next_cursor == str(UUID(int=bound))
-        assert len(queries) <= 2
+        assert len(catalog_queries(queries)) <= 2
         # No unqualified item body, user, title or URL is sent to the reviewer.
         assert not any(token in batch.model_dump_json() for token in ("Article", "journal.example", "never"))
         counts = review_inventory_coverage(cursor=cursor, limit=64, discovered_through=NOW)
@@ -648,7 +660,10 @@ def test_d_a06_empty_public_windows_advance_without_projecting_withheld_rows(cli
     assert ids(page(client, "verify", ids=[str(UUID(int=n)) for n in [1, 2, 66, 130]])) == [130]
 
 
-def test_reading_candidates_use_owner_policy_and_not_the_former_extraction_roster(client):
+def test_reading_candidates_use_owner_policy_and_not_the_former_extraction_roster(client, monkeypatch):
+    from apps.discovery import metadata_policy
+
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
     from apps.discovery.reading_candidates import review_inventory_page
     from apps.extraction.policy import evaluate_extraction_policy
 
@@ -691,7 +706,7 @@ def test_ordinary_publishers_remain_eligible_when_current_source_is_active(clien
     # Exercise the deployed query's single policy boundary with temporary
     # synthetic review input, never by modifying the owner reset artifact.
     policy = metadata_policy.validate_owner_paywall_projection({"version": 1, "domains": ["cnn.com"]})
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", policy)
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: policy)
     assert ids(page(client, "archive", purpose="metadata")) == [1, 2, 3, 5, 6, 7]
 
     source = CatalogItem.objects.get(pk=UUID(int=1)).source
@@ -735,13 +750,13 @@ def test_reading_candidates_obey_feed_url_paywall_overlay_and_restore_active_onl
     paused_item.source.save(update_fields=["feed_url", "is_active"])
 
     requested = [str(UUID(int=101)), str(UUID(int=102))]
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({blocked_feed_domain}))
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({blocked_feed_domain}))
     assert ids(page(client, "archive", purpose="metadata")) == []
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == []
     active_item.source.refresh_from_db()
     assert active_item.source.is_active is True
 
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset())
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset())
     assert ids(page(client, "archive", purpose="metadata")) == [101]
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == [101]
     paused_item.source.refresh_from_db()
@@ -782,7 +797,7 @@ def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_
     with CaptureQueriesContext(connection) as queries:
         result = page(client, "verify", ids=requested)
 
-    assert len(queries) <= 4
+    assert len(catalog_queries(queries)) <= 4
     assert ids(result) == list(range(3, 43))
     identity_sql = next(q["sql"] for q in queries if "discovery_author_identity" in q["sql"] and "substack" in q["sql"])
     assert ".substack.com/" in identity_sql

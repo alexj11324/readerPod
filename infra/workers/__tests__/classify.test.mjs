@@ -1,3 +1,4 @@
+import { useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 
@@ -209,7 +210,8 @@ describe("Gemini Decisions API (gemini-decision-1) Auto-Tagging Pipeline", () =>
     );
   });
 
-  it("retires raw auto-tag uploads before touching content, classification or cache", async () => {
+  it("retires raw auto-tag uploads before touching content, classification or cache", async t => {
+    const reader=useProductFixture(t);
     const originalFetch = globalThis.fetch;
     let calls = 0;
     const rejectExternal = () => { calls++; throw new Error("unexpected external operation"); };
@@ -224,7 +226,7 @@ describe("Gemini Decisions API (gemini-decision-1) Auto-Tagging Pipeline", () =>
         'not-json',
       ]) {
         const req = new Request("https://api.readerpod.app/v1/articles/classify", {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: raw,
+          method: "POST", headers: { "Content-Type": "application/json", ...reader }, body: raw,
         });
         const response = await worker.fetch(req, {
           CF_AIG_TOKEN: "offline-fixture",

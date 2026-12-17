@@ -135,21 +135,9 @@ fi
 # ---------------------------------------------------------------------------
 # Check 3: approved owner policy handoff, without traffic to a publisher
 # ---------------------------------------------------------------------------
-OWNER_FILE="$TMP_DIR/owner-policy.json"
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-owner_domain="$(jq -r '.domains | sort | .[0] // empty' "$script_dir/../backend/apps/discovery/discover_owner_paywall.json")"
-if [[ -z "$owner_domain" ]]; then
-  record_result "non_allowlisted_paywall" "SKIP" "000" "0" "no owner-listed domain to probe"
-else
-  read -r owner_http owner_sec <<<"$(run_post_extract "https://$owner_domain/" "$OWNER_FILE")"
-  owner_ms="$(to_ms "$owner_sec")"
-  if [[ "$owner_http" == "200" && "$owner_ms" -lt 3000 ]] &&
-      jq -e 'type == "object" and .paywall_policy == "owner_paywall" and .fallback_reason == "owner_paywall_policy" and (.blocks | type == "array" and length == 0)' "$OWNER_FILE" >/dev/null 2>&1; then
-    record_result "non_allowlisted_paywall" "PASS" "$owner_http" "$owner_ms" "owner policy, no body"
-  else
-    record_result "non_allowlisted_paywall" "FAIL" "$owner_http" "$owner_ms" "unexpected or slow owner policy response"
-  fi
-fi
+# This script cannot read the private approval state. The authenticated
+# Worker canary checks the current snapshot without visiting that publisher.
+record_result "non_allowlisted_paywall" "SKIP" "000" "0" "owner-policy check belongs to the authenticated Worker canary"
 
 # ---------------------------------------------------------------------------
 # Check 4: Open illustrated article (The Guardian - Oliver Burkeman)

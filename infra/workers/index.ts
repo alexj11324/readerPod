@@ -27,6 +27,10 @@ import {
   type EmailTemplatePayloads,
 } from "./email-templates";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
+import {
+  hasExistingOwnerReceipt, hideSignedProductFromSharedCaches, isProductOperatorRequest,
+  isRetiredCatalogRefresh, isSignedProductRoute, OWNER_SESSION_PATH,
+} from "./product-access";
 import { handleEntityResolve } from "./entity-resolver";
 import {
   handleAuthorArticlesPage,
@@ -93,9 +97,19 @@ import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
+import { OWNER_PAYWALL_INTERNAL_PATH, ownerPaywallSnapshot, readOwnerPaywallSnapshot, withOwnerPaywallSnapshot } from "./discover-owner-paywall";
 import { isPrivateVisibilityZone, normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
 import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
+import {
+  DISCOVER_OPERATING_POLICY_R2_KEY,
+  OPERATING_POLICY_DIGEST_HEADER,
+  OPERATING_POLICY_REVISION_HEADER,
+  cacheDiscoverOperatingPolicy,
+  canonicalPolicyJson,
+  invalidateDiscoverOperatingPolicyCache,
+  parseDiscoverOperatingPolicy,
+} from "./discover-operating-policy";
 import {
   publishedReadingEventKey,
   handleDiscoverFeed,
@@ -363,6 +377,17 @@ function getConfiguredWorkerSecret(
 }
 
 function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+  const peerRevision = "x-readerpod-owner-paywall-revision";
+  const scoped = ownerPaywallSnapshot();
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (request.headers.has(peerRevision) || scoped) {
+    const headers = new Headers(request.headers);
+    headers.delete(peerRevision);
+    if (scoped && workerSecret && headers.get("X-Worker-Secret") === workerSecret) {
+      headers.set(peerRevision, String(scoped.revision));
+    }
+    request = new Request(request, { headers });
+  }
   if (containerFetchOverride) {
     return containerFetchOverride(request, env);
   }
@@ -382,6 +407,21 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   // A private ready probe can race a Container replacement. Check the
   // mounted artifact on every successful signed Discover backend response.
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
+}
+
+function loadOwnerPaywallForOperation(env: Env) {
+  const secret = getConfiguredWorkerSecret(env);
+  if (!secret || (!env.DJANGO_BACKEND && !containerFetchOverride)) return Promise.resolve(null);
+  return readOwnerPaywallSnapshot(() => fetchPairedDiscoverBackend(env, new Request(
+    "https://django.readerpod.internal" + OWNER_PAYWALL_INTERNAL_PATH,
+    { headers: { "X-Worker-Secret": secret } },
+  )));
+}
+
+function needsOwnerPaywall(path: string): boolean {
+  return path === "/v1/extract" || path === "/v1/library/imports" ||
+    path === "/v1/discover" || path.startsWith("/v1/discover/") ||
+    path.startsWith("/v1/ops/discover/") || path.startsWith("/v1/ops/publisher-observations");
 }
 
 const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
@@ -487,10 +527,40 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
   }
 }
 
+async function checkExistingProductOwner(
+  request: Request, env: Env, verifiedApiUserId: string | undefined,
+): Promise<"active" | "denied" | "unavailable"> {
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return "unavailable";
+  const authorization = request.headers.get("Authorization");
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (!authorization || (verifiedApiUserId && !workerSecret)) return "unavailable";
+  // A credential travels only to the fixed private Django binding, never to a
+  // product URL, another origin, a cache, or a caller-supplied redirect.
+  const headers = new Headers({Authorization: authorization});
+  if (verifiedApiUserId) {
+    headers.set("X-Worker-Secret", workerSecret);
+    headers.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
+  }
+  try {
+    const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
+      headers, redirect: "manual", signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)]),
+    });
+    const reply = await fetchPairedDiscoverBackend(env, check);
+    if (reply?.status === 401 || reply?.status === 403) return "denied";
+    if (hasExistingOwnerReceipt(reply)) return "active";
+  } catch {
+    // Unavailable authority is not an anonymous product fallback.
+  }
+  return "unavailable";
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireSignedIdentity = false,
 ): Promise<
   | {
       ok: true;
@@ -504,7 +574,7 @@ export async function verifyOptionalEdgeAuth(
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireSignedIdentity || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -621,7 +691,12 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
     const normalized = key.replaceAll("_", "-");
-    if (normalized === READING_VERIFY_TRACE || normalized === "x-readerpod-import-replay") {
+    if (
+      normalized === READING_VERIFY_TRACE ||
+      normalized === "x-readerpod-import-replay" ||
+      normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
+      normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
+    ) {
       headers.delete(key);
     }
   }
@@ -1589,6 +1664,35 @@ async function translateBlocksOnce(
   return result;
 }
 
+function shouldBypassSharedTranslationCache(
+  request: Request,
+  body: { visibility_zone?: string | null; privacy_zone?: string | null; cache_bypass?: boolean }
+): boolean {
+  const headerZone = request.headers.get("X-ReaderPod-Visibility-Zone");
+  if (headerZone !== null && headerZone.trim() !== "") {
+    if (headerZone.trim().toLowerCase() !== "public") return true;
+  }
+  if (body.visibility_zone !== undefined && body.visibility_zone !== null) {
+    if (String(body.visibility_zone).trim().toLowerCase() !== "public") return true;
+  }
+  if (isPrivateVisibilityZone(body.visibility_zone ?? undefined, body.privacy_zone ?? undefined)) {
+    return true;
+  }
+  return body.cache_bypass === true;
+}
+
+function createPrivateBypassTranslationPlan(blocks: TranslationBlockInput[]): TranslationCachePlan {
+  return {
+    blockWriteKeys: new Map<string, string>(),
+    verified: new Map<string, string>(),
+    r2HitLocators: [],
+    coalescedWaiters: [],
+    missBlocks: blocks,
+    ownedInFlight: new Map<string, DeferredTranslationEntry>(),
+    cacheLookupMs: 0,
+  };
+}
+
 export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
@@ -1599,8 +1703,9 @@ export async function handleLiveBlockTranslationStream(
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
-    visibility_zone?: string;
-    privacy_zone?: string;
+    visibility_zone?: string | null;
+    privacy_zone?: string | null;
+    cache_bypass?: boolean;
     blocks?: TranslationBlockInput[];
   };
   try {
@@ -1608,16 +1713,16 @@ export async function handleLiveBlockTranslationStream(
   } catch {
     return Response.json(
       { code: "INVALID_REQUEST", message: "Invalid JSON body" },
-      { status: 400 }
+      { status: 400, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 
+  const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
   const contentFormat: TranslationContentFormat =
     body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-  const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
   const blocks = (body.blocks || [])
     .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
     .filter((b) => b.locator_id && b.text?.trim());
@@ -1644,27 +1749,31 @@ export async function handleLiveBlockTranslationStream(
       status: 200,
       headers: {
         "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
+        "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
+        "X-ReaderPod-Cache": bypassSharedCache ? "BYPASS" : "HIT",
+        ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       },
     });
   }
 
-  const plan = await resolveTranslationCacheAndSingleFlight({
-    blocks,
-    env,
-    ctx,
-    targetLang,
-    articleTitle,
-    articleContext,
-    contentFormat,
-    bypassSharedCache: isPrivate,
-  });
+  // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+  // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+  const plan = bypassSharedCache
+    ? createPrivateBypassTranslationPlan(blocks)
+    : await resolveTranslationCacheAndSingleFlight({
+        blocks,
+        env,
+        ctx,
+        targetLang,
+        articleTitle,
+        articleContext,
+        contentFormat,
+      });
 
-  const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
+  const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
   const providerModel = translationModelId(env);
-  const initialCacheHeader = isPrivate
+  const initialCacheHeader = bypassSharedCache
     ? "BYPASS"
     : plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
       ? "HIT"
@@ -1910,9 +2019,10 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
+      "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
       "X-Accel-Buffering": "no",
       "X-ReaderPod-Cache": initialCacheHeader,
+      ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
     },
   });
@@ -1930,17 +2040,18 @@ export async function handleLiveBlockTranslation(
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
-      visibility_zone?: string;
-      privacy_zone?: string;
+      visibility_zone?: string | null;
+      privacy_zone?: string | null;
+      cache_bypass?: boolean;
       blocks?: TranslationBlockInput[];
     };
+    const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
     const contentFormat: TranslationContentFormat =
       body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
-    const blocks = (body.blocks || [])
+      const blocks = (body.blocks || [])
       .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
       .filter((b) => b.locator_id && b.text?.trim());
     const providerModel = translationModelId(env);
@@ -1956,27 +2067,33 @@ export async function handleLiveBlockTranslation(
           cache_misses: 0,
           blocks: [],
         },
-        {
-          headers: {
-            "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
-            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
-          },
-        }
+        bypassSharedCache
+          ? {
+              headers: {
+                "Cache-Control": "private, no-store",
+                Vary: "Authorization",
+                "X-ReaderPod-Cache": "BYPASS",
+              },
+            }
+          : undefined
       );
     }
 
-    const plan = await resolveTranslationCacheAndSingleFlight({
-      blocks,
-      env,
-      ctx,
-      targetLang,
-      articleTitle,
-      articleContext,
-      contentFormat,
-      bypassSharedCache: isPrivate,
-    });
+    // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+    // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+    const plan = bypassSharedCache
+      ? createPrivateBypassTranslationPlan(blocks)
+      : await resolveTranslationCacheAndSingleFlight({
+          blocks,
+          env,
+          ctx,
+          targetLang,
+          articleTitle,
+          articleContext,
+          contentFormat,
+        });
 
-    const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
+    const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
     const verified = plan.verified;
     let cacheHits = plan.r2HitLocators.length;
     const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
@@ -2139,15 +2256,15 @@ export async function handleLiveBlockTranslation(
         },
         {
           headers: {
-            "X-ReaderPod-Cache": isPrivate
+            "X-ReaderPod-Cache": bypassSharedCache
               ? "BYPASS"
               : cacheMisses === 0 && cacheHits > 0
                 ? "HIT"
                 : cacheHits > 0
                   ? "PARTIAL"
                   : "MISS",
+            ...(bypassSharedCache ? { "Cache-Control": "private, no-store", Vary: "Authorization" } : {}),
             "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
-            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
           },
         }
       );
@@ -2158,12 +2275,12 @@ export async function handleLiveBlockTranslation(
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
-        { status: err.httpStatus }
+        { status: err.httpStatus, headers: { "Cache-Control": "private, no-store" } }
       );
     }
     return Response.json(
       { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
+      { status: 502, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }
@@ -2220,8 +2337,7 @@ export async function handleLiveCoReaderAsk(
       blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
-    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
-    const question = (body.question || "").trim();
+      const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
 
     const locatorAliases = new Map<string, string>();
@@ -2289,6 +2405,7 @@ export async function handleLiveCoReaderAsk(
 
     // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
+      const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
       const bucket = env.CONTENT_BUCKET;
       const canUseSummaryCache = Boolean(bucket) && !isPrivate;
       const summaryLang = responseLanguage || "default";
@@ -4303,9 +4420,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await activeRequestIdStore.run(requestId, () =>
+      let response = await activeRequestIdStore.run(requestId, () =>
         this.handleFetch(request, env, ctx, observation)
       );
+      let productPath = "";
+      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
+      catch { /* Malformed paths have already been rejected. */ }
+      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+        response = hideSignedProductFromSharedCaches(response, productPath);
+      }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
@@ -4331,7 +4454,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
-    if (endpointPath === "/v1/internal/release-ready") {
+    if (
+      endpointPath === "/v1/internal/release-ready" ||
+      endpointPath === OWNER_SESSION_PATH ||
+      endpointPath === OWNER_PAYWALL_INTERNAL_PATH ||
+      endpointPath === "/v1/library/imports/existing-readable" ||
+      endpointPath === "/v1/extended/internal" ||
+      endpointPath.startsWith("/v1/extended/internal/")
+    ) {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
     if (endpointPath === "/v1/ops/release-ready") {
@@ -4355,7 +4485,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }, { headers: releaseArrivalHeaders(request, env) });
     }
     if (url.pathname === "/v1/ops/canary") {
-      return handleOpsCanary(request, env, ctx);
+      return handleOpsCanary(request, env, ctx, () => loadOwnerPaywallForOperation(env));
     }
     if (request.method === "POST" && url.pathname === "/v1/ops/discover/prewarm") {
       // Discover V2 (2026-12-09, Issues #11 & #14, ADR-0014): Background AI pre-warming is permanently disabled.
@@ -4424,18 +4554,44 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       });
     }
 
-    if (RETIRED_EXPORT.test(endpointPath) ||
-        endpointPath === "/v1/integrations/kindle/send" ||
-        endpointPath === "/v1/integrations/sync/notion" ||
-        endpointPath === "/v1/integrations/sync/notion/import" ||
-        endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
-      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
-      return retiredIntegration();
+    let productSubject: string | undefined;
+    const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
+      endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
+      endpointPath === "/v1/integrations/sync/notion/import";
+    const isStaticRetirement = retiredIntegrationPath ||
+      (request.method === "POST" && endpointPath === "/v1/articles/classify");
+    const productOperator = hasValidWorkerSecret(request, env) &&
+      isProductOperatorRequest(request.method, endpointPath, url);
+    if (isSignedProductRoute(request.method, endpointPath) && !productOperator) {
+      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!access.ok) return access.response;
+      if (!access.userId) {
+        return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+      }
+      if (!isStaticRetirement) {
+        const admission = await checkExistingProductOwner(request, env, verifiedApiUserId);
+        if (admission === "denied") {
+          return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+        }
+        if (admission !== "active") return Response.json({code:"account_access_unavailable"}, {status: 503});
+      }
+      productSubject = access.userId;
     }
+
+    const ownerPolicy = needsOwnerPaywall(endpointPath) ? await loadOwnerPaywallForOperation(env) : null;
+    return withOwnerPaywallSnapshot(ownerPolicy, () => this.handleAdmittedFetch(
+      request, env, ctx, url, endpointPath, retiredIntegrationPath,
+      verifiedApiUserId, productSubject, observation,
+    ));
+  },
+
+  async handleAdmittedFetch(
+    request: Request, env: Env, ctx: ExecutionContext, url: URL, endpointPath: string,
+    retiredIntegrationPath: boolean, verifiedApiUserId: string | undefined,
+    productSubject: string | undefined, observation?: DiscoverResponseObservation,
+  ): Promise<Response> {
+    if (retiredIntegrationPath) return retiredIntegration();
+    if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const requestedTemplate = url.searchParams.get("template") || "welcome";
@@ -4535,6 +4691,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       return handleLiveCoReaderAsk(request, env, true, ctx);
     }
+    const synthesizeAuthorizedClip = (clip: Request) => handleCachedTtsSynthesize(clip, env, ctx, forwarded =>
+      fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
+        pathname: "/v1/reader-audio/audio/synthesize",
+        verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+      })));
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
@@ -4543,16 +4704,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "tts");
       if (limited) return limited;
-      return handleCachedTtsSynthesize(request, env, ctx, (forwarded) =>
-        fetchDjangoContainer(
-          env,
-          buildContainerForwardRequest(forwarded, {
-            pathname: "/v1/reader-audio/audio/synthesize",
-            verifiedApiUserId,
-            workerSecret: getConfiguredWorkerSecret(env),
-          })
-        )
-      );
+      return synthesizeAuthorizedClip(request);
     }
     if (
       request.method === "GET" &&
@@ -4570,7 +4722,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           voicePreviewMatch[1],
           env,
           ctx,
-          (synthReq) => handleCachedTtsSynthesize(synthReq, env, ctx)
+          (synthReq) => {
+            const headers = new Headers(synthReq.headers);
+            const authorization = request.headers.get("Authorization");
+            if (authorization) headers.set("Authorization", authorization);
+            return synthesizeAuthorizedClip(new Request(synthReq, {headers}));
+          }
         );
       }
     }
@@ -4704,11 +4861,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "GET" &&
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
-      const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
-      const forceCatalogSync =
-        refreshParam === "catalog" ||
-        url.searchParams.get("force_sync") === "1" ||
-        url.searchParams.get("force_sync") === "true";
+      const forceCatalogSync = isRetiredCatalogRefresh(endpointPath, url);
       if (forceCatalogSync && !hasValidWorkerSecret(request, env)) {
         return Response.json(
           {
@@ -4723,7 +4876,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
         });
       }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedDiscoverUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
@@ -4827,7 +4980,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
               const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
               if (recommendationKeys && Array.isArray(payload.cards)) {
-                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], recommendationKeys);
+                payload.cards = finalDiscoverRecommendations(
+                  payload.cards as ExposureCard[],
+                  recommendationKeys,
+                  selection.operatingPolicy,
+                );
                 payload.items = payload.cards;
               }
               // A backend continuation promises another candidate window, not
@@ -4864,7 +5021,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -4926,15 +5083,61 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = productSubject;
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
     }
-    // Only in-process Library import can call this authenticated backend read.
-    if (url.pathname === "/v1/library/imports/existing-readable" ||
-        url.pathname === "/v1/library/imports/existing-readable/") {
-      return new Response(null, { status: 404 });
+    if (
+      url.pathname === "/v1/discover/catalog/operating-policy" ||
+      url.pathname.startsWith("/v1/discover/catalog/operating-policy/")
+    ) {
+      const hasUserContext =
+        Boolean(verifiedApiUserId) ||
+        Boolean((request.headers.get("Authorization") || "").trim()) ||
+        Boolean((request.headers.get("X-ReaderPod-Api-User-Id") || "").trim());
+      if (!hasValidWorkerSecret(request, env) || hasUserContext) {
+        if (request.method === "POST" && (env.DJANGO_BACKEND || containerFetchOverride)) {
+          return fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(request, {
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          );
+        }
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Service authentication required for operating policy." },
+          { status: 401, headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
+      const upstream = await fetchDjangoContainer(
+        env,
+        buildContainerForwardRequest(request, {
+          attachWorkerSecret: true,
+          workerSecret: getConfiguredWorkerSecret(env),
+        })
+      );
+      if (request.method === "POST" && upstream.status === 200) {
+        invalidateDiscoverOperatingPolicyCache(env.CONTENT_BUCKET);
+        try {
+          const parsed = (await upstream.clone().json()) as { policy?: unknown };
+          if (parsed && typeof parsed === "object" && parsed.policy) {
+            const validated = parseDiscoverOperatingPolicy(parsed.policy);
+            if (env.CONTENT_BUCKET) {
+              await env.CONTENT_BUCKET.put(
+                DISCOVER_OPERATING_POLICY_R2_KEY,
+                canonicalPolicyJson(validated),
+                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+              );
+              cacheDiscoverOperatingPolicy(env.CONTENT_BUCKET, validated);
+            }
+          }
+        } catch {
+          // PostgreSQL commit remains authoritative; next fresh read will reconcile.
+        }
+      }
+      return upstream;
     }
     if (
       request.method === "POST" &&
@@ -4988,6 +5191,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    if (controller.cron?.trim() && controller.cron.trim() !== "*/15 * * * *") return;
+    return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env),
+      () => this.handleScheduledOperation(controller, env, ctx));
+  },
+
+  async handleScheduledOperation(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const scheduledDate = new Date(controller.scheduledTime || Date.now());
     const scheduledIso = scheduledDate.toISOString();
     const todayUtc = scheduledIso.slice(0, 10);
@@ -5079,6 +5288,33 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
   },
 
   async queue(
+    batch: MessageBatch<
+      | IngestionQueueMessage
+      | JevRefreshMessage
+      | ReadingJob
+      | DailyReadingJob
+      | ManualDiscoverCollectionMessage
+      | FirecrawlOperatorJob
+      | EditorialBackfillMessage
+      | AuthorSyncMessage
+      | AuthorJevMessage
+      | FreeRefreshMessage
+      | DiscoverPrewarmQueueMessage
+      | AuthorEnrichQueueMessage
+      | AuthorColdStartQueueMessage
+      | PublisherBrandEnrichQueueMessage
+      | DiscoverMetadataEnrichQueueMessage
+      | DiscoverCatalogPgSyncQueueMessage
+      | DiscoverUserSignalQueueMessage
+    >,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env),
+      () => this.handleQueueOperation(batch, env, ctx));
+  },
+
+  async handleQueueOperation(
     batch: MessageBatch<
       | IngestionQueueMessage
       | JevRefreshMessage

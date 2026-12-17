@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import OSLog
 import ReaderPodCore
@@ -121,17 +120,6 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
 
 public enum LiveWebArticleExtractor {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveWebArticleExtractor")
-    /// Dedicated non-retrying HTTP client for Edge `/v1/extract` so deterministic upstream publisher
-    /// blocks (HTTP 403/404 -> 502) fail over immediately to on-device extraction without amplifying
-    /// 3x retries or impacting `ResilientHTTPClient.shared`.
-    private static let edgeExtractHTTPClient = ResilientHTTPClient(
-        configuration: ResilientHTTPClientConfiguration(
-            defaultTimeout: 20,
-            maxRetries: 0,
-            circuitBreakerFailureThreshold: 10,
-            circuitBreakerCooldownSeconds: 15
-        )
-    )
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -269,6 +257,24 @@ public enum LiveWebArticleExtractor {
             return .failure(.invalidURL)
         }
 
+        do {
+            let lease = try await LiveServicesManager.requireProductAdmission()
+            let result = try await ReaderPodProductRequest.withCurrentAdmission({
+                await LiveServicesManager.hasProductAdmission(lease)
+            }) {
+                try await fetchAndExtractForAdmittedSession(url: url, lease: lease)
+            }
+            return result
+        } catch let error as URLError where error.code == .userAuthenticationRequired {
+            return .failure(.httpStatus(401))
+        } catch {
+            return .failure(.networkFailure(error.localizedDescription))
+        }
+    }
+
+    private static func fetchAndExtractForAdmittedSession(
+        url: URL, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> Result<ExtractedWebArticle, ExtractionError> {
         // 1. Direct audio file URLs (.mp3, .m4a, .wav, .aac) — avoid downloading full media payload.
         if isDirectAudioURL(url) {
             return .success(makeDirectAudioArticle(url: url))
@@ -296,32 +302,9 @@ public enum LiveWebArticleExtractor {
             return .success(xArticle)
         }
 
-        // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared this webpage directly from Safari, keep the capture intact until extraction finishes
-        // (only deleting in `defer`) so Edge `/v1/extract` and local fallback can both read it.
-        let capturedSafariHTML = readCapturedSafariHTML(for: url)
-        defer {
-            if capturedSafariHTML != nil {
-                deleteCapturedSafariHTML(for: url)
-            }
-        }
-        if let capturedHTML = capturedSafariHTML {
-            if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
-                if edgeFromCapture.fallbackReason == "publisher_restricted" {
-                    return .failure(.publisherRestricted)
-                }
-                return .success(edgeFromCapture)
-            }
-            if containsPublisherAccessWall(capturedHTML) { return .failure(.publisherRestricted) }
-            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-               fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
-                return .success(fromCapture)
-            }
-        }
-
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
         // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
-        if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
+        if let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease) {
             if edgeExtracted.fallbackReason == "publisher_restricted" {
                 return .failure(.publisherRestricted)
             }
@@ -329,6 +312,7 @@ public enum LiveWebArticleExtractor {
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
+        guard await LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -410,12 +394,13 @@ public enum LiveWebArticleExtractor {
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
     /// Returns `nil` on network error, non-HTML content (e.g. RSS/audio 422), or empty blocks so callers fall back locally.
-    private static func extractViaEdgeWorker(url: URL, html: String?) async -> ExtractedWebArticle? {
+    private static func extractViaEdgeWorker(
+        url: URL, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> ExtractedWebArticle? {
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extract")
 
         struct EdgeExtractRequest: Encodable {
             let url: String
-            let html: String?
         }
 
         struct EdgeExtractBlock: Decodable {
@@ -472,14 +457,13 @@ public enum LiveWebArticleExtractor {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let bearerToken = try? await ClerkAuthTokenProvider().bearerToken(), !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
             request.httpBody = try JSONEncoder().encode(
-                EdgeExtractRequest(url: url.absoluteString, html: html)
+                EdgeExtractRequest(url: url.absoluteString)
             )
 
-            let (data, response) = try await edgeExtractHTTPClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .extract, expectedLease: lease
+            )
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -771,6 +755,10 @@ public enum LiveWebArticleExtractor {
                 projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
                 projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .userAuthenticationRequired || error.code == .cancelled {
+            throw error
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
@@ -2615,58 +2603,6 @@ public enum LiveWebArticleExtractor {
     }
 
     // MARK: - HTML Extraction
-
-    private static func safariCaptureFileURLs(for url: URL) -> [URL] {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.app.readerpod.shared"
-        ) else { return [] }
-        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        var keys: [String] = [
-            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.query = nil
-            comps.fragment = nil
-            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !keys.contains(canonical) {
-                keys.append(canonical)
-            }
-        }
-        return keys.map { key in
-            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            return capturesDir.appending(path: "\(digest).html")
-        }
-    }
-
-    public static func hasCapturedSafariHTML(for url: URL) -> Bool {
-        safariCaptureFileURLs(for: url).contains { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func readCapturedSafariHTML(for url: URL) -> String? {
-        for fileURL in safariCaptureFileURLs(for: url) {
-            if let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty {
-                return html
-            }
-        }
-        return nil
-    }
-
-    private static func deleteCapturedSafariHTML(for url: URL) {
-        for fileURL in safariCaptureFileURLs(for: url) where FileManager.default.fileExists(atPath: fileURL.path) {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-    }
-
-    /// Extracts a Safari Share Extension DOM capture for the given URL if present, deleting it only on success.
-    public static func consumeAndExtractCapturedSafariHTML(for url: URL) -> ExtractedWebArticle? {
-        guard let html = readCapturedSafariHTML(for: url),
-              let extracted = extractHTML(html: html, baseURL: url),
-              extracted.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 else {
-            return nil
-        }
-        deleteCapturedSafariHTML(for: url)
-        return extracted
-    }
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
     public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {

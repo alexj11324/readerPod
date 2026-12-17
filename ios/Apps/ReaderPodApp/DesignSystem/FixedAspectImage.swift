@@ -137,6 +137,7 @@ public final class RemoteImageCache: @unchecked Sendable {
         for url: URL,
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
     ) -> UIImage? {
+        guard !LiveServicesManager.isFirstPartyAPILocation(url) else { return nil }
         let exactKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
         if let exact = memoryCache.object(forKey: CacheKeyBox(exactKey)) {
             return exact
@@ -182,6 +183,9 @@ public final class RemoteImageCache: @unchecked Sendable {
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
         bypassCache: Bool = false
     ) async -> ImageLoadOutcome {
+        if LiveServicesManager.isFirstPartyAPILocation(url) {
+            return await loadSignedArtwork(url: url, maxPixelSize: maxPixelSize)
+        }
         if !bypassCache, let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
             return ImageLoadOutcome(image: mem, cacheSource: .memory, errorCategory: nil)
         }
@@ -313,6 +317,27 @@ public final class RemoteImageCache: @unchecked Sendable {
             request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
         }
         return request
+    }
+
+    private func loadSignedArtwork(url: URL, maxPixelSize: Int) async -> ImageLoadOutcome {
+        do {
+            guard let lease = await LiveServicesManager.productReadLease else {
+                throw URLError(.userAuthenticationRequired)
+            }
+            let request = makeImageRequest(fetchURL: url, refererURL: nil, bypassCache: true)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .artwork)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("image/") == true,
+                  let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize),
+                  await LiveServicesManager.productReadLease == lease, !Task.isCancelled else {
+                throw URLError(.badServerResponse)
+            }
+            return .init(image: image, cacheSource: .network, errorCategory: nil, httpStatus: http.statusCode)
+        } catch {
+            return .init(image: nil, cacheSource: .network,
+                         errorCategory: ReliabilityErrorCategory.classify(error),
+                         detailedErrorCategory: FeedRefreshErrorCategory.classify(error))
+        }
     }
 
     private func loadFromDiskOrNetwork(

@@ -1,20 +1,28 @@
+import hashlib
 import io
 import json
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from django.test import Client
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.audio.service import audio_store
+from apps.extended.service import document_binary_store
 from apps.extraction.models import TranscriptDocument
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import build_r2_content_key, content_store
+from apps.library.storage import article_content_repo, build_r2_content_key, content_store
 from apps.sync.models import (
     EntitlementEvent,
+    ErasureAuditReceipt,
     ErasureRequest,
     ExportJob,
     Highlight,
@@ -24,7 +32,15 @@ from apps.sync.models import (
     SyncChangeLog,
     SyncCursor,
 )
-from apps.sync.service import export_archive_store
+from apps.sync.service import _purge_owner_application_storage, export_archive_store
+from apps.translation.models import (
+    TranslationArtifact,
+    TranslationJob,
+    TranslationQuotaLedger,
+    TranslationSegment,
+    UserLanguagePreference,
+)
+from apps.translation.service import build_r2_translation_key
 
 
 def _auth(token: str, **extra: str) -> dict[str, str]:
@@ -977,27 +993,103 @@ def test_personal_data_export_builds_valid_json_markdown_opml_zip(sync_client, s
         assert "Key takeaway for distributed sync." in md
 
 
+def _seed_translation_bundle(
+    *,
+    article: CanonicalArticle,
+    visibility_zone: str,
+    owner: UserProfile | None,
+    translated_text: str,
+) -> tuple[TranslationArtifact, list[str]]:
+    raw_key = build_r2_translation_key(
+        article_id=article.id,
+        content_version=article.content_version,
+        target_lang="zh-Hans",
+        visibility_zone=visibility_zone,
+        owner_user_id=owner.id if owner else None,
+    )
+    artifact = TranslationArtifact.objects.create(
+        article=article,
+        content_version=article.content_version,
+        source_lang="en",
+        target_lang="zh-Hans",
+        visibility_zone=visibility_zone,
+        owner_user=owner,
+        prompt_version="v1",
+        status=TranslationArtifact.Status.COMPLETED,
+        r2_translation_key=raw_key,
+    )
+    blocks = [
+        {
+            "locator_id": "blk_v1_0000_a1b2c3d4",
+            "segment_index": 0,
+            "status": "completed",
+            "is_passthrough": False,
+            "translated_text": translated_text,
+            "translated_rich_spans": [],
+        }
+    ]
+    TranslationSegment.objects.create(
+        artifact=artifact,
+        segment_index=0,
+        locator_ids=["blk_v1_0000_a1b2c3d4"],
+        translated_blocks=blocks,
+        status=TranslationSegment.Status.COMPLETED,
+    )
+    article_content_repo.write_translation_content(artifact, translated_blocks=blocks, save_artifact=True)
+    if owner is not None:
+        TranslationJob.objects.create(
+            idempotency_key=f"idem-tr-{uuid4().hex[:12]}",
+            user=owner,
+            article=article,
+            artifact=artifact,
+            target_lang="zh-Hans",
+            status=TranslationArtifact.Status.COMPLETED,
+        )
+    return artifact, [raw_key, artifact.r2_markdown_key, artifact.r2_sidecar_key]
+
+
 @pytest.mark.django_db
-def test_verifiable_permanent_account_erasure_purges_zone_bc_and_preserves_zone_a(
-    sync_client, sync_users
-):
+def test_owner_storage_purge_clears_only_target_account_translations_and_files(sync_users):
     alice = sync_users["alice"]
     bob = sync_users["bob"]
 
-    # Zone A public article (must survive Alice's erasure!)
+    # 1. Zone A public article + public shared translation (MUST survive Alice's purge!)
     pub_article, _ = _seed_library_item(
         alice,
         title="Public Shared Article",
         url="https://public.example.com/shared",
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
     )
-    # Zone C private article + private transcript (must be 100% purged!)
+    pub_translation, pub_tr_keys = _seed_translation_bundle(
+        article=pub_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner=None,
+        translated_text="公共目录共享译文",
+    )
+
+    # 2. Alice Zone C private article, private translations (on BOTH private AND public articles),
+    #    quota/preference rows, transcript, highlights, export ZIP, PDF/EPUB originals, private audio.
     priv_article, priv_item = _seed_library_item(
         alice,
         title="Alice Private Capture",
-        url="https://private.example.com/capture",
+        url="https://private.example.com/alice-capture",
         visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
     )
+    alice_priv_tr, alice_priv_tr_keys = _seed_translation_bundle(
+        article=priv_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=alice,
+        translated_text="爱丽丝私有文章译文",
+    )
+    alice_pub_override_tr, alice_pub_override_keys = _seed_translation_bundle(
+        article=pub_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=alice,
+        translated_text="爱丽丝针对公开文章的个人译文",
+    )
+    TranslationQuotaLedger.objects.create(user=alice, period_key="2026-12", input_tokens=100, output_tokens=80)
+    UserLanguagePreference.objects.create(user=alice, default_reader_mode="bilingual")
+
     priv_transcript_key = f"private/{alice.id}/{priv_article.id}/transcript.json"
     content_store.put_json(priv_transcript_key, {"segments": []})
     TranscriptDocument.objects.create(
@@ -1016,65 +1108,279 @@ def test_verifiable_permanent_account_erasure_purges_zone_bc_and_preserves_zone_
         end_offset=5,
         quoted_text="Focus",
     )
-    # Also create an export archive under exports/<alice.id>/
-    export_archive_store.put_bytes(f"exports/{alice.id}/old-export.zip", b"PK\x03\x04dummy")
+    export_archive_store.put_bytes(f"exports/{alice.id}/old-export.zip", b"PK\x03\x04alice")
+    alice_pdf = f"private/{alice.id}/pdfs/{uuid4()}.pdf"
+    alice_epub = f"private/{alice.id}/epubs/{uuid4()}.epub"
+    alice_audio = f"private/{alice.id}/audio/{uuid4()}/0.m4a"
+    document_binary_store.put_bytes(alice_pdf, b"synthetic-alice-pdf")
+    document_binary_store.put_bytes(alice_epub, b"synthetic-alice-epub")
+    audio_store.put_bytes(alice_audio, b"synthetic-alice-audio")
 
-    # Wrong confirmation phrase -> 400
-    bad = sync_client.post(
-        "/account/erasure-requests",
-        json={"confirmation_phrase": "delete", "recent_auth_token": "fresh-step-up-token-123"},
-        headers=_auth("tok-alice"),
+    # 3. Bob Zone C private article, private translation, quota, preference, files (MUST remain untouched!)
+    bob_article, bob_item = _seed_library_item(
+        bob,
+        title="Bob Private Capture",
+        url="https://private.example.com/bob-capture",
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
     )
-    assert bad.status_code == 400
+    bob_tr, bob_tr_keys = _seed_translation_bundle(
+        article=bob_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=bob,
+        translated_text="鲍勃私有文章译文",
+    )
+    TranslationQuotaLedger.objects.create(user=bob, period_key="2026-12", input_tokens=50, output_tokens=40)
+    UserLanguagePreference.objects.create(user=bob, default_reader_mode="full_translation")
+    export_archive_store.put_bytes(f"exports/{bob.id}/bob-export.zip", b"PK\x03\x04bob")
+    bob_pdf = f"private/{bob.id}/pdfs/{uuid4()}.pdf"
+    bob_audio = f"private/{bob.id}/audio/{uuid4()}/0.m4a"
+    document_binary_store.put_bytes(bob_pdf, b"synthetic-bob-pdf")
+    audio_store.put_bytes(bob_audio, b"synthetic-bob-audio")
 
-    # Valid erasure request -> 202 with receipt & exact deleted R2 prefixes
+    # 4. Unattributable historical shared cache entry (MUST NOT be touched by per-owner purge!)
+    historical_cache_key = "cache/translations/v2/zh-Hans/unattributed-legacy-entry.json"
+    content_store.put_json(historical_cache_key, {"translated_text": "历史共享缓存"})
+
     alice_id = alice.id
-    resp = sync_client.post(
-        "/account/erasure-requests",
-        json={
-            "confirmation_phrase": "DELETE MY ACCOUNT",
-            "recent_auth_token": "fresh-step-up-token-123",
-        },
-        headers=_auth("tok-alice"),
-    )
-    assert resp.status_code == 202
-    data = resp.json()
-    assert data["status"] == "completed"
-    receipt_token = data["receipt_token"]
-    assert receipt_token
-    receipt = data["receipt"]
-    assert receipt["r2_verified_empty"] is True
-    assert receipt["clerk_deleted"] is True
-    assert receipt["deleted_r2_prefixes"] == [f"private/{alice_id}/", f"exports/{alice_id}/"]
-    assert receipt["r2_objects_deleted"] == 3  # private article json + transcript json + export zip
+    report = _purge_owner_application_storage(user=alice)
 
-    # Verify Postgres Zone B & Zone C rows are gone
+    assert report.r2_verified_empty is True
+    assert report.deleted_r2_prefixes == [f"private/{alice_id}/", f"exports/{alice_id}/"]
+    assert report.pg_rows_deleted["user_profile"] == 1
+    assert report.pg_rows_deleted["private_translations"] == 2
+    assert report.pg_rows_deleted["private_translation_segments"] == 2
+    assert report.pg_rows_deleted["translation_jobs"] == 2
+    assert report.pg_rows_deleted["translation_quota_ledgers"] == 1
+    assert report.pg_rows_deleted["user_language_preferences"] == 1
+    assert report.r2_objects_deleted == 12  # article + 6 translation objs + transcript + export + pdf + epub + audio
+
+    # Alice's PG rows & R2/local objects are 100% gone
     assert not UserProfile.objects.filter(id=alice_id).exists()
     assert not LibraryItem.objects.filter(user_id=alice_id).exists()
     assert not Highlight.objects.filter(user_id=alice_id).exists()
     assert not CanonicalArticle.objects.filter(id=priv_article.id).exists()
     assert not TranscriptDocument.objects.filter(owner_user_id=alice_id).exists()
+    assert not TranslationArtifact.objects.filter(id__in=[alice_priv_tr.id, alice_pub_override_tr.id]).exists()
+    assert not TranslationSegment.objects.filter(artifact_id__in=[alice_priv_tr.id, alice_pub_override_tr.id]).exists()
+    assert not TranslationJob.objects.filter(user_id=alice_id).exists()
+    assert not TranslationQuotaLedger.objects.filter(user_id=alice_id).exists()
+    assert not UserLanguagePreference.objects.filter(user_id=alice_id).exists()
+    assert all(content_store.get_text(k) is None for k in alice_priv_tr_keys + alice_pub_override_keys)
+    assert document_binary_store.get_bytes(alice_pdf) is None
+    assert document_binary_store.get_bytes(alice_epub) is None
+    assert audio_store.get_bytes(alice_audio) is None
+    assert export_archive_store.list_prefix(f"exports/{alice_id}/") == []
 
-    # Verify Zone A public article & R2 content and Bob's account are untouched!
+    # Bob's account, translations, files, and exports are 100% untouched
+    assert UserProfile.objects.filter(id=bob.id).exists()
+    assert LibraryItem.objects.filter(id=bob_item.id, user=bob).exists()
+    assert CanonicalArticle.objects.filter(id=bob_article.id, owner_user=bob).exists()
+    assert content_store.get_json(bob_article.r2_content_key) is not None
+    assert TranslationArtifact.objects.filter(id=bob_tr.id, owner_user=bob).exists()
+    assert TranslationSegment.objects.filter(artifact_id=bob_tr.id).exists()
+    assert TranslationJob.objects.filter(user=bob).count() == 1
+    assert TranslationQuotaLedger.objects.filter(user=bob).count() == 1
+    assert UserLanguagePreference.objects.filter(user=bob).exists()
+    assert all(content_store.get_text(k) is not None for k in bob_tr_keys)
+    assert document_binary_store.get_bytes(bob_pdf) == b"synthetic-bob-pdf"
+    assert audio_store.get_bytes(bob_audio) == b"synthetic-bob-audio"
+    assert export_archive_store.get_bytes(f"exports/{bob.id}/bob-export.zip") == b"PK\x03\x04bob"
+
+    # Public Zone A article, public translation, and historical shared cache are 100% untouched
     assert CanonicalArticle.objects.filter(id=pub_article.id).exists()
     assert content_store.get_json(pub_article.r2_content_key) is not None
-    assert UserProfile.objects.filter(id=bob.id).exists()
+    assert TranslationArtifact.objects.filter(id=pub_translation.id, owner_user__isnull=True).exists()
+    assert TranslationSegment.objects.filter(artifact_id=pub_translation.id).exists()
+    assert all(content_store.get_text(k) is not None for k in pub_tr_keys)
+    assert content_store.get_json(historical_cache_key) == {"translated_text": "历史共享缓存"}
 
-    # Verify post-deletion receipt polling works without Clerk JWT via receipt_token
-    poll = sync_client.get(
-        f"/account/erasure-requests/{data['job_id']}",
-        query_params={"receipt_token": receipt_token},
-    )
-    assert poll.status_code == 200
-    assert poll.json()["receipt"]["receipt_id"] == receipt["receipt_id"]
-    assert ErasureRequest.objects.get(id=data["job_id"]).clerk_user_id == ""
+    # Storage purge helper NEVER fabricates ErasureRequest or ErasureAuditReceipt rows
+    assert not ErasureRequest.objects.exists()
+    assert not ErasureAuditReceipt.objects.exists()
 
-    # Wrong receipt token -> 404
-    bad_poll = sync_client.get(
-        f"/account/erasure-requests/{data['job_id']}",
-        query_params={"receipt_token": "invalid-token"},
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("remaining_store", ["content", "original", "export", "audio"])
+def test_owner_storage_purge_fails_closed_when_owner_keys_remain(sync_users, monkeypatch, remaining_store):
+    owner = sync_users["alice"]
+    article, item = _seed_library_item(owner, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    tr, _ = _seed_translation_bundle(
+        article=article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=owner,
+        translated_text="残留校验译文",
     )
-    assert bad_poll.status_code == 404
+    original_key = f"private/{owner.id}/epubs/{uuid4()}.epub"
+    export_key = f"exports/{owner.id}/residual.zip"
+    audio_key = f"private/{owner.id}/audio/{uuid4()}/0.m4a"
+
+    if remaining_store == "content":
+        monkeypatch.setattr(content_store, "delete_prefix", lambda prefix: 0)
+    elif remaining_store == "original":
+        document_binary_store.put_bytes(original_key, b"synthetic-undrained-original")
+        monkeypatch.setattr(document_binary_store, "delete_local_prefix", lambda prefix: 0)
+    elif remaining_store == "export":
+        export_archive_store.put_bytes(export_key, b"PK\x03\x04residual")
+        monkeypatch.setattr(export_archive_store, "delete_prefix", lambda prefix: 0)
+    else:
+        audio_store.put_bytes(audio_key, b"synthetic-undrained-audio")
+        monkeypatch.setattr(audio_store, "delete_local_prefix", lambda prefix: 0)
+
+    with pytest.raises(RuntimeError, match="could not be verified empty"):
+        _purge_owner_application_storage(user=owner)
+
+    # PostgreSQL transaction MUST have rolled back cleanly (zero partial deletion, zero false receipt)
+    assert UserProfile.objects.filter(id=owner.id).exists()
+    assert LibraryItem.objects.filter(id=item.id, user=owner).exists()
+    assert TranslationArtifact.objects.filter(id=tr.id, owner_user=owner).exists()
+    assert TranslationSegment.objects.filter(artifact_id=tr.id).exists()
+    assert not ErasureAuditReceipt.objects.exists()
+
+
+@pytest.mark.django_db
+def test_public_erasure_endpoints_hold_non_destructively_and_never_reissue_unverified_receipts(
+    sync_client, sync_users
+):
+    owner = sync_users["alice"]
+    article, item = _seed_library_item(owner, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    tr, tr_keys = _seed_translation_bundle(
+        article=article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=owner,
+        translated_text="保留中的译文",
+    )
+    old_job = ErasureRequest.objects.create(
+        user_id=owner.id,
+        status=ErasureRequest.Status.COMPLETED,
+        receipt_token_hash=hashlib.sha256(b"fixture-prior-receipt").hexdigest(),
+    )
+    ErasureAuditReceipt.objects.create(
+        erasure_request_id=old_job.id,
+        user_id_sha256="0" * 64,
+        r2_verified_empty=True,
+        clerk_deleted=True,
+    )
+
+    route = "/account/erasure-requests"
+    payload = {"confirmation_phrase": "DELETE MY ACCOUNT"}
+    headers = _auth("tok-alice")
+
+    # Unauthenticated requests rejected
+    assert sync_client.post(route, json=payload).status_code == 401
+    assert sync_client.get(f"{route}/{old_job.id}").status_code == 401
+    assert sync_client.get(f"{route}/{old_job.id}?receipt_token=fixture-prior-receipt").status_code == 401
+
+    # Wrong confirmation phrase -> 400
+    bad = sync_client.post(route, json={"confirmation_phrase": "delete"}, headers=headers)
+    assert bad.status_code == 400
+    assert bad["Cache-Control"] == "private, no-store"
+    assert bad["Vary"] == "Authorization"
+
+    # Valid authenticated request -> non-cacheable 503 hold with zero deletion & zero receipt
+    held = sync_client.post(route, json=payload, headers=headers)
+    assert held.status_code == 503
+    assert held["Cache-Control"] == "private, no-store"
+    assert held["Vary"] == "Authorization"
+    assert held.json()["error_code"] == "account_erasure_unavailable"
+    assert "receipt" not in held.json()
+
+    # Legacy status polling with auth still returns 503 and NEVER leaks/reissues historical receipts
+    for poll_resp in (
+        sync_client.get(f"{route}/{old_job.id}", headers=headers),
+        sync_client.get(f"{route}/{old_job.id}?receipt_token=fixture-prior-receipt", headers=headers),
+        sync_client.get(f"{route}/{old_job.id}", headers=_auth("tok-bob")),
+    ):
+        assert poll_resp.status_code == 503
+        assert poll_resp["Cache-Control"] == "private, no-store"
+        assert poll_resp["Vary"] == "Authorization"
+        assert poll_resp.json()["error_code"] == "account_erasure_unavailable"
+        assert "receipt" not in poll_resp.json()
+
+    # Owner's account, library, and translations remain 100% untouched
+    assert UserProfile.objects.filter(id=owner.id).exists()
+    assert LibraryItem.objects.filter(id=item.id, user=owner).exists()
+    assert TranslationArtifact.objects.filter(id=tr.id, owner_user=owner).exists()
+    assert all(content_store.get_text(k) is not None for k in tr_keys)
+    assert ErasureAuditReceipt.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_public_erasure_endpoints_never_auto_provision_missing_profile(sync_users, settings, monkeypatch):
+    owner = sync_users["alice"]
+    settings.WORKER_SHARED_SECRET = "synthetic-erasure-worker-secret"
+    settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
+    settings.CLERK_ISSUER = "https://fixture.invalid"
+    settings.CLERK_AUDIENCE = "readerpod-fixture"
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
+
+    def sign(subject: str) -> str:
+        return jwt.encode(
+            {
+                "iss": settings.CLERK_ISSUER,
+                "aud": settings.CLERK_AUDIENCE,
+                "sub": subject,
+                "sid": f"session-{subject}",
+                "exp": int(timezone.now().timestamp()) + 300,
+            },
+            key,
+            algorithm="RS256",
+        )
+
+    app = Client()
+    unprovisioned_sub = "clerk_unprovisioned_erasure_fixture"
+    body = json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"})
+
+    # 1. Valid Worker-forwarded headers for an unprovisioned subject -> 401, ZERO profile created
+    worker_resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={
+            "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+            "X-ReaderPod-Api-User-Id": unprovisioned_sub,
+        },
+    )
+    assert worker_resp.status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id=unprovisioned_sub).exists()
+
+    # 2. Valid Worker header for unprovisioned subject MUST NOT fall through to another Bearer token
+    mixed_resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={
+            "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+            "X-ReaderPod-Api-User-Id": unprovisioned_sub,
+            "Authorization": f"Bearer {sign(owner.clerk_user_id)}",
+        },
+    )
+    assert mixed_resp.status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id=unprovisioned_sub).exists()
+
+    # 3. Valid Clerk RS256 Bearer JWT for an unprovisioned subject -> 401, ZERO profile created
+    jwt_resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {sign(unprovisioned_sub)}"},
+    )
+    assert jwt_resp.status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id=unprovisioned_sub).exists()
+
+    # 4. Existing owner with valid Clerk RS256 Bearer JWT -> truthful non-cacheable 503 hold
+    existing_resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {sign(owner.clerk_user_id)}"},
+    )
+    assert existing_resp.status_code == 503
+    assert existing_resp["Cache-Control"] == "private, no-store"
+    assert existing_resp["Vary"] == "Authorization"
+    assert existing_resp.json()["error_code"] == "account_erasure_unavailable"
 
 
 @pytest.mark.django_db

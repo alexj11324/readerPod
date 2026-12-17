@@ -1,17 +1,13 @@
-"""Projected Discover owner paywall policy, independent of extraction.
+"""Read-only owner policy overlay, separate from extraction and origin rights."""
 
-After database approval is mounted, this build artifact may only be
-generated from that authority.
-"""
-
-import json
 import re
 from collections.abc import Collection
-from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 from django.db.models import Q, QuerySet
+
+from apps.discovery.owner_paywall_snapshot import current_owner_paywall_domains
 
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -30,13 +26,8 @@ def validate_owner_paywall_projection(value: object) -> frozenset[str]:
     return frozenset(domains)
 
 
-DISCOVER_OWNER_PAYWALL_DOMAINS = validate_owner_paywall_projection(
-    json.loads(Path(__file__).with_name("discover_owner_paywall.json").read_text(encoding="utf-8"))
-)
-
-
 def discover_owner_paywall_held(url_or_host: str, policy: Collection[str] | None = None) -> bool:
-    domains = DISCOVER_OWNER_PAYWALL_DOMAINS if policy is None else policy
+    domains = current_owner_paywall_domains() if policy is None else policy
     raw = (url_or_host or "").strip()
     if not raw:
         return False
@@ -75,7 +66,7 @@ def source_polling_disposition(
 
 def exclude_owner_paywall_domains(rows: QuerySet, policy: Collection[str] | None = None) -> QuerySet:
     """One projection applies to SQL recall too, before any rank/page limit."""
-    domains = DISCOVER_OWNER_PAYWALL_DOMAINS if policy is None else policy
+    domains = current_owner_paywall_domains() if policy is None else policy
     for domain in sorted(domains):
         host = re.escape(domain)
         rows = rows.exclude(

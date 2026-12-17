@@ -77,7 +77,7 @@ class _FailIfCalledFirecrawl:
 def test_only_the_owner_projection_decides_publisher_handoff(monkeypatch):
     from apps.discovery import metadata_policy
 
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({"held.example.org"}))
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"held.example.org"}))
     monkeypatch.setenv("PAYWALL_ALLOWLIST_DOMAINS", "held.example.org")
     assert DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS == frozenset()
     for name in ("held.example.org", "www.held.example.org"):
@@ -157,6 +157,9 @@ def test_extraction_service_short_circuits_owner_held_urls_with_zero_fetches(
     url,
     expected_domain,
 ):
+    from apps.discovery import metadata_policy
+
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)
     monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
     monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)

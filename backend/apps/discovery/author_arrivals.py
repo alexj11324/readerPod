@@ -23,6 +23,7 @@ from apps.discovery.models import (
     DiscoverySource,
     PublisherProfile,
 )
+from apps.discovery.owner_paywall_snapshot import with_owner_paywall_operation
 from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
 from apps.discovery.registry import (
     SUBSTACK_RSS_LAYER,
@@ -136,6 +137,7 @@ def _site_scope(domain: str, field: str) -> Q:
     )
 
 
+@with_owner_paywall_operation
 def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFeedDirectory:
     """Project existing channels only, with a fixed number of registry queries.
 
@@ -260,7 +262,7 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
         ):
             active[source.feed_url] = source
 
-    excluded = metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS | get_extraction_blocklist_domains(withdrawn)
+    excluded = metadata_policy.current_owner_paywall_domains() | get_extraction_blocklist_domains(withdrawn)
     feeds = []
     for url in sorted(entrances):
         key = feed_identity_key(url)

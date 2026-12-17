@@ -38,6 +38,7 @@ def synthetic_clerk(settings, monkeypatch):
             "iss": settings.CLERK_ISSUER,
             "aud": settings.CLERK_AUDIENCE,
             "sub": subject,
+            "sid": f"session-{subject}",
             "email": email,
             "exp": int(timezone.now().timestamp()) + exp_offset,
         }
@@ -45,6 +46,16 @@ def synthetic_clerk(settings, monkeypatch):
         return {"Authorization": f"Bearer {token}"}
 
     return sign
+
+
+def _initialize_synthetic_account(client: Client, headers: dict[str, str]) -> None:
+    # Installing a valid fixture session is distinct from provisioning its account.
+    reply = client.post(
+        "/v1/users/session/initialize", data="{}", content_type="application/json", headers=headers
+    )
+    assert reply.status_code == 200
+    assert reply["X-ReaderPod-Native-Setup"] == "readerpod-native-setup-v1"
+    assert reply.json() == {"policy": "readerpod-account-v1", "ready": True}
 
 
 def _deliver_synthetic_newsletter(
@@ -113,6 +124,10 @@ def test_two_synthetic_accounts_read_only_their_own_forwarded_newsletters(
 ):
     alice_headers = synthetic_clerk("clerk_synth_alice_421", email="alice@synth.invalid")
     bob_headers = synthetic_clerk("clerk_synth_bob_421", email="bob@synth.invalid")
+    assert client.get(ALIAS_ROUTE, headers=alice_headers).status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id="clerk_synth_alice_421").exists()
+    _initialize_synthetic_account(client, alice_headers)
+    _initialize_synthetic_account(client, bob_headers)
 
     alice_alias_resp = client.get(ALIAS_ROUTE, headers=alice_headers)
     bob_alias_resp = client.get(ALIAS_ROUTE, headers=bob_headers)
@@ -201,6 +216,7 @@ def test_anonymous_disabled_rotated_unowned_legacy_and_guessed_reads_denied_with
     client, synthetic_clerk, monkeypatch
 ):
     alice_headers = synthetic_clerk("clerk_synth_alice_lifecycle", email="alice-life@synth.invalid")
+    _initialize_synthetic_account(client, alice_headers)
     alice_alias_resp = client.get(ALIAS_ROUTE, headers=alice_headers)
     assert alice_alias_resp.status_code == 200
     alice_addr = alice_alias_resp.json()["address"]
@@ -342,6 +358,8 @@ def test_distinct_email_and_worker_service_authentication_boundaries(
 ):
     alice_headers = synthetic_clerk("clerk_synth_auth_alice", email="auth-alice@synth.invalid")
     bob_headers = synthetic_clerk("clerk_synth_auth_bob", email="auth-bob@synth.invalid")
+    _initialize_synthetic_account(client, alice_headers)
+    _initialize_synthetic_account(client, bob_headers)
 
     alice_local = client.get(ALIAS_ROUTE, headers=alice_headers).json()["address"].split("@")[0]
     bob_local = client.get(ALIAS_ROUTE, headers=bob_headers).json()["address"].split("@")[0]
@@ -361,6 +379,16 @@ def test_distinct_email_and_worker_service_authentication_boundaries(
     assert unset_resp.status_code == 401
 
     settings.EMAIL_WORKER_SECRET = TEST_EMAIL_SECRET
+
+    # Inbound endpoint MUST reject empty/malformed payloads with 401 BEFORE schema validation (never 422)
+    for bad_headers in ({}, {"Authorization": "Bearer wrong-secret"}, alice_headers):
+        empty_resp = client.post(
+            INBOUND_ROUTE,
+            data={},
+            content_type="application/json",
+            headers=bad_headers,
+        )
+        assert empty_resp.status_code == 401
 
     # Inbound endpoint MUST reject Clerk JWT, X-Worker-Secret, and user-delegated headers
     for bad_headers in (

@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { discoverOwnerPaywallHeld } from "../discover-owner-paywall.ts";
+import { discoverOwnerPaywallHeld, withOwnerPaywallSnapshot } from "../discover-owner-paywall.ts";
 import { evaluatePaywallPolicy } from "../extract.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,14 +86,16 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     const worker = readText("infra/workers/extract.ts");
     const projection = readText("infra/workers/discover-owner-paywall.ts");
     assert.match(pyPolicy, /from apps\.discovery\.metadata_policy import discover_owner_paywall_held/);
-    assert.match(projection, /backend\/apps\/discovery\/discover_owner_paywall\.json/);
+    assert.doesNotMatch(projection, /discover_owner_paywall\.json/);
+    assert.match(projection, /OWNER_PAYWALL_INTERNAL_PATH/);
     assert.match(worker, /discoverOwnerPaywallHeld\(host\)/);
     for (const source of [pyPolicy, worker]) assert.doesNotMatch(source, /KNOWN_PAYWALLED_DOMAINS|PAYWALL_ALLOWLIST_DOMAINS/);
-    const approved = JSON.parse(readText("backend/apps/discovery/discover_owner_paywall.json"));
-    for (const domain of approved.domains) {
+    const domain = "synthetic-owner-policy.example";
+    assert.equal(discoverOwnerPaywallHeld(domain), false);
+    withOwnerPaywallSnapshot({ revision: 1, domains: new Set([domain]) }, () => {
       assert.equal(discoverOwnerPaywallHeld("edition." + domain), true);
       assert.equal(evaluatePaywallPolicy("edition." + domain).paywallPolicy, "owner_paywall");
-    }
+    });
   });
 
   it("one protected main publish follows the existing Backend CI suites", () => {

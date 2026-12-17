@@ -12,6 +12,7 @@ import {
   drainLegacyPrewarmMessages,
 } from "../discover-prewarm.ts";
 import { setClerkJwtVerifierForTests } from "../integrations.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -244,6 +245,11 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
   await bucket.put("cache/summaries/v1/en/historical.json", JSON.stringify({ answer_markdown: "- Historical summary" }));
   await bucket.put("cache/tts/v1/historical.bin", new Uint8Array([1, 2, 3, 4]));
 
+  const signedHeaders = { Authorization: "Bearer prewarm-owner-fixture" };
+  const discoverPolicy = {
+    "X-ReaderPod-Discover-Policy": "completed-v3",
+    "X-ReaderPod-Discover-Completed-V3": "-",
+  };
   const prohibitedHits = [];
   const rssQueueSent = [];
   const importQueueSent = [];
@@ -276,11 +282,34 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     });
   };
 
+  setClerkJwtVerifierForTests(async token =>
+    token === "prewarm-owner-fixture"
+      ? { ok: true, sub: "user_fixture" }
+      : { ok: false, reason: "invalid_signature" }
+  );
+
   setContainerFetchForTests(async (req) => {
+    const admission = existingOwnerReceipt(req, signedHeaders.Authorization);
+    if (admission) return admission;
     const pathname = new URL(req.url).pathname;
+    const projection = req.headers.get("X-ReaderPod-Discover-Projection");
+    if (pathname === "/v1/discover/feed" && projection === "personalized") {
+      return Response.json({ sections: [] }, { headers: discoverPolicy });
+    }
+    if (pathname === "/v1/discover/sections/top_picks" && projection === "completed") {
+      return new Response(null, { status: 204, headers: discoverPolicy });
+    }
+    if (pathname === "/v1/discover/related" && req.method === "GET") {
+      assert.equal(req.headers.get("Authorization"), signedHeaders.Authorization);
+      return Response.json({ cards: [] }, { headers: discoverPolicy });
+    }
     if (isProhibitedGenerativeAiUrl(req.url)) {
       prohibitedHits.push(`container:${pathname}`);
       return new Response("forbidden", { status: 500 });
+    }
+    if (pathname === "/v1/library/imports/existing-readable") {
+      // Fresh imports have no existing readable row for this owner.
+      return new Response(null, { status: 404 });
     }
     if (pathname === "/v1/library/imports" || pathname === "/v1/library/imports/") {
       return Response.json({ id: "lib-1", status: "ready" }, { status: 201 });
@@ -391,9 +420,16 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     assert.equal(prewarmAcked, 1);
     assert.equal(userImportAcked, 1);
 
-    // 3. Discover feed, section detail, related, signals, paid-search disabled, and library save/import
-    const feedResp = await worker.fetch(
+    // 3. A guest cannot open Discover; the same product routes still work for a signed-in owner.
+    const guestFeed = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/feed"),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(guestFeed.status, 401);
+
+    const feedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed", { headers: signedHeaders }),
       env,
       { waitUntil() {} }
     );
@@ -411,14 +447,14 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     }
 
     const sectionResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/sections/top_picks"),
+      new Request("https://api.readerpod.app/v1/discover/sections/top_picks", { headers: signedHeaders }),
       env,
       { waitUntil() {} }
     );
     assert.equal(sectionResp.status, 200);
 
     const relatedResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Faeon.co%2Fessays%2Fcalm-reading-systems"),
+      new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Faeon.co%2Fessays%2Fcalm-reading-systems", { headers: signedHeaders }),
       env,
       { waitUntil() {} }
     );
@@ -427,7 +463,7 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     const signalResp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/signals", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...signedHeaders },
         body: JSON.stringify({
           item_url: "https://aeon.co/essays/calm-reading-systems",
           signal: "open",
@@ -441,7 +477,7 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     const searchResp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discovery/search", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...signedHeaders },
         body: JSON.stringify({ query: "distributed systems" }),
       }),
       env,
@@ -455,7 +491,7 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     const saveResp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/library/imports", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...signedHeaders },
         body: JSON.stringify({ url: "https://aeon.co/essays/calm-reading-systems" }),
       }),
       env,
@@ -485,6 +521,7 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     assert.ok(await bucket.get("cache/tts/v1/historical.bin"));
   } finally {
     globalThis.fetch = originalFetch;
+    setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
   }
 });
@@ -502,6 +539,8 @@ test("User-initiated on-demand Translation, Folio Summary, TTS, and STT work cle
   });
 
   setContainerFetchForTests(async (req) => {
+    const admission = existingOwnerReceipt(req, "Bearer valid-user-jwt");
+    if (admission) return admission;
     const pathname = new URL(req.url).pathname;
     if (pathname === "/v1/reader-audio/audio/synthesize") {
       counts.tts += 1;

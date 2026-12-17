@@ -77,8 +77,15 @@ import {
   prepareDiscoverCatalogPgSyncOutbox,
   fetchDiscoverCatalogSourceStates,
   fetchDiscoverCatalogSourceDirectory,
+  fetchDiscoverCatalogSourceDirectoryWithPolicy,
   type DiscoverCatalogSourceDirectoryEntry,
 } from "./discover-catalog-sync";
+import {
+  applyOperatingPolicyToSources,
+  loadDiscoverOperatingPolicy,
+  type DiscoverOperatingPolicy,
+  type OperatingPolicyEnv,
+} from "./discover-operating-policy";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -110,7 +117,7 @@ import {
   readDiscoverRecommendationGate, type DiscoverRecommendations,
 } from "./discover-exposure";
 
-export interface DiscoverEnv extends PostHogEnv, JevEnv {
+export interface DiscoverEnv extends PostHogEnv, JevEnv, OperatingPolicyEnv {
   DISCOVER_PUBLIC_READING?: string;
   DISCOVER_AUTOMATIC_READING?: string;
   DISCOVER_DAILY_AUTHOR_RSS?: string;
@@ -4635,17 +4642,32 @@ export async function refreshDiscoverCatalog(
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
     const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated === true) && shouldReadPostgresDirectory;
     const current = scheduled && requiresDirectoryAuthority ? "current" : undefined;
-    const [lifecycleStates, postgresDirectory] = await Promise.all([
+    const [rawLifecycleStates, directoryResult] = await Promise.all([
       fetchDiscoverCatalogSourceStates(env, current),
-      shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env, current) : Promise.resolve([]),
+      shouldReadPostgresDirectory
+        ? fetchDiscoverCatalogSourceDirectoryWithPolicy(env, current)
+        : Promise.resolve({ sources: [] as DiscoverCatalogSourceDirectoryEntry[], operatingPolicy: undefined as DiscoverOperatingPolicy | undefined }),
     ]);
-    if ((options?.isolated || requiresDirectoryAuthority) && (!lifecycleStates.size || !postgresDirectory.length)) {
+    const postgresDirectory = directoryResult.sources;
+    const operatingPolicy =
+      directoryResult.operatingPolicy ?? (await loadDiscoverOperatingPolicy(env, { fresh: true }));
+    if ((options?.isolated || requiresDirectoryAuthority) && (!rawLifecycleStates.size || !postgresDirectory.length)) {
       throw new Error("free_refresh_directory_unavailable");
     }
-    const directorySources = shouldReadPostgresDirectory
+    const mergedDirectorySources = shouldReadPostgresDirectory
       ? mergeDiscoverSourceDirectories(sources, postgresDirectory)
       : sources;
+    const { sources: directorySources, lifecycleStates } = applyOperatingPolicyToSources(
+      mergedDirectorySources,
+      rawLifecycleStates,
+      operatingPolicy,
+    );
     const exactDirectoryFeeds = new Set(postgresDirectory.map(row => directoryFeedKey(row.feed_url)));
+    for (const override of operatingPolicy.source_overrides) {
+      if (override.feed_url_override && exactDirectoryFeeds.has(directoryFeedKey(override.target_feed_url))) {
+        exactDirectoryFeeds.add(directoryFeedKey(override.feed_url_override));
+      }
+    }
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
     const dispositions = new Map<DiscoverSourceDef, SourcePollingDisposition>();
@@ -4735,8 +4757,7 @@ export async function refreshDiscoverCatalog(
     const interrupted = earlier && (storedDay !== runDateUtc || checkpoint?.value.scope !== captureScope)
       ? await recoverOrdinaryCapture(earlier, activeDigests, withdrawnDigests, priorSnapshot?.capture_checkpoint_id === earlier.id)
       : undefined;
-    const recovered = interrupted?.rows ?? checkpoint?.value.recovered;
-    const parked = interrupted?.parked ?? checkpoint?.value.parked;
+    let recovered = interrupted?.rows ?? checkpoint?.value.recovered;
     const interruptedCursors = new Map(interrupted?.previous.filter(row => row.continuation)
       .map(row => [sourceStateDigest(row.source), row.continuation!]));
     // A registry change may block the previously staged source, not its
@@ -4784,7 +4805,44 @@ export async function refreshDiscoverCatalog(
       ? settled.filter(row => row.continuation || row.indexContinuation?.pending.length).length : 0;
     const operatorPending = operatorIncomplete + operatorResumable;
     if (operatorResumable && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
-    if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
+    const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
+    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
+        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
+
+    const carriedParked = interrupted?.parked ?? checkpoint?.value.parked ?? [];
+    const parkedByIdentity = new Map(carriedParked.map(row =>
+      [JSON.stringify([row.daily_feed_key, row.canonical_url]), row] as const));
+    if (durableCapture) {
+      // Already committed pending review lives in the raw snapshot, not in
+      // the compacted capture checkpoint. Only an exact, known lifecycle
+      // pause may preserve that debt privately while another feed commits.
+      const paused = new Map(directorySources.filter(source => {
+        const feed = directoryFeedKey(source.feedUrl);
+        const lifecycle = lifecycleStates.get(feed);
+        return exactDirectoryFeeds.has(feed) && lifecycle?.is_active === false &&
+          lifecycle.is_withdrawn === false && supportsDurableCapture(source);
+      }).map(source => [source.slug, sourceStateDigest(source)] as const));
+      for (const row of priorItems) {
+        if (row.content_kind !== "article" || row.jev_assessed || !row.daily_feed_key ||
+            paused.get(row.source_slug) !== row.daily_feed_key || rssOnlyItem(row, feedOnly) ||
+            discoverOwnerPaywallHeld(row.source_domain, ownerPaywallPolicy) ||
+            discoverOwnerPaywallUrl(row.canonical_url, ownerPaywallPolicy) ||
+            isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+            isNonEssayDiscoverCandidate(row)) continue;
+        parkedByIdentity.set(JSON.stringify([row.daily_feed_key, row.canonical_url]), row);
+      }
+    }
+    // A definitive publisher removal on the reactivated exact feed discards
+    // the recovered debt rather than bypassing ordinary raw retention.
+    const gone = new Set(settled.filter(result => result.failure === "http_410")
+      .map(result => sourceStateDigest(result.source)));
+    const isGone = (row: DiscoverCatalogArticle) => !!row.daily_feed_key && gone.has(row.daily_feed_key);
+    const removedDebt = !!recovered?.some(isGone) || [...parkedByIdentity.values()].some(isGone);
+    recovered = recovered?.filter(row => !isGone(row));
+    const parked = [...parkedByIdentity.values()].filter(row => !isGone(row));
+    // A durable 410 is a change even when every poll in the wave failed.
+    if (captureBucket && (removedDebt || settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
         ...(recovered?.length ? { recovered } : {}), ...(parked?.length ? { parked } : {}),
@@ -4797,11 +4855,6 @@ export async function refreshDiscoverCatalog(
       }
     }
     if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
-    const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
-    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
-      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
-        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
-
     const byUrl = new Map<string, DiscoverCatalogArticle>();
     // Partial observations never replace an exact source's prior raw cohort.
     const refreshedSourceSlugs = new Set<string>();
@@ -4845,7 +4898,8 @@ export async function refreshDiscoverCatalog(
     }
 
     if (recovered) for (const row of recovered) {
-      if (!row.daily_feed_key || !activeDigests.has(row.daily_feed_key) || rssOnlyItem(row, feedOnly) ||
+      if (!row.daily_feed_key || currentSlugs.get(row.source_slug) !== row.daily_feed_key ||
+          !activeDigests.has(row.daily_feed_key) || rssOnlyItem(row, feedOnly) ||
           discoverOwnerPaywallHeld(row.source_domain, ownerPaywallPolicy) || discoverOwnerPaywallUrl(row.canonical_url, ownerPaywallPolicy) ||
           isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
           isNonEssayDiscoverCandidate(row)) continue;
@@ -6465,17 +6519,28 @@ function passesInMemoryReadingEligibility(
   return item.content_kind === "podcast_episode" || reviewedArticle(item.canonical_url);
 }
 
-function canonicalExposurePublisher(url: string, fallbackDomain: string): string {
-  const identity = discoverExposurePublisher({ canonical_url: url });
+function canonicalExposurePublisher(
+  url: string,
+  fallbackDomain: string,
+  policy?: DiscoverOperatingPolicy,
+): string {
+  const identity = discoverExposurePublisher({ canonical_url: url }, policy);
   if (identity) return identity.publisher;
   const host = fallbackDomain.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
   return host === "reuters.com" || host.endsWith(".reuters.com") ? "reuters.com" : host;
 }
 
-function recommendationWindowCap(limit: number): (item: DiscoverCatalogArticle) => number {
+function recommendationWindowCap(
+  limit: number,
+  policy?: DiscoverOperatingPolicy,
+): (item: DiscoverCatalogArticle) => number {
+  const topPct = policy?.concentration_limits.top_publisher_ceiling_pct ?? 10;
+  const normalPct = policy?.concentration_limits.normal_publisher_ceiling_pct ?? 5;
+  const topSet = policy ? new Set(policy.publisher_tiers.top_publishers.map((d) => d.toLowerCase())) : null;
   return (item: DiscoverCatalogArticle) => {
-    const identity = discoverExposurePublisher(item);
-    const ceiling = identity ? identity.ceiling : (canonicalExposurePublisher(item.canonical_url, item.source_domain) === "reuters.com" ? 10 : 5);
+    const identity = discoverExposurePublisher(item, policy);
+    const pub = identity ? identity.publisher : canonicalExposurePublisher(item.canonical_url, item.source_domain, policy);
+    const ceiling = identity ? identity.ceiling : ((topSet ? topSet.has(pub) : pub === "reuters.com") ? topPct : normalPct);
     return Math.max(1, Math.floor((limit * ceiling) / 100));
   };
 }
@@ -6531,6 +6596,7 @@ function buildContiguousHomeScanSections(
     profile: UserSignalProfile | null;
     savedSet: Set<string>;
     recommendationKeys?: ReadonlySet<string>;
+    operatingPolicy?: DiscoverOperatingPolicy;
   },
 ): { sections: DiscoverSectionPayload[]; consumed: number } {
   const activeSlugs = VALID_DISCOVER_SECTIONS.filter(slug => slug !== "for_you" || options.personal);
@@ -6540,7 +6606,9 @@ function buildContiguousHomeScanSections(
   }
   const pagePublisherCounts = new Map<string, number>();
   const targetCards = Math.min(40, activeSlugs.length * options.limitPerSection);
-  const publisherCap = options.recommendationKeys ? recommendationWindowCap(Math.max(20, targetCards)) : null;
+  const publisherCap = options.recommendationKeys
+    ? recommendationWindowCap(Math.max(20, targetCards), options.operatingPolicy)
+    : null;
 
   let consumed = 0;
   let totalPlaced = 0;
@@ -6551,7 +6619,9 @@ function buildContiguousHomeScanSections(
       consumed = idx + 1;
       continue;
     }
-    const pubKey = publisherCap ? canonicalExposurePublisher(entry.item.canonical_url, entry.item.source_domain) : "";
+    const pubKey = publisherCap
+      ? canonicalExposurePublisher(entry.item.canonical_url, entry.item.source_domain, options.operatingPolicy)
+      : "";
     const maxForPage = publisherCap ? publisherCap(entry.item) : Number.MAX_SAFE_INTEGER;
     if (publisherCap && (totalPlaced >= targetCards || (pagePublisherCounts.get(pubKey) ?? 0) >= maxForPage)) {
       break;
@@ -6662,6 +6732,15 @@ export async function handleDiscoverFeed(
 
   // Strictly per-HTTP-request proof & authority confirmation cache. Never shared across requests.
   const requestCache = createDiscoverRequestProofCache();
+  let operatingPolicy: DiscoverOperatingPolicy;
+  try {
+    operatingPolicy = await loadDiscoverOperatingPolicy(env);
+  } catch (error) {
+    if (error instanceof Error && error.message === "discover_operating_policy_unavailable") {
+      return selectionUnavailable();
+    }
+    throw error;
+  }
   const [catalog, profile] = await timeFeedIO(observation, "catalog", () => Promise.all([
     loadCatalogSnapshot(env, ctx, loadMode),
     loadUserSignalProfile(env, userId),
@@ -6670,7 +6749,7 @@ export async function handleDiscoverFeed(
   const { snapshot, cacheStatus } = catalog;
   observation?.catalog(cacheStatus);
 
-  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot, operatingPolicy);
   if (recommendationGate.state === "invalid") return selectionUnavailable();
   const recommendationKeys = liveRecommendationKeys(recommendationGate);
   const recommendable = (card: { canonical_url?: unknown; url?: unknown }) =>
@@ -6707,7 +6786,7 @@ export async function handleDiscoverFeed(
     preFiltered: true,
   });
   const rankedHome = scanToken !== null && recommendationKeys
-    ? discoverWindows(rawRankedHome, 20, recommendationWindowCap(20)).flat()
+    ? discoverWindows(rawRankedHome, 20, recommendationWindowCap(20, operatingPolicy), operatingPolicy).flat()
     : rawRankedHome;
   if (start && start >= rankedHome.length) return invalidDiscoverCursor();
   const top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
@@ -7016,6 +7095,7 @@ export async function handleDiscoverFeed(
         profile,
         savedSet,
         recommendationKeys,
+        operatingPolicy,
       });
       sections = contiguous.sections;
       scanConsumed = contiguous.consumed;
@@ -7198,7 +7278,9 @@ export async function handleDiscoverFeed(
   }
   if (recommendationKeys) {
     const selected = new Set(finalDiscoverRecommendations(
-      payload.sections.flatMap(section => section.cards), liveRecommendationKeys(recommendationGate),
+      payload.sections.flatMap(section => section.cards),
+      liveRecommendationKeys(recommendationGate),
+      operatingPolicy,
     ));
     for (const section of payload.sections) {
       section.cards = section.cards.filter(card => selected.has(card));
@@ -7235,7 +7317,9 @@ export async function handleDiscoverFeed(
       }
       if (trimmed && recommendationKeys) {
         const selected = new Set(finalDiscoverRecommendations(
-          payload.sections.flatMap(section => section.cards), liveRecommendationKeys(recommendationGate),
+          payload.sections.flatMap(section => section.cards),
+          liveRecommendationKeys(recommendationGate),
+          operatingPolicy,
         ));
         for (const section of payload.sections) {
           section.cards = section.cards.filter(card => selected.has(card));
@@ -7312,14 +7396,17 @@ export async function handleDiscoverFeed(
 // Diversity constrains each visible window. Save publisher overflow for later
 // windows so the count and the set reachable by following cursors are identical.
 function discoverWindows<T extends { item: DiscoverCatalogArticle }>(
-  ranked: T[], limit: number, cap: number | ((item: DiscoverCatalogArticle) => number)
+  ranked: T[],
+  limit: number,
+  cap: number | ((item: DiscoverCatalogArticle) => number),
+  policy?: DiscoverOperatingPolicy,
 ): T[][] {
   const windows: T[][] = [];
   const last = new Map<string, { index: number; count: number }>();
   let firstOpen = 0;
   for (const row of ranked) {
     const key = typeof cap === "function"
-      ? canonicalExposurePublisher(row.item.canonical_url, row.item.source_domain)
+      ? canonicalExposurePublisher(row.item.canonical_url, row.item.source_domain, policy)
       : row.item.source_domain.toLowerCase();
     const maxInWindow = typeof cap === "function" ? cap(row.item) : cap;
     const previous = last.get(key);
@@ -7424,6 +7511,12 @@ export async function handleDiscoverSectionPage(
   const cursorRaw = url.searchParams.get("cursor") || "0";
 
   const requestCache = createDiscoverRequestProofCache();
+  let operatingPolicy: DiscoverOperatingPolicy;
+  try {
+    operatingPolicy = await loadDiscoverOperatingPolicy(env);
+  } catch {
+    return privateSectionError();
+  }
   const [catalog, profile] = await Promise.all([
     loadCatalogSnapshot(env, ctx, "default"),
     loadUserSignalProfile(env, userId),
@@ -7431,7 +7524,7 @@ export async function handleDiscoverSectionPage(
   if (!catalog) return privateSectionError();
   const { snapshot } = catalog;
 
-  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot, operatingPolicy);
   if (recommendationGate.state === "invalid") return privateSectionError();
   const recommendationKeys = liveRecommendationKeys(recommendationGate);
 
@@ -7465,13 +7558,13 @@ export async function handleDiscoverSectionPage(
 
   const alignToExposureCeilings = !!recommendationKeys && limit >= 20;
   const windowCap: number | ((item: DiscoverCatalogArticle) => number) = alignToExposureCeilings
-    ? recommendationWindowCap(limit)
+    ? recommendationWindowCap(limit, operatingPolicy)
     : (slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP);
   const chunkSize = alignToExposureCeilings
     ? Math.max(limit, Math.floor(MAX_REFRESH_WINDOW / limit) * limit)
     : MAX_REFRESH_WINDOW;
   const scored = alignToExposureCeilings
-    ? discoverWindows(rawScored, limit, windowCap).flat()
+    ? discoverWindows(rawScored, limit, windowCap, operatingPolicy).flat()
     : rawScored;
 
   const probeR2BeforeInvalidCursor = async (fallback: Response): Promise<Response> => {
@@ -7491,7 +7584,7 @@ export async function handleDiscoverSectionPage(
   ) : undefined;
   if (checked instanceof Response) return probeR2BeforeInvalidCursor(checked);
   const visible = checked?.visible ?? scored;
-  const windows = discoverWindows(visible, limit, windowCap);
+  const windows = discoverWindows(visible, limit, windowCap, operatingPolicy);
   // Opaque consistency tag, NOT an authorization token. Requalify on every request.
   let prefix = checked?.prefix;
   if (!prefix) {
@@ -7538,7 +7631,7 @@ export async function handleDiscoverSectionPage(
     .filter(row => clear(row.item) && (!pageProof || pageProof.freshAt(row.item, checkedAt)))
     .map((entry) => toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet));
   const cards = recommendationKeys
-    ? finalDiscoverRecommendations(authorized, liveRecommendationKeys(recommendationGate)) : authorized;
+    ? finalDiscoverRecommendations(authorized, liveRecommendationKeys(recommendationGate), operatingPolicy) : authorized;
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
       enqueueMissing: true,
@@ -7725,6 +7818,12 @@ async function checkedProjectionFilter(
 
 export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<string, unknown>, verifiedId?: string) {
   const requestCache = createDiscoverRequestProofCache();
+  let operatingPolicy: DiscoverOperatingPolicy;
+  try {
+    operatingPolicy = await loadDiscoverOperatingPolicy(env);
+  } catch {
+    return null;
+  }
   const [profile, snapshot] = await Promise.all([
     loadUserSignalProfile(env, sanitizeUserId(verifiedId)),
     env.DISCOVER_AUTOMATIC_READING === "true"
@@ -7732,7 +7831,7 @@ export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<str
       : env.CONTENT_BUCKET?.get(CATALOG_R2_KEY).then(row => row?.json<DiscoverCatalogSnapshot>()),
   ]);
   if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
-  const recommendationGate = readDiscoverRecommendationGate(snapshot);
+  const recommendationGate = readDiscoverRecommendationGate(snapshot, operatingPolicy);
   if (recommendationGate.state === "invalid") return null;
   const recommendationKeys = liveRecommendationKeys(recommendationGate);
   const offered = offeredCardUrls(rows);
@@ -7752,7 +7851,7 @@ export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<str
   const checkedAt = Date.now();
   const stillFresh = proof.freshAt;
   const filter: ReadingFilter = stillFresh ? card => checked(card) && stillFresh(card, checkedAt) : checked;
-  return { filter, recommendationGate };
+  return { filter, recommendationGate, operatingPolicy };
 }
 
 export async function handleDiscoverRelated(
@@ -7930,6 +8029,17 @@ export async function captureManualDiscoverSource(env: DiscoverEnv, reference: s
     !discoverOwnerPaywallUrl(item.canonical_url, policy) && !isNonEssayDiscoverCandidate(item) &&
     !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
     .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
-  return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items,
+  const partialIndex = (result.indexEvidence?.partial ?? 0) > 0;
+  const parsedIndex = (result.indexEvidence?.parsed ?? 0) > 0;
+  // The fixed adapter keeps transport errors retryable in pending, but terminal
+  // ineligible destinations can exhaust a prior page without emitting cards.
+  const resumedIndexSettled = indexed && result.captureContinued === true &&
+    !result.indexContinuation?.pending.length && !result.indexEvidence && result.failure === "no_eligible_items";
+  return { outcome: partialIndex ? "partial_index"
+      : result.failure === "partial_feed" || result.failure === "feed_continuation_unavailable" ? result.failure
+      : result.ok || parsedIndex || resumedIndexSettled || !!result.indexContinuation?.pending.length ||
+        result.settlement === "verified_empty_feed" || result.settlement === "parsed" ? "captured"
+      : result.failure || "source_unavailable", items,
+    verifiedEmpty: result.settlement === "verified_empty_feed",
     ...(result.indexContinuation?.pending.length ? { indexContinuation: result.indexContinuation } : {}) };
 }

@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,7 @@ import {
   extractArticleFromHtml,
   handleWebExtract,
 } from "../extract.ts";
-import worker, { setContainerFetchForTests } from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import {
   isPrivateOrBlockedHost,
   resolveCanonicalUrl,
@@ -300,7 +301,10 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
     };
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-clerk",sub:"synthetic-handoff-owner"}));
     setContainerFetchForTests(async (request) => {
+      const proof=existingOwnerReceipt(request,"Bearer fixture-clerk");
+      if (proof) return proof;
       const path = new URL(request.url).pathname;
       containerPaths.push(path);
       assert.equal(path, "/v1/library/imports");
@@ -336,6 +340,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       releaseWrapper();
       globalThis.fetch = originalFetch;
       globalThis.setTimeout = originalSetTimeout;
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -358,7 +363,10 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
 
     const captured = [];
     const containerPaths = [];
+    setClerkJwtVerifierForTests(async token=>({ok:token==="clerk-user-jwt",sub:"synthetic-source-owner"}));
     setContainerFetchForTests(async (req) => {
+      const proof=existingOwnerReceipt(req,"Bearer clerk-user-jwt");
+      if (proof) return proof;
       const path = new URL(req.url).pathname;
       containerPaths.push(path);
       assert.equal(path, "/v1/library/imports", "known wrapper must resolve normally without attempting stored replay");
@@ -401,6 +409,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         "Analysis | OpenAI and Anthropic Are Threatened by a Mass Shift to Cheap Chinese Models"
       );
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }

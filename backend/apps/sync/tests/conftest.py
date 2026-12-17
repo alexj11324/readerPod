@@ -5,6 +5,8 @@ from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
+from apps.audio.service import audio_store
+from apps.extended.service import document_binary_store
 from apps.library.storage import content_store
 from apps.sync.api import router as sync_router
 from apps.sync.models import (
@@ -52,9 +54,13 @@ def _ensure_sync_tables(django_db_setup, django_db_blocker):
 def _clean_stores():
     content_store.clear_memory()
     export_archive_store.clear_memory()
+    document_binary_store.clear_memory()
+    audio_store.clear_memory()
     yield
     content_store.clear_memory()
     export_archive_store.clear_memory()
+    document_binary_store.clear_memory()
+    audio_store.clear_memory()
 
 
 @pytest.fixture

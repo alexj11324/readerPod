@@ -152,7 +152,9 @@ def test_directory_projects_distinct_primary_and_alias_channels_without_n_plus_o
         provenance(member)
     with CaptureQueriesContext(connection) as queries:
         rows = feeds(client)
-    assert len(queries) == 4
+    policy_queries = [q for q in queries if "owner_paywall:current" in q["sql"]]
+    assert len(policy_queries) == 1
+    assert len(queries) - len(policy_queries) == 4
     assert len(rows) == 34
     assert [row["feed_url"] for row in rows] == sorted(row["feed_url"] for row in rows)
     selected = [row for row in rows if row["author_id"] == str(profile.pk)]

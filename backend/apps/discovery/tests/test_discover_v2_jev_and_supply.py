@@ -1255,7 +1255,7 @@ def test_paywall_overlay_removal_restores_active_supply_and_recall_without_wakin
     )
 
     # Day 1: synthetic domain IN overlay -> zero origin fetches, policy_hold recorded, durable is_active untouched.
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({blocked_domain}))
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({blocked_domain}))
     ledger_held = run_daily_discover_pipeline(
         run_date="2026-12-14",
         sources=all_rows,
@@ -1285,7 +1285,7 @@ def test_paywall_overlay_removal_restores_active_supply_and_recall_without_wakin
         assert src.last_polled_at is None
 
     # Day 2: synthetic domain REMOVED from overlay, ZERO lifecycle edits -> both active sources restore automatically.
-    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset())
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset())
     ledger_restored = run_daily_discover_pipeline(
         run_date="2026-12-15",
         sources=all_rows,

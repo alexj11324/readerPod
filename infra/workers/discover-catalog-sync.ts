@@ -2,6 +2,12 @@ import { getContainer } from "@cloudflare/containers";
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { directoryFeedKey } from "./article-identity";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSignalType, DiscoverSourceDef } from "./discover";
+import {
+  DEFAULT_DISCOVER_OPERATING_POLICY,
+  parseDiscoverOperatingPolicy,
+  type DiscoverOperatingPolicy,
+  type OperatingPolicyEnv,
+} from "./discover-operating-policy";
 import { sha256Hex } from "./r2-cache";
 
 export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
@@ -10,7 +16,7 @@ const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
 const DJANGO_DIRECTORY_TIMEOUT_MS = 45_000;
 const DJANGO_SYNC_BATCH_SIZE = 10;
 
-export interface DiscoverCatalogPgSyncEnv {
+export interface DiscoverCatalogPgSyncEnv extends OperatingPolicyEnv {
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
@@ -784,21 +790,117 @@ export async function fetchDiscoverCatalogSourceStates(
   return states;
 }
 
-export async function fetchDiscoverCatalogSourceDirectory(
-  env: DiscoverCatalogPgSyncEnv, verification?: "current", purpose?: "acquisition",
-): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
+export interface DiscoverCatalogSourceDirectoryWithPolicy {
+  sources: DiscoverCatalogSourceDirectoryEntry[];
+  operatingPolicy?: DiscoverOperatingPolicy;
+}
+
+export async function fetchDiscoverOperatingPolicy(
+  env: DiscoverCatalogPgSyncEnv,
+  verification?: "current",
+): Promise<DiscoverOperatingPolicy> {
+  if (!backendConfigured(env)) return DEFAULT_DISCOVER_OPERATING_POLICY;
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) return DEFAULT_DISCOVER_OPERATING_POLICY;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "X-Worker-Secret": workerSecret,
+      "Cache-Control": "no-store, no-cache",
+    };
+    const init: RequestInit = {
+      method: "GET",
+      cache: "no-store",
+      redirect: "manual",
+      signal: controller.signal,
+      headers,
+    };
+    let resp: Response;
+    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (backendOrigin) {
+      resp = await fetch(`${backendOrigin}/v1/discover/catalog/operating-policy`, init);
+    } else if (env.DJANGO_BACKEND) {
+      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+      resp = await container.fetch(
+        new Request("https://django.readerpod.internal/v1/discover/catalog/operating-policy", init)
+      );
+    } else {
+      return DEFAULT_DISCOVER_OPERATING_POLICY;
+    }
+    if (!resp.ok) {
+      throw new Error("discover_operating_policy_unavailable");
+    }
+    if (verification) {
+      const status = resp.headers.get("CF-Cache-Status")?.trim().toUpperCase();
+      if (
+        resp.status !== 200 ||
+        resp.redirected ||
+        resp.headers.get("Cache-Control") !== "private, no-store" ||
+        resp.headers.has("Age") ||
+        (status && !["BYPASS", "DYNAMIC", "MISS", "NONE"].includes(status)) ||
+        resp.headers.has("X-Cache") ||
+        resp.headers.has("Warning")
+      ) {
+        throw new Error("discover_operating_policy_unavailable");
+      }
+    }
+    let body: unknown;
+    try {
+      body = await resp.json();
+    } catch {
+      throw new Error("discover_operating_policy_unavailable");
+    }
+    return parseDiscoverOperatingPolicy(body);
+  } catch (error) {
+    if (error instanceof Error && error.message === "discover_operating_policy_unavailable") {
+      throw error;
+    }
+    throw new Error("discover_operating_policy_unavailable");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchDiscoverCatalogSourceDirectoryWithPolicy(
+  env: DiscoverCatalogPgSyncEnv,
+  verification?: "current",
+  purpose?: "acquisition",
+): Promise<DiscoverCatalogSourceDirectoryWithPolicy> {
   const path = "/catalog/source-directory" + (purpose ? "?purpose=" + purpose : "");
   const payload = (await fetchDiscoverCatalogGetJson(
     env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification,
-  )) as { sources?: DiscoverCatalogSourceDirectoryEntry[]; purpose?: unknown } | null;
-  if (purpose && payload?.purpose !== purpose) return [];
+  )) as {
+    sources?: DiscoverCatalogSourceDirectoryEntry[];
+    purpose?: unknown;
+    operating_policy?: unknown;
+  } | null;
+  if (purpose && payload?.purpose !== purpose) return { sources: [] };
+  let operatingPolicy: DiscoverOperatingPolicy | undefined;
+  if (payload && payload.operating_policy !== undefined && payload.operating_policy !== null) {
+    // A present operating_policy on the authoritative source directory must be valid; never
+    // fall back silently on a malformed runtime policy payload.
+    operatingPolicy = parseDiscoverOperatingPolicy(payload.operating_policy);
+  }
   const rows = payload?.sources;
-  if (!Array.isArray(rows)) return [];
+  if (!Array.isArray(rows)) return { sources: [], operatingPolicy };
   if (verification && rows.some(source => !source?.feed_url || !source.slug || !source.name ||
       !source.domain || typeof source.is_active !== "boolean" || typeof source.is_withdrawn !== "boolean")) {
-    return []; // A malformed negative alias must not disappear during filtering.
+    return { sources: [], operatingPolicy }; // A malformed negative alias must not disappear during filtering.
   }
-  return rows.filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
+  return {
+    sources: rows.filter((source) => Boolean(source?.feed_url && source?.slug && source?.name)),
+    operatingPolicy,
+  };
+}
+
+export async function fetchDiscoverCatalogSourceDirectory(
+  env: DiscoverCatalogPgSyncEnv, verification?: "current", purpose?: "acquisition",
+): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
+  const { sources } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(env, verification, purpose);
+  return sources;
 }
 
 export async function postBatchToDjango(

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import worker, { handleLibraryImportWithEdgeSSOT, setContainerFetchForTests } from "../index.ts";
+import worker, { handleLibraryImportWithEdgeSSOT, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports)", () => {
   it("enriches public POST /v1/library/imports with Defuddle preextracted_content + X-Worker-Secret and strips untrusted client preextracted_content", async () => {
@@ -45,7 +46,10 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     };
 
     const capturedContainerCalls = [];
+    setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
     setContainerFetchForTests(async (req) => {
+      const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
+      if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       const bodyText = await req.text();
       capturedContainerCalls.push({
@@ -104,6 +108,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       assert.ok(pre.blocks[0].media_ref.includes("lede-hero-2400.jpg"));
       assert.ok(pre.blocks.some((b) => b.block_type === "image" && b.media_ref?.includes("inline-diagram.png")));
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }
@@ -116,7 +121,10 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     };
 
     const capturedContainerCalls = [];
+    setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
     setContainerFetchForTests(async (req) => {
+      const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
+      if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
@@ -150,6 +158,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       assert.equal(capturedContainerCalls[0].body.preextracted_content, undefined);
       assert.equal(capturedContainerCalls[0].body.saved_via, "authorized_web");
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }
@@ -160,7 +169,10 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     globalThis.fetch = async () => new Response("Upstream Down", { status: 503 });
 
     const capturedContainerCalls = [];
+    setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
     setContainerFetchForTests(async (req) => {
+      const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
+      if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
@@ -194,6 +206,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       assert.equal(capturedContainerCalls[0].body.preextracted_content, undefined);
       assert.equal(capturedContainerCalls[0].body.url, "https://flaky-upstream.example.org/post");
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }

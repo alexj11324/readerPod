@@ -5,7 +5,8 @@ import {
   normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest,
   type DiscoverCatalogArticle, type DiscoverEnv, type DiscoverCatalogSnapshot,
 } from "./discover";
-import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
+import { fetchDiscoverCatalogSourceDirectoryWithPolicy, itemPayload } from "./discover-catalog-sync";
+import type { DiscoverOperatingPolicy } from "./discover-operating-policy";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
 import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
@@ -61,6 +62,7 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 
 type ActiveReadingSources = ((item: DiscoverCatalogArticle, directOnly?: boolean) => boolean) & {
   ordinaryRecommendationHosts?: readonly string[];
+  operatingPolicy?: DiscoverOperatingPolicy;
 };
 
 // Daily feeds can have different database aliases. An inactive directory row
@@ -69,7 +71,7 @@ export async function activeReadingSources(
   env: DiscoverEnv, mode: "active" | "withdrawn" = "active", publicationFacts?: ReadonlySet<string>,
   purpose?: "acquisition", policy?: ReadonlySet<string>,
 ): Promise<ActiveReadingSources | null> {
-  const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", purpose);
+  const { sources: rows, operatingPolicy } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(env, "current", purpose);
   if (!rows.length) return null;
   // The exact existing transport digest, not a folded alias or hostname,
   // is authoritative for destructive removal from the published edition.
@@ -128,6 +130,7 @@ export async function activeReadingSources(
   };
   allows.ordinaryRecommendationHosts = sources
     .filter(s => s.sourceCategory === "traditional_media" && !s.isLinkAggregator).map(s => s.domain);
+  allows.operatingPolicy = operatingPolicy;
   return allows;
 }
 

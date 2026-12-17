@@ -128,6 +128,16 @@ struct CoreSpotlightIndexingPolicyTests {
         #expect(standardOnlyPolicy.evaluate(localPDF, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
         #expect(standardOnlyPolicy.evaluate(localEPUB, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
         #expect(standardOnlyPolicy.evaluate(p1HostedEPUB, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
+        for kind in [SourceType.pdf, .epub] {
+            let ownedFile = Self.makeCandidate(
+                sourceDomain: "local-document",
+                canonicalURL: "document://\(kind.rawValue)/3c84af11-2b4b-4d4c-b95c-76ac666ba584",
+                sourceType: kind, tags: [], accessState: .authorizedFull, savedVia: .fileImport
+            )
+            #expect(CoreSpotlightIndexingPolicy.classifyZone(for: ownedFile) == .privateLocalDocument)
+            #expect(standardOnlyPolicy.evaluate(ownedFile, accountID: "acct-A", isAuthorized: true)
+                == .excluded(.privateLocalDocumentOptOut))
+        }
         for (domain, url) in localParserVariants {
             let localDoc = Self.makeCandidate(
                 id: "doc-\(domain)",

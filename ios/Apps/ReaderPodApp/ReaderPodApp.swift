@@ -106,6 +106,9 @@ struct ReaderPodApp: App {
             AdaptiveRootView(store: store)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
+                    #if DEBUG && targetEnvironment(simulator)
+                    AddSourcesSnapshotWitness.startRootHeartbeat()
+                    #endif
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
                     store.reconcileAuthenticationState()
@@ -452,9 +455,7 @@ struct ReaderPodApp: App {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
                             },
-                            onImportEntries: { entries in
-                                _ = store.importParsedEntries(entries)
-                            },
+                            onImportFile: { url in try await store.importSelectedFile(at: url) },
                             onDismiss: {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
@@ -925,9 +926,7 @@ private struct AdaptiveRootView: View {
                 onExplorePro: {
                     store.isPresentingProPaywall = true
                 },
-                onImportEntries: { entries in
-                    _ = store.importParsedEntries(entries)
-                }
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
         } else {
             Group {
@@ -989,7 +988,7 @@ private struct AdaptiveRootView: View {
             OnboardingView(
                 onContinue: { store.completeOnboarding() },
                 onExplorePro: { store.isPresentingProPaywall = true },
-                onImportEntries: { entries in _ = store.importParsedEntries(entries) }
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
         case "queue", "discover", "inbox", "search", "profile":
             Group {

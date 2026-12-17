@@ -593,19 +593,26 @@ def _normalize_authors(raw_authors: Any) -> list[str]:
     return result
 
 
-def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
+def _owner_paywall_holds_public_article(article: CanonicalArticle) -> bool:
     from apps.discovery.metadata_policy import discover_owner_paywall_held
 
+    return (
+        article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and discover_owner_paywall_held(article.canonical_url)
+    )
+
+
+def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
     access_state = article.access_state
     fallback_reason = article.fallback_reason or None
-    if access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW:
-        if discover_owner_paywall_held(article.canonical_url):
-            fallback_reason = "owner_paywall_policy"
-        else:
-            access_state = CanonicalArticle.AccessState.FETCH_FAILED
-            if fallback_reason != "publisher_restricted":
-                # A historical roster-only preview does not prove any origin response.
-                fallback_reason = "article_public_access_unverified"
+    if _owner_paywall_holds_public_article(article):
+        access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
+        fallback_reason = "owner_paywall_policy"
+    elif access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW:
+        # Legacy preview flags are not live owner decisions or origin evidence.
+        access_state = CanonicalArticle.AccessState.FETCH_FAILED
+        if fallback_reason != "publisher_restricted":
+            fallback_reason = "article_public_access_unverified"
     return ArticleSummarySchema(
         id=article.id,
         source_type=article.source_type,  # type: ignore[arg-type]
@@ -749,6 +756,8 @@ def find_existing_readable_import(request: Any,
         .first()
     )
     if item is None or (job is not None and item.idempotency_key != idempotency_key.strip()):
+        return missing
+    if _owner_paywall_holds_public_article(item.article):
         return missing
     try:
         document = article_content_repo.read_article_content(
@@ -905,6 +914,18 @@ def import_content_url(
             idempotency_key=idem_key,
         )
         item.article = article
+
+    if _owner_paywall_holds_public_article(article):
+        # A live hold controls serving and new acquisition only. Never replace
+        # existing bytes or store a durable website restriction from this overlay.
+        finish_unreadable_web_import(
+            item, job,
+            (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, "owner_paywall_policy"),
+            provider="owner_paywall_policy",
+        )
+        return Status(201, ImportResponseSchema(
+            deduplicated=False, import_job_id=job.id, library_item=_serialize_library_item(item),
+        ))
 
     # ADR-0019 Single Source of Truth (SSOT): When the Cloudflare Edge Gateway has already
     # extracted canonical content via Defuddle/Readability/FxTwitter, persist it directly
@@ -1228,6 +1249,10 @@ def get_article_content(
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
     article = item.article
+    if _owner_paywall_holds_public_article(article):
+        return Status(404, ErrorResponseSchema(
+            code="owner_paywall_policy", message="Public Reader content is withheld by owner policy.",
+        ))
     try:
         raw_payload = article_content_repo.read_article_content(
             article, requesting_user_id=user.id

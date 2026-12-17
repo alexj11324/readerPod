@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +29,7 @@ import worker, {
   handleLiveBlockTranslationStream,
   handleLiveCoReaderAsk,
   isTranslationQualityValid,
+  setClerkJwtVerifierForTests,
   setContainerFetchForTests,
 } from "../index.ts";
 import {
@@ -398,7 +400,10 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     };
 
     const capturedImports = [];
+    setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-jwt",sub:"synthetic-import-owner"}));
     setContainerFetchForTests(async (req) => {
+      const proof=existingOwnerReceipt(req,"Bearer clerk-jwt");
+      if (proof) return proof;
       const path = new URL(req.url).pathname;
       if (path === "/v1/library/imports/existing-readable") {
         assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
@@ -455,6 +460,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(pre.blocks[0].duration_seconds, 750);
       assert.equal(pre.blocks[0].provider, "vimeo");
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }

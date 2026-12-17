@@ -5,7 +5,7 @@ import {
   type AuthorResolvePayload,
 } from "./authors";
 import { handleWebExtract, type ExtractEnv } from "./extract";
-import { firstOwnerPaywallDomain } from "./discover-owner-paywall";
+import { firstOwnerPaywallDomain, ownerPaywallSnapshot, withOwnerPaywallSnapshot, type OwnerPaywallSnapshot } from "./discover-owner-paywall";
 
 export interface CanaryEnv extends ExtractEnv, AuthorResolveEnv {
   INTERNAL_WORKER_SECRET?: string;
@@ -211,6 +211,9 @@ async function runPaywallCheck(
   ctx?: ExecutionContext
 ): Promise<CanaryCheckResult> {
   const startedAt = Date.now();
+  const snapshot = ownerPaywallSnapshot();
+  if (!snapshot) return { id: "non_allowlisted_paywall", label: "Owner policy handoff", target: "owner-policy-unknown",
+    passed: false, http_status: 503, latency_ms: 0, details: "owner policy unavailable" };
   const domain = firstOwnerPaywallDomain();
   const target = domain ? `https://${domain}/` : "owner-policy-empty";
   if (!domain) return { id: "non_allowlisted_paywall", label: "Owner policy handoff", target,
@@ -376,7 +379,8 @@ export async function runSyntheticCanary(
 export async function handleOpsCanary(
   request: Request,
   env: CanaryEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  loadPolicy?: () => Promise<OwnerPaywallSnapshot | null>,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return Response.json(
@@ -396,7 +400,9 @@ export async function handleOpsCanary(
     }
   }
 
-  const report = await runSyntheticCanary(env, ctx);
+  const report = loadPolicy
+    ? await withOwnerPaywallSnapshot(await loadPolicy(), () => runSyntheticCanary(env, ctx))
+    : await runSyntheticCanary(env, ctx);
   return Response.json(report, {
     status: report.ok ? 200 : 503,
     headers: { "Cache-Control": "no-store" },

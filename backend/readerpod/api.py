@@ -2,7 +2,7 @@ import logging
 from typing import Literal
 
 from django.db import transaction
-from django.http import StreamingHttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
@@ -71,6 +71,22 @@ def initialize_native_product_account(request):
                 return reply(503, unavailable)
             UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={"email": email})
     return reply(200, {"policy": "readerpod-account-v1", "ready": True})
+
+
+@api.get("/internal/accounts/product-session", auth=clerk_auth, include_in_schema=False)
+def confirm_existing_product_account(request):
+    """Private no-content acknowledgement before the paired Edge touches product data."""
+    mounted = mounted_artifact_id()
+    if mounted != request.headers.get("X-ReaderPod-Expected-Django-Artifact"):
+        return HttpResponse(status=503, headers={"Cache-Control": "private, no-store"})
+    reply = HttpResponse(status=204, headers={
+        "Cache-Control": "private, no-store",
+        "Vary": "Authorization",
+        "X-ReaderPod-Product-Admission": "readerpod-existing-owner-v1",
+    })
+    if mounted is not None:
+        reply["X-ReaderPod-Django-Artifact"] = mounted
+    return reply
 
 
 api.add_router("/library", library_router, tags=["library"])
@@ -155,7 +171,7 @@ def deep_health(request):
     return api.create_response(request, payload, status=200 if ready else 503)
 
 
-@api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices", tags=["reader-audio"])
 def list_official_tts_voices(
     request,
     lang: str | None = None,
@@ -187,7 +203,7 @@ def list_official_tts_voices(
     }
 
 
-@api.get("/reader-audio/audio/voices/{voice_id}/preview", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices/{voice_id}/preview", tags=["reader-audio"])
 def get_official_voice_preview(
     request,
     voice_id: str,
@@ -244,7 +260,7 @@ def get_official_voice_preview(
     cached_bytes = audio_store.get_bytes(preview_key)
     if cached_bytes:
         response = HttpResponse(cached_bytes, content_type="audio/mpeg")
-        response["Cache-Control"] = "public, max-age=86400"
+        response["Cache-Control"] = "private, no-store"
         response["X-Content-Type-Options"] = "nosniff"
         response["X-ReaderPod-Cache"] = "HIT"
         response["X-ReaderPod-Voice-Id"] = spec.id
@@ -295,7 +311,7 @@ def get_official_voice_preview(
 
     audio_store.put_bytes(preview_key, audio_bytes, content_type="audio/mpeg")
     response = HttpResponse(audio_bytes, content_type="audio/mpeg")
-    response["Cache-Control"] = "public, max-age=86400"
+    response["Cache-Control"] = "private, no-store"
     response["X-Content-Type-Options"] = "nosniff"
     response["X-ReaderPod-Cache"] = "MISS"
     response["X-ReaderPod-Voice-Id"] = spec.id
@@ -310,7 +326,7 @@ class SynthesizeSpeechRequest(Schema):
     language: str | None = None
 
 
-@api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
+@api.post("/reader-audio/audio/synthesize", tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     import httpx
