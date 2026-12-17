@@ -1197,9 +1197,11 @@ public extension ReaderPodAppStore {
         }
 
         // Wipe all readerpod.* keys from standard and App Group UserDefaults
-        // (includes AuthorAvatarCache, PodcastArtworkCache, and legacy translation cache keys).
+        // (includes AuthorAvatarCache, PodcastArtworkCache, and legacy translation cache keys)
+        // while preserving the install sentinel so account deletion isn't misclassified as reinstall.
         let standardDefaults = UserDefaults.standard
-        for key in standardDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
+        for key in standardDefaults.dictionaryRepresentation().keys
+            where key.hasPrefix("readerpod.") && key != InstallSessionResetPolicy.installSentinelKey {
             standardDefaults.removeObject(forKey: key)
         }
         if let sharedDefaults = UserDefaults(suiteName: Self.appGroupIdentifier) {
