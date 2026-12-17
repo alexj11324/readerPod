@@ -100,12 +100,13 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         ]
         app.launch()
 
-        let reader = app.scrollViews["reader.article.scroll"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 10))
+        let title = app.staticTexts["Treat Your Reading List Like a River"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10), "Expected the seeded native Reader article")
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 8), "Expected the native Reader prose")
         let notePin = app.buttons["reader_block_note_pin_blk_v1_0001_47000001"]
         for _ in 0..<4 {
             if notePin.exists && notePin.isHittable { break }
-            reader.swipeUp(velocity: .slow)
+            app.swipeUp(velocity: .slow)
         }
         XCTAssertTrue(notePin.exists && notePin.isHittable, "Expected the seeded Reader note")
         notePin.tap()
