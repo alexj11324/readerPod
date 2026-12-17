@@ -56,6 +56,19 @@ public struct OwnedOrdinaryImportOutbox: Sendable {
         }
     }
 
+    /// Discards unfinished work for the exact account after a verified server erasure.
+    /// Never call on sign-out. Confirmed receipt identities still fence local Library
+    /// projections and must stay until their corresponding rows can be safely retired.
+    @discardableResult
+    public func discardPendingAfterVerifiedErasure(owner: Owner) throws -> Int {
+        try database.dbWriter.write { db in
+            try db.execute(sql: """
+                DELETE FROM owned_ordinary_import_outbox WHERE owner = ? AND remoteItemID IS NULL
+                """, arguments: [owner.value])
+            return db.changesCount
+        }
+    }
+
     /// Records the backend item observed on the same lease and removes the pending
     /// payload from projection. The exact item identity, not URL, is the handoff.
     @discardableResult
