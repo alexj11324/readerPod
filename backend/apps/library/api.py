@@ -9,8 +9,9 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Max, Q
+from django.http import JsonResponse
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
@@ -28,7 +29,7 @@ from apps.extraction.markdown_content import (
     CONTENT_FORMAT_MARKDOWN_V1,
     sha256_text,
 )
-from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.models import ImportJob, LibraryOriginAttempt, TranscriptDocument
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
@@ -771,6 +772,57 @@ def find_existing_readable_import(request: Any,
     )
 
 
+def _trusted_import_worker(request: Any) -> bool:
+    secret = _get_worker_shared_secret()
+    supplied = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+    return bool(secret and supplied and hmac.compare_digest(secret, supplied))
+
+
+@router.post("/imports/origin-attempt", include_in_schema=False, auth=ExistingClerkBearerAuth())
+def claim_library_origin_attempt(
+    request: Any,
+    payload: ImportRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    # Shared secret and a real, existing owner are both required. No source IO.
+    if not _trusted_import_worker(request) or payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+        return JsonResponse({"code": "not_found"}, status=404)
+    key = (idempotency_key or "").strip()
+    if not 8 <= len(key) <= 128:
+        return JsonResponse({"code": "invalid_idempotency_key"}, status=400)
+    try:
+        canonical_url, url_hash = canonicalize_url(validate_safe_public_url(payload.url, resolve_dns=False))
+    except UnsafeURLError:
+        return JsonResponse({"code": "invalid_url"}, status=400)
+    user = _get_current_user(request)
+    try:
+        attempt, created = LibraryOriginAttempt.objects.get_or_create(
+            user=user, url_hash=url_hash, defaults={"idempotency_key": key},
+        )
+    except IntegrityError:
+        # The same client key has already been bound to another URL.
+        return JsonResponse({"code": "idempotency_key_conflict"}, status=409)
+    if created:
+        prior = ImportJob.objects.filter(user=user, idempotency_key=key).first()
+        if prior is None:
+            return JsonResponse({"attempt_id": str(attempt.id)}, status=201)
+        # A previous version already handled the key. Do not reacquire its source.
+        if prior.submitted_url != canonical_url:
+            return JsonResponse({"code": "idempotency_key_conflict"}, status=409)
+        item = LibraryItem.objects.filter(user=user, idempotency_key=key).first()
+        if item is not None:
+            attempt.item, attempt.job = item, prior
+            attempt.save(update_fields=["item", "job"])
+    if attempt.item_id:
+        item = LibraryItem.objects.select_related("article").filter(pk=attempt.item_id, user=user).first()
+        if item is not None:
+            reply = ImportResponseSchema(deduplicated=True, import_job_id=attempt.job_id, library_item=_serialize_library_item(item))
+            return JsonResponse(reply.model_dump(mode="json"), status=200)
+    if (timezone.now() - attempt.created_at).total_seconds() >= 45:
+        return JsonResponse({"code": "import_result_unavailable"}, status=504)
+    return JsonResponse({"code": "import_pending"}, status=503, headers={"Retry-After": "3"})
+
+
 @router.post(
     "/imports",
     response={200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema},
@@ -798,6 +850,42 @@ def import_content_url(
     except UnsafeURLError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_url", message=str(exc)))
 
+    origin_attempt = _extract_header(request, "X-ReaderPod-Edge-Origin-Attempt", "HTTP_X_READERPOD_EDGE_ORIGIN_ATTEMPT")
+    if origin_attempt and _trusted_import_worker(request):
+        try:
+            attempt_id = UUID(origin_attempt)
+        except ValueError:
+            return Status(400, ErrorResponseSchema(code="invalid_origin_attempt", message="Invalid import attempt."))
+        try:
+            _, reserved_hash = canonicalize_url(validate_safe_public_url(payload.original_url or payload.url, resolve_dns=False))
+        except UnsafeURLError:
+            return Status(400, ErrorResponseSchema(code="invalid_origin_attempt", message="Invalid import attempt."))
+        with transaction.atomic():
+            attempt = LibraryOriginAttempt.objects.select_for_update().filter(
+                pk=attempt_id, user=user, idempotency_key=idem_key, url_hash=reserved_hash,
+            ).first()
+            if attempt is None or payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+                return Status(400, ErrorResponseSchema(code="invalid_origin_attempt", message="Invalid import attempt."))
+            result = _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash, edge_origin_owned=True)
+            receipt = result.value
+            if isinstance(receipt, ImportResponseSchema):
+                attempt.item_id = receipt.library_item.id
+                attempt.job_id = receipt.import_job_id
+                attempt.save(update_fields=["item", "job"])
+            return result
+    return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
+
+
+def _finish_import_content(
+    request: Any,
+    payload: ImportRequestSchema,
+    user: UserProfile,
+    idem_key: str,
+    canonical_url: str,
+    url_hash: str,
+    *,
+    edge_origin_owned: bool = False,
+):
     source_type = detect_source_type(canonical_url)
     normalized_tags = _normalize_tags(payload.tags)
 
@@ -892,6 +980,9 @@ def import_content_url(
                 },
             )
 
+        if edge_origin_owned:
+            article = CanonicalArticle.objects.select_for_update().get(pk=article.pk)
+
         existing_item = (
             LibraryItem.objects.select_related("article")
             .filter(user=user, article=article)
@@ -961,10 +1052,10 @@ def import_content_url(
     has_stored_content = _article_has_stored_content(article)
     if not persisted_from_edge and (
         (has_stored_content and article.source_type == CanonicalArticle.SourceType.WEB)
-        or (not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
+        or (not edge_origin_owned and not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
     ):
         try:
-            mark_import_job_extracted(article=article, item=item, job=job)
+            mark_import_job_extracted(article=article, item=item, job=job, allow_origin=not edge_origin_owned)
         except Exception as exc:
             finish_unreadable_web_import(
                 item,
@@ -972,6 +1063,12 @@ def import_content_url(
                 (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, type(exc).__name__[:64]),
                 provider=job.provider_used or "",
             )
+    elif edge_origin_owned and not persisted_from_edge:
+        finish_unreadable_web_import(
+            item, job,
+            (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, "TimeoutError"),
+            provider="edge",
+        )
 
     return Status(
         201,

@@ -69,3 +69,21 @@ class ImportJob(models.Model):
                 fields=["user", "idempotency_key"], name="uniq_user_import_idempotency_key"
             )
         ]
+
+
+class LibraryOriginAttempt(models.Model):
+    """Durable, per-owner grant for a single public Library source acquisition."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(UserProfile, on_delete=models.CASCADE)
+    url_hash = models.CharField(max_length=64)
+    idempotency_key = models.CharField(max_length=128)
+    item = models.ForeignKey("library.LibraryItem", null=True, on_delete=models.CASCADE)
+    job = models.ForeignKey(ImportJob, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "url_hash"], name="uniq_library_origin_attempt_url"),
+            models.UniqueConstraint(fields=["user", "idempotency_key"], name="uniq_library_origin_attempt_key"),
+        ]

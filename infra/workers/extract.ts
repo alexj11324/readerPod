@@ -4371,10 +4371,17 @@ async function buildPaywallHandoffResponse(
     originalUrl?: string | null;
     wrapperMeta?: WrapperMetadata;
     urlResolution?: UrlResolutionResult | null;
+    alreadyFetched?: boolean;
   }
 ): Promise<Response> {
   const cleanDomain = policy.domain.replace(/^www\./, "");
-  const meta = await fetchLightweightPublicMetadata(targetUrl, policy.matchedPublisherDomain);
+  const meta = resolutionContext?.alreadyFetched
+    ? {
+        title: cleanFallbackTitle(targetUrl), leadExcerpt: null, heroImageUrl: null,
+        canonicalUrl: targetUrl, siteName: cleanDomain, author: null, publishedAt: null,
+        accessState: "paywall_direct" as const,
+      }
+    : await fetchLightweightPublicMetadata(targetUrl, policy.matchedPublisherDomain);
   const wrapperMeta = resolutionContext?.wrapperMeta;
   const fallbackSlugTitle = cleanFallbackTitle(targetUrl);
 
@@ -4622,7 +4629,7 @@ export async function handleWebExtract(
   ctx?: ExecutionContext,
   existingImport?: () => Promise<Response | null>,
   didImportFallbackStart?: () => boolean,
-  beginImportOrigin?: () => boolean
+  beginImportOrigin?: () => boolean | Promise<boolean>
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4634,6 +4641,7 @@ export async function handleWebExtract(
       privacy_zone?: string;
     };
     const isDiscoverContext = body.context === "discover";
+    const singleOriginImport = body.context === "import" && Boolean(beginImportOrigin);
     const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
     const rawUrl = (body.url || "").trim();
     if (!rawUrl) {
@@ -4668,7 +4676,7 @@ export async function handleWebExtract(
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
     if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
-      if (beginImportOrigin?.() === false) return new Response(null, { status: 499 });
+      if ((await beginImportOrigin?.()) === false) return new Response(null, { status: 499 });
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
@@ -4711,7 +4719,7 @@ export async function handleWebExtract(
       if (prior) return prior;
     }
 
-    if (!suppliedHtml.trim() && beginImportOrigin?.() === false) {
+    if (!suppliedHtml.trim() && (await beginImportOrigin?.()) === false) {
       return new Response(null, { status: 499 });
     }
 
@@ -4725,6 +4733,7 @@ export async function handleWebExtract(
       urlResolution = await resolveCanonicalUrl(effectiveUrl, env, ctx, {
         forceRefresh: body.force_refresh,
         context: body.context,
+        singleOriginImport,
       });
 
       // An in-flight resolver may finish after this import handed off to Django.
@@ -4804,6 +4813,7 @@ export async function handleWebExtract(
             originalUrl: rawUrl,
             wrapperMeta: urlResolution.wrapperMeta,
             urlResolution,
+            alreadyFetched: singleOriginImport && urlResolution.attemptedNativeUrl === effectiveUrl,
           });
         }
       }
@@ -4952,8 +4962,8 @@ export async function handleWebExtract(
           const resolverHttpMatch =
             urlResolution?.status === "failed" &&
             !urlResolution.cacheHit &&
-            !parsedUrl.hostname.toLowerCase().includes("weixin.qq.com")
-              ? /^http_(401|403|404|410)$/.exec(urlResolution.fallbackReason || "")
+            (singleOriginImport || !parsedUrl.hostname.toLowerCase().includes("weixin.qq.com"))
+              ? (singleOriginImport ? /^http_(\d{3})$/ : /^http_(401|403|404|410)$/).exec(urlResolution.fallbackReason || "")
               : null;
           if (resolverHttpMatch) {
             throw new HttpStatusError(Number.parseInt(resolverHttpMatch[1], 10));
@@ -4962,11 +4972,14 @@ export async function handleWebExtract(
           if (
             urlResolution?.prefetchedHtml &&
             urlResolution.prefetchedHtml.length > 0 &&
-            urlResolution.prefetchedHtml.length < URL_RESOLVER_MAX_HTML_BYTES - 1024
+            (singleOriginImport || urlResolution.prefetchedHtml.length < URL_RESOLVER_MAX_HTML_BYTES - 1024)
           ) {
             html = urlResolution.prefetchedHtml;
             fetchedContentType = urlResolution.prefetchedContentType || "";
           } else {
+            if (singleOriginImport && urlResolution?.attemptedNativeUrl === effectiveUrl) {
+              throw new Error("The admitted source attempt returned no usable body");
+            }
             const fetched = await fetchHtmlWithTimeout(effectiveUrl);
             html = fetched.html;
             effectiveUrl = fetched.effectiveUrl;
@@ -4983,6 +4996,7 @@ export async function handleWebExtract(
                 originalUrl: rawUrl,
                 wrapperMeta: urlResolution?.wrapperMeta,
                 urlResolution,
+                alreadyFetched: singleOriginImport,
               });
             }
           }
@@ -5035,7 +5049,7 @@ export async function handleWebExtract(
     let bestResult: WebExtractResponse | null = stage1Result;
     const skippedProviders: string[] = [];
 
-    if (isThinExtraction(bestResult) && !suppliedHtml.trim()) {
+    if (isThinExtraction(bestResult) && !suppliedHtml.trim() && !singleOriginImport) {
       // Stage 2a: Firecrawl Local v2 (non-cloud container only)
       const firecrawlLocalUrl = (env?.FIRECRAWL_LOCAL_URL || "").trim();
       if (!firecrawlLocalUrl || isFirecrawlCloudEndpoint(firecrawlLocalUrl)) {

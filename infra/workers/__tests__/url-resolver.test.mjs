@@ -247,6 +247,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     const entered = new Promise((resolve) => { wrapperEntered = resolve; });
     const originPaths = [];
     const containerPaths = [];
+    const background = [];
 
     globalThis.setTimeout = (fn, delay, ...args) => {
       if (delay !== 8_000 || expireImport) return originalSetTimeout(fn, delay, ...args);
@@ -285,7 +286,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
           "Idempotency-Key": "idem-apple-late-01",
         },
         body: JSON.stringify({ url: APPLE_NEWS_WSJ_URL, saved_via: "manual" }),
-      }), { WORKER_SHARED_SECRET: "fixture-import-secret" }, { waitUntil() {} });
+      }), { WORKER_SHARED_SECRET: "fixture-import-secret" }, { waitUntil(task) { background.push(task); } });
       let harnessTimeout;
       try {
         await Promise.race([entered, new Promise((_, reject) => {
@@ -296,11 +297,12 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       }
       assert.equal(typeof expireImport, "function");
       expireImport();
+      assert.equal((await pending).status, 503, "the client deadline ends before origin responds");
       await new Promise((resolve) => setImmediate(resolve));
       assert.deepEqual(containerPaths, [], "Django must not start a parallel import");
       assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
       releaseWrapper();
-      assert.equal((await pending).status, 201);
+      await Promise.all(background);
       assert.deepEqual(containerPaths, ["/v1/library/imports"]);
       assert.ok(originPaths.includes(EXPECTED_WSJ_URL));
     } finally {

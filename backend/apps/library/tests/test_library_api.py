@@ -1,13 +1,16 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 
 import pytest
+from django.db import connection, connections
 from django.test import Client
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
 from apps.extraction.locators import build_content_blocks, build_transcript_segments
-from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.models import ImportJob, LibraryOriginAttempt, TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import build_r2_content_key, content_store
 
@@ -1518,3 +1521,92 @@ def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, user
         "saved_via"
     ]["enum"]
     assert "file_import" not in import_req_saved_via
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("concurrent", [False, True], ids=["durable-replay", "postgresql-concurrency"])
+def test_origin_attempt_is_single(auth_client, users, monkeypatch, concurrent):
+    if concurrent and connection.vendor != "postgresql":
+        pytest.skip("independent PostgreSQL connections are required")
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "synthetic-origin-attempt-secret")
+    body = {"url": "https://example.org/synthetic/slow", "saved_via": "manual"}
+    barrier = Barrier(2, timeout=5)
+
+    def claim(key):
+        try:
+            if concurrent:
+                barrier.wait()
+            response = Client().post(
+                "/v1/library/imports/origin-attempt", body, content_type="application/json",
+                **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY=key, HTTP_X_WORKER_SECRET="synthetic-origin-attempt-secret"),
+            )
+            return key, response.status_code, response.json()
+        finally:
+            if concurrent:
+                connections.close_all()
+
+    keys = ["fixture-attempt-1", "fixture-attempt-2"]
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(claim, key) for key in keys]
+            attempts = [future.result(timeout=10) for future in futures]
+    else:
+        attempts = [claim(key) for key in keys]
+    assert sorted(status for _, status, _ in attempts) == [201, 503]
+    assert LibraryOriginAttempt.objects.filter(user=users["alice"]).count() == 1
+    key, _, grant = next(x for x in attempts if x[1] == 201)
+    attempt_id = grant["attempt_id"]
+    secret_headers = {"HTTP_X_WORKER_SECRET": "synthetic-origin-attempt-secret", "HTTP_IDEMPOTENCY_KEY": key}
+    attempt_headers = {**secret_headers, "HTTP_X_READERPOD_EDGE_ORIGIN_ATTEMPT": attempt_id}
+
+    def forbid_origin(*args, **kwargs):
+        pytest.fail("Django must not fetch a source after Edge owns the attempt")
+
+    monkeypatch.setattr("apps.library.import_processing.ContentExtractionService.extract", forbid_origin)
+    invalid = auth_client.post(
+        "/v1/library/imports", body, content_type="application/json", **_headers("tok-bob", **attempt_headers),
+    )
+    assert invalid.status_code == 400
+    assert not ImportJob.objects.exists()
+    mismatch = auth_client.post(
+        "/v1/library/imports", {**body, "url": "https://example.org/synthetic/wrong"},
+        content_type="application/json", **_headers("tok-alice", **attempt_headers),
+    )
+    assert mismatch.status_code == 400
+    failed = auth_client.post(
+        "/v1/library/imports", body, content_type="application/json", **_headers("tok-alice", **attempt_headers),
+    )
+    assert failed.status_code == 201
+    receipt = failed.json()
+    assert receipt["library_item"]["import_status"] == "failed"
+    prose = {
+        "access_state": "public_full", "title": "Late synthetic article",
+        "blocks": [{"block_type": "paragraph", "plain_text": "Synthetic late content from the original admitted attempt."}],
+    }
+    recovered = auth_client.post(
+        "/v1/library/imports", {**body, "preextracted_content": prose}, content_type="application/json",
+        **_headers("tok-alice", **attempt_headers),
+    )
+    assert recovered.status_code == 200
+    assert recovered.json()["import_job_id"] == receipt["import_job_id"]
+    assert recovered.json()["library_item"]["id"] == receipt["library_item"]["id"]
+    assert recovered.json()["library_item"]["import_status"] == "ready"
+    stale = {**prose, "blocks": [{"block_type": "paragraph", "plain_text": "Do not overwrite."}]}
+    again = auth_client.post(
+        "/v1/library/imports", {**body, "preextracted_content": stale}, content_type="application/json",
+        **_headers("tok-alice", **attempt_headers),
+    )
+    assert again.status_code == 200
+    content = auth_client.get(
+        f'/v1/library/items/{receipt["library_item"]["id"]}/content', **_headers("tok-alice")
+    )
+    assert content.status_code == 200
+    assert content.json()["blocks"][0]["plain_text"] == prose["blocks"][0]["plain_text"]
+    assert ImportJob.objects.count() == LibraryItem.objects.count() == 1
+
+    other_owner = auth_client.post(
+        "/v1/library/imports/origin-attempt", body, content_type="application/json",
+        **_headers("tok-bob", **secret_headers),
+    )
+    assert other_owner.status_code == 201
+    assert other_owner.json()["attempt_id"] != attempt_id

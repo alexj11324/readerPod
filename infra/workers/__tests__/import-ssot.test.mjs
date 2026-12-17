@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import worker, { handleLibraryImportWithEdgeSSOT, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import worker, { createReaderPodWorker, handleLibraryImportWithEdgeSSOT, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports)", () => {
@@ -164,9 +164,13 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     }
   });
 
-  it("degrades gracefully and still forwards to Django when Edge extraction fails", async () => {
+  it("settles the failed Edge attempt without allowing Django to fetch the source again", async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () => new Response("Upstream Down", { status: 503 });
+    let originRequests = 0;
+    globalThis.fetch = async () => {
+      originRequests++;
+      return new Response("Upstream Down", { status: 503 });
+    };
 
     const capturedContainerCalls = [];
     setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
@@ -176,6 +180,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
+        attempt: req.headers.get("X-ReaderPod-Edge-Origin-Attempt"),
         body: JSON.parse(await req.text()),
       });
       return Response.json({ deduplicated: false }, { status: 201 });
@@ -202,7 +207,9 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       );
       assert.equal(resp.status, 201);
       assert.equal(capturedContainerCalls.length, 1);
-      assert.equal(capturedContainerCalls[0].workerSecret, null);
+      assert.equal(originRequests, 1);
+      assert.equal(capturedContainerCalls[0].workerSecret, "real-edge-secret-999");
+      assert.equal(capturedContainerCalls[0].attempt, "30de2230-6312-4702-ade7-eacf3f95561d");
       assert.equal(capturedContainerCalls[0].body.preextracted_content, undefined);
       assert.equal(capturedContainerCalls[0].body.url, "https://flaky-upstream.example.org/post");
     } finally {
@@ -247,7 +254,7 @@ describe("same-owner readable replay before origin", () => {
     }
   });
 
-  it("does not begin origin after a late lookup misses and normal fallback was forwarded", async () => {
+  it("does not begin origin after a late lookup misses unless Django confirms the claim", async () => {
     const originalFetch = globalThis.fetch;
     const originalSetTimeout = globalThis.setTimeout;
     let cutoff;
@@ -288,10 +295,10 @@ describe("same-owner readable replay before origin", () => {
       }
       assert.equal(typeof cutoff, "function");
       cutoff();
-      assert.equal((await pending).status, 201);
+      assert.equal((await pending).status, 503);
       releaseLookup();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(calls, ["/v1/library/imports/existing-readable", "/v1/library/imports"]);
+      assert.deepEqual(calls, ["/v1/library/imports/existing-readable", "/v1/library/imports/origin-attempt"]);
     } finally {
       releaseLookup();
       setContainerFetchForTests(null);
@@ -299,4 +306,98 @@ describe("same-owner readable replay before origin", () => {
       globalThis.setTimeout = originalSetTimeout;
     }
   });
+});
+
+
+it("two gateway instances share the claim and replay the late result without a second origin", async () => {
+  const gatewayA = createReaderPodWorker();
+  const gatewayB = createReaderPodWorker();
+  const env = { WORKER_SHARED_SECRET: "synthetic-import-secret" };
+  const token = "fixture-clerk";
+  const permit = "30de2230-6312-4702-ade7-eacf3f95561d";
+  const source = "https://readerpod-fixture.example.org/post";
+  const background = [];
+  const ctx = { waitUntil(work) { background.push(work); } };
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  let triggerForegroundDeadline;
+  let releaseOrigin;
+  let signalOrigin;
+  const entered = new Promise(resolve => { signalOrigin = resolve; });
+  const held = new Promise(resolve => { releaseOrigin = resolve; });
+  let originCalls = 0;
+  let backendClaimed = false;
+  let receipt;
+  let deliveredBody;
+  const request = key => new Request("https://readerpod-fixture.example.org/v1/library/imports", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+      "Idempotency-Key": key,
+      "X-ReaderPod-Edge-Origin-Attempt": "client-supplied-not-trusted",
+    },
+    body: JSON.stringify({ url: source, saved_via: "manual" }),
+  });
+  globalThis.setTimeout = (fn, duration, ...args) => {
+    if (duration === 8_000 && !triggerForegroundDeadline) {
+      triggerForegroundDeadline = fn;
+      return originalSetTimeout(() => {}, 60_000);
+    }
+    return originalSetTimeout(fn, duration, ...args);
+  };
+  globalThis.fetch = async input => {
+    assert.equal(typeof input === "string" ? input : input.url || input.href, source);
+    originCalls++;
+    signalOrigin();
+    await held;
+    return new Response("# One synthetic source body\n\n" + "Synthetic public test paragraph with actual words for the extraction quality check. ".repeat(40), {
+      headers: { "Content-Type": "text/markdown" },
+    });
+  };
+  setClerkJwtVerifierForTests(async candidate => ({ ok: candidate === token, sub: "owner-fixture" }));
+  setContainerFetchForTests(async req => {
+    const path = new URL(req.url).pathname;
+    if (path.endsWith("/existing-readable")) return new Response(null, { status: 404 });
+    if (path.endsWith("/origin-attempt")) {
+      assert.equal(req.headers.get("X-ReaderPod-Edge-Origin-Attempt"), null);
+      if (receipt) return Response.json(receipt);
+      if (backendClaimed) return Response.json({ code: "import_pending" }, { status: 503 });
+      backendClaimed = true;
+      return Response.json({ attempt_id: permit }, { status: 201 });
+    }
+    const product = existingOwnerReceipt(req, "Bearer " + token);
+    if (product) return product;
+    assert.equal(path, "/v1/library/imports");
+    assert.equal(req.headers.get("X-ReaderPod-Edge-Origin-Attempt"), permit);
+    deliveredBody = (await req.json()).preextracted_content?.markdown_body;
+    receipt = { import_job_id: "one-original-job", library_item: { id: "one-original-item" } };
+    return Response.json(receipt, { status: 201 });
+  });
+  try {
+    const first = gatewayA.fetch(request("fixture-request-a"), env, ctx);
+    let guard;
+    try {
+      await Promise.race([entered, new Promise((_, reject) => {
+        guard = originalSetTimeout(() => reject(new Error("origin not reached")), 2_000);
+      })]);
+    } finally { clearTimeout(guard); }
+    assert.equal((await gatewayB.fetch(request("fixture-request-b"), env, ctx)).status, 503);
+    triggerForegroundDeadline();
+    assert.equal((await first).status, 503);
+    assert.equal(originCalls, 1, "origin is still held; neither waiter started a second request");
+    releaseOrigin();
+    await Promise.all(background);
+    assert.match(deliveredBody ?? "", /Synthetic public test paragraph/);
+    const replay = await gatewayB.fetch(request("fixture-request-c"), env, ctx);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), receipt);
+    assert.equal(originCalls, 1);
+  } finally {
+    releaseOrigin();
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  }
 });

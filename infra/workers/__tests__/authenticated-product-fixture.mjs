@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 
 export function existingOwnerReceipt(request, authorization) {
-  if (new URL(request.url).pathname !== "/v1/internal/accounts/product-session") return null;
+  const path = new URL(request.url).pathname;
+  if (path === "/v1/library/imports/origin-attempt") {
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("Authorization"), authorization);
+    return Response.json({ attempt_id: "30de2230-6312-4702-ade7-eacf3f95561d" }, { status: 201 });
+  }
+  if (path !== "/v1/internal/accounts/product-session") return null;
   assert.equal(request.method, "GET");
   assert.equal(request.headers.get("Authorization"), authorization);
   assert.equal(request.headers.get("Cookie"), null);
