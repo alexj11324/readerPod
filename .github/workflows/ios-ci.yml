@@ -94,7 +94,263 @@ jobs:
             ${{ runner.os }}-spm-core-
       - name: Run SwiftPM unit tests with Thread Sanitizer
         working-directory: ios/Packages/ReaderPodCore
-        run: swift test --sanitize=thread
+        run: |
+          set -euo pipefail
+          # Keep this wall-clock benchmark separate from concurrent sanitizer stress tests.
+          benchmark='coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets(\(\))?
+  ios-app-build:
+    name: Build ReaderPodApp (iOS Simulator)
+    runs-on: macos-26
+    needs: [changes, architecture-guard]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Cache XcodeGen SPM SourcePackages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Verify Effective Swift 6 & Extension-Safe Build Settings
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          TMP_APP="$(mktemp)"
+          TMP_EXT="$(mktemp)"
+          trap 'rm -f "$TMP_APP" "$TMP_EXT"' EXIT
+          xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -showBuildSettings > "$TMP_APP"
+          grep -Fq 'SWIFT_VERSION = 6.0' "$TMP_APP"
+          grep -Fq 'SWIFT_STRICT_CONCURRENCY = complete' "$TMP_APP"
+          grep -Fq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES' "$TMP_APP"
+          xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -target ShareExtension \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -showBuildSettings > "$TMP_EXT"
+          grep -Fq 'APPLICATION_EXTENSION_API_ONLY = YES' "$TMP_EXT"
+          echo "PASS: Effective Debug build settings verified (Swift 6 complete, warnings-as-errors, extension-safe ShareExtension)."
+      - name: Build ReaderPodApp for Simulator
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath .spm-cache \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+  ios-ui-tests:
+    name: Run RuntimeAPI Unit & Functional UI Tests (iOS Simulator)
+    runs-on: macos-26
+    needs: [changes, architecture-guard]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Cache XcodeGen SPM SourcePackages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Resolve Available iPhone Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          preferred = ["iPhone 16 Pro", "iPhone 16", "iPhone 15 Pro", "iPhone 15"]
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((d["name"], d["udid"]))
+          for name in preferred:
+              for cand_name, udid in candidates:
+                  if cand_name == name:
+                      print(udid)
+                      sys.exit(0)
+          if candidates:
+              print(candidates[0][1])
+              sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+          echo "Selected iOS Simulator UDID: ${SIM_UDID}"
+          xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+      - name: Build Testing Bundle Once (RuntimeAPI Test Plan)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Run ReaderPodAppTests under RuntimeAPI (Zero Retries — Unit, Snapshot & Runtime Diagnostics)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf ../build/ReaderPodAppTests-RuntimeAPI.xcresult ../build/ReaderPodAppTests-RuntimeAPI.log
+          mkdir -p ../build
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 || true
+          TPC_ARGS=()
+          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
+          xcodebuild test-without-building \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -only-testing:ReaderPodAppTests \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
+            -resultBundlePath ../build/ReaderPodAppTests-RuntimeAPI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodAppTests-RuntimeAPI.log
+      - name: Run Functional ReaderPodUITests under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf ../build/ReaderPodUITests-RuntimeAPI.xcresult ../build/ReaderPodUITests-RuntimeAPI.log
+          mkdir -p ../build
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 || true
+          TPC_ARGS=()
+          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
+          xcodebuild test-without-building \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -only-testing:ReaderPodUITests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
+            -resultBundlePath ../build/ReaderPodUITests-RuntimeAPI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodUITests-RuntimeAPI.log
+      - name: Verify Fail-Closed .xcresult Artifacts & Clean Runtime Diagnostic Logs (Attempt 1 + 2)
+        run: |
+          set -euo pipefail
+          bash scripts/verify-apple-gates.sh \
+            --ci-mode \
+            --require-tool xcodebuild \
+            --require-xcresult build/ReaderPodAppTests-RuntimeAPI.xcresult \
+            --require-xcresult build/ReaderPodUITests-RuntimeAPI.xcresult \
+            --require-clean-runtime-log build/ReaderPodAppTests-RuntimeAPI.log \
+            --require-clean-runtime-log build/ReaderPodUITests-RuntimeAPI.log
+      - name: Upload RuntimeAPI xcresults & Logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReaderPod-RuntimeAPI-xcresult
+          path: |
+            build/ReaderPodAppTests-RuntimeAPI.xcresult
+            build/ReaderPodAppTests-RuntimeAPI.log
+            build/ReaderPodUITests-RuntimeAPI.xcresult
+            build/ReaderPodUITests-RuntimeAPI.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ios-ci-gate:
+    name: iOS Core & Build Gate
+    needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-ui-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate iOS Core & Build Gate
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::iOS change detection failed (${{ needs.changes.result }})."
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.should_run }}" != "true" ]; then
+            echo "PASS: No iOS files changed in this PR — skipping macOS build safely."
+            echo "### iOS Core & Build Gate — Skipped (No iOS changes)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${{ needs.architecture-guard.result }}" != "success" ] \
+            || [ "${{ needs.swift-package-tests.result }}" != "success" ] \
+            || [ "${{ needs.ios-app-build.result }}" != "success" ] \
+            || [ "${{ needs.ios-ui-tests.result }}" != "success" ]; then
+            echo "::error::iOS Core & Build Gate failed (architecture-guard=${{ needs.architecture-guard.result }}, swift-package-tests=${{ needs.swift-package-tests.result }}, ios-app-build=${{ needs.ios-app-build.result }}, ios-ui-tests=${{ needs.ios-ui-tests.result }})."
+            exit 1
+          fi
+          echo "PASS: iOS Core & Build Gate green (69-rule architecture guard + Gate C fixtures + TSan Core + Simulator build + RuntimeAPI MTC/TPC/UI gate)."
+          {
+            echo "### iOS Core & Build Gate — Passed"
+            echo "| Check | Status |"
+            echo "|---|---|"
+            echo "| Architecture & Native-First AST Guard (69 rules) | \`${{ needs.architecture-guard.result }}\` |"
+            echo "| ReaderPodCore TSan (iOS/macOS Core) | \`${{ needs.swift-package-tests.result }}\` |"
+            echo "| Simulator Build & Effective Settings | \`${{ needs.ios-app-build.result }}\` |"
+            echo "| RuntimeAPI Unit & Functional UI Gate (MTC/TPC) | \`${{ needs.ios-ui-tests.result }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          logs="$(mktemp -d)"
+          trap 'rm -rf "$logs"' EXIT
+          swift test --sanitize=thread --skip "$benchmark" 2>&1 | tee "$logs/core.log"
+          if grep -Fq '[MarkdownBench] 140-block ' "$logs/core.log"; then
+            echo "::error::Markdown latency benchmark ran in the concurrent suite."
+            exit 1
+          fi
+          swift test --sanitize=thread --skip-build --filter "$benchmark" 2>&1 | tee "$logs/benchmark.log"
+          if [[ "$(grep -Fc '[MarkdownBench] 140-block ' "$logs/benchmark.log" || true)" != 1 ]]; then
+            echo "::error::Expected exactly one Markdown latency benchmark result."
+            exit 1
+          fi
 
   ios-app-build:
     name: Build ReaderPodApp (iOS Simulator)
