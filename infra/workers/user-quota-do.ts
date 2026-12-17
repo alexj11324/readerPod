@@ -10,17 +10,31 @@
  *   every user's budget accurately without changing tier rules.
  * - Zero-cost paths (`edge_tts:neural` standard TTS and R2 cache hits) ALWAYS bill `0 microUsd`
  *   and never consume quota.
- * - Tier gating:
- *     - `free` (unsubscribed / expired trial): blocks frontier TTS (`402 FRONTIER_TTS_REQUIRES_PRO`),
- *       minimal anti-abuse safety cap (`$0.25/mo`, `$0.10/day`).
+ * - Tier gating & structured error responses:
+ *     - `free` (unsubscribed / expired trial): blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
+ *       minimal anti-abuse safety cap (`$0.25/mo` -> `402 QUOTA_EXCEEDED`, `$0.10/day` -> `429 RATE_LIMITED`).
  *     - `trial` (server-authoritative 7-day silent trial started on first authenticated call; never resets):
- *       unlocks frontier TTS & AI up to `$1.50` / `$0.60/day` unified budget; unlimited standard Edge TTS.
- *     - `plus` ($9.99/mo · $83.99/yr): blocks frontier TTS (`402 FRONTIER_TTS_REQUIRES_PRO`),
+ *       unlocks frontier TTS & AI up to `$1.50` (`402 QUOTA_EXCEEDED`) / `$0.60/day` (`429 RATE_LIMITED`)
+ *       unified budget; unlimited standard Edge TTS.
+ *     - `plus` ($9.99/mo · $83.99/yr): blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
  *       unlimited standard Edge TTS (`0 microUsd`), `$2.50/mo` (`$0.50/day`) AI budget.
  *     - `pro` ($19.99/mo · $143.99/yr): unlocks frontier TTS + AI unified `$6.00/mo` (`$1.50/day`) budget,
  *       plus unlimited standard Edge TTS (`0 microUsd`).
  * - Two-phase reserve -> reconcile: upstream failures refund 100% of reserved budget immediately,
  *   and abandoned reservations older than 5 minutes auto-expire cleanly.
+ *
+ * OPERATOR WARNING — REQUIRED CLOUDFLARE WORKER SECRETS:
+ * - `REVENUECAT_SECRET_API_KEY` MUST be provisioned as a Cloudflare Worker secret before enabling
+ *   `UserQuotaLedgerDO` enforcement in production:
+ *     `npx wrangler secret put REVENUECAT_SECRET_API_KEY --config infra/wrangler.jsonc`
+ *   NEVER commit `REVENUECAT_SECRET_API_KEY` to `infra/wrangler.jsonc` or version control.
+ * - Fail-closed degraded behavior when `REVENUECAT_SECRET_API_KEY` is absent:
+ *     1. `resolveAuthoritativePaidTier` fails closed to `"free"` for all external callers so
+ *        unverified callers can NEVER bypass Pro/Plus caps (paid subscribers will not be recognized
+ *        until the secret is configured; degraded `"free"` fallbacks are NOT written to the 5-min
+ *        tier cache so recovery is instant once the secret is added).
+ *     2. Quota responses emit diagnostic header `X-ReaderPod-Quota-Degraded: missing_rc_secret`
+ *        so operators and synthetic monitors immediately spot missing secret provisioning.
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -46,9 +60,25 @@ export interface QuotaLedgerEnv {
   QUOTA_PRO_DAILY_MICROUSD?: string;
   QUOTA_FREE_MONTHLY_MICROUSD?: string;
   QUOTA_FREE_DAILY_MICROUSD?: string;
+  /**
+   * REQUIRED Cloudflare Worker Secret (provision via `wrangler secret put REVENUECAT_SECRET_API_KEY`).
+   * Never commit to `wrangler.jsonc`. When absent, paid-tier verification fails closed to `"free"`
+   * and responses carry `X-ReaderPod-Quota-Degraded: missing_rc_secret`.
+   */
   REVENUECAT_SECRET_API_KEY?: string;
   WORKER_SHARED_SECRET?: string;
   INTERNAL_WORKER_SECRET?: string;
+}
+
+export const REQUIRED_QUOTA_CLOUDFLARE_SECRETS = ["REVENUECAT_SECRET_API_KEY"] as const;
+export const QUOTA_DEGRADED_HEADER = "X-ReaderPod-Quota-Degraded" as const;
+export const QUOTA_DEGRADED_MISSING_RC_SECRET = "missing_rc_secret" as const;
+export type QuotaDegradedReason = typeof QUOTA_DEGRADED_MISSING_RC_SECRET;
+
+export function getQuotaDegradedReason(env?: QuotaLedgerEnv): QuotaDegradedReason | null {
+  return (env?.REVENUECAT_SECRET_API_KEY || "").trim()
+    ? null
+    : QUOTA_DEGRADED_MISSING_RC_SECRET;
 }
 
 export interface TierQuotaPolicy {
@@ -71,24 +101,39 @@ export interface QuotaReservationRequest {
   readonly nowMs?: number;
 }
 
+export type QuotaBlockedErrorCode =
+  | "TIER_REQUIRED"
+  | "QUOTA_EXCEEDED"
+  | "RATE_LIMITED"
+  | "UNKNOWN_SKU";
+
+export interface QuotaBlockedErrorBody {
+  readonly code: QuotaBlockedErrorCode;
+  readonly message: string;
+  readonly required_tier: PaidSubscriptionTier | null;
+  readonly current_tier: QuotaSubscriptionTier;
+  readonly tier: QuotaSubscriptionTier;
+  readonly retry_after_seconds: number | null;
+  readonly reset_at: string | null;
+  readonly reason?: string;
+}
+
 export interface QuotaReservationResult {
   readonly allowed: boolean;
   readonly status: number;
-  readonly code:
-    | "OK"
-    | "ZERO_COST_BYPASS"
-    | "FRONTIER_TTS_REQUIRES_PRO"
-    | "QUOTA_EXCEEDED"
-    | "UNKNOWN_SKU";
+  readonly code: "OK" | "ZERO_COST_BYPASS" | QuotaBlockedErrorCode;
+  readonly reason?: string;
   readonly message?: string;
   readonly reservationId?: string;
   readonly effectiveTier: QuotaSubscriptionTier;
+  readonly requiredTier?: PaidSubscriptionTier | null;
   readonly estimatedMicroUsd: number;
   readonly dailyUsedMicroUsd: number;
   readonly dailyCapMicroUsd: number;
   readonly monthlyUsedMicroUsd: number;
   readonly monthlyCapMicroUsd: number;
   readonly retryAfterSeconds?: number;
+  readonly resetAtIso?: string | null;
   readonly trialExpiresAtMs?: number | null;
 }
 
@@ -263,9 +308,20 @@ export function estimateQuotaCostMicroUsd(params: {
   return Math.max(1, total);
 }
 
+export function resolveRequiredUpgradeTier(
+  currentTier: QuotaSubscriptionTier,
+  capability: QuotaCapability
+): PaidSubscriptionTier | null {
+  if (currentTier === "pro") return null;
+  if (capability === "tts_frontier") return "pro";
+  if (currentTier === "free") return "plus";
+  return "pro";
+}
+
 export function utcPeriodAndDay(nowMs: number): {
   period: string;
   day: string;
+  nextDayIso: string;
   nextDaySeconds: number;
   nextMonthIso: string;
   nextMonthSeconds: number;
@@ -284,6 +340,7 @@ export function utcPeriodAndDay(nowMs: number): {
   return {
     period,
     day,
+    nextDayIso: new Date(nextDayMs).toISOString(),
     nextDaySeconds: Math.max(60, Math.ceil((nextDayMs - nowMs) / 1000)),
     nextMonthIso: new Date(nextMonthMs).toISOString(),
     nextMonthSeconds: Math.max(60, Math.ceil((nextMonthMs - nowMs) / 1000)),
@@ -417,7 +474,7 @@ export class UserQuotaLedgerCore {
 
   reserve(req: QuotaReservationRequest): QuotaReservationResult {
     const nowMs = req.nowMs ?? Date.now();
-    const { period, day, nextDaySeconds, nextMonthSeconds } = utcPeriodAndDay(nowMs);
+    const { period, day, nextDayIso, nextDaySeconds, nextMonthIso } = utcPeriodAndDay(nowMs);
 
     // Reclaim any abandoned in-flight reservations older than 5 minutes.
     this.store.releaseStaleReservations(nowMs - STALE_RESERVATION_TTL_MS, nowMs);
@@ -436,14 +493,17 @@ export class UserQuotaLedgerCore {
       return {
         allowed: false,
         status: 402,
-        code: "FRONTIER_TTS_REQUIRES_PRO",
+        code: "TIER_REQUIRED",
+        reason: "FRONTIER_TTS_REQUIRES_PRO",
         message: "Access to frontier TTS models requires ReaderPod Pro. Unlimited standard voices remain available.",
         effectiveTier: tierState.effectiveTier,
+        requiredTier: "pro",
         estimatedMicroUsd: 0,
         dailyUsedMicroUsd: usage.dailyMicroUsd,
         dailyCapMicroUsd: policy.dailyMicroUsd,
         monthlyUsedMicroUsd: usage.monthlyMicroUsd,
         monthlyCapMicroUsd: policy.monthlyMicroUsd,
+        resetAtIso: null,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
       };
     }
@@ -461,13 +521,16 @@ export class UserQuotaLedgerCore {
         allowed: false,
         status: 403,
         code: "UNKNOWN_SKU",
+        reason: "UNKNOWN_SKU",
         message: `Unregistered or unpriced model SKU: ${req.skuId}`,
         effectiveTier: tierState.effectiveTier,
+        requiredTier: null,
         estimatedMicroUsd: 0,
         dailyUsedMicroUsd: usage.dailyMicroUsd,
         dailyCapMicroUsd: policy.dailyMicroUsd,
         monthlyUsedMicroUsd: usage.monthlyMicroUsd,
         monthlyCapMicroUsd: policy.monthlyMicroUsd,
+        resetAtIso: null,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
       };
     }
@@ -488,43 +551,50 @@ export class UserQuotaLedgerCore {
       };
     }
 
-    // Daily hard cap check
+    const requiredUpgradeTier = resolveRequiredUpgradeTier(tierState.effectiveTier, req.capability);
+
+    // Monthly hard cap check (evaluated before daily so exhausted monthly pools never claim a midnight reset)
+    if (usage.monthlyMicroUsd + estimatedMicroUsd > policy.monthlyMicroUsd) {
+      return {
+        allowed: false,
+        status: 402,
+        code: "QUOTA_EXCEEDED",
+        reason: "MONTHLY_QUOTA_EXCEEDED",
+        message: "Monthly AI/audio allowance reached. Standard voices remain unlimited.",
+        effectiveTier: tierState.effectiveTier,
+        requiredTier: requiredUpgradeTier,
+        estimatedMicroUsd,
+        dailyUsedMicroUsd: usage.dailyMicroUsd,
+        dailyCapMicroUsd: policy.dailyMicroUsd,
+        monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+        monthlyCapMicroUsd: policy.monthlyMicroUsd,
+        resetAtIso: nextMonthIso,
+        trialExpiresAtMs: tierState.trialExpiresAtMs,
+      };
+    }
+
+    // Daily anti-abuse pacing / rate-limit cap check (resets at UTC midnight)
     if (usage.dailyMicroUsd + estimatedMicroUsd > policy.dailyMicroUsd) {
       return {
         allowed: false,
         status: 429,
-        code: "QUOTA_EXCEEDED",
+        code: "RATE_LIMITED",
+        reason: "DAILY_QUOTA_EXCEEDED",
         message: "Daily AI/audio allowance reached. Standard voices remain unlimited.",
         effectiveTier: tierState.effectiveTier,
+        requiredTier: requiredUpgradeTier,
         estimatedMicroUsd,
         dailyUsedMicroUsd: usage.dailyMicroUsd,
         dailyCapMicroUsd: policy.dailyMicroUsd,
         monthlyUsedMicroUsd: usage.monthlyMicroUsd,
         monthlyCapMicroUsd: policy.monthlyMicroUsd,
         retryAfterSeconds: nextDaySeconds,
+        resetAtIso: nextDayIso,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
       };
     }
 
-    // Monthly hard cap check
-    if (usage.monthlyMicroUsd + estimatedMicroUsd > policy.monthlyMicroUsd) {
-      return {
-        allowed: false,
-        status: 429,
-        code: "QUOTA_EXCEEDED",
-        message: "Monthly AI/audio allowance reached. Standard voices remain unlimited.",
-        effectiveTier: tierState.effectiveTier,
-        estimatedMicroUsd,
-        dailyUsedMicroUsd: usage.dailyMicroUsd,
-        dailyCapMicroUsd: policy.dailyMicroUsd,
-        monthlyUsedMicroUsd: usage.monthlyMicroUsd,
-        monthlyCapMicroUsd: policy.monthlyMicroUsd,
-        retryAfterSeconds: nextMonthSeconds,
-        trialExpiresAtMs: tierState.trialExpiresAtMs,
-      };
-    }
-
-    const reservationId = `qres_${nowMs}_${Math.random().toString(36).slice(2, 10)}`;
+    const reservationId = `qres_${nowMs}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     this.store.insertReservation({
       reservationId,
       period,
@@ -793,10 +863,19 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     });
   }
 
+  private jsonResponse(body: unknown, status = 200): Response {
+    const headers: Record<string, string> = {};
+    const degradedReason = getQuotaDegradedReason(this.env);
+    if (degradedReason) {
+      headers[QUOTA_DEGRADED_HEADER] = degradedReason;
+    }
+    return Response.json(body, { status, headers });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method !== "POST") {
-      return Response.json({ error: "method_not_allowed" }, { status: 405 });
+      return this.jsonResponse({ error: "method_not_allowed" }, 405);
     }
 
     try {
@@ -806,12 +885,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           ...body,
           trialDays: body.trialDays ?? resolveTrialDaysFromEnv(this.env),
         });
-        return Response.json(result, { status: 200 });
+        return this.jsonResponse(result, 200);
       }
       if (url.pathname === "/reconcile") {
         const body = (await request.json()) as QuotaReconcileRequest;
         const updated = this.core.reconcile(body);
-        return Response.json({ updated }, { status: 200 });
+        return this.jsonResponse({ updated }, 200);
       }
       if (url.pathname === "/status") {
         const body = (await request.json()) as {
@@ -823,12 +902,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           ...body,
           trialDays: resolveTrialDaysFromEnv(this.env),
         });
-        return Response.json(status, { status: 200 });
+        return this.jsonResponse(status, 200);
       }
       if (url.pathname === "/tier-cache/get") {
         const body = (await request.json()) as { nowMs?: number };
         const tier = this.sqliteStore.getCachedPaidTier(body.nowMs ?? Date.now());
-        return Response.json({ paidTier: tier }, { status: 200 });
+        return this.jsonResponse({ paidTier: tier }, 200);
       }
       if (url.pathname === "/tier-cache/set") {
         const body = (await request.json()) as {
@@ -838,16 +917,16 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
         };
         const nowMs = body.nowMs ?? Date.now();
         this.sqliteStore.setCachedPaidTier(body.paidTier, nowMs + (body.ttlMs ?? TIER_CACHE_TTL_MS));
-        return Response.json({ ok: true }, { status: 200 });
+        return this.jsonResponse({ ok: true }, 200);
       }
-      return Response.json({ error: "not_found" }, { status: 404 });
+      return this.jsonResponse({ error: "not_found" }, 404);
     } catch (err) {
-      return Response.json(
+      return this.jsonResponse(
         {
           error: "quota_do_error",
           message: err instanceof Error ? err.message : "Quota ledger error",
         },
-        { status: 500 }
+        500
       );
     }
   }
@@ -905,6 +984,7 @@ export async function resolveAuthoritativePaidTier(params: {
 
   const rcSecret = (params.env.REVENUECAT_SECRET_API_KEY || "").trim();
   let resolved: PaidSubscriptionTier = "free";
+  let shouldCache = false;
   if (rcSecret) {
     try {
       const fetcher = params.revenueCatFetcher ?? fetch;
@@ -937,20 +1017,29 @@ export async function resolveAuthoritativePaidTier(params: {
         } else if (isActive("plus")) {
           resolved = "plus";
         }
+        shouldCache = true;
+      } else if (rcResp.status === 404) {
+        // Subscriber has no purchase history in RevenueCat yet -> authoritative "free".
+        resolved = "free";
+        shouldCache = true;
       }
     } catch {
       resolved = "free";
     }
   }
 
-  try {
-    await params.stub.fetch("https://quota-do.internal/tier-cache/set", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paidTier: resolved, ttlMs: TIER_CACHE_TTL_MS, nowMs }),
-    });
-  } catch {
-    // Best-effort cache write
+  // Only cache authoritative RevenueCat verdicts — NEVER poison the 5-minute DO tier cache
+  // when REVENUECAT_SECRET_API_KEY is absent or RevenueCat experienced a transient outage.
+  if (shouldCache) {
+    try {
+      await params.stub.fetch("https://quota-do.internal/tier-cache/set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: resolved, ttlMs: TIER_CACHE_TTL_MS, nowMs }),
+      });
+    } catch {
+      // Best-effort cache write
+    }
   }
 
   return resolved;
@@ -961,11 +1050,60 @@ export interface EdgeQuotaGateHandle {
   readonly reservationId?: string;
   readonly stub?: DurableObjectStub;
   readonly effectiveTier?: QuotaSubscriptionTier;
+  readonly degradedReason?: QuotaDegradedReason;
 }
 
 export interface EdgeQuotaGateBlocked {
   readonly allowed: false;
   readonly response: Response;
+  readonly degradedReason?: QuotaDegradedReason;
+}
+
+/**
+ * Builds the canonical structured HTTP 402 / 429 / 403 JSON response consumed by the iOS client.
+ * Always includes `code`, `message`, `required_tier`, `current_tier`, `retry_after_seconds` (for 429),
+ * and `reset_at` (for quota caps), plus `X-ReaderPod-Quota-Degraded: missing_rc_secret` when
+ * `REVENUECAT_SECRET_API_KEY` is absent in env.
+ */
+export function buildQuotaErrorResponse(
+  result: QuotaReservationResult,
+  env?: QuotaLedgerEnv
+): Response {
+  const isRateLimited = result.status === 429;
+  const retryAfterSeconds = isRateLimited
+    ? Math.max(1, Math.ceil(result.retryAfterSeconds ?? 60))
+    : null;
+  const code: QuotaBlockedErrorCode =
+    result.code === "OK" || result.code === "ZERO_COST_BYPASS"
+      ? isRateLimited
+        ? "RATE_LIMITED"
+        : "QUOTA_EXCEEDED"
+      : result.code;
+
+  const headers: Record<string, string> = {
+    "Cache-Control": "no-store",
+    "X-ReaderPod-Tier": result.effectiveTier,
+  };
+  if (retryAfterSeconds !== null) {
+    headers["Retry-After"] = String(retryAfterSeconds);
+  }
+  const degradedReason = getQuotaDegradedReason(env);
+  if (degradedReason) {
+    headers[QUOTA_DEGRADED_HEADER] = degradedReason;
+  }
+
+  const body: QuotaBlockedErrorBody = {
+    code,
+    message: result.message || "Usage limit reached.",
+    required_tier: result.requiredTier ?? null,
+    current_tier: result.effectiveTier,
+    tier: result.effectiveTier,
+    retry_after_seconds: retryAfterSeconds,
+    reset_at: result.resetAtIso ?? null,
+    ...(result.reason ? { reason: result.reason } : {}),
+  };
+
+  return Response.json(body, { status: result.status, headers });
 }
 
 export async function enforceEdgeUserQuota(params: {
@@ -978,9 +1116,12 @@ export async function enforceEdgeUserQuota(params: {
   estimatedUnits: number;
   estimatedOutputUnits?: number;
   cacheHit?: boolean;
+  revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
+  nowMs?: number;
 }): Promise<EdgeQuotaGateHandle | EdgeQuotaGateBlocked> {
+  const degradedReason = getQuotaDegradedReason(params.env);
   if (params.cacheHit || params.capability === "tts_standard" || params.skuId === "edge_tts:neural") {
-    return { allowed: true };
+    return degradedReason ? { allowed: true, degradedReason } : { allowed: true };
   }
 
   const ledgerKey = params.userId
@@ -989,7 +1130,7 @@ export async function enforceEdgeUserQuota(params: {
   const stub = resolveQuotaStub(params.env, ledgerKey);
   if (!stub) {
     // When USER_QUOTA_LEDGER is unbound in legacy hermetic unit tests, fall back to stateless admission.
-    return { allowed: true };
+    return degradedReason ? { allowed: true, degradedReason } : { allowed: true };
   }
 
   const paidTier = await resolveAuthoritativePaidTier({
@@ -997,6 +1138,8 @@ export async function enforceEdgeUserQuota(params: {
     stub,
     userId: params.userId,
     trustedWorkerTierHeader: params.trustedWorkerTierHeader,
+    revenueCatFetcher: params.revenueCatFetcher,
+    nowMs: params.nowMs,
   });
 
   const resp = await stub.fetch("https://quota-do.internal/reserve", {
@@ -1010,42 +1153,34 @@ export async function enforceEdgeUserQuota(params: {
       cacheHit: false,
       paidTier,
       isAuthenticated: Boolean(params.userId),
+      nowMs: params.nowMs,
     } satisfies QuotaReservationRequest),
   });
 
   if (!resp.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (degradedReason) {
+      headers[QUOTA_DEGRADED_HEADER] = degradedReason;
+    }
     return {
       allowed: false,
+      ...(degradedReason ? { degradedReason } : {}),
       response: Response.json(
         {
           code: "QUOTA_LEDGER_UNAVAILABLE",
           message: "Unable to verify account quota right now. Please try again.",
         },
-        { status: 503, headers: { "Cache-Control": "no-store" } }
+        { status: 503, headers }
       ),
     };
   }
 
   const result = (await resp.json()) as QuotaReservationResult;
   if (!result.allowed) {
-    const headers: Record<string, string> = {
-      "Cache-Control": "no-store",
-      "X-ReaderPod-Tier": result.effectiveTier,
-    };
-    if (result.retryAfterSeconds) {
-      headers["Retry-After"] = String(result.retryAfterSeconds);
-    }
     return {
       allowed: false,
-      response: Response.json(
-        {
-          code: result.code,
-          tier: result.effectiveTier,
-          message: result.message || "Usage limit reached.",
-          retry_after_seconds: result.retryAfterSeconds ?? null,
-        },
-        { status: result.status, headers }
-      ),
+      ...(degradedReason ? { degradedReason } : {}),
+      response: buildQuotaErrorResponse(result, params.env),
     };
   }
 
@@ -1054,12 +1189,13 @@ export async function enforceEdgeUserQuota(params: {
     reservationId: result.reservationId,
     stub,
     effectiveTier: result.effectiveTier,
+    ...(degradedReason ? { degradedReason } : {}),
   };
 }
 
 export async function reconcileEdgeUserQuota(
   handle: EdgeQuotaGateHandle,
-  params: { succeeded: boolean; actualMicroUsd?: number; actualUnits?: number }
+  params: { succeeded: boolean; actualMicroUsd?: number; actualUnits?: number; nowMs?: number }
 ): Promise<void> {
   if (!handle.stub || !handle.reservationId) return;
   try {
@@ -1071,6 +1207,7 @@ export async function reconcileEdgeUserQuota(
         succeeded: params.succeeded,
         actualMicroUsd: params.actualMicroUsd,
         actualUnits: params.actualUnits,
+        nowMs: params.nowMs,
       } satisfies QuotaReconcileRequest),
     });
   } catch {

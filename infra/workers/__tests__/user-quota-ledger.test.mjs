@@ -1,13 +1,36 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIER_QUOTA_POLICIES,
+  QUOTA_DEGRADED_HEADER,
+  QUOTA_DEGRADED_MISSING_RC_SECRET,
+  REQUIRED_QUOTA_CLOUDFLARE_SECRETS,
   STALE_RESERVATION_TTL_MS,
   UserQuotaLedgerCore,
+  UserQuotaLedgerDO,
+  buildQuotaErrorResponse,
+  enforceEdgeUserQuota,
   estimateQuotaCostMicroUsd,
+  reconcileEdgeUserQuota,
+  resolveAuthoritativePaidTier,
   utf8ByteLength,
 } from "../user-quota-do.ts";
+import {
+  EDGE_SKU_REGISTRY,
+  EdgeBudgetAdmissionError,
+  FISH_PROMO_EXPIRES_AT_ISO,
+  admitEdgeFishSttCall,
+  admitEdgeFishTtsCall,
+  reconcileEdgeAdmission,
+  resetDefaultEdgeBudgetGuard,
+} from "../cost-budget-guard.ts";
 import { handleCachedTtsSynthesize } from "../index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INFRA_ROOT = path.resolve(__dirname, "../..");
 
 class InMemoryQuotaStore {
   constructor() {
@@ -192,7 +215,7 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     assert.equal(edge.code, "ZERO_COST_BYPASS");
     assert.equal(edge.monthlyUsedMicroUsd, 0);
 
-    // Plus -> Fish Audio frontier TTS: blocked with 402 FRONTIER_TTS_REQUIRES_PRO
+    // Plus -> Fish Audio frontier TTS: blocked with 402 TIER_REQUIRED (required_tier: pro)
     const fish = core.reserve({
       skuId: "fish_audio:s3-pro-free",
       capability: "tts_frontier",
@@ -203,7 +226,11 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     });
     assert.equal(fish.allowed, false);
     assert.equal(fish.status, 402);
-    assert.equal(fish.code, "FRONTIER_TTS_REQUIRES_PRO");
+    assert.equal(fish.code, "TIER_REQUIRED");
+    assert.equal(fish.reason, "FRONTIER_TTS_REQUIRES_PRO");
+    assert.equal(fish.requiredTier, "pro");
+    assert.equal(fish.effectiveTier, "plus");
+    assert.equal(fish.resetAtIso, null);
 
     // Plus -> Translation allowed within Plus monthly budget
     const tr = core.reserve({
@@ -236,7 +263,7 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     assert.equal(res1.effectiveTier, "trial");
     assert.equal(res1.estimatedMicroUsd, 450_000);
 
-    // Second call same day pushes past $0.60 daily trial cap -> 429 QUOTA_EXCEEDED
+    // Second call same day pushes past $0.60 daily trial cap -> 429 RATE_LIMITED with reset_at + retry_after
     const res2 = core.reserve({
       skuId: "fish_audio:s3-pro-free",
       capability: "tts_frontier",
@@ -247,10 +274,13 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     });
     assert.equal(res2.allowed, false);
     assert.equal(res2.status, 429);
-    assert.equal(res2.code, "QUOTA_EXCEEDED");
+    assert.equal(res2.code, "RATE_LIMITED");
+    assert.equal(res2.requiredTier, "pro");
+    assert.equal(res2.effectiveTier, "trial");
+    assert.equal(res2.resetAtIso, "2026-12-18T00:00:00.000Z");
     assert.ok((res2.retryAfterSeconds ?? 0) >= 60);
 
-    // Day 7 + 1ms: trial permanently expired -> reverts to free -> frontier TTS blocked with 402
+    // Day 7 + 1ms: trial permanently expired -> reverts to free -> frontier TTS blocked with 402 TIER_REQUIRED
     const after7Days = BASE_NOW + 7 * 86_400_000 + 1;
     const expired = core.reserve({
       skuId: "fish_audio:s3-pro-free",
@@ -262,8 +292,10 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     });
     assert.equal(expired.allowed, false);
     assert.equal(expired.effectiveTier, "free");
+    assert.equal(expired.requiredTier, "pro");
     assert.equal(expired.status, 402);
-    assert.equal(expired.code, "FRONTIER_TTS_REQUIRES_PRO");
+    assert.equal(expired.code, "TIER_REQUIRED");
+    assert.equal(expired.reason, "FRONTIER_TTS_REQUIRES_PRO");
   });
 
   it("refunds failed upstream reservations immediately and auto-reclaims stale abandoned reservations after 5 minutes", () => {
@@ -333,7 +365,7 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
       core.reconcile({ reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
     }
 
-    // Day 5 in same UTC month: even a tiny Gemini or MiMo call is blocked by unified $6.00 monthly cap
+    // Day 5 in same UTC month: even a tiny Gemini or MiMo call is blocked by unified $6.00 monthly cap (402 QUOTA_EXCEEDED)
     const blocked = core.reserve({
       skuId: "xiaomi_mimo:mimo-v2.6-tts",
       capability: "tts_frontier",
@@ -343,8 +375,11 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
       nowMs: BASE_NOW + 4 * 86_400_000,
     });
     assert.equal(blocked.allowed, false);
-    assert.equal(blocked.status, 429);
+    assert.equal(blocked.status, 402);
     assert.equal(blocked.code, "QUOTA_EXCEEDED");
+    assert.equal(blocked.requiredTier, null);
+    assert.equal(blocked.effectiveTier, "pro");
+    assert.equal(blocked.resetAtIso, "2027-01-01T00:00:00.000Z");
 
     // Standard Edge TTS remains unlimited even when monthly frontier cap is exhausted!
     const edgeStillWorks = core.reserve({
@@ -357,6 +392,469 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     });
     assert.equal(edgeStillWorks.allowed, true);
     assert.equal(edgeStillWorks.code, "ZERO_COST_BYPASS");
+  });
+
+  it("prioritizes monthly 402 QUOTA_EXCEEDED over daily 429 RATE_LIMITED when monthly pool is exhausted", () => {
+    const store = new InMemoryQuotaStore();
+    const core = new UserQuotaLedgerCore(store);
+
+    // Pro user uses $1.50/day on days 0..2 ($4.50) + $1.35 on day 3 ($5.85 monthly, $1.35 daily)
+    for (let dayOffset = 0; dayOffset < 3; dayOffset += 1) {
+      const ts = BASE_NOW + dayOffset * 86_400_000;
+      const r = core.reserve({
+        skuId: "fish_audio:s3-pro-free",
+        capability: "tts_frontier",
+        estimatedUnits: 100_000,
+        paidTier: "pro",
+        isAuthenticated: true,
+        nowMs: ts,
+      });
+      assert.equal(r.allowed, true);
+      core.reconcile({ reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
+    }
+    const day3 = BASE_NOW + 3 * 86_400_000;
+    const partial = core.reserve({
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 90_000, // $1.35 -> monthly $5.85, daily $1.35
+      paidTier: "pro",
+      isAuthenticated: true,
+      nowMs: day3,
+    });
+    assert.equal(partial.allowed, true);
+
+    // Next $0.30 call exceeds BOTH daily ($1.65 > $1.50) AND monthly ($6.15 > $6.00).
+    // Must report 402 QUOTA_EXCEEDED with next-month reset_at (never a misleading midnight retry).
+    const blocked = core.reserve({
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 20_000, // $0.30
+      paidTier: "pro",
+      isAuthenticated: true,
+      nowMs: day3 + 1_000,
+    });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.code, "QUOTA_EXCEEDED");
+    assert.equal(blocked.resetAtIso, "2027-01-01T00:00:00.000Z");
+  });
+});
+
+describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fail-closed diagnostics", () => {
+  const BASE_NOW = Date.UTC(2026, 11, 17, 5, 0, 0);
+
+  it("emits complete structured 402 (TIER_REQUIRED / QUOTA_EXCEEDED) and 429 (RATE_LIMITED) JSON fields for iOS UI", async () => {
+    const storeByName = new Map();
+    const quotaNamespace = makeMockQuotaNamespace(storeByName);
+    const configuredEnv = {
+      USER_QUOTA_LEDGER: quotaNamespace,
+      REVENUECAT_SECRET_API_KEY: "sk_test_rc_configured",
+    };
+
+    // 1. 402 TIER_REQUIRED: Plus user requests Fish frontier TTS
+    const plusFrontier = await enforceEdgeUserQuota({
+      env: configuredEnv,
+      userId: "user_plus_structured",
+      trustedWorkerTierHeader: "plus",
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 2_000,
+      nowMs: BASE_NOW,
+    });
+    assert.equal(plusFrontier.allowed, false);
+    assert.equal(plusFrontier.response.status, 402);
+    assert.equal(plusFrontier.response.headers.get("X-ReaderPod-Tier"), "plus");
+    assert.equal(plusFrontier.response.headers.get("Retry-After"), null);
+    assert.equal(plusFrontier.response.headers.get(QUOTA_DEGRADED_HEADER), null);
+    const tierBody = await plusFrontier.response.json();
+    assert.equal(tierBody.code, "TIER_REQUIRED");
+    assert.equal(typeof tierBody.message, "string");
+    assert.ok(tierBody.message.length > 0);
+    assert.equal(tierBody.required_tier, "pro");
+    assert.equal(tierBody.current_tier, "plus");
+    assert.equal(tierBody.tier, "plus");
+    assert.equal(tierBody.retry_after_seconds, null);
+    assert.equal(tierBody.reset_at, null);
+
+    // 2. 429 RATE_LIMITED: Free anonymous user hits daily AI cap -> required_tier: "plus", retry_after_seconds, reset_at
+    const freeDaily1 = await enforceEdgeUserQuota({
+      env: configuredEnv,
+      clientIp: "203.0.113.42",
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      estimatedUnits: 500_000, // 75,000 micro-USD (< $0.10 daily cap)
+      nowMs: BASE_NOW,
+    });
+    assert.equal(freeDaily1.allowed, true);
+    const freeDaily2 = await enforceEdgeUserQuota({
+      env: configuredEnv,
+      clientIp: "203.0.113.42",
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      estimatedUnits: 500_000, // +75,000 -> 150,000 > 100,000 daily cap
+      nowMs: BASE_NOW + 1_000,
+    });
+    assert.equal(freeDaily2.allowed, false);
+    assert.equal(freeDaily2.response.status, 429);
+    assert.equal(freeDaily2.response.headers.get("X-ReaderPod-Tier"), "free");
+    assert.equal(freeDaily2.response.headers.get(QUOTA_DEGRADED_HEADER), null);
+    const retryAfterHeader = Number(freeDaily2.response.headers.get("Retry-After"));
+    assert.ok(Number.isInteger(retryAfterHeader) && retryAfterHeader >= 60);
+    const rateBody = await freeDaily2.response.json();
+    assert.equal(rateBody.code, "RATE_LIMITED");
+    assert.equal(typeof rateBody.message, "string");
+    assert.equal(rateBody.required_tier, "plus");
+    assert.equal(rateBody.current_tier, "free");
+    assert.equal(rateBody.retry_after_seconds, retryAfterHeader);
+    assert.equal(rateBody.reset_at, "2026-12-18T00:00:00.000Z");
+
+    // 3. 402 QUOTA_EXCEEDED: Trial user exhausts $1.50 monthly cap across 3 days -> required_tier: "pro", reset_at: next month
+    for (let dayOffset = 0; dayOffset < 3; dayOffset += 1) {
+      const ts = BASE_NOW + dayOffset * 86_400_000;
+      const ok = await enforceEdgeUserQuota({
+        env: configuredEnv,
+        userId: "user_trial_monthly",
+        skuId: "fish_audio:s3-pro-free",
+        capability: "tts_frontier",
+        estimatedUnits: 33_333, // ~$0.50/day * 3 = ~$1.50
+        revenueCatFetcher: async () => new Response(JSON.stringify({}), { status: 404 }),
+        nowMs: ts,
+      });
+      assert.equal(ok.allowed, true);
+      await reconcileEdgeUserQuota(ok, { succeeded: true, actualUnits: 33_333, nowMs: ts + 100 });
+    }
+    const monthlyBlocked = await enforceEdgeUserQuota({
+      env: configuredEnv,
+      userId: "user_trial_monthly",
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 2_000,
+      revenueCatFetcher: async () => new Response(JSON.stringify({}), { status: 404 }),
+      nowMs: BASE_NOW + 3 * 86_400_000,
+    });
+    assert.equal(monthlyBlocked.allowed, false);
+    assert.equal(monthlyBlocked.response.status, 402);
+    assert.equal(monthlyBlocked.response.headers.get("Retry-After"), null);
+    const monthlyBody = await monthlyBlocked.response.json();
+    assert.equal(monthlyBody.code, "QUOTA_EXCEEDED");
+    assert.equal(typeof monthlyBody.message, "string");
+    assert.equal(monthlyBody.required_tier, "pro");
+    assert.equal(monthlyBody.current_tier, "trial");
+    assert.equal(monthlyBody.retry_after_seconds, null);
+    assert.equal(monthlyBody.reset_at, "2027-01-01T00:00:00.000Z");
+
+    // 4. Direct helper guard: buildQuotaErrorResponse enforces complete fields even with minimal input
+    const fallback429 = buildQuotaErrorResponse(
+      {
+        allowed: false,
+        status: 429,
+        code: "RATE_LIMITED",
+        effectiveTier: "pro",
+        requiredTier: null,
+        estimatedMicroUsd: 100,
+        dailyUsedMicroUsd: 1_500_000,
+        dailyCapMicroUsd: 1_500_000,
+        monthlyUsedMicroUsd: 1_500_000,
+        monthlyCapMicroUsd: 6_000_000,
+        resetAtIso: "2026-12-18T00:00:00.000Z",
+      },
+      configuredEnv
+    );
+    assert.equal(fallback429.status, 429);
+    assert.equal(fallback429.headers.get("Retry-After"), "60");
+    assert.equal(fallback429.headers.get(QUOTA_DEGRADED_HEADER), null);
+    const fallback429Body = await fallback429.json();
+    assert.equal(fallback429Body.retry_after_seconds, 60);
+    assert.equal(fallback429Body.required_tier, null);
+    assert.equal(fallback429Body.current_tier, "pro");
+    assert.equal(fallback429Body.reset_at, "2026-12-18T00:00:00.000Z");
+  });
+
+  it("emits X-ReaderPod-Quota-Degraded: missing_rc_secret when REVENUECAT_SECRET_API_KEY is absent, fails closed, and never poisons tier cache", async () => {
+    const storeByName = new Map();
+    const quotaNamespace = makeMockQuotaNamespace(storeByName);
+    const degradedEnv = {
+      USER_QUOTA_LEDGER: quotaNamespace,
+      WORKER_SHARED_SECRET: "real-internal-secret",
+    };
+
+    // 1. Unauthenticated / unverified caller cannot bypass Pro caps when REVENUECAT_SECRET_API_KEY is absent
+    const spoofedAttempt = await enforceEdgeUserQuota({
+      env: degradedEnv,
+      clientIp: "198.51.100.10",
+      trustedWorkerTierHeader: null, // Unverified external request
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 1_000,
+      nowMs: BASE_NOW,
+    });
+    assert.equal(spoofedAttempt.allowed, false);
+    assert.equal(spoofedAttempt.degradedReason, QUOTA_DEGRADED_MISSING_RC_SECRET);
+    assert.equal(spoofedAttempt.response.status, 402);
+    assert.equal(
+      spoofedAttempt.response.headers.get(QUOTA_DEGRADED_HEADER),
+      QUOTA_DEGRADED_MISSING_RC_SECRET
+    );
+    const spoofBody = await spoofedAttempt.response.json();
+    assert.equal(spoofBody.code, "TIER_REQUIRED");
+    assert.equal(spoofBody.current_tier, "free");
+    assert.equal(spoofBody.required_tier, "pro");
+
+    // 2. Authenticated Pro subscriber fails closed to "free" without REVENUECAT_SECRET_API_KEY,
+    //    AND degraded "free" MUST NOT be written into the 5-min tier_cache so adding the secret recovers immediately.
+    const stub = quotaNamespace.get(quotaNamespace.idFromName("user:user_pro_recovery"));
+    let rcFetchCalls = 0;
+    const rcFetcher = async () => {
+      rcFetchCalls += 1;
+      return Response.json({
+        subscriber: {
+          entitlements: {
+            pro: { expires_date: "2027-06-01T00:00:00Z" },
+          },
+        },
+      });
+    };
+
+    const degradedTier = await resolveAuthoritativePaidTier({
+      env: degradedEnv,
+      stub,
+      userId: "user_pro_recovery",
+      revenueCatFetcher: rcFetcher,
+      nowMs: BASE_NOW,
+    });
+    assert.equal(degradedTier, "free");
+    assert.equal(rcFetchCalls, 0, "Must not call RevenueCat without REVENUECAT_SECRET_API_KEY");
+    assert.equal(
+      storeByName.get("user:user_pro_recovery").store.getCachedPaidTier(BASE_NOW),
+      null,
+      "Degraded missing-secret fallback must never poison the 5-minute DO tier cache"
+    );
+
+    // Immediately after operator provisions REVENUECAT_SECRET_API_KEY, same user resolves to "pro" with zero stale delay
+    const recoveredEnv = { ...degradedEnv, REVENUECAT_SECRET_API_KEY: "sk_live_rc_restored" };
+    const recoveredTier = await resolveAuthoritativePaidTier({
+      env: recoveredEnv,
+      stub,
+      userId: "user_pro_recovery",
+      revenueCatFetcher: rcFetcher,
+      nowMs: BASE_NOW + 1_000,
+    });
+    assert.equal(recoveredTier, "pro");
+    assert.equal(rcFetchCalls, 1);
+
+    // 3. Direct UserQuotaLedgerDO.fetch also emits X-ReaderPod-Quota-Degraded when REVENUECAT_SECRET_API_KEY is absent
+    const mockSql = {
+      exec() {
+        return { toArray: () => [] };
+      },
+    };
+    const mockCtx = {
+      storage: { sql: mockSql },
+      blockConcurrencyWhile(fn) {
+        return fn();
+      },
+    };
+    const degradedDo = new UserQuotaLedgerDO(mockCtx, {});
+    const doStatusDegraded = await degradedDo.fetch(
+      new Request("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: false, nowMs: BASE_NOW }),
+      })
+    );
+    assert.equal(doStatusDegraded.status, 200);
+    assert.equal(
+      doStatusDegraded.headers.get(QUOTA_DEGRADED_HEADER),
+      QUOTA_DEGRADED_MISSING_RC_SECRET
+    );
+
+    const healthyDo = new UserQuotaLedgerDO(mockCtx, { REVENUECAT_SECRET_API_KEY: "sk_live_rc" });
+    const doStatusHealthy = await healthyDo.fetch(
+      new Request("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: false, nowMs: BASE_NOW }),
+      })
+    );
+    assert.equal(doStatusHealthy.status, 200);
+    assert.equal(doStatusHealthy.headers.get(QUOTA_DEGRADED_HEADER), null);
+  });
+
+  it("documents required Cloudflare Secrets and validates infra/wrangler.jsonc quota & post-promo fail-closed config", () => {
+    assert.deepEqual([...REQUIRED_QUOTA_CLOUDFLARE_SECRETS], ["REVENUECAT_SECRET_API_KEY"]);
+
+    const wranglerRaw = fs.readFileSync(path.join(INFRA_ROOT, "wrangler.jsonc"), "utf8");
+    const wrangler = JSON.parse(wranglerRaw);
+
+    const doBindings = wrangler.durable_objects?.bindings ?? [];
+    assert.ok(
+      doBindings.some((b) => b.name === "USER_QUOTA_LEDGER" && b.class_name === "UserQuotaLedgerDO"),
+      "infra/wrangler.jsonc must bind USER_QUOTA_LEDGER -> UserQuotaLedgerDO"
+    );
+
+    const migrations = wrangler.migrations ?? [];
+    assert.ok(
+      migrations.some((m) => (m.new_sqlite_classes ?? []).includes("UserQuotaLedgerDO")),
+      "infra/wrangler.jsonc must register UserQuotaLedgerDO in new_sqlite_classes migration"
+    );
+
+    const vars = wrangler.vars ?? {};
+    assert.equal(
+      "REVENUECAT_SECRET_API_KEY" in vars,
+      false,
+      "REVENUECAT_SECRET_API_KEY must be provisioned via `wrangler secret put`, NEVER committed to wrangler.jsonc vars"
+    );
+    assert.notEqual(
+      String(vars.EDGE_TTS_ALLOW_PAID_POST_PROMO ?? "").trim().toLowerCase(),
+      "true",
+      "EDGE_TTS_ALLOW_PAID_POST_PROMO must remain fail-closed (unset/false) in wrangler.jsonc until post-promo approval"
+    );
+    assert.notEqual(
+      String(vars.EDGE_STT_ALLOW_PAID_POST_PROMO ?? "").trim().toLowerCase(),
+      "true",
+      "EDGE_STT_ALLOW_PAID_POST_PROMO must remain fail-closed (unset/false) in wrangler.jsonc until post-promo approval"
+    );
+  });
+});
+
+describe("Fish Audio TTS & STT 2027-01-01T08:00:00Z post-promo expiry governance (cost-budget-guard)", () => {
+  const PRE_PROMO_MS = Date.parse("2027-01-01T07:59:59Z");
+  const AT_EXPIRY_MS = Date.parse(FISH_PROMO_EXPIRES_AT_ISO);
+  const POST_PROMO_MS = Date.parse("2027-01-02T00:00:00Z");
+  const FISH_TTS_ENDPOINT =
+    "https://gateway.ai.cloudflare.com/v1/acc/readerpod-ai-gateway/custom-fish-audio/v1/tts";
+  const VERCEL_TTS_ENDPOINT =
+    "https://gateway.ai.cloudflare.com/v1/acc/readerpod-ai-gateway/custom-vercel-ai-gateway/v4/ai/speech-model";
+  const VERCEL_STT_ENDPOINT =
+    "https://gateway.ai.cloudflare.com/v1/acc/readerpod-ai-gateway/custom-vercel-ai-gateway/v4/ai/transcription-model";
+
+  it("enforces 2027-01-01T08:00:00Z promo expiry on Fish Audio TTS SKUs with actionable EDGE_TTS_ALLOW_PAID_POST_PROMO guidance", () => {
+    resetDefaultEdgeBudgetGuard();
+    try {
+      assert.equal(FISH_PROMO_EXPIRES_AT_ISO, "2027-01-01T08:00:00Z");
+      assert.equal(EDGE_SKU_REGISTRY["fish_audio:s3-pro-free"].promoExpiresAt, FISH_PROMO_EXPIRES_AT_ISO);
+      assert.equal(
+        EDGE_SKU_REGISTRY["vercel_ai_gateway:fish-audio/s3-pro"].promoExpiresAt,
+        FISH_PROMO_EXPIRES_AT_ISO
+      );
+
+      for (const [skuId, endpoint] of [
+        ["fish_audio:s3-pro-free", FISH_TTS_ENDPOINT],
+        ["vercel_ai_gateway:fish-audio/s3-pro", VERCEL_TTS_ENDPOINT],
+      ]) {
+        // 1 second before expiry -> $0 promo allowed without opt-in
+        const pre = admitEdgeFishTtsCall(
+          {},
+          { skuId, text: "A".repeat(1_000), endpoint, nowMs: PRE_PROMO_MS }
+        );
+        assert.equal(pre.reservation.reservedGrossMicroUsd, 0);
+        reconcileEdgeAdmission(pre, { succeeded: true, actualUnits: 1_000, nowMs: PRE_PROMO_MS });
+
+        // Exactly at 2027-01-01T08:00:00Z -> fails closed with 403 promo_expired & actionable guidance
+        assert.throws(
+          () =>
+            admitEdgeFishTtsCall(
+              {},
+              { skuId, text: "A".repeat(1_000), endpoint, nowMs: AT_EXPIRY_MS }
+            ),
+          (err) => {
+            assert.ok(err instanceof EdgeBudgetAdmissionError);
+            assert.equal(err.reason, "promo_expired");
+            assert.equal(err.httpStatus, 403);
+            assert.match(err.message, /2027-01-01T08:00:00Z/);
+            assert.match(err.message, /\$15\.00\/1M char/);
+            assert.match(err.message, /EDGE_TTS_ALLOW_PAID_POST_PROMO="true"/);
+            assert.match(err.message, /REVENUECAT_SECRET_API_KEY/);
+            return true;
+          }
+        );
+
+        // Post-promo with explicit EDGE_TTS_ALLOW_PAID_POST_PROMO="true" -> admits at exact $15/1M char rate
+        const postApproved = admitEdgeFishTtsCall(
+          { EDGE_TTS_ALLOW_PAID_POST_PROMO: "true" },
+          { skuId, text: "A".repeat(1_000), endpoint, nowMs: POST_PROMO_MS }
+        );
+        assert.equal(postApproved.reservation.reservedGrossMicroUsd, 15_000);
+        reconcileEdgeAdmission(postApproved, {
+          succeeded: false,
+          cancelled: true,
+          reason: "test_cleanup",
+          nowMs: POST_PROMO_MS,
+        });
+      }
+    } finally {
+      resetDefaultEdgeBudgetGuard();
+    }
+  });
+
+  it("enforces 2027-01-01T08:00:00Z promo expiry on Fish Audio STT with isolated EDGE_STT_ALLOW_PAID_POST_PROMO guidance", () => {
+    resetDefaultEdgeBudgetGuard();
+    try {
+      assert.equal(
+        EDGE_SKU_REGISTRY["vercel_ai_gateway:fish-audio/transcribe-2-pro"].promoExpiresAt,
+        FISH_PROMO_EXPIRES_AT_ISO
+      );
+      assert.equal(
+        EDGE_SKU_REGISTRY["fish_audio:transcribe-2-pro"].promoExpiresAt,
+        FISH_PROMO_EXPIRES_AT_ISO
+      );
+
+      // Pre-promo Vercel Fish STT succeeds at $0
+      const preStt = admitEdgeFishSttCall(
+        {},
+        {
+          skuId: "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+          audioSeconds: 1800,
+          endpoint: VERCEL_STT_ENDPOINT,
+          nowMs: PRE_PROMO_MS,
+        }
+      );
+      assert.equal(preStt.reservation.reservedGrossMicroUsd, 0);
+      reconcileEdgeAdmission(preStt, { succeeded: true, actualUnits: 1800, nowMs: PRE_PROMO_MS });
+
+      // Post-promo fails closed even if EDGE_TTS_ALLOW_PAID_POST_PROMO="true" (STT requires separate approval)
+      assert.throws(
+        () =>
+          admitEdgeFishSttCall(
+            { EDGE_TTS_ALLOW_PAID_POST_PROMO: "true" },
+            {
+              skuId: "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+              audioSeconds: 1800,
+              endpoint: VERCEL_STT_ENDPOINT,
+              nowMs: AT_EXPIRY_MS,
+            }
+          ),
+        (err) => {
+          assert.ok(err instanceof EdgeBudgetAdmissionError);
+          assert.equal(err.reason, "promo_expired");
+          assert.equal(err.httpStatus, 403);
+          assert.match(err.message, /2027-01-01T08:00:00Z/);
+          assert.match(err.message, /\$0\.16\/hr/);
+          assert.match(err.message, /EDGE_STT_ALLOW_PAID_POST_PROMO="true"/);
+          return true;
+        }
+      );
+
+      // Post-promo with explicit EDGE_STT_ALLOW_PAID_POST_PROMO="true" admits at exact $0.16/hr ($0.08 per 1800s)
+      const postSttApproved = admitEdgeFishSttCall(
+        { EDGE_STT_ALLOW_PAID_POST_PROMO: "true" },
+        {
+          skuId: "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+          audioSeconds: 1800,
+          endpoint: VERCEL_STT_ENDPOINT,
+          nowMs: POST_PROMO_MS,
+        }
+      );
+      assert.equal(postSttApproved.reservation.reservedGrossMicroUsd, 80_000);
+      reconcileEdgeAdmission(postSttApproved, {
+        succeeded: false,
+        cancelled: true,
+        reason: "test_cleanup",
+        nowMs: POST_PROMO_MS,
+      });
+    } finally {
+      resetDefaultEdgeBudgetGuard();
+    }
   });
 });
 
@@ -405,7 +903,42 @@ describe("handleCachedTtsSynthesize end-to-end integration with UserQuotaLedgerD
       "user_plus_1"
     );
     assert.equal(plusResp.status, 402);
-    assert.equal((await plusResp.json()).code, "FRONTIER_TTS_REQUIRES_PRO");
+    assert.equal(
+      plusResp.headers.get(QUOTA_DEGRADED_HEADER),
+      QUOTA_DEGRADED_MISSING_RC_SECRET,
+      "Missing REVENUECAT_SECRET_API_KEY in env must emit diagnostic degraded header"
+    );
+    const plusBody = await plusResp.json();
+    assert.equal(plusBody.code, "TIER_REQUIRED");
+    assert.equal(plusBody.required_tier, "pro");
+    assert.equal(plusBody.current_tier, "plus");
+    assert.equal(plusBody.retry_after_seconds, null);
+    assert.equal(plusBody.reset_at, null);
+    assert.equal(upstreamCalls, 0);
+
+    // 1b. Unverified caller spoofing X-ReaderPod-Verified-Tier: pro WITHOUT X-Worker-Secret MUST fail closed to 402
+    const spoofResp = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-ReaderPod-Verified-Tier": "pro",
+        },
+        body: JSON.stringify({ text: "Spoofed pro request", provider: "fish_audio", voice_id: "fish_en_aria" }),
+      }),
+      env,
+      undefined,
+      async () => {
+        upstreamCalls += 1;
+        return new Response("audio", { status: 200 });
+      }
+    );
+    assert.equal(spoofResp.status, 402);
+    assert.equal(spoofResp.headers.get(QUOTA_DEGRADED_HEADER), QUOTA_DEGRADED_MISSING_RC_SECRET);
+    const spoofBody = await spoofResp.json();
+    assert.equal(spoofBody.code, "TIER_REQUIRED");
+    assert.equal(spoofBody.current_tier, "free");
+    assert.equal(spoofBody.required_tier, "pro");
     assert.equal(upstreamCalls, 0);
 
     // 2. Pro user requests Fish Audio -> upstream returns 503 -> reservation refunded (0 micro-USD consumed)
