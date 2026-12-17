@@ -41,6 +41,7 @@ public final class ReaderPodAppStore {
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
     private var ordinaryPendingLease: LiveServicesManager.ProductReadLease?
     private var ordinaryPendingSnapshot: [PendingImportRecord] = []
+    private var ordinaryFlushLease: LiveServicesManager.ProductReadLease?
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
@@ -1004,8 +1005,39 @@ public final class ReaderPodAppStore {
         ordinaryPendingLease = session.lease
     }
 
+    // A signed product flush never selects unowned legacy ordinary intents.
+    private func flushOwnedOrdinaryImports() async -> OfflineFlushReport {
+        guard let database, let session = OrdinaryImportSession(database: database),
+              ordinaryFlushLease == nil else { return OfflineFlushReport() }
+        ordinaryFlushLease = session.lease
+        defer { ordinaryFlushLease = nil }
+        var received: [ImportResponseDTO] = []
+        var deferred: [String] = []
+        let pending = (try? session.pending()) ?? []
+        for row in pending {
+            guard session.isCurrent else { break }
+            do {
+                let response = try await session.submit(row)
+                guard try session.recordReceipt(response, for: row) else { break }
+                received.append(response)
+                reloadOrdinaryPendingImports()
+            } catch {
+                guard session.isCurrent else { break }
+                deferred.append(row.idempotencyKey)
+            }
+        }
+        if session.isCurrent, !received.isEmpty {
+            await refreshFromCloud()
+        }
+        guard session.isCurrent else { return OfflineFlushReport() }
+        return OfflineFlushReport(succeeded: received, deferredKeys: deferred)
+    }
+
     public func flushPendingImports() async -> OfflineFlushReport {
         ingestSharedPendingImports()
+        if authTokenProvider is ClerkAuthTokenProvider {
+            return await flushOwnedOrdinaryImports()
+        }
         guard let syncEngine else { return OfflineFlushReport() }
         let report = await syncEngine.flushPendingImports()
         if !report.succeeded.isEmpty {
@@ -1179,8 +1211,9 @@ public final class ReaderPodAppStore {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesOwnedOrdinaryImport = savedVia == .manual && authTokenProvider is ClerkAuthTokenProvider
 
-        if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
+        if !usesOwnedOrdinaryImport, let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
             var changed = false
@@ -1275,6 +1308,25 @@ public final class ReaderPodAppStore {
             transcriptSegments: [],
             savedVia: savedVia
         ))
+
+        if usesOwnedOrdinaryImport {
+            guard let database, let session = OrdinaryImportSession(database: database) else {
+                bannerMessage = "Sign in to save to your Queue."
+                return nil
+            }
+            do {
+                _ = try session.enqueue(url: normalizedURL, tags: cleanTags, note: cleanNote, xSaveMode: xSaveMode.flatMap {
+                    ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
+                })
+            } catch {
+                bannerMessage = "Could not queue the link. Try again."
+                return nil
+            }
+            reloadOrdinaryPendingImports()
+            bannerMessage = "Queued to save."
+            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports() }
+            return (newItem, false)
+        }
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
