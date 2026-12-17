@@ -104,8 +104,10 @@ jobs:
         working-directory: ios/Packages/ReaderPodCore
         run: |
           set -euo pipefail
-          swift test -c release --filter 'MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets' 2>&1 | tee "$RUNNER_TEMP/markdown.log"
-          grep -Fq '[MarkdownBench] 140-block ' "$RUNNER_TEMP/markdown.log"
+          # SwiftPM can exit 0 on an empty filter. Count actual results, not log text.
+          report="$RUNNER_TEMP/markdown.xml"
+          swift test -c release --disable-xctest --filter 'MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets' --xunit-output "$report"
+          test "$(xmllint --xpath 'count(//testcase[not(skipped)])' "$report")" -eq 1
 
   ios-app-build:
     name: Build ReaderPodApp (iOS Simulator)
