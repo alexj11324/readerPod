@@ -132,6 +132,10 @@ public final class ReaderPodAppStore {
     // MARK: - 002–007 Feature State (Live Edge/Cloud Discover + Bounded Disk Cache)
     public var discoverCatalog: [DiscoverSectionModel] = []
     public var liveDiscoverSections: [LiveDiscoverSectionModel] = []
+    private var discoverFeedLease: LiveServicesManager.ProductReadLease?
+    var hasCurrentDiscoverFeedLease: Bool {
+        discoverFeedLease != nil && discoverFeedLease == LiveServicesManager.productReadLease
+    }
     public var discoverRankingEngine: String? = nil
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
@@ -754,9 +758,16 @@ public final class ReaderPodAppStore {
     }
 
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
-        // Hydrate instantaneously from bounded disk cache if memory is empty.
+        let lease = LiveServicesManager.productReadLease
+        if discoverFeedLease != lease {
+            discoverFeedLease = lease
+            liveDiscoverSections = []
+            discoverCatalog = []
+        }
+        guard let lease else { return }
+        // Only this owner can hydrate a provisional disk snapshot.
         if liveDiscoverSections.isEmpty,
-           let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+           let cached = LiveDiscoverService.loadCachedFeedSnapshot(ownerID: lease.subject) {
             applyLiveDiscoverResponse(cached)
         }
 
@@ -765,10 +776,15 @@ public final class ReaderPodAppStore {
         defer { isLoadingDiscover = false }
 
         let topics = preferredDiscoverTopics()
-        if let liveResponse = await LiveDiscoverService.shared.fetchFeed(
-            topics: topics,
-            forceRefresh: forceRefresh
-        ) {
+        let response = await LiveDiscoverService.shared.fetchFeed(
+            topics: topics, forceRefresh: forceRefresh, expectedLease: lease
+        )
+        let currentLease = LiveServicesManager.productReadLease
+        guard currentLease == lease, !Task.isCancelled else { return }
+        // Sparse, rejected or offline responses must not retain last session's heat rail.
+        liveDiscoverSections.removeAll { $0.slug == "trending" }
+        discoverCatalog.removeAll { $0.key == .trending }
+        if let liveResponse = LiveDiscoverService.feedForCurrentLease(response, expected: lease, current: currentLease) {
             applyLiveDiscoverResponse(liveResponse)
             return
         }
