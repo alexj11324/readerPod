@@ -5,7 +5,7 @@ import UIKit
 #endif
 
 /// Calm, Matter-style vertical reading queue aligned 1:1 with Figma 02A, 02B, and 02C:
-/// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
+/// First-save guidance, removable active sort/filter/tag chips, single-line rows with
 /// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
 /// Tags half-sheet, Import a library sheet, Desktop/Phone save modals,
 /// and Bulk Select mode with Send to Kindle setup.
@@ -365,6 +365,31 @@ public struct QueueListView: View {
         }
     }
 
+    private var firstSaveGuidance: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                activeSheet = .phoneSetup
+            } label: {
+                Label("Save from your phone", systemImage: "iphone")
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .buttonStyle(.borderless)
+
+            Button("Dismiss") {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.isGetStartedDismissed = true
+                }
+            }
+            .font(.footnote)
+            .multilineTextAlignment(.leading)
+            .frame(minHeight: 44, alignment: .leading)
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss Save from your phone guidance")
+        }
+    }
+
     // MARK: - Queue List Content
 
     @ViewBuilder
@@ -376,22 +401,6 @@ public struct QueueListView: View {
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
                     .selectionDisabled(true)
-            }
-
-            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
-                GetStartedChecklistCard(
-                    phoneCompleted: store.hasEnabledSaveFromPhone,
-                    onEnablePhone: { activeSheet = .phoneSetup },
-                    onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            store.isGetStartedDismissed = true
-                        }
-                    }
-                )
-                .listRowBackground(surfaceBackground)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 10, trailing: 16))
-                .selectionDisabled(true)
             }
 
             if items.isEmpty {
@@ -424,6 +433,15 @@ public struct QueueListView: View {
                 .listRowBackground(surfaceBackground)
                 .listRowSeparator(.hidden)
                 .selectionDisabled(true)
+
+                if selectedSegment == .unread && !hasActiveChips && !isBulkSelecting
+                    && !store.isGetStartedDismissed && !store.hasEnabledSaveFromPhone
+                    && !store.items.contains(where: { $0.state == .queue }) {
+                    firstSaveGuidance
+                        .listRowBackground(surfaceBackground)
+                        .listRowSeparator(.hidden)
+                        .selectionDisabled(true)
+                }
             } else {
                 ForEach(items) { item in
                     rowContainer(for: item)
@@ -866,91 +884,3 @@ private struct KindleExportShareSheet: View {
         }
     }
 }
-
-// MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
-
-struct GetStartedChecklistCard: View {
-    let phoneCompleted: Bool
-    let onEnablePhone: () -> Void
-    let onDismiss: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Get Started")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44, alignment: .trailing)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Get Started card")
-            }
-
-            checklistRow(
-                icon: "iphone",
-                iconBackground: Color(red: 0.24, green: 0.72, blue: 0.36),
-                title: "Save from your phone",
-                isCompleted: phoneCompleted,
-                action: onEnablePhone
-            )
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-        )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.04), radius: 8, y: 2)
-    }
-
-    private func checklistRow(
-        icon: String,
-        iconBackground: Color,
-        title: String,
-        isCompleted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(iconBackground)
-                    .frame(width: 28, height: 28)
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            if isCompleted {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            } else {
-                Button("Set Up", action: action)
-                    .font(.footnote.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    .tint(.blue)
-                    .frame(minHeight: 44)
-            }
-        }
-    }
-}
-

@@ -99,6 +99,73 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         snap("p01_after_save")
     }
 
+    @MainActor
+    func testQueueFirstSaveRemainsAvailableAfterDismissingGuidanceAtMaximumTextSize() {
+        launchQueueFirstSaveFixture("queue_first_save", textSize: "UICTContentSizeCategoryAccessibilityXXXL")
+
+        let save = app.buttons["Save a Link"].firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        XCTAssertTrue(save.isHittable)
+        let phone = app.buttons["Save from your phone"].firstMatch
+        XCTAssertTrue(phone.waitForExistence(timeout: 5))
+        XCTAssertLessThan(save.frame.maxY, phone.frame.maxY)
+        snap("queue_empty_ax5")
+
+        let dismiss = app.buttons["Dismiss Save from your phone guidance"].firstMatch
+        XCTAssertTrue(dismiss.exists)
+        if !dismiss.isHittable { app.swipeUp() }
+        XCTAssertTrue(dismiss.isHittable)
+        dismiss.tap()
+        XCTAssertEqual(waitForElementToDisappear(phone), .completed)
+
+        if !save.isHittable { app.swipeDown() }
+        XCTAssertTrue(save.isHittable)
+        save.tap()
+        let alert = app.alerts["Save a link to your Queue"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.textFields.firstMatch.exists)
+    }
+
+    @MainActor
+    func testQueueSavedArticleIsFirstAndPhoneSetupRemainsInOverflow() {
+        launchQueueFirstSaveFixture("queue_saved_articles", textSize: "UICTContentSizeCategoryL")
+
+        let row = app.descendants(matching: .any).matching(identifier: "queue.article.row").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(row.isHittable, "A saved article must be tappable without scrolling past setup.")
+        XCTAssertFalse(app.staticTexts["Get Started"].exists)
+        XCTAssertFalse(app.buttons["Save from your phone"].exists)
+        snap("queue_saved_large")
+
+        let menu = app.buttons["More actions, sort, and filters"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        menu.tap()
+        let fromPhone = app.buttons["From Phone"].firstMatch
+        XCTAssertTrue(fromPhone.waitForExistence(timeout: 5))
+        fromPhone.tap()
+        let setup = app.navigationBars["Set Up Link Saving"]
+        XCTAssertTrue(setup.waitForExistence(timeout: 5))
+        setup.buttons["Done"].tap()
+        XCTAssertEqual(waitForElementToDisappear(setup), .completed)
+
+        row.tap()
+        XCTAssertTrue(app.buttons["More reading options"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 8), "The saved article should open with readable text.")
+    }
+
+    @MainActor
+    private func launchQueueFirstSaveFixture(_ screen: String, textSize: String) {
+        app.launchArguments = [
+            "--acceptance-screen", screen,
+            "-UIPreferredContentSizeCategoryName", textSize,
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO",
+            "-readerpod.library.queueSort", "manual"
+        ]
+        app.launch()
+        waitForForegroundReady(timeout: 10)
+    }
+
     // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
 
     @MainActor
