@@ -2621,4 +2621,144 @@ ${normalizeCacheText(cachedSrc)}`);
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("private/Zone C block translations bypass shared Zone A R2 cache and single-flight while sending AI Gateway privacy headers", async () => {
+    const bucket = createInMemoryR2Bucket();
+    const blockText = "Private owner memo: quarterly roadmap decisions remain confidential.";
+    const precomputed = await computeTranslationCacheKeys({
+      targetLang: "zh-Hans",
+      text: blockText,
+      contentFormat: "markdown_v1",
+      articleTitle: "Private Memo",
+    });
+    // Pre-populate shared Zone A R2 cache to prove private requests NEVER read or serve it.
+    await bucket.put(
+      precomputed.v2Key,
+      JSON.stringify({ translated_text: "不应被私有请求命中的共享缓存译文" })
+    );
+    const initialR2Keys = [...bucket.store.keys()];
+
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    const seenHeaders = [];
+    globalThis.fetch = async (_input, init) => {
+      upstreamCalls += 1;
+      const callNum = upstreamCalls;
+      const headers = new Headers(init?.headers || {});
+      seenHeaders.push({
+        collectLogPayload: headers.get("cf-aig-collect-log-payload"),
+        skipCache: headers.get("cf-aig-skip-cache"),
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const reqBody = JSON.parse(String(init?.body ?? "{}"));
+      const isStream = reqBody.stream === true;
+      const payloadObj = {
+        elements: [{ locator_id: "priv_b1", translated_text: `私有独立译文第${callNum}次` }],
+      };
+      if (isStream) {
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify(payloadObj), 2));
+      }
+      return makeOpenAICompatibleJsonResponse(payloadObj);
+    };
+
+    try {
+      // 1. Two concurrent private JSON requests MUST NOT coalesce or hit R2 (2 upstream calls, 0 R2 writes)
+      const makePrivateJsonReq = (extraBody = {}, extraHeaders = {}) =>
+        new Request("https://api.readerpod.app/v1/translations/blocks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...extraHeaders },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            content_format: "markdown_v1",
+            article_title: "Private Memo",
+            visibility_zone: "private",
+            blocks: [{ locator_id: "priv_b1", text: blockText }],
+            ...extraBody,
+          }),
+        });
+
+      const [resp1, resp2] = await Promise.all([
+        handleLiveBlockTranslation(makePrivateJsonReq(), { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }),
+        handleLiveBlockTranslation(makePrivateJsonReq(), { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }),
+      ]);
+      assert.equal(resp1.status, 200);
+      assert.equal(resp2.status, 200);
+      assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "BYPASS");
+      assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "BYPASS");
+      assert.equal(resp1.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(resp1.headers.get("Vary"), "Authorization");
+      const data1 = await resp1.json();
+      const data2 = await resp2.json();
+      assert.equal(data1.cache_hits, 0);
+      assert.equal(data2.cache_hits, 0);
+      assert.equal(upstreamCalls, 2, "Concurrent private requests must never coalesce across single-flight");
+      assert.notEqual(data1.blocks[0].translated_text, "不应被私有请求命中的共享缓存译文");
+      assert.notEqual(data1.blocks[0].translated_text, data2.blocks[0].translated_text);
+
+      // 2. Streaming private request (via X-ReaderPod-Visibility-Zone header) also bypasses R2
+      const streamReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-ReaderPod-Visibility-Zone": "private",
+        },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Private Memo",
+          blocks: [{ locator_id: "priv_b1", text: blockText }],
+        }),
+      });
+      const streamResp = await handleLiveBlockTranslationStream(streamReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(streamResp.status, 200);
+      assert.equal(streamResp.headers.get("X-ReaderPod-Cache"), "BYPASS");
+      assert.equal(streamResp.headers.get("Cache-Control"), "private, no-store, no-transform");
+      assert.equal(streamResp.headers.get("Vary"), "Authorization");
+      const streamEvents = await parseSseEvents(streamResp);
+      const streamBlock = streamEvents.find((e) => e.type === "block");
+      assert.ok(streamBlock && streamBlock.cached === false);
+      assert.notEqual(streamBlock.translated_text, "不应被私有请求命中的共享缓存译文");
+      assert.equal(upstreamCalls, 3);
+
+      // 3. Shared R2 bucket stayed completely untouched (no new keys, existing key untouched)
+      assert.deepEqual([...bucket.store.keys()], initialR2Keys);
+      const storedAfter = await (await bucket.get(precomputed.v2Key)).json();
+      assert.equal(storedAfter.translated_text, "不应被私有请求命中的共享缓存译文");
+
+      // 4. Every full-text AI Gateway call sent cf-aig-collect-log-payload: false & cf-aig-skip-cache: true
+      assert.equal(seenHeaders.length, 3);
+      for (const h of seenHeaders) {
+        assert.equal(h.collectLogPayload, "false");
+        assert.equal(h.skipCache, "true");
+      }
+
+      // 5. Authorized public Zone A request STILL hits the shared R2 cache with 0 LLM calls
+      const pubReq = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Private Memo",
+          visibility_zone: "public",
+          blocks: [{ locator_id: "priv_b1", text: blockText }],
+        }),
+      });
+      const pubResp = await handleLiveBlockTranslation(pubReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(pubResp.status, 200);
+      assert.equal(pubResp.headers.get("X-ReaderPod-Cache"), "HIT");
+      const pubData = await pubResp.json();
+      assert.equal(pubData.cache_hits, 1);
+      assert.equal(pubData.blocks[0].translated_text, "不应被私有请求命中的共享缓存译文");
+      assert.equal(upstreamCalls, 3, "Public Zone A cache hit must trigger 0 LLM calls");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

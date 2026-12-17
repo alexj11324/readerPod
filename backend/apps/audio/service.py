@@ -349,6 +349,19 @@ class AudioBinaryStore:
         ).hexdigest()[:24]
         return f"https://r2.readerpod.local/{key}?uid={user_id}&exp={exp_ts}&sig={sig}", expires_at
 
+    def list_local_prefix(self, prefix: str) -> list[str]:
+        if self._r2_enabled():
+            return []
+        return sorted(k for k in self._memory if k.startswith(prefix))
+
+    def delete_local_prefix(self, prefix: str) -> int:
+        if self._r2_enabled():
+            return 0
+        keys = [k for k in self._memory if k.startswith(prefix)]
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
+
     def clear_memory(self) -> None:
         self._memory.clear()
 

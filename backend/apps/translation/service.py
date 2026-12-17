@@ -299,6 +299,7 @@ class OpenAIGatewayTranslationClient:
         system_prompt: str,
         user_prompt: str,
         action: str = "translation:card_metadata",
+        omit_log_payload: bool = False,
     ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
         gateway = self._gateway_client()
         prompt_chars = len(system_prompt) + len(user_prompt)
@@ -306,6 +307,16 @@ class OpenAIGatewayTranslationClient:
             action=action,
             trigger="user_tap_translate",
         )
+        headers = {"cf-aig-metadata": translation_metadata}
+        if omit_log_payload:
+            # Suppress AI Gateway payload logging and cache for full-text translation.
+            # These headers do not certify downstream model-provider retention.
+            headers.update(
+                {
+                    "cf-aig-skip-cache": "true",
+                    "cf-aig-collect-log-payload": "false",
+                }
+            )
         if gateway.is_vertex_configured():
             vertex_result = self._invoke_with_budget(
                 sku_id="google_vertex_ai:gemini-3.8-flash",
@@ -313,7 +324,7 @@ class OpenAIGatewayTranslationClient:
                 call_fn=lambda: gateway.vertex_generate_json(
                     prompt=user_prompt,
                     system_instruction=system_prompt,
-                    extra_headers={"cf-aig-metadata": translation_metadata},
+                    extra_headers=headers,
                 ),
             )
             if vertex_result is not None:
@@ -328,7 +339,7 @@ class OpenAIGatewayTranslationClient:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    extra_headers={"cf-aig-metadata": translation_metadata},
+                    extra_headers=headers,
                 ),
             )
         return None
@@ -399,6 +410,7 @@ class OpenAIGatewayTranslationClient:
             system_prompt="You are a precise long-form translator. Output valid JSON only.",
             user_prompt=prompt,
             action="translation:article_blocks",
+            omit_log_payload=True,
         )
         if result is not None:
             data, resp = result
