@@ -10,7 +10,7 @@ public struct OnboardingView: View {
 
     public let onContinue: () -> Void
     public let onExplorePro: () -> Void
-    public let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
+    public let onImportFile: ((URL) async throws -> FileImportSummary)?
     public let onDismiss: (() -> Void)?
 
     @State private var authMode: OnboardingAuthMode = .getStarted
@@ -19,12 +19,12 @@ public struct OnboardingView: View {
     public init(
         onContinue: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
-        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil,
+        onImportFile: ((URL) async throws -> FileImportSummary)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.onContinue = onContinue
         self.onExplorePro = onExplorePro
-        self.onImportEntries = onImportEntries
+        self.onImportFile = onImportFile
         self.onDismiss = onDismiss
     }
 
@@ -61,7 +61,7 @@ public struct OnboardingView: View {
                         },
                         onComplete: onContinue,
                         onExplorePro: onExplorePro,
-                        onImportEntries: onImportEntries
+                        onImportFile: onImportFile
                     )
                     .toolbar(.hidden, for: .navigationBar)
                 }

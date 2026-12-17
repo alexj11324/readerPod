@@ -77,6 +77,8 @@ struct ArticlePublicationMastheadView: View {
         case .wechat: return "WeChat"
         case .youtube: return "YouTube"
         case .podcast: return "Podcast"
+        case .pdf: return "PDF"
+        case .epub: return "EPUB"
         case .web:
             let effectiveDomain = item.effectivePublisherDomain
             if !LiveWebArticleExtractor.isAggregatorWrapperHost(effectiveDomain) {
