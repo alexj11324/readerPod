@@ -453,7 +453,9 @@ public final class ReaderPodAppStore {
             currentCandidates: []
         )
         _ = await spotlightIndexService.handleSignOut(previousAccountID: previousAccountID)
-        try? database?.wipeAllTables()
+        try? database?.wipeAllTables(preservingUnassignedOrdinaryImports: true)
+        clearVisibleOrdinaryReceipts()
+        reloadOrdinaryPendingImports()
         items = []
         subscriptions = []
         annotations = []
@@ -1612,6 +1614,10 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
+            if managedOrdinaryReceiptIDs.contains(candidate.id) {
+                kept.append(candidate)
+                continue
+            }
             let urlKey = normalizeURLKey(candidate.canonicalURL)
             let titleKey = normalizeTitleKey(
                 candidate.title,
