@@ -21,7 +21,9 @@ import {
   buildPrivacyScopedEdgeCacheKey,
   effectiveEdgeTier,
   estimateEdgeCostMicroUsd,
+  getDefaultEdgeBudgetGuard,
   isCloudflareGatewayEndpoint,
+  resetDefaultEdgeBudgetGuard,
 } from "../cost-budget-guard.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,6 +38,11 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     const backendRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
     assert.equal(backendRegistry.currency, "USD");
     assert.equal(backendRegistry.live_billing_status, "unknown_requires_readonly_billing_token");
+    assert.equal(
+      Object.keys(EDGE_SKU_REGISTRY).length,
+      Object.keys(backendRegistry.skus).length,
+      "EDGE_SKU_REGISTRY must project every SKU directly from provider_pricing_registry.json"
+    );
 
     for (const [skuId, edgeSpec] of Object.entries(EDGE_SKU_REGISTRY)) {
       const pySpec = backendRegistry.skus[skuId];
@@ -58,6 +65,11 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.equal(edgeSpec.promoExpiresAt, pySpec.promo_expires_at, `${skuId}: promo_expires_at drift`);
       assert.equal(edgeSpec.approvalStatus, pySpec.approval_status, `${skuId}: approval_status drift`);
       assert.equal(edgeSpec.gatewayRequired, pySpec.gateway_required, `${skuId}: gateway_required drift`);
+      assert.equal(
+        edgeSpec.maxConcurrency,
+        pySpec.limits?.max_concurrency ?? null,
+        `${skuId}: max_concurrency drift`
+      );
     }
   });
 
@@ -570,6 +582,259 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.equal(fetchCalls, 0);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Concurrency cap, retry-after-refund idempotency, exception-safe reconcile, and bounded LRU eviction", () => {
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: {
+        perActionMicroUsd: 100_000,
+        globalMonthlyMicroUsd: 10_000_000,
+        perProviderMonthlyMicroUsd: 10_000_000,
+        maxConcurrency: 2,
+      },
+      maxAuditRecords: 40,
+      maxSettledCache: 3,
+      maxBucketEntries: 32,
+    });
+
+    // 1. Concurrency cap=2 admits 2 and rejects 3rd with 429 concurrency_limit_exceeded & 0 spend deducted
+    const c1 = guard.reserve({
+      skuId: "firecrawl:cloud",
+      action: "extract:conc",
+      userId: "u1",
+      estimatedUnits: 1,
+      allowPaidFallback: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    const c2 = guard.reserve({
+      skuId: "firecrawl:cloud",
+      action: "extract:conc",
+      userId: "u2",
+      estimatedUnits: 1,
+      allowPaidFallback: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.throws(
+      () =>
+        guard.reserve({
+          skuId: "firecrawl:cloud",
+          action: "extract:conc",
+          userId: "u3",
+          estimatedUnits: 1,
+          allowPaidFallback: true,
+          nowMs: PRE_PROMO_MS,
+        }),
+      (err) =>
+        err instanceof EdgeBudgetAdmissionError &&
+        err.reason === "concurrency_limit_exceeded" &&
+        err.httpStatus === 429
+    );
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 2);
+
+    // 2. Invalid reconcile inputs throw WITHOUT destroying or releasing the active reservation
+    assert.throws(() => guard.reconcile(c1.reservationId, { actualUnits: -1, succeeded: true }));
+    assert.throws(() => guard.reconcile(c1.reservationId, { actualGrossMicroUsd: -5, succeeded: true }));
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 2);
+
+    // Release both slots via success + cancel refund
+    guard.reconcile(c1.reservationId, { actualUnits: 1, succeeded: true, nowMs: PRE_PROMO_MS });
+    guard.reconcile(c2.reservationId, { succeeded: false, cancelled: true, nowMs: PRE_PROMO_MS });
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 0);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 1000);
+
+    // 3. Retry-safe idempotency: in-flight dedup, retry after refund re-meters, replay after success never double-charges
+    const r1 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    const r1Dup = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(r1Dup.reservationId, r1.reservationId);
+    assert.equal(guard.getActiveConcurrency("google_vertex_ai:gemini-3.8-flash"), 1);
+
+    const rec1 = guard.reconcile(r1.reservationId, { succeeded: false, cancelled: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec1.outcome, "refunded");
+
+    // Retry with same idempotencyKey after refund gets a fresh metered reservation
+    const r2 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      retryCount: 1,
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.notEqual(r2.reservationId, r1.reservationId);
+    const rec2 = guard.reconcile(r2.reservationId, { actualUnits: 8_000, succeeded: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec2.outcome, "reconciled");
+    assert.equal(rec2.grossMicroUsd, 1200);
+
+    // Replay after success returns settled reservation with ZERO double-charge
+    const r3 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(r3.reservationId, r2.reservationId);
+    const rec3 = guard.reconcile(r3.reservationId, { actualUnits: 8_000, succeeded: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec3.auditId, rec2.auditId);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 2200);
+
+    // 4. Bounded LRU eviction never leaks memory or crashes reconcile
+    for (let i = 0; i < 60; i += 1) {
+      const r = guard.reserve({
+        skuId: "firecrawl:cloud",
+        action: `extract:lru-${i}`,
+        userId: `u-${i}`,
+        estimatedUnits: 1,
+        allowPaidFallback: true,
+        nowMs: PRE_PROMO_MS,
+      });
+      guard.reconcile(r.reservationId, { actualUnits: 1, succeeded: true, nowMs: PRE_PROMO_MS });
+    }
+    assert.equal(guard.getAuditTrail().length, 40);
+    assert.equal(guard.getSpendSummary().activeReservationCount, 0);
+  });
+
+  it("Authorized cache hits bill $0 under kill-switch and $0 free-tier stays exempt after paid overshoot", () => {
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: { perActionMicroUsd: 10_000, perUserDailyMicroUsd: 1_000 },
+    });
+    const rPaid = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:overshoot",
+      userId: "u-overshoot",
+      estimatedUnits: 5_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      nowMs: PRE_PROMO_MS,
+    });
+    guard.reconcile(rPaid.reservationId, { actualGrossMicroUsd: 1_500, succeeded: true, nowMs: PRE_PROMO_MS });
+
+    // Free $0 SKU still succeeds after paid cap overshoot
+    const rFree = guard.reserve({
+      skuId: "edge_tts:neural",
+      action: "tts:free",
+      userId: "u-overshoot",
+      estimatedUnits: 2_000,
+      trigger: "user_tap_tts",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(rFree.reservedGrossMicroUsd, 0);
+    guard.reconcile(rFree.reservationId, { actualUnits: 2_000, succeeded: true, nowMs: PRE_PROMO_MS });
+
+    // Cache hit succeeds at $0 even while kill-switch is active
+    guard.setKillSwitch("global", true);
+    const rHit = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:hit",
+      userId: "u-overshoot",
+      estimatedUnits: 5_000,
+      allowPaidFallback: false,
+      trigger: "user_tap_translate",
+      cacheHit: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(rHit.cacheHit, true);
+    assert.equal(rHit.reservedGrossMicroUsd, 0);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 1_500);
+
+    // Exact BigInt ceiling avoids FP rounding drift (e.g. 1000 * 150000 / 1000000 === 150, never 151)
+    assert.equal(estimateEdgeCostMicroUsd("google_vertex_ai:gemini-3.8-flash", 1_000, PRE_PROMO_MS), 150);
+    assert.equal(estimateEdgeCostMicroUsd("google_vertex_ai:gemini-3.8-flash", 1, PRE_PROMO_MS), 1);
+  });
+
+  it("Live Edge concurrent Jev admission prevents isolate oversell and cancelled summary streams refund cleanly", async () => {
+    const { callJevSystemOne } = await import("../jev.ts");
+    const { handleAISummarySseStream } = await import("../ai/summary.ts");
+
+    resetDefaultEdgeBudgetGuard();
+    try {
+      // 1. Two concurrent Jev calls race for a $0.0001 monthly cap where each call estimates 2,000 tokens ($0.000084):
+      //    EXACTLY 1 call must enter env.AI.run; the 2nd must fail closed on isolate inflight budget!
+      let releaseFirst = () => {};
+      const firstStarted = new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+      let finishFirst = () => {};
+      const allowFirstFinish = new Promise((resolve) => {
+        finishFirst = resolve;
+      });
+      let aiCalls = 0;
+
+      const env = {
+        JEV_MONTHLY_BUDGET_USD: "0.0001",
+        AI: {
+          async run() {
+            aiCalls += 1;
+            releaseFirst();
+            await allowFirstFinish;
+            return {
+              model: "jev-1.14.0",
+              usage: { input_tokens: 2_000, output_tokens: 0 },
+              answers: { keep: { type: "noul", noul: 0.9 } },
+            };
+          },
+        },
+      };
+
+      const p1 = callJevSystemOne(
+        env,
+        { title: "Article 1" },
+        { keep: { type: "noul", instructions: "Keep?" } },
+        { estimatedInputTokens: 2_000, skipBudgetWrite: true, maxRetries: 0 }
+      );
+      await firstStarted;
+      const p2 = callJevSystemOne(
+        env,
+        { title: "Article 2" },
+        { keep: { type: "noul", instructions: "Keep?" } },
+        { estimatedInputTokens: 2_000, skipBudgetWrite: true, maxRetries: 0 }
+      );
+      const out2 = await p2;
+      finishFirst();
+      const out1 = await p1;
+
+      assert.equal(aiCalls, 1);
+      assert.equal(out1.ok, true);
+      assert.equal(out2.ok, false);
+      assert.equal(out2.unavailableReason, "budget_exceeded");
+      assert.equal(out2.errorDetail, "provider_monthly_budget_exceeded");
+      assert.equal(getDefaultEdgeBudgetGuard().getActiveConcurrency("typesafe:jev-1.14.0"), 0);
+
+      // 2. Cancelling a pre-admitted summary SSE stream before upstream fetch MUST refund and leave 0 active reservations
+      const resp = handleAISummarySseStream({
+        env: {}, // Missing CF_AIG_TOKEN -> stream errors before fetch runs
+        systemInstruction: "Summarize",
+        userPrompt: "Article text",
+      });
+      await resp.text();
+      assert.equal(getDefaultEdgeBudgetGuard().getSpendSummary().activeReservationCount, 0);
+    } finally {
+      resetDefaultEdgeBudgetGuard();
     }
   });
 });
