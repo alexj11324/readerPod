@@ -76,6 +76,66 @@ targets:
         product: SwiftSoup
       - target: ShareExtension
         embed: true
+    preBuildScripts:
+      - name: Validate Release Production Client Keys (Fail-Fast)
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [ "${CONFIGURATION:-}" != "Release" ]; then
+            exit 0
+          fi
+
+          # Always forbid dev/preview hosts or secret keys in ANY Release build.
+          for pair in \
+            "API_BASE_URL:${API_BASE_URL:-}" \
+            "CLERK_PUBLISHABLE_KEY:${CLERK_PUBLISHABLE_KEY:-}" \
+            "POSTHOG_PROJECT_TOKEN:${POSTHOG_PROJECT_TOKEN:-}" \
+            "REVENUECAT_PUBLIC_API_KEY:${REVENUECAT_PUBLIC_API_KEY:-}"; do
+            k="${pair%%:*}"
+            v="${pair#*:}"
+            case "$v" in
+              *pk_test_*|*sk_live_*|*sk_test_*|*whsec_*|*orvilo-preview*|*preview.workers.dev*|*localhost*|*127.0.0.1*)
+                echo "error: Release build setting ${k} contains a forbidden dev/preview/secret value."
+                exit 1
+                ;;
+            esac
+          done
+
+          # Require real injected production client keys on iOS Device builds & Archives.
+          if [ "${PLATFORM_NAME:-}" = "iphoneos" ] || [ "${ACTION:-}" = "install" ]; then
+            allow_placeholders="NO"
+            if [ "${ACTION:-}" != "install" ] && [ "${CODE_SIGNING_ALLOWED:-YES}" = "NO" ] && [ "${READERPOD_ALLOW_UNSIGNED_CI_PLACEHOLDERS:-NO}" = "YES" ]; then
+              allow_placeholders="YES"
+            fi
+
+            check_key() {
+              var_name="$1"
+              env_hint="$2"
+              prefix="$3"
+              val="$4"
+              if [ -z "$val" ] || [[ "$val" == *'$('* ]]; then
+                echo "error: Missing ${var_name} in Release build. Inject ${env_hint} via Xcode Cloud / GitHub Actions Secrets (or gitignored ios/Config/Local.Release.xcconfig)."
+                exit 1
+              fi
+              if [[ "$val" != "${prefix}"* ]]; then
+                echo "error: Release ${var_name} must start with '${prefix}' (set via ${env_hint})."
+                exit 1
+              fi
+              if [ "$allow_placeholders" != "YES" ]; then
+                lower_val="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
+                case "$lower_val" in
+                  *placeholder*|*example*|*dummy*)
+                    echo "error: Release ${var_name} uses a placeholder value, which is forbidden for Archive/signed Release builds. Configure ${env_hint}."
+                    exit 1
+                    ;;
+                esac
+              fi
+            }
+
+            check_key "CLERK_PUBLISHABLE_KEY" "READERPOD_PROD_CLERK_PUBLISHABLE_KEY" "pk_live_" "${CLERK_PUBLISHABLE_KEY:-}"
+            check_key "POSTHOG_PROJECT_TOKEN" "READERPOD_PROD_POSTHOG_PROJECT_TOKEN" "phc_" "${POSTHOG_PROJECT_TOKEN:-}"
+            check_key "REVENUECAT_PUBLIC_API_KEY" "READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY" "appl_" "${REVENUECAT_PUBLIC_API_KEY:-}"
+          fi
     info:
       path: Apps/ReaderPodApp/Info.plist
       properties:
