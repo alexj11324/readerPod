@@ -788,6 +788,16 @@ public final class ReaderPodAppStore {
         }
     }
 
+    // A partial list or a transport failure cannot establish removal. Even a confirmed
+    // removal clears only the session's reuse eligibility, not the local document.
+    func reconcileLibraryReads(for lease: LiveServicesManager.ProductReadLease, with page: LibraryItemListResponseDTO?) {
+        guard page?.nextCursor == nil else { return }
+        let listed = Set(page?.items.map(\.id) ?? [])
+        for index in items.indices where items[index].bodyContext?.lease == lease && !listed.contains(items[index].id) {
+            items[index].bodyContext = nil
+        }
+    }
+
     public func refreshFromCloud() async {
         let admission = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
@@ -796,6 +806,7 @@ public final class ReaderPodAppStore {
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
             guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
+            reconcileLibraryReads(for: lease, with: page)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
                 // Owned file records use their independently authenticated typed pages.
@@ -868,6 +879,9 @@ public final class ReaderPodAppStore {
             }
             await refreshPrivateDocumentRows(lease: lease)
             await healIncompleteQueueItems()
+        } catch ReaderPodAPIError.serverError(401, _), ReaderPodAPIError.serverError(403, _),
+                ReaderPodAPIError.unexpectedStatusCode(401, _), ReaderPodAPIError.unexpectedStatusCode(403, _) {
+            reconcileLibraryReads(for: lease, with: nil)
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
         }
