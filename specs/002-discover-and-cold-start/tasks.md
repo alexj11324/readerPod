@@ -8,6 +8,8 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 **FR-019 refresh.** R1: narrow only the authenticated hybrid forwarding path. R2: bound and reuse personalized candidate work without loading bodies. R3: remove duplicate author index writes from batch reads. R4: exercise parity, query shape, isolation, fallback and offline timing per verification plan.
 
+**#405 publication retirement.** Verify raw-only input returns unavailable and the cron tick only captures/enqueues, then verify ordinary release publishes validated output through the existing writer, including previously eligible historical works. Keep unrelated ranking and account behavior intact.
+
 > **2026-12-09 Discover V2 Task Alignment**: Superseded tasks (`T006` embedding generator, `pgvector` HNSW dependency, Google Ranking API, Discover background AI pre-warming) are replaced by Phase V2 tasks below.
 
 ## Phase V2: 2026-12-09 Discover V2 Implementation (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`)

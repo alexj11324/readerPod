@@ -476,10 +476,10 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
   f.items.push({...chart.episodes[0],published_at:aged(11)});
   await f.save();
   const readFeed=async()=> (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
-  // Do not rely on an unverified legacy snapshot to authorize the chart.
-  const legacy=await readFeed();
-  assert.equal(legacy.item_count,4);
-  assert.equal(legacy.podcast_item_count,0);
+  // Raw collection rows are not a public feed before a canonical publication.
+  const beforePublication=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+  assert.equal(beforePublication.status,503);
+  assert.equal((await beforePublication.json()).code,"discover_selection_unavailable");
   await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
     ...f.snapshot,items:f.items,item_count:5,automated:true,podcast_sources_checked:true,
   }));
@@ -721,6 +721,28 @@ test("oversized publisher XML never sends the partial entry to Jev or recovery",
   assert.equal((await f.read(base+"complete.json")).published.articles,1);
   assert.deepEqual(f.calls,[article("free").canonical_url]);
   assert.deepEqual(f.posts,[]);
+});
+
+test("scheduled collection cannot bootstrap the official edition from the retired raw snapshot",async t=>{
+  const f=await setup(t,[]);
+  const legacyEpisode=chartFixture().episodes[0];
+  await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({
+    ...f.snapshot,item_count:1,items:[legacyEpisode],
+  }));
+  await f.bucket.delete(marker);
+  const runs=rssFixture(f);
+  await scheduleDailyReading(f.env,clock());
+  assert.equal(runs(),1);
+  assert.equal(await f.read(PUBLISHED_READING_KEY),undefined);
+  assert.ok(f.tasks.some(task=>task.body.kind==="discover_cycle"));
+  await f.drain();
+  const edition=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(edition.automated,true);
+  for (const name of ["free","render"]) {
+    assert.ok(edition.items.some(item=>item.canonical_url===article(name).canonical_url));
+  }
+  assert.ok(!edition.items.some(item=>item.canonical_url===legacyEpisode.canonical_url));
+  assert.ok(Array.isArray(edition.recommendations.keys));
 });
 
 test("overlapping scheduled deliveries collect one real RSS feed, approve it, and serve refresh without new spend",async t=>{

@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readPublicArticle, runReadingJob } from "../discover-reading.ts";
-import { reviewedArticle, readingKey } from "../public-reading.ts";
+import { publishedReading, PUBLISHED_READING_KEY, reviewedArticle, readingKey } from "../public-reading.ts";
+import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
 
 const url = "https://aeon.co/essays/public";
 const body = Array.from({ length: 12 }, (_, i) =>
@@ -9,6 +10,38 @@ const body = Array.from({ length: 12 }, (_, i) =>
 function page(meta="", content=body) {
   return new Response(`<!doctype html><html><head><title>Light and art</title>${meta}</head><body><article><h1>Light and art</h1>${content}</article></body></html>`,{headers:{"content-type":"text/html"}});
 }
+
+test("automatic Discover never serves raw collection without an official edition", async () => {
+  const rawOnlyEpisode = {
+    content_kind: "podcast_episode",
+    source_domain: "readerpod-fixture.example",
+    canonical_url: "https://readerpod-fixture.example/old-episode",
+  };
+  const retainedOfficialArticle = {
+    content_kind: "article",
+    source_domain: "worksinprogress.co",
+    canonical_url: "https://worksinprogress.co/issue/older-public-article/",
+    published_at: "2025-01-01T00:00:00.000Z",
+  };
+  const gets = [];
+  let publication;
+  const env = {
+    DISCOVER_AUTOMATIC_READING: "true",
+    CONTENT_BUCKET: {
+      async get(key) {
+        gets.push(key);
+        if (key === DISCOVER_CATALOG_R2_KEY) return { json: async () => ({ items: [rawOnlyEpisode] }) };
+        if (key === PUBLISHED_READING_KEY && publication) return { json: async () => publication };
+        return null;
+      },
+    },
+  };
+  assert.equal(await publishedReading(env), null);
+  assert.ok(!gets.includes(DISCOVER_CATALOG_R2_KEY), "raw input must not even be read");
+  publication = { automated: true, items: [retainedOfficialArticle], item_count: 1 };
+  assert.deepEqual((await publishedReading(env)).items, [retainedOfficialArticle]);
+  assert.ok(!gets.includes(DISCOVER_CATALOG_R2_KEY));
+});
 
 test("reviewed article paths only, no restricted publishers, previews or tokens", () => {
   for (const bad of ["https://fortune.com/article/free", "https://www.reuters.com/world/item", "https://apnews.com/article/item", url+"?token=1",url+"/preview",url.replace("aeon.co","aeon.co.evil.org")]) assert.equal(reviewedArticle(bad),false);
