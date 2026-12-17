@@ -89,6 +89,148 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ]
     }
 
+    func testQueueProfileAvatarUsesOnlyTheActiveAccountsActualImage() async throws {
+        let raw = "https://avatar.example.invalid/portrait"
+        let first = try XCTUnwrap(QueueProfilePortrait(subject: "a", userID: "a", hasImage: true, imageURL: raw))
+        let second = try XCTUnwrap(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: raw))
+        XCTAssertNotEqual(first, second, "Changing account must reset the image view's identity")
+        XCTAssertNil(QueueProfilePortrait(subject: nil, userID: "a", hasImage: true, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "a", hasImage: true, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: false, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: ""))
+
+        let failed = try XCTUnwrap(QueueProfilePortrait(subject: "c", userID: "c", hasImage: true, imageURL: raw))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        func marker(_ color: UIColor) -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+            }
+        }
+        let red = marker(.red), green = marker(.green)
+        for trait in multiTraitMatrix {
+            let gate = QueueAvatarRaceGate()
+            let rect = CGRect(x: 0, y: 0, width: trait.size.width, height: 64)
+            func styled<V: View>(_ content: V) -> AnyView {
+                AnyView(content.labelStyle(.iconOnly)
+                    .frame(width: rect.width, height: rect.height)
+                    .environment(\.colorScheme, trait.colorScheme)
+                    .environment(\.dynamicTypeSize, trait.dynamicTypeSize)
+                    .environment(\.horizontalSizeClass, trait.horizontalSizeClass))
+            }
+            func label(_ portrait: QueueProfilePortrait?) -> AnyView {
+                styled(QueueProfileLabel(portrait: portrait, load: { value in
+                    if value == first { await gate.loadA(); return red }
+                    if value == second { return green }
+                    await gate.markFailed()
+                    return nil
+                }))
+            }
+            let hosting = UIHostingController(rootView: styled(Color.clear))
+            hosting.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
+            hosting.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
+            hosting.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+            hosting.view.backgroundColor = .systemBackground
+            let previous = scene.keyWindow
+            let window = UIWindow(windowScene: scene)
+            window.frame = rect
+            window.rootViewController = hosting
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKey()
+            }
+
+            // A failed capture throws, never a successful "not red" verdict.
+            func capture() throws -> (pixels: Data, red: Int, green: Int) {
+                let view = try XCTUnwrap(hosting.view)
+                view.layoutIfNeeded()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                let size = 64
+                var drawn = false
+                let bitmap = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).image { ctx in
+                    ctx.cgContext.translateBy(x: 32 - view.bounds.midX, y: 32 - view.bounds.midY)
+                    drawn = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+                }
+                let image = try XCTUnwrap(drawn ? bitmap.cgImage : nil, "Incomplete UIKit capture: " + trait.suffix)
+                var pixels = [UInt8](repeating: 0, count: size * size * 4)
+                try pixels.withUnsafeMutableBytes { raw in
+                    let info = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+                    let ctx = try XCTUnwrap(CGContext(data: raw.baseAddress, width: size, height: size,
+                        bitsPerComponent: 8, bytesPerRow: 4 * size, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info))
+                    ctx.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+                }
+                var reds = 0, greens = 0
+                for i in stride(from: 0, to: pixels.count, by: 4) {
+                    if pixels[i] > 180, pixels[i+1] < 70, pixels[i+2] < 70 { reds += 1 }
+                    if pixels[i+1] > 180, pixels[i] < 70, pixels[i+2] < 70 { greens += 1 }
+                }
+                return (Data(pixels), reds, greens)
+            }
+            func until(_ reason: String, _ matches: @MainActor () async throws -> Bool) async throws {
+                let clock = ContinuousClock()
+                let end = clock.now.advanced(by: .seconds(4))
+                while try await !matches() {
+                    if clock.now >= end {
+                        XCTFail(reason + ": " + trait.suffix)
+                        throw NSError(domain: "QueueAvatarVisibility", code: 1)
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+            }
+            let blank = try capture().pixels
+            hosting.rootView = styled(Label("Profile", systemImage: "person"))
+            try await until("independent person glyph must be visible, not blank") { try capture().pixels != blank }
+            let person = try capture().pixels
+
+            hosting.rootView = label(nil)
+            try await until("signed-out must render the original person symbol") { try capture().pixels == person }
+            hosting.rootView = label(first)
+            try await until("A must show its red photo") { try capture().red > 250 }
+            hosting.rootView = label(second)
+            try await until("B must show its own green photo at the same URL") { try capture().green > 250 }
+            hosting.rootView = label(failed)
+            try await until("failed account image must render the original person symbol") {
+                guard await gate.didFail else { return false }
+                return try capture().pixels == person
+            }
+            hosting.rootView = label(first)
+            try await until("old A request entered controlled wait") { await gate.isWaiting }
+            hosting.rootView = label(second)
+            try await until("B must be visible before releasing A") { try capture().green > 250 }
+            await gate.releaseA()
+            try await until("old A completed after B") { await gate.didResume }
+            // Allow the late task to resume on the MainActor before inspecting B.
+            try await Task.sleep(for: .milliseconds(50))
+            let afterLateA = try capture()
+            XCTAssertGreaterThan(afterLateA.green, 250, trait.suffix)
+            XCTAssertEqual(afterLateA.red, 0, trait.suffix)
+            hosting.rootView = label(nil)
+            try await until("sign-out after a visible photo must restore the original glyph") { try capture().pixels == person }
+        }
+    }
+
+    // Intentionally non-cooperative so the production task must discard its late result.
+    private actor QueueAvatarRaceGate {
+        private var uses = 0
+        private var waiter: CheckedContinuation<Void, Never>?
+        private(set) var didResume = false
+        private(set) var didFail = false
+        var isWaiting: Bool { waiter != nil }
+
+        func loadA() async {
+            uses += 1
+            guard uses > 1 else { return }
+            await withCheckedContinuation { waiter = $0 }
+            didResume = true
+        }
+        func releaseA() { waiter?.resume(); waiter = nil }
+        func markFailed() { didFail = true }
+    }
+
     // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
 
     func testPaywallPreviewHandoffSectionSnapshot() throws {
