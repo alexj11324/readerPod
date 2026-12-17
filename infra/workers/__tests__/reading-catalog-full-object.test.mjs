@@ -37,6 +37,9 @@ test("watchdog failure log is one bounded stage and code; never retry or echo up
   const worker = (await import("../index.ts")).default;
   const sensitive = Object.assign(new Error("private content should never appear"), {name:"private name", cause:"private cause"});
   const log = t.mock.method(console, "error", () => {});
+  const unexpectedFetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("The repair/watchdog fixture must not contact a publisher or canary");
+  });
   const range = { offset:0, length:body.byteLength, suffix:undefined };
   for (const [fail, phase, code] of [
     ["completion", "completion", "unavailable"],
@@ -79,9 +82,12 @@ test("watchdog failure log is one bounded stage and code; never retry or echo up
         throw sensitive;
       }},
     };
-    await worker.scheduled({ scheduledTime:Date.parse(day+"T05:00:00Z"), cron:"*/15 * * * *" }, env, {});
+    // The same repair tick runs at :15, without also exercising the unrelated
+    // half-hour publisher/author synthetic canary in this R2 failure fixture.
+    await worker.scheduled({ scheduledTime:Date.parse(day+"T05:15:00Z"), cron:"*/15 * * * *" }, env, {});
     assert.equal(sends, fail === "enqueue" ? 1 : 0);
     assert.equal(log.mock.calls.length, before + 1);
     assert.deepEqual(log.mock.calls[before].arguments, ["discover_cycle_failed", phase, code]);
   }
+  assert.equal(unexpectedFetch.mock.callCount(), 0);
 });
