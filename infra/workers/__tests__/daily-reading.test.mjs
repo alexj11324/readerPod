@@ -4657,8 +4657,9 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   const resume = row("pause-resume");
   const withdrawn = row("pause-withdrawn");
   const replaced = row("pause-reassigned");
+  const gone = row("pause-origin-gone");
   const steady = row("pause-control");
-  const rows = [resume, withdrawn, replaced, steady];
+  const rows = [resume, withdrawn, replaced, gone, steady];
   const requests = new Set();
   let step = 0;
   const baseFetch = globalThis.fetch;
@@ -4670,6 +4671,7 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
     const registered = rows.find(r => r.feed_url === url);
     if (!registered) return baseFetch(input, init);
     requests.add(url);
+    if (step === 2 && registered === gone) return new Response(null, { status: 410 });
     const title = "Unique public systems research at " + registered.slug + " day " + step;
     const link = "https://" + registered.domain + "/essays/story-" + step;
     return new Response(`<rss version="2.0"><channel><title>${title}</title><item><title>${title}</title><link>${link}</link><description>Detailed synthetic science research summary for this distinct report.</description><pubDate>${new Date(now).toUTCString()}</pubDate></item></channel></rss>`,
@@ -4678,13 +4680,13 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   const dateAt = n => new Date(Date.parse(day) + n * 86_400_000).toISOString().slice(0, 10);
   const collect = n => refreshDiscoverCatalog(f.env, undefined, undefined, { dailyRunDate: dateAt(n), ownerPaywallPolicy: new Set() });
   const initial = await collect(0);
-  assert.equal(initial.feed_review_pending, 4);
+  assert.equal(initial.feed_review_pending, 5);
   const old = Object.fromEntries(initial.items.map(x => [x.source_domain, x.canonical_url]));
-  assert.equal(Object.keys(old).length, 4);
+  assert.equal(Object.keys(old).length, 5);
 
   step = 1;
   requests.clear();
-  for (const r of [resume, withdrawn, replaced]) r.is_active = false;
+  for (const r of [resume, withdrawn, replaced, gone]) r.is_active = false;
   const paused = await collect(1);
   assert.deepEqual([...requests], [steady.feed_url]);
   assert.ok(paused.items.every(x => x.source_domain === steady.domain));
@@ -4693,6 +4695,7 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   step = 2;
   requests.clear();
   resume.is_active = true;
+  gone.is_active = true;
   withdrawn.is_withdrawn = true;
   replaced.is_active = true;
   replaced.feed_url += "/different-publication";
@@ -4703,6 +4706,8 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.equal(offered.filter(u => u === old[resume.domain]).length, 1);
   assert.equal(offered.includes(old[withdrawn.domain]), false);
   assert.equal(offered.includes(old[replaced.domain]), false);
+  assert.equal(requests.has(gone.feed_url), true);
+  assert.equal(offered.includes(old[gone.domain]), false, "410 prevents any parked review recovery");
   assert.ok(latest.items.some(x => x.source_domain === resume.domain && x.canonical_url !== old[resume.domain]));
 });
 

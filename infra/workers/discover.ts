@@ -4757,31 +4757,7 @@ export async function refreshDiscoverCatalog(
     const interrupted = earlier && (storedDay !== runDateUtc || checkpoint?.value.scope !== captureScope)
       ? await recoverOrdinaryCapture(earlier, activeDigests, withdrawnDigests, priorSnapshot?.capture_checkpoint_id === earlier.id)
       : undefined;
-    const recovered = interrupted?.rows ?? checkpoint?.value.recovered;
-    const carriedParked = interrupted?.parked ?? checkpoint?.value.parked ?? [];
-    const parkedByIdentity = new Map(carriedParked.map(row =>
-      [JSON.stringify([row.daily_feed_key, row.canonical_url]), row] as const));
-    if (durableCapture) {
-      // Already committed pending review lives in the raw snapshot, not in
-      // the compacted capture checkpoint. Only an exact, known lifecycle
-      // pause may preserve that debt privately while another feed commits.
-      const paused = new Map(directorySources.filter(source => {
-        const feed = directoryFeedKey(source.feedUrl);
-        const lifecycle = lifecycleStates.get(feed);
-        return exactDirectoryFeeds.has(feed) && lifecycle?.is_active === false &&
-          lifecycle.is_withdrawn === false && supportsDurableCapture(source);
-      }).map(source => [source.slug, sourceStateDigest(source)] as const));
-      for (const row of priorItems) {
-        if (row.content_kind !== "article" || row.jev_assessed || !row.daily_feed_key ||
-            paused.get(row.source_slug) !== row.daily_feed_key || rssOnlyItem(row, feedOnly) ||
-            discoverOwnerPaywallHeld(row.source_domain, ownerPaywallPolicy) ||
-            discoverOwnerPaywallUrl(row.canonical_url, ownerPaywallPolicy) ||
-            isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
-            isNonEssayDiscoverCandidate(row)) continue;
-        parkedByIdentity.set(JSON.stringify([row.daily_feed_key, row.canonical_url]), row);
-      }
-    }
-    const parked = [...parkedByIdentity.values()];
+    let recovered = interrupted?.rows ?? checkpoint?.value.recovered;
     const interruptedCursors = new Map(interrupted?.previous.filter(row => row.continuation)
       .map(row => [sourceStateDigest(row.source), row.continuation!]));
     // A registry change may block the previously staged source, not its
@@ -4829,6 +4805,40 @@ export async function refreshDiscoverCatalog(
       ? settled.filter(row => row.continuation || row.indexContinuation?.pending.length).length : 0;
     const operatorPending = operatorIncomplete + operatorResumable;
     if (operatorResumable && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
+    const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
+    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
+        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
+
+    const carriedParked = interrupted?.parked ?? checkpoint?.value.parked ?? [];
+    const parkedByIdentity = new Map(carriedParked.map(row =>
+      [JSON.stringify([row.daily_feed_key, row.canonical_url]), row] as const));
+    if (durableCapture) {
+      // Already committed pending review lives in the raw snapshot, not in
+      // the compacted capture checkpoint. Only an exact, known lifecycle
+      // pause may preserve that debt privately while another feed commits.
+      const paused = new Map(directorySources.filter(source => {
+        const feed = directoryFeedKey(source.feedUrl);
+        const lifecycle = lifecycleStates.get(feed);
+        return exactDirectoryFeeds.has(feed) && lifecycle?.is_active === false &&
+          lifecycle.is_withdrawn === false && supportsDurableCapture(source);
+      }).map(source => [source.slug, sourceStateDigest(source)] as const));
+      for (const row of priorItems) {
+        if (row.content_kind !== "article" || row.jev_assessed || !row.daily_feed_key ||
+            paused.get(row.source_slug) !== row.daily_feed_key || rssOnlyItem(row, feedOnly) ||
+            discoverOwnerPaywallHeld(row.source_domain, ownerPaywallPolicy) ||
+            discoverOwnerPaywallUrl(row.canonical_url, ownerPaywallPolicy) ||
+            isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+            isNonEssayDiscoverCandidate(row)) continue;
+        parkedByIdentity.set(JSON.stringify([row.daily_feed_key, row.canonical_url]), row);
+      }
+    }
+    // A definitive publisher removal on the reactivated exact feed discards
+    // the recovered debt rather than bypassing ordinary raw retention.
+    const gone = new Set(settled.filter(result => result.failure === "http_410")
+      .map(result => sourceStateDigest(result.source)));
+    recovered = recovered?.filter(row => !row.daily_feed_key || !gone.has(row.daily_feed_key));
+    const parked = [...parkedByIdentity.values()].filter(row => !row.daily_feed_key || !gone.has(row.daily_feed_key));
     if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
@@ -4842,11 +4852,6 @@ export async function refreshDiscoverCatalog(
       }
     }
     if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
-    const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
-    const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
-      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
-        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
-
     const byUrl = new Map<string, DiscoverCatalogArticle>();
     // Partial observations never replace an exact source's prior raw cohort.
     const refreshedSourceSlugs = new Set<string>();
