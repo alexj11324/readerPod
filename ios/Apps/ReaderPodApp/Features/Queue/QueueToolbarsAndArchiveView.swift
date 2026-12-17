@@ -265,7 +265,7 @@ public struct ArchiveListView: View {
                 ContentUnavailableView(
                     "No Archived Articles",
                     systemImage: "archivebox",
-                    description: Text("Articles you archive from Inbox or Queue appear here.")
+                    description: Text("Articles you archive from Feeds or Queue appear here.")
                 )
             } else {
                 List {

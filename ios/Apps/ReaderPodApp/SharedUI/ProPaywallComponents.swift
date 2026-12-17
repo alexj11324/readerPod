@@ -240,7 +240,7 @@ struct ProComparisonSheetView: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
 
-                        Text("Plus unlocks Discover, Inbox, Following & expanded AI. Pro adds Frontier AI voices.")
+                        Text("Plus unlocks Discover, Feeds, Following & expanded AI. Pro adds Frontier AI voices.")
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(.white.opacity(0.68))
                             .multilineTextAlignment(.center)

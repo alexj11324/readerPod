@@ -116,7 +116,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         waitForForeground()
         waitForPrimarySurface()
 
-        let tabLabels = ["Queue", "Inbox", "Discover", "Search"]
+        let tabLabels = ["Queue", "Feeds", "Discover", "Search"]
         var rngState: UInt64 = 0x5EED_CAFE_1234_5678
         let totalSteps = 24
 

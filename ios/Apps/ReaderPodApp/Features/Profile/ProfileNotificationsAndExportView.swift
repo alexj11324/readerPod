@@ -257,14 +257,14 @@ enum ReaderPodDailyReminderScheduler {
             let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
             return " — including updates from \(first.title)\(extra)"
         }()
-        if unreadQueue > 0 && unreadInbox > 0 { return "You have \(unreadQueue) queued and \(unreadInbox) inbox articles waiting\(writerSuffix)." }
+        if unreadQueue > 0 && unreadInbox > 0 { return "You have \(unreadQueue) queued and \(unreadInbox) feed articles waiting\(writerSuffix)." }
         if unreadQueue > 0 { return "You have \(unreadQueue) unread \(unreadQueue == 1 ? "article" : "articles") waiting in your Queue\(writerSuffix)." }
-        if unreadInbox > 0 { return "You have \(unreadInbox) new \(unreadInbox == 1 ? "issue" : "issues") waiting in your Inbox\(writerSuffix)." }
+        if unreadInbox > 0 { return "You have \(unreadInbox) new \(unreadInbox == 1 ? "issue" : "issues") waiting in your Feeds\(writerSuffix)." }
         if let firstWriter = priorityWriters.first {
             let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
             return "Check in for new reading from \(firstWriter.title)\(extra) and your Queue."
         }
-        return "Take a calm moment to catch up on your Queue and Inbox."
+        return "Take a calm moment to catch up on your Queue and Feeds."
     }
 }
 
@@ -294,7 +294,7 @@ struct NotificationsOverviewView: View {
         List {
             Section {
                 Toggle(isOn: Binding(get: { pushNotificationsEnabled }, set: { setPushNotifications(enabled: $0) })) {
-                    SettingsIconLabel(icon: "bell.badge", title: "Daily Reading Reminder", subtitle: "Unread Queue & Inbox digest")
+                    SettingsIconLabel(icon: "bell.badge", title: "Daily Reading Reminder", subtitle: "Unread Queue & Feeds digest")
                 }
                 .accessibilityIdentifier("settings.notifications.master")
 
@@ -305,7 +305,7 @@ struct NotificationsOverviewView: View {
                     .accessibilityIdentifier("settings.notifications.reminderTime")
                 }
             } footer: {
-                Text("Schedules a repeating local notification on this device reminding you about unread Queue and Inbox articles.")
+                Text("Schedules a repeating local notification on this device reminding you about unread Queue and Feeds articles.")
             }
 
             Section {

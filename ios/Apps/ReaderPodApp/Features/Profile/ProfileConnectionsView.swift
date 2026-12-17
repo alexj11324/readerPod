@@ -188,7 +188,7 @@ struct ConnectionsSettingsView: View {
                 Text(
                     isGmailSyncEnabled
                         ? "Connect Gmail or forward issues to your personal ReaderPod email."
-                        : "Forward newsletter issues to your personal ReaderPod email to read them in your Inbox."
+                        : "Forward newsletter issues to your personal ReaderPod email to read them in your Feeds."
                 )
             }
 

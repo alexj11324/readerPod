@@ -809,7 +809,7 @@ public struct AddSourcesView: View {
                 } header: {
                     Text("Gmail Connection")
                 } footer: {
-                    Text("Connect your Gmail account to discover and choose which newsletter senders arrive in your Inbox. You stay in control of every sender.")
+                    Text("Connect your Gmail account to discover and choose which newsletter senders arrive in your Feeds. You stay in control of every sender.")
                 }
             }
 
@@ -846,7 +846,7 @@ public struct AddSourcesView: View {
             }
             return "Session expired — reconnect to resume syncing"
         case .some(.disconnected):
-            return "Not connected · Sync newsletters straight to Inbox"
+            return "Not connected · Sync newsletters straight to Feeds"
         case nil:
             return "Checking Gmail connection…"
         }
@@ -1050,7 +1050,7 @@ public struct AddSourcesView: View {
                         networkState: networkState
                     )
                     alertTitle = "Gmail Sync Unavailable"
-                    alertMessage = "Gmail OAuth isn't available right now. Use Email Forwarding below to receive your newsletters in Inbox."
+                    alertMessage = "Gmail OAuth isn't available right now. Use Email Forwarding below to receive your newsletters in Feeds."
                     alertAction = .none
                     return
                 }
@@ -1161,8 +1161,8 @@ public struct AddSourcesView: View {
                 } else {
                     forwardingStatusIsNeutral = (added == 0)
                     forwardingStatusMessage = added > 0
-                        ? "Added \(added) new forwarded \(added == 1 ? "issue" : "issues") to Inbox."
-                        : "All forwarded issues are already in your Inbox."
+                        ? "Added \(added) new forwarded \(added == 1 ? "issue" : "issues") to Feeds."
+                        : "All forwarded issues are already in your Feeds."
                 }
             } catch {
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(

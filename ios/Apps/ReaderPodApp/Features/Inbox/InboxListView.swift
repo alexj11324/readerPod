@@ -260,7 +260,7 @@ public struct InboxListView: View {
         }
         .proFeatureGate(
             isLocked: isInboxLocked,
-            title: "Inbox is a Pro feature",
+            title: "Feeds requires Plus or Pro",
             subtitle: "New posts from the newsletters,\nwriters and feeds you follow.",
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
@@ -390,7 +390,7 @@ public struct InboxListView: View {
                         Button {
                             activeSheet = .filterPopover
                         } label: {
-                            Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
+                            Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
                         }
 
                         if store.inboxFilter.isActive {
@@ -417,7 +417,7 @@ public struct InboxListView: View {
                     } label: {
                         Label("More", systemImage: "ellipsis")
                     }
-                    .accessibilityLabel("Inbox filter and selection options")
+                    .accessibilityLabel("Feeds filter and selection options")
                     .accessibilityIdentifier("inbox.toolbar.moreButton")
                 }
 
@@ -495,7 +495,7 @@ public struct InboxListView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             let count = unreadInboxItems.count
-            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Inbox as read?")
+            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Feeds as read?")
         }
     }
 
@@ -571,7 +571,7 @@ public struct InboxListView: View {
     private var minimalEmptyState: some View {
         VStack(spacing: DesignTokens.Spacing.lg) {
             VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(store.inboxFilter.isActive ? "No Matching Items" : "Inbox is Empty")
+                Text(store.inboxFilter.isActive ? "No Matching Items" : "No Feed Updates")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
 
@@ -762,7 +762,7 @@ public struct InboxListView: View {
         if isBulkSelecting {
             return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
         }
-        return "Inbox"
+        return "Feeds"
     }
 
     private func sourceTypeChipLabel(for sourceType: SourceType) -> String {

@@ -1401,7 +1401,7 @@ public extension ReaderPodAppStore {
             persist(item, includeContent: true)
         }
         let added = sortedNewestFirst.count
-        bannerMessage = "Synced \(added) new newsletter\(added == 1 ? "" : "s") to Inbox"
+        bannerMessage = "Synced \(added) new newsletter\(added == 1 ? "" : "s") to Feeds"
         return added
     }
 

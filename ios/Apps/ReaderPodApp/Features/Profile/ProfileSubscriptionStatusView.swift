@@ -37,7 +37,7 @@ struct SubscriptionStatusView: View {
         ProHighlight(id: "audio", icon: "waveform", title: "Unlimited standard TTS & access to frontier TTS models"),
         ProHighlight(id: "translate", icon: "globe", title: "Side-by-side translation"),
         ProHighlight(id: "ai", icon: "text.alignleft", title: "Folio AI reader, summaries & cited Q&A"),
-        ProHighlight(id: "discover", icon: "tray.full", title: "Discover, Inbox, newsletters, feeds & transcripts")
+        ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: "Discover, Feeds, newsletters & transcripts")
     ]
 
     private var statusBadgeTitle: String? {
