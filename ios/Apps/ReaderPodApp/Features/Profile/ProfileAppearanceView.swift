@@ -120,6 +120,9 @@ struct LanguageAudioSettingsView: View {
         .onChange(of: effectiveAudioLanguage) { _, _ in
             syncVoiceToEffectiveLanguage()
         }
+        .onChange(of: store.hasFrontierTTSAccess) { _, _ in
+            syncVoiceToEffectiveLanguage()
+        }
         .onChange(of: store.audioPlayer.playbackRate) { _, newValue in
             let snapped = AudioPlayerController.snappedPlaybackRate(newValue)
             if abs(selectedPlaybackRate - snapped) > 0.001 {
@@ -182,13 +185,6 @@ struct LanguageAudioSettingsView: View {
             .pickerStyle(.menu)
             .tint(DesignTokens.Colors.textSecondary)
             .accessibilityIdentifier("settings.language.readerMode")
-
-            Toggle(isOn: $store.languagePreferences.translateDiscoverCards) {
-                Text("Translate Headlines")
-                    .font(DesignTokens.Typography.body)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-            }
-            .accessibilityIdentifier("settings.language.translateDiscover")
         } header: {
             Text("Translation")
         } footer: {
@@ -251,7 +247,7 @@ struct LanguageAudioSettingsView: View {
                         )
                         .accessibilityHidden(true)
 
-                        Text(selectedVoice)
+                        Text(activeVoiceOption.displayName)
                             .font(DesignTokens.Typography.body)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .lineLimit(1)
@@ -352,10 +348,20 @@ struct LanguageAudioSettingsView: View {
     }
 
     private func syncVoiceToEffectiveLanguage() {
+        let options = effectiveVoiceOptions
         let voices = effectiveVoices
-        if !voices.contains(selectedVoice) {
-            let preferred = TTSVoiceCatalog.defaultVoice(forLanguageCode: effectiveAudioLanguage.rawValue).displayName
-            let resolved = voices.contains(preferred) ? preferred : (voices.first ?? store.audioPlayer.selectedVoiceName)
+        let matchedOption = options.first(where: { $0.displayName == selectedVoice || $0.id == selectedVoice })
+        let isLockedCurrent = !store.hasFrontierTTSAccess && (matchedOption?.provider.tier == .premium)
+        if !voices.contains(selectedVoice) || isLockedCurrent {
+            let preferredOption = store.hasFrontierTTSAccess
+                ? TTSVoiceCatalog.defaultVoice(forLanguageCode: effectiveAudioLanguage.rawValue)
+                : TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: effectiveAudioLanguage.rawValue)
+            let preferred = preferredOption.displayName
+            let resolved = voices.contains(preferred)
+                ? preferred
+                : (options.first(where: { store.hasFrontierTTSAccess || $0.provider.tier != .premium })?.displayName
+                    ?? voices.first
+                    ?? store.audioPlayer.selectedVoiceName)
             selectedVoice = resolved
             store.audioPlayer.selectVoice(resolved)
         } else if store.audioPlayer.selectedVoiceName != selectedVoice {
@@ -391,7 +397,12 @@ private struct VoicePickerSettingsView: View {
 
     private var activeVoices: [TTSVoiceOption] {
         let remote = remoteCatalog.voices(forLanguageCode: languageCode)
-        return remote.isEmpty ? voices : remote
+        let pool = remote.isEmpty ? voices : remote
+        return pool.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
+    }
+
+    private var canUseFrontierVoices: Bool {
+        store.hasFrontierTTSAccess
     }
 
     private var filteredVoices: [TTSVoiceOption] {
@@ -450,13 +461,21 @@ private struct VoicePickerSettingsView: View {
             } else {
                 Section {
                     ForEach(filteredVoices) { voice in
-                        let isSelected = selectedVoice == voice.displayName
+                        let isFrontierVoice = voice.provider.tier == .premium
+                        let isFrontierLocked = isFrontierVoice && !canUseFrontierVoices
+                        let isSelected = !isFrontierLocked && selectedVoice == voice.displayName
                         NarrationVoiceRow(
                             voice: voice,
                             isSelected: isSelected,
+                            isFrontierLocked: isFrontierLocked,
                             previewState: store.audioPlayer.previewState,
                             onSelect: {
-                                selectedVoice = voice.displayName
+                                if isFrontierLocked {
+                                    store.audioPlayer.stopVoicePreview()
+                                    store.openSubscriptionPaywall(preferredTier: .pro)
+                                } else {
+                                    selectedVoice = voice.displayName
+                                }
                             },
                             onTogglePreview: {
                                 store.audioPlayer.previewVoice(voice)
@@ -467,7 +486,11 @@ private struct VoicePickerSettingsView: View {
                 } header: {
                     Text(languageName)
                 } footer: {
-                    Text("Tap play to preview a voice.")
+                    Text(
+                        canUseFrontierVoices
+                            ? "Tap play to preview a voice."
+                            : "Tap play to preview a voice. Frontier voices require ReaderPod Pro."
+                    )
                 }
             }
         }
@@ -487,9 +510,14 @@ private struct VoicePickerSettingsView: View {
 private struct NarrationVoiceRow: View {
     let voice: TTSVoiceOption
     let isSelected: Bool
+    let isFrontierLocked: Bool
     let previewState: VoicePreviewState
     let onSelect: () -> Void
     let onTogglePreview: () -> Void
+
+    private var isFrontierVoice: Bool {
+        voice.provider.tier == .premium
+    }
 
     private var isLoadingPreview: Bool {
         previewState == .loading(voice.id)
@@ -523,14 +551,40 @@ private struct NarrationVoiceRow: View {
                         seed: voice.orbSeed,
                         isAnimating: isPlayingPreview
                     )
+                    .opacity(isFrontierLocked ? 0.65 : 1.0)
                     .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(voice.displayName)
-                            .font(DesignTokens.Typography.body)
-                            .fontWeight(isSelected ? .semibold : .regular)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Text(voice.displayName)
+                                .font(DesignTokens.Typography.body)
+                                .fontWeight(isSelected ? .semibold : .regular)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                .lineLimit(1)
+
+                            HStack(spacing: 3) {
+                                if isFrontierLocked {
+                                    Image(systemName: "lock.fill")
+                                        .font(DesignTokens.Typography.badge)
+                                        .accessibilityHidden(true)
+                                }
+                                Text(voice.provider.badgeLabel)
+                                    .font(DesignTokens.Typography.badge)
+                            }
+                            .foregroundStyle(
+                                isFrontierVoice ? DesignTokens.Colors.warning : DesignTokens.Colors.textSecondary
+                            )
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                isFrontierVoice
+                                    ? DesignTokens.Colors.warning.opacity(0.14)
+                                    : Color.primary.opacity(0.06),
+                                in: Capsule()
+                            )
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
 
                         Text(formattedSubtitle)
                             .font(DesignTokens.Typography.caption)
@@ -544,7 +598,12 @@ private struct NarrationVoiceRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(voice.displayName), \(formattedSubtitle)")
+            .accessibilityLabel(
+                isFrontierLocked
+                    ? "\(voice.displayName), Pro voice, locked, \(formattedSubtitle)"
+                    : "\(voice.displayName), \(voice.provider.badgeLabel), \(formattedSubtitle)"
+            )
+            .accessibilityHint(isFrontierLocked ? "Opens ReaderPod Pro upgrade options" : "")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             Button(action: onTogglePreview) {
@@ -563,7 +622,7 @@ private struct NarrationVoiceRow: View {
                             : "Preview \(voice.displayName)"))
             )
 
-            if isSelected {
+            if isSelected && !isFrontierLocked {
                 Image(systemName: "checkmark")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(DesignTokens.Colors.accent)

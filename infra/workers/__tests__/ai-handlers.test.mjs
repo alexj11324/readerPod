@@ -24,6 +24,7 @@ import {
   FolioChatResponseSchema,
   visibleChatAnswerFromPartial,
 } from "../ai/schemas.ts";
+import { folioChatGroundingMetadata } from "../ai/folio-chat.ts";
 import { normalizeCacheText } from "../r2-cache.ts";
 import {
   buildBlockTranslationSystemInstruction,
@@ -1925,7 +1926,11 @@ ${normalizeCacheText(cachedSrc)}`);
       const finish = events.find((event) => event.type === "finish");
       assert.equal(finish.finishReason, "stop");
       assert.equal(finish.messageMetadata.ai_sdk_structured, true);
+      assert.equal(finish.messageMetadata.grounding_used, false);
       assert.equal(finish.messageMetadata.provider_model, "google-vertex-ai/google/gemini-3.8-flash");
+      assert.equal(events.some((event) => event.type === "source-url"), false);
+      assert.equal(seenBody.tools, undefined);
+      assert.equal(seenBody.extra_body, undefined);
       assert.equal(events.some((event) => JSON.stringify(event).includes("<<<FOLLOW_UPS>>>")), false);
       assert.equal(events.some((event) => JSON.stringify(event).includes("[[s1]]")), false);
       const nonSystemMessages = seenBody.messages.filter((message) => message.role !== "system");
@@ -1934,6 +1939,110 @@ ${normalizeCacheText(cachedSrc)}`);
       assert.equal(nonSystemMessages[1].role, "assistant");
       assert.ok(String(nonSystemMessages[2].content).includes("Reader Question: 核心结论是什么？"));
       assert.ok(String(nonSystemMessages[2].content).includes("<article_blocks>"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveCoReaderAsk reports truthful ungrounded metadata without web-search tools or fake source-url parts across all Q&A transports", async () => {
+    const metaA = folioChatGroundingMetadata();
+    const metaB = folioChatGroundingMetadata();
+    assert.deepEqual(metaA, {
+      grounding_used: false,
+      grounding_queries: [],
+      grounding_sources: [],
+    });
+    assert.notEqual(metaA.grounding_sources, metaB.grounding_sources, "Must return fresh arrays per response");
+
+    const originalFetch = globalThis.fetch;
+    const seenBodies = [];
+    globalThis.fetch = async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body || "{}"));
+      seenBodies.push(parsed);
+      const payload = {
+        answerMarkdown: "本文指出推理阶段占总能耗的 68%，而背景监管概念属于一般性常识补充。",
+        citedBlockIds: ["b1"],
+        suggestedFollowUps: ["推理能耗如何优化？", "训练与推理的成本占比变化？"],
+      };
+      if (parsed.stream) {
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify(payload), 4));
+      }
+      return makeOpenAICompatibleJsonResponse(payload);
+    };
+
+    const requestBody = JSON.stringify({
+      article_title: "AI Inference",
+      question: "推理耗电占比是多少？外部背景是什么？",
+      response_language: "zh-Hans",
+      allow_external_context: true,
+      blocks: [{ locator_id: "b1", plain_text: "Inference accounts for 68% of aggregate AI datacenter power." }],
+    });
+
+    try {
+      // 1. Vercel UI Message Stream v1
+      const uiResp = await handleLiveCoReaderAsk(
+        new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+          },
+          body: requestBody,
+        }),
+        { CF_AIG_TOKEN: "test-token" },
+        false
+      );
+      assert.equal(uiResp.status, 200);
+      const uiEvents = await parseSseEvents(uiResp);
+      assert.equal(uiEvents.some((event) => event.type === "source-url"), false);
+      const uiFinish = uiEvents.find((event) => event.type === "finish");
+      assert.equal(uiFinish.messageMetadata.grounding_used, false);
+      assert.equal(uiFinish.messageMetadata.ai_sdk_structured, true);
+
+      // 2. Legacy SSE compatibility adapter
+      const legacyResp = await handleLiveCoReaderAsk(
+        new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: requestBody,
+        }),
+        { CF_AIG_TOKEN: "test-token" },
+        false
+      );
+      assert.equal(legacyResp.status, 200);
+      const legacyEvents = await parseSseEvents(legacyResp);
+      const legacyDone = legacyEvents.find((event) => event.type === "done");
+      assert.equal(legacyDone.grounding_used, false);
+      assert.deepEqual(legacyDone.grounding_queries, []);
+      assert.deepEqual(legacyDone.grounding_sources, []);
+
+      // 3. Non-streaming JSON
+      const jsonResp = await handleLiveCoReaderAsk(
+        new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: requestBody,
+        }),
+        { CF_AIG_TOKEN: "test-token" },
+        false
+      );
+      assert.equal(jsonResp.status, 200);
+      const jsonData = await jsonResp.json();
+      assert.equal(jsonData.grounding_used, false);
+      assert.deepEqual(jsonData.grounding_queries, []);
+      assert.deepEqual(jsonData.grounding_sources, []);
+
+      // None of the outbound /compat structured-output requests inject unsupported web-search tools
+      assert.equal(seenBodies.length, 3);
+      for (const body of seenBodies) {
+        assert.equal(body.response_format?.type, "json_schema");
+        assert.equal(body.tools, undefined);
+        assert.equal(body.extra_body, undefined);
+      }
     } finally {
       globalThis.fetch = originalFetch;
     }

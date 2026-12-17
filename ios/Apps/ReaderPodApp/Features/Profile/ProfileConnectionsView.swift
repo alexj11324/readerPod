@@ -1,30 +1,86 @@
-import AuthenticationServices
-import ClerkKit
 import ReaderPodCore
 import SwiftUI
-import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
 
-// MARK: - 06C · Connections, Import a library & API and CLI (`33:422`–`33:1163`)
+// MARK: - 06C · Connections, Import a library & REST API (`33:422`–`33:1163`)
 
 struct ConnectionsSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @State private var copiedForwardingAddress: Bool = false
     @State private var isPresentingInboxForwardingInfo: Bool = false
-    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
-    @State private var gmailAccountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
-    @State private var isNotionConnected: Bool = IntegrationCredentialStore.hasCredential(.notionAPIKey)
-        && IntegrationCredentialStore.hasCredential(.notionDatabaseID)
-    @State private var isNotionAuthInvalid: Bool = IntegrationsService.isNotionAuthInvalid
-    @State private var isReadwiseConnected: Bool = IntegrationCredentialStore.hasCredential(.readwiseToken)
-    @State private var isReadwiseAuthInvalid: Bool = IntegrationsService.isReadwiseAuthInvalid
-    @State private var isKindleVerified: Bool = IntegrationsService.isKindleVerified
+    @State private var gmailHealth: GmailConnectionHealth = .disconnected
+    @State private var gmailAccountEmail: String? = nil
+    @State private var isReadwiseConnected: Bool = false
+    @State private var isReadwiseAuthInvalid: Bool = false
+    @State private var serverForwardingAddress: String? = nil
+    @State private var isLoadingForwardingAddress: Bool = false
+    @State private var forwardingAddressRequiresSignIn: Bool = false
+    @State private var forwardingAddressLoadFailed: Bool = false
 
-    private var forwardingAddress: String {
-        store.newsletterForwardingAddress
+    private struct NewsletterAliasResponseDTO: Decodable {
+        let address: String
+        let status: String?
+    }
+
+    private var isGmailSyncEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
+    }
+
+    private var isDataExportEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.dataExportEnabled)
+    }
+
+    private var isExternalAppImportEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+    }
+
+    private var resolvedForwardingAddress: String? {
+        guard let currentUserID = LiveServicesManager.currentUserID,
+              !currentUserID.isEmpty,
+              !forwardingAddressRequiresSignIn else {
+            return nil
+        }
+        if let server = Self.validatedServerForwardingAddress(serverForwardingAddress) {
+            return server
+        }
+        if let cachedOwner = UserDefaults.standard.string(forKey: Self.forwardingAliasOwnerDefaultsKey),
+           !cachedOwner.isEmpty,
+           cachedOwner != currentUserID {
+            return nil
+        }
+        return Self.validatedServerForwardingAddress(store.newsletterForwardingAddress)
+    }
+
+    private static let forwardingAliasDefaultsKey = "readerpod.forwarding.inboxAlias"
+    private static let forwardingAliasOwnerDefaultsKey = "readerpod.forwarding.inboxAliasOwnerID"
+
+    private static func validatedServerForwardingAddress(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = trimmed.split(separator: "@", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let localPart = parts[0]
+        let domainPart = parts[1]
+        guard localPart.hasPrefix("rp-"),
+              localPart.count >= 5,
+              localPart.count <= 64,
+              domainPart.contains("."),
+              !domainPart.hasPrefix("."),
+              !domainPart.hasSuffix(".") else {
+            return nil
+        }
+        let localSuffix = localPart.dropFirst(3)
+        guard let firstChar = localSuffix.first,
+              (firstChar.isASCII && (firstChar.isLowercase || firstChar.isNumber)),
+              localSuffix.allSatisfy({ char in
+                  char.isASCII && (char.isLowercase || char.isNumber || char == "_" || char == "-")
+              }) else {
+            return nil
+        }
+        return trimmed
     }
 
     private struct HighlightProvider: Identifiable {
@@ -35,66 +91,85 @@ struct ConnectionsSettingsView: View {
         let kind: HighlightProviderKind
     }
 
-    private let highlightProviders: [HighlightProvider] = [
-        HighlightProvider(id: "notion", name: "Notion", brandAsset: "BrandNotion", fallbackSymbol: "doc.text", kind: .notion),
-        HighlightProvider(id: "readwise", name: "Readwise", brandAsset: "BrandReadwise", fallbackSymbol: "book.closed", kind: .readwise),
-        HighlightProvider(id: "obsidian", name: "Obsidian", brandAsset: "BrandObsidian", fallbackSymbol: "diamond", kind: .markdown(.obsidian)),
-        HighlightProvider(id: "roam", name: "Roam Research", brandAsset: nil, fallbackSymbol: "point.3.connected.trianglepath.dotted", kind: .markdown(.roam)),
-        HighlightProvider(id: "logseq", name: "Logseq", brandAsset: nil, fallbackSymbol: "square.stack.3d.up", kind: .markdown(.logseq))
-    ]
+    private var visibleHighlightProviders: [HighlightProvider] {
+        var providers: [HighlightProvider] = [
+            HighlightProvider(
+                id: "readwise",
+                name: "Readwise",
+                brandAsset: "BrandReadwise",
+                fallbackSymbol: "book.closed",
+                kind: .readwise
+            )
+        ]
+        if isDataExportEnabled {
+            providers.append(contentsOf: [
+                HighlightProvider(
+                    id: "obsidian",
+                    name: "Obsidian",
+                    brandAsset: "BrandObsidian",
+                    fallbackSymbol: "diamond",
+                    kind: .markdown(.obsidian)
+                ),
+                HighlightProvider(
+                    id: "roam",
+                    name: "Roam Research",
+                    brandAsset: nil,
+                    fallbackSymbol: "point.3.connected.trianglepath.dotted",
+                    kind: .markdown(.roam)
+                ),
+                HighlightProvider(
+                    id: "logseq",
+                    name: "Logseq",
+                    brandAsset: nil,
+                    fallbackSymbol: "square.stack.3d.up",
+                    kind: .markdown(.logseq)
+                )
+            ])
+        }
+        return providers
+    }
 
     var body: some View {
         List {
             // Section 1: Newsletters
             Section {
-                NavigationLink {
-                    GmailConnectionDetailView(store: store, forwardingAddress: forwardingAddress)
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Gmail")
-                                .font(DesignTokens.Typography.body)
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            if gmailHealth != .disconnected, let gmailAccountEmail, !gmailAccountEmail.isEmpty {
-                                Text(gmailAccountEmail)
-                                    .font(DesignTokens.Typography.caption)
-                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                if isGmailSyncEnabled {
+                    NavigationLink {
+                        GmailConnectionDetailView(store: store, forwardingAddress: resolvedForwardingAddress ?? "")
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Gmail")
+                                    .font(DesignTokens.Typography.body)
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                if gmailHealth != .disconnected, let gmailAccountEmail, !gmailAccountEmail.isEmpty {
+                                    Text(gmailAccountEmail)
+                                        .font(DesignTokens.Typography.caption)
+                                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            Spacer(minLength: DesignTokens.Spacing.sm)
+                            switch gmailHealth {
+                            case .connected:
+                                ConnectionStatusIndicator()
+                            case .sessionExpired:
+                                ConnectionStatusIndicator(
+                                    label: "Session Expired",
+                                    dotColor: DesignTokens.Colors.warning,
+                                    textColor: DesignTokens.Colors.warning
+                                )
+                            case .disconnected:
+                                EmptyView()
                             }
                         }
-                        Spacer(minLength: DesignTokens.Spacing.sm)
-                        switch gmailHealth {
-                        case .connected:
-                            ConnectionStatusIndicator()
-                        case .sessionExpired:
-                            ConnectionStatusIndicator(
-                                label: "Session Expired",
-                                dotColor: DesignTokens.Colors.warning,
-                                textColor: DesignTokens.Colors.warning
-                            )
-                        case .disconnected:
-                            EmptyView()
-                        }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
 
-                CopyableAddressRow(
-                    title: "ReaderPod Email",
-                    leadingSymbol: "envelope.badge",
-                    address: forwardingAddress,
-                    isCopied: copiedForwardingAddress
-                ) {
-                    UIPasteboard.general.string = forwardingAddress
-                    ClipboardLinkPromptModifier.markInternalCopyHandled()
-                    copiedForwardingAddress = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(2))
-                        copiedForwardingAddress = false
-                    }
-                }
+                forwardingAddressRow
 
                 Button {
                     isPresentingInboxForwardingInfo = true
@@ -110,48 +185,16 @@ struct ConnectionsSettingsView: View {
             } header: {
                 Text("Newsletters")
             } footer: {
-                Text("Sync newsletters automatically from Gmail or forward issues to your ReaderPod email.")
+                Text(
+                    isGmailSyncEnabled
+                        ? "Connect Gmail or forward issues to your personal ReaderPod email."
+                        : "Forward newsletter issues to your personal ReaderPod email to read them in your Inbox."
+                )
             }
 
-            // Section 2: Kindle
-            Section("Kindle") {
-                NavigationLink {
-                    SendToKindleDetailView(store: store)
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: "BrandKindle", fallbackSymbol: "book")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Send to Kindle")
-                                .font(DesignTokens.Typography.body)
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            if KindleEmailValidator.isValidKindleEmail(store.userKindleEmail) {
-                                Text(store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines))
-                                    .font(DesignTokens.Typography.caption)
-                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                        }
-                        Spacer(minLength: DesignTokens.Spacing.sm)
-                        if KindleEmailValidator.isValidKindleEmail(store.userKindleEmail) {
-                            if isKindleVerified {
-                                ConnectionStatusIndicator()
-                            } else {
-                                ConnectionStatusIndicator(
-                                    label: "Configured",
-                                    dotColor: DesignTokens.Colors.textSecondary,
-                                    textColor: DesignTokens.Colors.textSecondary
-                                )
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            // Section 3: Notes & Highlights
+            // Section 2: Notes & Highlights
             Section("Notes & Highlights") {
-                ForEach(highlightProviders) { provider in
+                ForEach(visibleHighlightProviders) { provider in
                     NavigationLink {
                         HighlightSyncProviderView(
                             store: store,
@@ -193,18 +236,41 @@ struct ConnectionsSettingsView: View {
                 }
             }
 
-            // Section 4: Import
-            Section("Import") {
+            // Section 3: Import (gated behind external_app_import_enabled; underlying code preserved)
+            if isExternalAppImportEnabled {
+                Section("Import") {
+                    NavigationLink {
+                        ImportLibraryView(store: store, forwardingAddress: resolvedForwardingAddress ?? "")
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            ConnectionBrandIcon(assetName: nil, fallbackSymbol: "tray.and.arrow.down")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Import a Library")
+                                    .font(DesignTokens.Typography.body)
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                Text("Instapaper, Readwise, Kindle, and files")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            // Section 4: Advanced (progressive disclosure — moved out of root Profile)
+            Section("Advanced") {
                 NavigationLink {
-                    ImportLibraryView(store: store, forwardingAddress: forwardingAddress)
+                    APIAndCLISettingsView()
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "tray.and.arrow.down")
+                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "terminal")
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Import a Library")
+                            Text("API Access")
                                 .font(DesignTokens.Typography.body)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            Text("Instapaper, Readwise, Kindle, and files")
+                            Text("REST API & cURL")
                                 .font(DesignTokens.Typography.caption)
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .lineLimit(1)
@@ -213,51 +279,206 @@ struct ConnectionsSettingsView: View {
                     .padding(.vertical, 2)
                 }
             }
-
-            // Section 5: Advanced (progressive disclosure — moved out of root Profile)
-            Section("Advanced") {
-                NavigationLink {
-                    APIAndCLISettingsView()
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "terminal")
-                        Text("API Access")
-                            .font(DesignTokens.Typography.body)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(DesignTokens.Spacing.md)
-        .navigationTitle("Imports & Connections")
+        .navigationTitle(isExternalAppImportEnabled ? "Imports & Connections" : "Connections")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             refreshConnectionBadges()
         }
+        .task {
+            await loadGmailBadgeIfEnabled()
+            await loadServerForwardingAddress()
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
-            refreshConnectionBadges()
+            Task { await loadGmailBadgeIfEnabled() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            Task { await loadServerForwardingAddress() }
         }
         .sheet(isPresented: $isPresentingInboxForwardingInfo) {
-            ForwardNewslettersView(forwardingAddress: forwardingAddress, store: store)
+            ForwardNewslettersView(forwardingAddress: resolvedForwardingAddress ?? "", store: store)
+        }
+    }
+
+    @ViewBuilder
+    private var forwardingAddressRow: some View {
+        if let address = resolvedForwardingAddress {
+            CopyableAddressRow(
+                title: "ReaderPod Email",
+                leadingSymbol: "envelope.badge",
+                address: address,
+                isCopied: copiedForwardingAddress
+            ) {
+                UIPasteboard.general.string = address
+                ClipboardLinkPromptModifier.markInternalCopyHandled()
+                copiedForwardingAddress = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2))
+                    copiedForwardingAddress = false
+                }
+            }
+        } else if isLoadingForwardingAddress {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                ConnectionBrandIcon(assetName: nil, fallbackSymbol: "envelope.badge")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ReaderPod Email")
+                        .font(DesignTokens.Typography.body)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    Text("Loading forwarding address…")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                Spacer(minLength: DesignTokens.Spacing.sm)
+                ProgressView()
+                    .controlSize(.small)
+            }
+            .padding(.vertical, 2)
+        } else if forwardingAddressRequiresSignIn || LiveServicesManager.currentUserID == nil {
+            Button {
+                NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    ConnectionBrandIcon(assetName: nil, fallbackSymbol: "envelope.badge")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ReaderPod Email")
+                            .font(DesignTokens.Typography.body)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        Text("Sign in to get your personal forwarding address")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    }
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    Text("Sign In")
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                }
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("settings.connections.forwardingSignIn")
+        } else {
+            Button {
+                Task { await loadServerForwardingAddress() }
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    ConnectionBrandIcon(assetName: nil, fallbackSymbol: "envelope.badge")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ReaderPod Email")
+                            .font(DesignTokens.Typography.body)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        Text(
+                            forwardingAddressLoadFailed
+                                ? "Couldn’t load forwarding address. Tap to refresh."
+                                : "Tap to load your personal forwarding address"
+                        )
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    }
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    Image(systemName: "arrow.clockwise")
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("settings.connections.forwardingRefresh")
         }
     }
 
     private func refreshConnectionBadges() {
-        gmailHealth = IntegrationsService.gmailConnectionHealth
-        gmailAccountEmail = IntegrationCredentialStore.load(.gmailAccountEmail)
-        isNotionConnected = IntegrationCredentialStore.hasCredential(.notionAPIKey)
-            && IntegrationCredentialStore.hasCredential(.notionDatabaseID)
-        isNotionAuthInvalid = IntegrationsService.isNotionAuthInvalid
         isReadwiseConnected = IntegrationCredentialStore.hasCredential(.readwiseToken)
         isReadwiseAuthInvalid = IntegrationsService.isReadwiseAuthInvalid
-        isKindleVerified = IntegrationsService.isKindleVerified
+    }
+
+    @MainActor
+    private func loadGmailBadgeIfEnabled() async {
+        guard isGmailSyncEnabled else {
+            gmailHealth = .disconnected
+            gmailAccountEmail = nil
+            return
+        }
+        let snapshot = await IntegrationsService.shared.gmailConnectionSnapshot()
+        guard !Task.isCancelled else { return }
+        gmailHealth = snapshot.health
+        gmailAccountEmail = snapshot.email
+    }
+
+    @MainActor
+    private func loadServerForwardingAddress() async {
+        guard LiveServicesManager.currentUserID != nil else {
+            serverForwardingAddress = nil
+            forwardingAddressRequiresSignIn = true
+            forwardingAddressLoadFailed = false
+            isLoadingForwardingAddress = false
+            return
+        }
+
+        isLoadingForwardingAddress = true
+        forwardingAddressRequiresSignIn = false
+        forwardingAddressLoadFailed = false
+        defer { isLoadingForwardingAddress = false }
+
+        do {
+            guard let bearerToken = try await ClerkAuthTokenProvider().bearerToken(),
+                  !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard !Task.isCancelled else { return }
+                serverForwardingAddress = nil
+                forwardingAddressRequiresSignIn = true
+                return
+            }
+
+            let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extended/newsletters/alias")
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 20
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            if let userID = LiveServicesManager.currentUserID, !userID.isEmpty {
+                request.setValue(userID, forHTTPHeaderField: "X-ReaderPod-User-Id")
+            }
+
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            guard !Task.isCancelled else { return }
+            guard let http = response as? HTTPURLResponse else {
+                forwardingAddressLoadFailed = true
+                return
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                serverForwardingAddress = nil
+                forwardingAddressRequiresSignIn = true
+                return
+            }
+            guard (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(NewsletterAliasResponseDTO.self, from: data),
+                  decoded.status?.lowercased() != "disabled",
+                  let validAddress = Self.validatedServerForwardingAddress(decoded.address) else {
+                forwardingAddressLoadFailed = true
+                return
+            }
+
+            serverForwardingAddress = validAddress
+            store.newsletterForwardingAddress = validAddress
+            UserDefaults.standard.set(validAddress, forKey: Self.forwardingAliasDefaultsKey)
+            if let userID = LiveServicesManager.currentUserID, !userID.isEmpty {
+                UserDefaults.standard.set(userID, forKey: Self.forwardingAliasOwnerDefaultsKey)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
+                serverForwardingAddress = nil
+                forwardingAddressRequiresSignIn = true
+            } else {
+                forwardingAddressLoadFailed = true
+            }
+        }
     }
 
     private func isProviderConnected(_ kind: HighlightProviderKind) -> Bool {
         switch kind {
-        case .notion: return isNotionConnected
+        case .notion: return false
         case .readwise: return isReadwiseConnected
         case .markdown: return false
         }
@@ -265,7 +486,7 @@ struct ConnectionsSettingsView: View {
 
     private func isProviderAuthInvalid(_ kind: HighlightProviderKind) -> Bool {
         switch kind {
-        case .notion: return isNotionAuthInvalid
+        case .notion: return false
         case .readwise: return isReadwiseAuthInvalid
         case .markdown: return false
         }
@@ -291,6 +512,7 @@ private struct ConnectionStatusIndicator: View {
 }
 
 enum HighlightProviderKind: Equatable {
+    /// Retired (HTTP 410 INTEGRATION_RETIRED); kept only for debug route compatibility in `ReaderPodApp.swift`.
     case notion
     case readwise
     case markdown(MarkdownExportDialect)
@@ -394,7 +616,7 @@ struct ConnectionBrandIcon: View {
     }
 }
 
-// MARK: - Highlight Sync Providers (Notion, Readwise, Obsidian, Roam, Logseq)
+// MARK: - Highlight Sync Providers (Readwise & Markdown Export)
 
 struct HighlightSyncProviderView: View {
     @Bindable var store: ReaderPodAppStore
@@ -403,21 +625,17 @@ struct HighlightSyncProviderView: View {
     let kind: HighlightProviderKind
 
     private enum ProviderRetryKind {
-        case notionValidate(collapseDisclosure: Bool)
         case readwiseValidate(collapseDisclosure: Bool)
-        case notionSync
-        case notionImport
         case readwiseSync
     }
 
     private enum ProviderAlertAction {
         case none
+        case signIn
         case retry(ProviderRetryKind)
         case editCredentialsAndRetry(ProviderRetryKind)
     }
 
-    @State private var notionAPIKey: String = ""
-    @State private var notionDatabaseID: String = ""
     @State private var readwiseToken: String = ""
     @State private var isConnectedState: Bool = false
     @State private var isAuthInvalid: Bool = false
@@ -427,8 +645,6 @@ struct HighlightSyncProviderView: View {
     @State private var isMarkdownPreviewExpanded: Bool = false
     @State private var preparedMarkdownFileURL: URL?
     @State private var isSyncing: Bool = false
-    @State private var syncProgressLabel: String?
-    @State private var isImportingFromNotion: Bool = false
     @State private var syncStatusMessage: String?
     @State private var syncStatusIsNeutral: Bool = false
     @State private var copiedMarkdown: Bool = false
@@ -443,16 +659,12 @@ struct HighlightSyncProviderView: View {
 
     private func refreshConnectedState() {
         switch kind {
-        case .notion:
-            isConnectedState = IntegrationCredentialStore.hasCredential(.notionAPIKey)
-                && IntegrationCredentialStore.hasCredential(.notionDatabaseID)
-            isAuthInvalid = isConnectedState && IntegrationsService.isNotionAuthInvalid
+        case .notion, .markdown:
+            isConnectedState = false
+            isAuthInvalid = false
         case .readwise:
             isConnectedState = IntegrationCredentialStore.hasCredential(.readwiseToken)
             isAuthInvalid = isConnectedState && IntegrationsService.isReadwiseAuthInvalid
-        case .markdown:
-            isConnectedState = false
-            isAuthInvalid = false
         }
     }
 
@@ -467,7 +679,14 @@ struct HighlightSyncProviderView: View {
         List {
             switch kind {
             case .notion:
-                notionContent
+                Section {
+                    ContentUnavailableView(
+                        "Notion Sync Unavailable",
+                        systemImage: "doc.text",
+                        description: Text("Direct Notion integration has been retired.")
+                    )
+                    .listRowBackground(Color.clear)
+                }
             case .readwise:
                 readwiseContent
             case .markdown(let dialect):
@@ -479,12 +698,12 @@ struct HighlightSyncProviderView: View {
         .navigationTitle(providerName)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            notionAPIKey = IntegrationCredentialStore.load(.notionAPIKey) ?? ""
-            notionDatabaseID = IntegrationCredentialStore.load(.notionDatabaseID) ?? ""
-            readwiseToken = IntegrationCredentialStore.load(.readwiseToken) ?? ""
+            if case .readwise = kind {
+                readwiseToken = IntegrationCredentialStore.load(.readwiseToken) ?? ""
+            }
             refreshConnectedState()
         }
-        .task(id: store.annotations.count) {
+        .task(id: store.annotationsRevision) {
             if case .markdown(let dialect) = kind, !store.annotations.isEmpty {
                 let rendered = IntegrationMarkdownExporter.render(
                     dialect: dialect,
@@ -507,8 +726,17 @@ struct HighlightSyncProviderView: View {
         }
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
+            case .signIn:
+                Button("Sign In") {
+                    alertAction = .none
+                    NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
             case .editCredentialsAndRetry(let retryKind):
-                Button("Edit Credentials") { alertAction = .none; withAnimation(.easeInOut(duration: 0.2)) { isCredentialsExpanded = true } }
+                Button("Edit Credentials") {
+                    alertAction = .none
+                    withAnimation(.easeInOut(duration: 0.2)) { isCredentialsExpanded = true }
+                }
                 Button("Retry") { alertAction = .none; performRetry(retryKind) }
                 Button("Cancel", role: .cancel) { alertAction = .none }
             case .retry(let retryKind):
@@ -524,133 +752,23 @@ struct HighlightSyncProviderView: View {
 
     private func performRetry(_ retryKind: ProviderRetryKind) {
         switch retryKind {
-        case .notionValidate(let collapse): saveAndConnectNotion(collapseDisclosure: collapse)
         case .readwiseValidate(let collapse): saveAndConnectReadwise(collapseDisclosure: collapse)
-        case .notionSync: syncToNotion()
-        case .notionImport: importFromNotion()
         case .readwiseSync: syncToReadwise()
         }
     }
 
     private func disconnectCurrentProvider() {
         switch kind {
-        case .notion:
-            IntegrationCredentialStore.delete(.notionAPIKey)
-            IntegrationCredentialStore.delete(.notionDatabaseID)
-            IntegrationsService.setNotionAuthInvalid(false)
-            notionAPIKey = ""; notionDatabaseID = ""
         case .readwise:
             IntegrationCredentialStore.delete(.readwiseToken)
             IntegrationsService.setReadwiseAuthInvalid(false)
             readwiseToken = ""
-        case .markdown: break
+        case .notion, .markdown:
+            break
         }
         syncStatusMessage = nil
         isShowingSetupForm = false
         refreshConnectedState()
-    }
-
-    @ViewBuilder
-    private var notionContent: some View {
-        Section {
-            IntegrationHeroHeader(
-                assetName: brandAsset,
-                fallbackSymbol: "doc.text",
-                title: "Notion",
-                subtitle: "Sync highlights to a Notion database or bring saved pages into your Queue.",
-                isConnected: isProviderConnected ? true : nil,
-                connectedLabel: isAuthInvalid ? "Credentials Invalid" : "Connected",
-                badgeTint: isAuthInvalid ? DesignTokens.Colors.warning : nil
-            )
-            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-            .listRowBackground(Color.clear)
-        }
-
-        if !isProviderConnected && !isShowingSetupForm {
-            Section {
-                Button { withAnimation(.easeInOut(duration: 0.2)) { isShowingSetupForm = true } } label: {
-                    Text("Connect Notion")
-                }
-                .buttonStyle(IntegrationPrimaryButtonStyle())
-                .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
-                .listRowBackground(Color.clear)
-            }
-        } else if !isProviderConnected {
-            let hasNotionCredentials = !notionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !notionDatabaseID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-            Section {
-                SecureField("Notion Secret Key", text: $notionAPIKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Database URL or ID", text: $notionDatabaseID).textInputAutocapitalization(.never).autocorrectionDisabled()
-                if let notionURL = URL(string: "https://www.notion.so/profile/integrations") {
-                    Link(destination: notionURL) {
-                        Label("Open Notion Integrations", systemImage: "arrow.up.right.square").font(DesignTokens.Typography.subheadlineMedium)
-                    }
-                }
-            } header: { Text("Notion Setup") } footer: {
-                Text("Create an integration in Notion, share your database with it, then paste your secret key and database link above.")
-            }
-
-            Section {
-                Button { saveAndConnectNotion(collapseDisclosure: false) } label: {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isValidatingCredentials { ProgressView() }
-                        Text(isValidatingCredentials ? "Verifying Notion..." : "Save & Connect")
-                    }
-                }
-                .buttonStyle(IntegrationPrimaryButtonStyle())
-                .disabled(!hasNotionCredentials || isValidatingCredentials)
-                .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
-                .listRowBackground(Color.clear)
-            }
-        } else {
-            let isBusy = isSyncing || isImportingFromNotion || isValidatingCredentials
-
-            Section("Sync") {
-                Button { syncToNotion() } label: {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isSyncing { ProgressView() } else { Image(systemName: "arrow.triangle.2.circlepath") }
-                        Text(isSyncing ? (syncProgressLabel ?? "Syncing to Notion...") : "Sync Highlights to Notion")
-                    }
-                }
-                .disabled(isBusy)
-
-                Button { importFromNotion() } label: {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isImportingFromNotion { ProgressView() } else { Image(systemName: "square.and.arrow.down") }
-                        Text(isImportingFromNotion ? "Importing from Notion..." : "Import from Notion")
-                    }
-                }
-                .disabled(isBusy)
-
-                if let syncStatusMessage {
-                    Label(syncStatusMessage, systemImage: syncStatusIsNeutral ? "info.circle" : "checkmark.circle.fill")
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(syncStatusIsNeutral ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
-                }
-            }
-
-            Section {
-                DisclosureGroup("Connection Settings", isExpanded: $isCredentialsExpanded) {
-                    SecureField("Notion Secret Key", text: $notionAPIKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Database URL or ID", text: $notionDatabaseID).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button { saveAndConnectNotion(collapseDisclosure: true) } label: {
-                        HStack(spacing: DesignTokens.Spacing.sm) {
-                            if isValidatingCredentials { ProgressView().controlSize(.small) }
-                            Text(isValidatingCredentials ? "Verifying..." : "Save Changes")
-                        }
-                    }
-                    .font(DesignTokens.Typography.subheadlineSemibold)
-                    .disabled(isValidatingCredentials
-                              || notionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || notionDatabaseID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-
-            Section {
-                Button("Disconnect Notion", role: .destructive) { isConfirmingDisconnect = true }
-            }
-        }
     }
 
     @ViewBuilder
@@ -777,38 +895,6 @@ struct HighlightSyncProviderView: View {
         alertMessage = message
     }
 
-    private func saveAndConnectNotion(collapseDisclosure: Bool) {
-        let key = notionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dbID = IntegrationsService.normalizeNotionDatabaseID(notionDatabaseID)
-        guard !key.isEmpty, !dbID.isEmpty, !isValidatingCredentials else { return }
-        isValidatingCredentials = true
-        syncStatusMessage = nil
-        Task { @MainActor in
-            defer { isValidatingCredentials = false }
-            do {
-                try await IntegrationsService.shared.validateNotionCredentials(apiKey: key, databaseID: dbID)
-                IntegrationCredentialStore.save(key, for: .notionAPIKey)
-                IntegrationCredentialStore.save(dbID, for: .notionDatabaseID)
-                notionDatabaseID = dbID
-                IntegrationsService.setNotionAuthInvalid(false)
-                refreshConnectedState()
-                isShowingSetupForm = false
-                if collapseDisclosure { isCredentialsExpanded = false }
-                syncStatusIsNeutral = false
-                syncStatusMessage = "Notion connection verified."
-            } catch {
-                let authFailed = isAuthFailure(error, includeNotFound: true)
-                presentAlert(
-                    title: authFailed ? "Invalid Notion Credentials" : "Couldn’t Verify Notion",
-                    message: authFailed
-                        ? "Notion couldn’t verify your secret key or database access. Make sure your integration is shared with this database and try again."
-                        : "We couldn’t reach Notion right now. Check your internet connection and try again.",
-                    action: .retry(.notionValidate(collapseDisclosure: collapseDisclosure))
-                )
-            }
-        }
-    }
-
     private func saveAndConnectReadwise(collapseDisclosure: Bool) {
         let clean = readwiseToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !isValidatingCredentials else { return }
@@ -826,7 +912,7 @@ struct HighlightSyncProviderView: View {
                 syncStatusIsNeutral = false
                 syncStatusMessage = "Readwise connection verified."
             } catch {
-                let authFailed = isAuthFailure(error, includeNotFound: false)
+                let authFailed = isAuthFailure(error)
                 presentAlert(
                     title: authFailed ? "Invalid Readwise Token" : "Couldn’t Verify Readwise",
                     message: authFailed
@@ -838,9 +924,24 @@ struct HighlightSyncProviderView: View {
         }
     }
 
-    private func isAuthFailure(_ error: Error, includeNotFound: Bool) -> Bool {
+    private func isReaderPodSignInFailure(_ error: Error) -> Bool {
+        if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
+            return true
+        }
+        guard case .serverError(let code, let message) = error as? IntegrationsError,
+              code == 401 else {
+            return false
+        }
+        let lowered = message.lowercased()
+        return lowered.contains("sign_in_required")
+            || lowered.contains("sign in")
+            || lowered.contains("authentication required")
+            || lowered.contains("readerpod account")
+    }
+
+    private func isAuthFailure(_ error: Error) -> Bool {
         guard case .serverError(let code, _) = error as? IntegrationsError else { return false }
-        return code == 401 || code == 403 || (includeNotFound && (code == 404 || code == 400))
+        return code == 401 || code == 403
     }
 
     @ViewBuilder
@@ -915,206 +1016,15 @@ struct HighlightSyncProviderView: View {
         }
     }
 
-    private func syncToNotion() {
-        guard let key = IntegrationCredentialStore.load(.notionAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let rawDB = IntegrationCredentialStore.load(.notionDatabaseID)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !key.isEmpty, !rawDB.isEmpty else {
-            presentAlert(title: "Notion Not Connected", message: "Save your Notion secret key and database ID in Connection Settings first.", action: .editCredentialsAndRetry(.notionSync))
-            return
-        }
-        let dbID = IntegrationsService.normalizeNotionDatabaseID(rawDB)
-
-        let payloads = buildNotionSyncPayloads()
-        guard !payloads.isEmpty else {
-            presentAlert(title: "No Articles Yet", message: "Save an article or highlight a passage before syncing to Notion.")
-            return
-        }
-
-        isSyncing = true
-        syncProgressLabel = payloads.count > 1 ? "Syncing 1 of \(payloads.count) to Notion..." : "Syncing to Notion..."
-        syncStatusMessage = nil
-        syncStatusIsNeutral = false
-        Task { @MainActor in
-            defer { isSyncing = false; syncProgressLabel = nil }
-            var syncedArticles = 0
-            var syncedHighlights = 0
-            var failedCount = 0
-            var encounteredAuthError = false
-
-            for (index, payload) in payloads.enumerated() {
-                if payloads.count > 1 { syncProgressLabel = "Syncing \(index + 1) of \(payloads.count) to Notion..." }
-                do {
-                    _ = try await IntegrationsService.shared.syncToNotion(apiKey: key, databaseID: dbID, article: payload)
-                    syncedArticles += 1
-                    syncedHighlights += payload.highlights.count
-                } catch {
-                    failedCount += 1
-                    if isAuthFailure(error, includeNotFound: true) { encounteredAuthError = true; break }
-                }
-            }
-
-            if syncedArticles == 0 {
-                if encounteredAuthError {
-                    IntegrationsService.setNotionAuthInvalid(true)
-                    isAuthInvalid = true
-                    presentAlert(
-                        title: "Notion Authorization Failed",
-                        message: "Your Notion secret key or database access was rejected. Update your credentials or try again.",
-                        action: .editCredentialsAndRetry(.notionSync)
-                    )
-                } else {
-                    presentAlert(
-                        title: "Couldn’t Sync to Notion",
-                        message: "We couldn’t reach Notion right now. Check your internet connection and try again.",
-                        action: .retry(.notionSync)
-                    )
-                }
-                return
-            }
-
-            isAuthInvalid = false
-            syncStatusIsNeutral = false
-            let articleWord = syncedArticles == 1 ? "article" : "articles"
-            if payloads.count == 1, let only = payloads.first {
-                syncStatusMessage = "Synced \"\(only.title)\" to Notion."
-            } else if syncedHighlights > 0 {
-                let highlightWord = syncedHighlights == 1 ? "highlight" : "highlights"
-                syncStatusMessage = "Synced \(syncedArticles) \(articleWord) (\(syncedHighlights) \(highlightWord)) to Notion."
-            } else {
-                syncStatusMessage = "Synced \(syncedArticles) \(articleWord) to Notion."
-            }
-
-            if failedCount > 0 {
-                let failedWord = failedCount == 1 ? "article" : "articles"
-                presentAlert(
-                    title: "Partial Notion Sync",
-                    message: "Synced \(syncedArticles) of \(payloads.count) articles. \(failedCount) \(failedWord) couldn’t be delivered — try again shortly.",
-                    action: .retry(.notionSync)
-                )
-            }
-        }
-    }
-
-    private static func deduplicatedNotes(topNote: String = "", annotations: [ReaderAnnotation]) -> [String] {
-        var notes: [String] = []
-        var seen = Set<String>()
-        let trimmedTop = topNote.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTop.isEmpty && seen.insert(trimmedTop).inserted { notes.append(trimmedTop) }
-        for ann in annotations {
-            let trimmed = ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && seen.insert(trimmed).inserted { notes.append(trimmed) }
-        }
-        return notes
-    }
-
-    private func buildNotionSyncPayloads() -> [NotionArticleSyncPayload] {
-        var payloads: [NotionArticleSyncPayload] = []
-        var coveredAnnotationIDs = Set<String>()
-
-        for item in store.items {
-            let matching = store.annotations.filter { $0.articleID == item.articleID || $0.itemID == item.id }
-            let trimmedTopNote = item.note.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !matching.isEmpty || !trimmedTopNote.isEmpty else { continue }
-            matching.forEach { coveredAnnotationIDs.insert($0.id) }
-            let highlights = matching.map { $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            payloads.append(NotionArticleSyncPayload(
-                title: item.title, url: item.canonicalURL, author: item.authors.joined(separator: ", "),
-                highlights: highlights, notes: Self.deduplicatedNotes(topNote: trimmedTopNote, annotations: matching)
-            ))
-        }
-
-        let orphans = store.annotations.filter { !coveredAnnotationIDs.contains($0.id) }
-        for (_, group) in Dictionary(grouping: orphans, by: \.articleID).sorted(by: { $0.key < $1.key }) {
-            guard let first = group.first else { continue }
-            let highlights = group.map { $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            payloads.append(NotionArticleSyncPayload(
-                title: first.articleTitle.isEmpty ? "Untitled Article" : first.articleTitle, url: "",
-                author: first.sourceDomain, highlights: highlights, notes: Self.deduplicatedNotes(annotations: group)
-            ))
-        }
-
-        if payloads.isEmpty {
-            for item in store.items.prefix(10) {
-                let trimmedNote = item.note.trimmingCharacters(in: .whitespacesAndNewlines)
-                payloads.append(NotionArticleSyncPayload(
-                    title: item.title, url: item.canonicalURL, author: item.authors.joined(separator: ", "),
-                    highlights: [], notes: trimmedNote.isEmpty ? [] : [trimmedNote]
-                ))
-            }
-        }
-        return payloads
-    }
-
-    private func importFromNotion() {
-        guard let key = IntegrationCredentialStore.load(.notionAPIKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let rawDB = IntegrationCredentialStore.load(.notionDatabaseID)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !key.isEmpty, !rawDB.isEmpty else {
-            presentAlert(title: "Notion Not Connected", message: "Save your Notion secret key and database ID in Connection Settings first.", action: .editCredentialsAndRetry(.notionImport))
-            return
-        }
-        let dbID = IntegrationsService.normalizeNotionDatabaseID(rawDB)
-
-        isImportingFromNotion = true
-        syncStatusMessage = nil
-        syncStatusIsNeutral = false
-        Task { @MainActor in
-            defer { isImportingFromNotion = false }
-            do {
-                let response = try await IntegrationsService.shared.importFromNotion(apiKey: key, databaseID: dbID, pageSize: 50)
-                isAuthInvalid = false
-                let summary = store.importParsedEntries(response.pages.map(Self.importedEntry(from:)))
-                if response.pages.isEmpty {
-                    syncStatusIsNeutral = true
-                    syncStatusMessage = "No pages found in this Notion database."
-                } else if summary.itemsAdded > 0 {
-                    let noun = summary.itemsAdded == 1 ? "page" : "pages"
-                    syncStatusIsNeutral = false
-                    syncStatusMessage = "Imported \(summary.itemsAdded) \(noun) from Notion into your Queue."
-                } else {
-                    let noun = response.pages.count == 1 ? "page" : "pages"
-                    syncStatusIsNeutral = true
-                    syncStatusMessage = "Checked \(response.pages.count) Notion \(noun) — already in your library."
-                }
-            } catch {
-                if isAuthFailure(error, includeNotFound: true) {
-                    IntegrationsService.setNotionAuthInvalid(true)
-                    isAuthInvalid = true
-                    presentAlert(
-                        title: "Notion Authorization Failed",
-                        message: "Your Notion secret key or database access was rejected. Update your credentials or try again.",
-                        action: .editCredentialsAndRetry(.notionImport)
-                    )
-                } else {
-                    presentAlert(
-                        title: "Couldn’t Import from Notion",
-                        message: "We couldn’t reach Notion right now. Check your internet connection and try again.",
-                        action: .retry(.notionImport)
-                    )
-                }
-            }
-        }
-    }
-
-    private static func importedEntry(from page: NotionImportedPage) -> ImportedLibraryEntry {
-        let trimmedSource = page.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let trimmedPageURL = page.url.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasExternalSource = trimmedSource.lowercased().hasPrefix("http://") || trimmedSource.lowercased().hasPrefix("https://")
-        let effectiveURL = hasExternalSource ? trimmedSource : (!trimmedPageURL.isEmpty ? trimmedPageURL : "https://www.notion.so/\(page.id.replacingOccurrences(of: "-", with: ""))")
-        let rawHost = URL(string: effectiveURL)?.host ?? "notion.so"
-        let domain = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
-        let trimmedSummary = page.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blocks: [ContentBlock] = (!hasExternalSource && !trimmedSummary.isEmpty)
-            ? [ContentBlock(locatorID: LocatorBuilder.blockLocator(position: 0, plainText: trimmedSummary), position: 0, blockType: "paragraph", plainText: trimmedSummary)]
-            : []
-        return ImportedLibraryEntry(
-            id: page.id,
-            title: page.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled Notion Page" : page.title,
-            author: "Notion", domain: domain, sourceURL: effectiveURL,
-            tags: page.tags.isEmpty ? ["notion"] : page.tags, note: trimmedSummary, blocks: blocks
-        )
-    }
-
     private func syncToReadwise() {
+        guard LiveServicesManager.currentUserID != nil else {
+            presentAlert(
+                title: "Sign In Required",
+                message: "Sign in to your ReaderPod account before syncing highlights to Readwise.",
+                action: .signIn
+            )
+            return
+        }
         guard let token = IntegrationCredentialStore.load(.readwiseToken)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
             presentAlert(title: "Readwise Not Connected", message: "Save your Readwise access token in Connection Settings first.", action: .editCredentialsAndRetry(.readwiseSync))
@@ -1159,7 +1069,13 @@ struct HighlightSyncProviderView: View {
                 syncStatusIsNeutral = false
                 syncStatusMessage = "Synced \(result.syncedCount) \(noun) to Readwise."
             } catch {
-                if isAuthFailure(error, includeNotFound: false) {
+                if isReaderPodSignInFailure(error) {
+                    presentAlert(
+                        title: "Sign In Required",
+                        message: "Sign in to your ReaderPod account to sync highlights with Readwise.",
+                        action: .signIn
+                    )
+                } else if isAuthFailure(error) {
                     IntegrationsService.setReadwiseAuthInvalid(true)
                     isAuthInvalid = true
                     presentAlert(

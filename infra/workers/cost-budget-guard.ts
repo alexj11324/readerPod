@@ -21,6 +21,13 @@ import { sha256Hex } from "./r2-cache";
 
 export const MICROUSD_PER_USD = 1_000_000 as const;
 export const CURRENCY_USD = "USD" as const;
+/**
+ * UTC timestamp when Fish Audio / Vercel AI Gateway $0 promotional pricing expires
+ * for `fish_audio:s3-pro-free`, `vercel_ai_gateway:fish-audio/s3-pro`, and
+ * `vercel_ai_gateway:fish-audio/transcribe-2-pro` (also matches `fish_audio:transcribe-2-pro`
+ * $0.06/hr -> $0.16/hr promo transition in `backend/apps/core/provider_pricing_registry.json`).
+ */
+export const FISH_PROMO_EXPIRES_AT_ISO = "2027-01-01T08:00:00Z" as const;
 
 export type EdgeBillingTier =
   | "zero_unit_cost"
@@ -250,6 +257,58 @@ export function isPromoExpired(spec: EdgeSkuPricingSpec, nowMs: number = Date.no
   const expiryMs = Date.parse(spec.promoExpiresAt);
   if (!Number.isFinite(expiryMs)) return true;
   return nowMs >= expiryMs;
+}
+
+export function formatPostPromoRateSummary(spec: EdgeSkuPricingSpec): string {
+  if (spec.postPromoUnitPriceMicroUsd === null) {
+    return "unverified post-promo rate";
+  }
+  const usd = (spec.postPromoUnitPriceMicroUsd / MICROUSD_PER_USD).toFixed(2);
+  if (spec.billingUnit === "second" && spec.unitScale === 3600) {
+    return `$${usd}/hr`;
+  }
+  if (spec.unitScale === 1_000_000) {
+    return `$${usd}/1M ${spec.billingUnit}`;
+  }
+  return `$${usd}/${spec.unitScale} ${spec.billingUnit}`;
+}
+
+/**
+ * Formats an actionable operator remediation message when a time-limited promotional SKU
+ * (e.g. Fish Audio TTS/STT promo expiring at `2027-01-01T08:00:00Z`) fails closed after expiry.
+ */
+export function buildPromoExpiredErrorMessage(spec: EdgeSkuPricingSpec): string {
+  const expiresAt = spec.promoExpiresAt ?? "unset";
+  const rate = formatPostPromoRateSummary(spec);
+  if (spec.postPromoUnitPriceMicroUsd === null || !spec.promoExpiresAt) {
+    return (
+      `Promotional SKU '${spec.skuId}' blocked fail-closed (promo_expires_at=${expiresAt}, ` +
+      `post-promo rate unverified). Action: record verified post_promo_unit_price_microusd in ` +
+      `backend/apps/core/provider_pricing_registry.json before approving paid execution.`
+    );
+  }
+  if (spec.capability === "tts") {
+    return (
+      `Promotional $0 window for TTS SKU '${spec.skuId}' expired at ${expiresAt} ` +
+      `(post-promo rate: ${rate}). Paid execution is blocked fail-closed (allowPaidFallback=false). ` +
+      `Action: verify Pro quota caps (UserQuotaLedgerDO) and Cloudflare secret REVENUECAT_SECRET_API_KEY, ` +
+      `then explicitly set EDGE_TTS_ALLOW_PAID_POST_PROMO="true" in infra/wrangler.jsonc (or Worker env) ` +
+      `to approve post-promo paid Fish TTS, or keep disabled to serve unlimited $0 edge_tts:neural voices.`
+    );
+  }
+  if (spec.capability === "stt") {
+    return (
+      `Promotional $0 window for STT SKU '${spec.skuId}' expired at ${expiresAt} ` +
+      `(post-promo rate: ${rate}). Paid execution is blocked fail-closed (allowPaidFallback=false). ` +
+      `Action: verify STT budget caps and explicitly set EDGE_STT_ALLOW_PAID_POST_PROMO="true" ` +
+      `(or switch to an approved capped-paid STT route) before resuming paid transcription.`
+    );
+  }
+  return (
+    `Promotional $0 window for SKU '${spec.skuId}' expired at ${expiresAt} ` +
+    `(post-promo rate: ${rate}). Paid execution is blocked fail-closed (allowPaidFallback=false). ` +
+    `Action: verify budget caps and explicitly enable paid post-promo approval before retrying.`
+  );
 }
 
 export function effectiveEdgeUnitPriceMicroUsd(
@@ -1109,7 +1168,10 @@ export class EdgeBudgetAdmissionGuard {
     const tier = effectiveEdgeTier(spec, nowMs);
     if (tier === "unknown") {
       this.reject({
-        message: `SKU '${req.skuId}' has unknown pricing or expired promo without verified post-promo rate.`,
+        message:
+          spec.billingTier === "time_limited_free"
+            ? buildPromoExpiredErrorMessage(spec)
+            : `SKU '${req.skuId}' has unknown pricing or expired promo without verified post-promo rate.`,
         reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "missing_price",
         skuId: req.skuId,
         provider: spec.provider,
@@ -1123,9 +1185,12 @@ export class EdgeBudgetAdmissionGuard {
 
     const allowPaidFallback = req.allowPaidFallback ?? false;
     if ((tier === "paid" || tier === "credit_covered") && !allowPaidFallback) {
+      const isExpiredTimeLimitedFree = spec.billingTier === "time_limited_free";
       this.reject({
-        message: `SKU '${req.skuId}' requires paid/credit tier (${tier}) with allowPaidFallback=false.`,
-        reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "paid_fallback_disallowed",
+        message: isExpiredTimeLimitedFree
+          ? buildPromoExpiredErrorMessage(spec)
+          : `SKU '${req.skuId}' requires paid/credit tier (${tier}) with allowPaidFallback=false.`,
+        reason: isExpiredTimeLimitedFree ? "promo_expired" : "paid_fallback_disallowed",
         skuId: req.skuId,
         provider: spec.provider,
         action: req.action,
@@ -1502,8 +1567,26 @@ export class EdgeBudgetAdmissionGuard {
 export interface CostGuardEnv {
   COST_KILL_SWITCH?: string;
   EDGE_ACTION_BUDGET_CAP_MICROUSD?: string;
+  /**
+   * Explicit post-promo approval for paid Fish Audio TTS after `2027-01-01T08:00:00Z` ($15.00/1M char).
+   * Must remain unset / `"false"` in `infra/wrangler.jsonc` until `REVENUECAT_SECRET_API_KEY` and
+   * `UserQuotaLedgerDO` Pro caps are verified in production.
+   */
   EDGE_TTS_ALLOW_PAID_POST_PROMO?: string;
+  /**
+   * Explicit post-promo approval for paid Fish Audio STT after `2027-01-01T08:00:00Z` ($0.16/hr).
+   * Separate from TTS opt-in so approving paid TTS never silently authorizes paid STT.
+   */
+  EDGE_STT_ALLOW_PAID_POST_PROMO?: string;
   JEV_MONTHLY_BUDGET_USD?: string;
+}
+
+export function isEdgeTtsPaidPostPromoApproved(env?: CostGuardEnv): boolean {
+  return (env?.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
+}
+
+export function isEdgeSttPaidPostPromoApproved(env?: CostGuardEnv): boolean {
+  return (env?.EDGE_STT_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
 }
 
 // Conservative per-request Edge engineering safety ceiling ($0.25 / action),
@@ -1605,8 +1688,8 @@ export function admitEdgeVertexCall(
 
 /**
  * Live Edge admission guard for explicit user-triggered Fish / Vercel TTS synthesis.
- * Fails closed automatically after 2027-01-01T08:00:00Z promo expiry unless
- * `EDGE_TTS_ALLOW_PAID_POST_PROMO="true"` is explicitly approved.
+ * Fails closed automatically at/after `2027-01-01T08:00:00Z` promo expiry ($15.00/1M char)
+ * unless `EDGE_TTS_ALLOW_PAID_POST_PROMO="true"` is explicitly approved.
  */
 export function admitEdgeFishTtsCall(
   env: CostGuardEnv | undefined,
@@ -1620,8 +1703,7 @@ export function admitEdgeFishTtsCall(
   }
 ): EdgeLiveAdmissionHandle {
   const guard = DEFAULT_EDGE_BUDGET_GUARD;
-  const allowPaidPostPromo =
-    (env?.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
+  const allowPaidPostPromo = isEdgeTtsPaidPostPromoApproved(env);
   const charCount = Math.max(1, params.text.length);
   const reservation = guard.reserve({
     skuId: params.skuId,
@@ -1632,6 +1714,43 @@ export function admitEdgeFishTtsCall(
     routedViaGateway: isCloudflareGatewayEndpoint(params.endpoint),
     gatewayEndpoint: params.endpoint,
     trigger: "user_tap_tts",
+    killSwitchActive: isEdgeCostKillSwitchActive(env),
+    limits: resolveEdgeSafetyLimits(env),
+    idempotencyKey: params.idempotencyKey,
+    nowMs: params.nowMs,
+  });
+  return { guard, reservation };
+}
+
+/**
+ * Live Edge admission guard for explicit user-triggered Fish / Vercel STT transcription.
+ * Fails closed automatically at/after `2027-01-01T08:00:00Z` promo expiry ($0.16/hr)
+ * unless `EDGE_STT_ALLOW_PAID_POST_PROMO="true"` is explicitly approved.
+ */
+export function admitEdgeFishSttCall(
+  env: CostGuardEnv | undefined,
+  params: {
+    skuId: "vercel_ai_gateway:fish-audio/transcribe-2-pro" | "fish_audio:transcribe-2-pro";
+    audioSeconds: number;
+    endpoint: string;
+    userId?: string;
+    idempotencyKey?: string;
+    nowMs?: number;
+  }
+): EdgeLiveAdmissionHandle {
+  const guard = DEFAULT_EDGE_BUDGET_GUARD;
+  const allowPaidPostPromo = isEdgeSttPaidPostPromoApproved(env);
+  const durationSeconds = Math.max(1, Math.ceil(params.audioSeconds));
+  const reservation = guard.reserve({
+    skuId: params.skuId,
+    action: "stt:edge_transcribe",
+    userId: params.userId ?? "edge-user",
+    estimatedUnits: durationSeconds,
+    audioSeconds: durationSeconds,
+    allowPaidFallback: allowPaidPostPromo,
+    routedViaGateway: isCloudflareGatewayEndpoint(params.endpoint),
+    gatewayEndpoint: params.endpoint,
+    trigger: "user_tap_stt",
     killSwitchActive: isEdgeCostKillSwitchActive(env),
     limits: resolveEdgeSafetyLimits(env),
     idempotencyKey: params.idempotencyKey,

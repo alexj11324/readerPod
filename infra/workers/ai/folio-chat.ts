@@ -31,6 +31,29 @@ export interface NormalizedFolioChatOutput {
   suggestedFollowUps: string[];
 }
 
+export interface FolioGroundingMetadata {
+  grounding_used: false;
+  grounding_queries: [];
+  grounding_sources: [];
+}
+
+/**
+ * Truthful web-grounding metadata for migrated Cloudflare AI Gateway `/compat` Folio Q&A (`ADR-0107 §7`).
+ *
+ * `@ai-sdk/openai-compatible` with `Output.object` (`response_format: json_schema`) intentionally does not
+ * enable Vertex Google Web Search tool grounding (unsupported by the `/compat` provider option schema and
+ * incompatible with strict JSON-schema enforcement). Until a cost-governed external search provider is
+ * verified, migrated Q&A answers from canonical `<article_blocks>` plus bounded general knowledge, emits
+ * zero `source-url` UI stream parts, and reports `grounding_used: false` with empty grounding arrays.
+ */
+export function folioChatGroundingMetadata(): FolioGroundingMetadata {
+  return {
+    grounding_used: false,
+    grounding_queries: [],
+    grounding_sources: [],
+  };
+}
+
 export interface FolioChatGenerationParams {
   env: ReaderPodAIEnv;
   instructions: string;
@@ -52,7 +75,11 @@ const CHAT_PROVIDER_OPTIONS = {
 } as const;
 
 type FolioUIMessage = UIMessage<
-  unknown,
+  {
+    provider_model: string;
+    ai_sdk_structured: true;
+    grounding_used: false;
+  },
   {
     citations: FolioChatCitation[];
     "follow-ups": string[];
@@ -260,6 +287,7 @@ export function handleAIFolioChatUIMessageStream(params: FolioChatGenerationPara
           messageMetadata: {
             provider_model: providerModel,
             ai_sdk_structured: true,
+            grounding_used: false,
           },
         });
         writer.setOutcome({ status: "completed" });
@@ -340,9 +368,7 @@ export function handleAIFolioChatLegacySseStream(params: FolioChatGenerationPara
               mode: "qa",
               answer_markdown: event.output.answerMarkdown,
               citations: event.output.citations,
-              grounding_used: false,
-              grounding_queries: [],
-              grounding_sources: [],
+              ...folioChatGroundingMetadata(),
               suggested_follow_ups: event.output.suggestedFollowUps,
               cached: false,
               ai_sdk_structured: true,
