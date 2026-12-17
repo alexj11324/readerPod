@@ -1907,6 +1907,10 @@ public final class ReaderPodAppStore {
         return normalized.isEmpty ? nil : normalized
     }
 
+    #if DEBUG
+    @ObservationIgnored var transcriptReopenTransportProbe: ((String) -> Void)?
+    #endif
+
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
@@ -2037,6 +2041,12 @@ public final class ReaderPodAppStore {
             if isLegacyPaywallNeedingHeal {
                 mediaHealAttemptedItemIDs.insert(itemID)
             }
+            #if DEBUG
+            if let probe = transcriptReopenTransportProbe {
+                probe("origin")
+                return
+            }
+            #endif
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
                 applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
@@ -2068,6 +2078,12 @@ public final class ReaderPodAppStore {
            refreshedPod.sourceType == .podcast,
            refreshedPod.transcriptSegments.isEmpty,
            refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
+            #if DEBUG
+            if let probe = transcriptReopenTransportProbe {
+                probe("publisher-transcript")
+                return
+            }
+            #endif
             let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
                 title: refreshedPod.title,
                 author: refreshedPod.authorsDisplay
