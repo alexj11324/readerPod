@@ -633,11 +633,8 @@ public final class ReaderPodAppStore {
             vm.bodyCompleteness = blocks.contains { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 ? .full : .empty
         }
-        vm.ownerPaywallConfirmedInSession = art.accessState == .paywallPreview
-            && art.fallbackReason == "owner_paywall_policy"
-        if dto.ownerPaywallRecoveryPending && !vm.hasOwnerPaywallBadge {
-            vm.markOwnerPaywallRemovalPending()
-        }
+        vm.ownerPaywallConfirmedInSession = art.ownerPaywallDecision == "held"
+            && art.accessState == .paywallPreview && art.fallbackReason == "owner_paywall_policy"
         return normalizeAuthors(for: vm)
     }
 
@@ -740,40 +737,83 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    // Metadata always comes from the latest signed list. Only the body is reused.
+    func hydrateLibraryRow(
+        _ dto: LibraryItemDTO, context: LibraryItemViewModel.BodyContext,
+        fetch: () async throws -> ArticleContentPayload?
+    ) async throws -> LibraryItemViewModel {
+        let article = dto.article
+        guard article.id == dto.articleID else { return makeViewModel(from: dto, blocks: []) }
+        let cached = items.first { $0.id == dto.id && $0.articleID == dto.articleID }
+        let recovering = cached?.needsConfirmedOwnerPaywallRemoval == true
+        if article.ownerPaywallDecision == "held" || dto.ownerPaywallRecoveryPending
+            || (recovering && (article.ownerPaywallDecision != "not_listed" || dto.importStatus != .ready
+                || article.accessState != .publicFull || dto.savedVia == .authorizedWeb)) {
+            var row = makeViewModel(from: dto, blocks: [])
+            if !row.hasOwnerPaywallBadge { row.markOwnerPaywallRemovalPending() }
+            return row
+        }
+        let readable = dto.importStatus == .ready && article.contentVersion > 0
+            && (article.accessState == .publicFull || article.accessState == .authorizedFull)
+        if readable, !recovering, let cached, cached.bodyContext == context,
+           cached.contentVersion == article.contentVersion, cached.accessState == article.accessState,
+           cached.sourceType == article.sourceType, cached.canonicalURL == article.canonicalURL,
+           cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty {
+            var row = makeViewModel(from: dto, blocks: cached.blocks)
+            row.bodyCompleteness = .full
+            row.bodyContext = context
+            return row
+        }
+        guard let payload = try await fetch(), payload.articleID == dto.articleID,
+              payload.contentVersion == article.contentVersion, payload.ownerPaywallDecision != "held",
+              !recovering || payload.ownerPaywallDecision == "not_listed" else {
+            var row = makeViewModel(from: dto, blocks: [])
+            if recovering { row.markOwnerPaywallRemovalPending() }
+            return row
+        }
+        let blocks = ArticleDocumentProjectionCache.shared.projectAndCache(
+            payload: payload, preferMarkdown: context.preferMarkdown
+        ).blocks
+        persistArticleDocumentIfMarkdown(payload)
+        var row = makeViewModel(from: dto, blocks: blocks)
+        if readable && blocks.contains(where: {
+            !["cover", "image", "video", "divider"].contains($0.blockType)
+                && $0.locatorID != "blk_0001_summary" && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed:")
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            row.bodyCompleteness = .full
+            row.bodyContext = context
+        }
+        return row
+    }
+
+    private func loadLibraryRow(
+        _ dto: LibraryItemDTO, client: ReaderPodAPIClient, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> LibraryItemViewModel {
+        let context = LibraryItemViewModel.BodyContext(
+            lease: lease, preferMarkdown: LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+        )
+        return try await hydrateLibraryRow(dto, context: context) {
+            let payload = try? await client.getArticleContent(itemID: dto.id, preferMarkdown: context.preferMarkdown)
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
+            return payload
+        }
+    }
+
     public func refreshFromCloud() async {
-        let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
+        let admission = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let apiClient, let lease = admission, LiveServicesManager.hasProductAdmission(lease) else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
-                let heldLocally = items.first {
-                    ($0.id == dto.id || $0.articleID == dto.articleID) && $0.needsConfirmedOwnerPaywallRemoval
-                }
-                if heldLocally != nil || dto.ownerPaywallRecoveryPending || dto.article.ownerPaywallDecision == "held" {
-                    var pending = makeViewModel(from: dto, blocks: heldLocally?.blocks ?? [])
-                    if !pending.hasOwnerPaywallBadge {
-                        pending.markOwnerPaywallRemovalPending()
-                    }
-                    hydrated.append(pending)
-                    continue
-                }
-                var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
-                    blocks = projected.blocks
-                    persistArticleDocumentIfMarkdown(content)
-                }
-                let vm = makeViewModel(from: dto, blocks: blocks)
-                hydrated.append(vm)
+                hydrated.append(try await loadLibraryRow(dto, client: apiClient, lease: lease))
             }
             if !hydrated.isEmpty {
                 var merged = items
@@ -784,53 +824,29 @@ public final class ReaderPodAppStore {
                     let remoteURL = remote.canonicalURL.lowercased()
                     if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
                         let existing = merged[idx]
-                        let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
-                            && (remote.title.hasSuffix(" / X")
-                                || remote.authorsDisplay.hasPrefix("http")
-                                || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
-                                || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
-                        let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let keepLocalContent = isDirtyRemoteX
-                            || existing.sourceType == .podcast
-                            || existing.sourceType == .youtube
-                            || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
-                            || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
-                            || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
-
+                        // A matching URL or a larger paragraph count never authorizes another edition.
+                        guard existing.id == remote.id, existing.articleID == remote.articleID,
+                              existing.bodyContext == nil || existing.bodyContext?.lease == lease else {
+                            merged[idx] = remote
+                            continue
+                        }
                         var updated = remote
-                        if keepLocalContent {
-                            updated.title = existing.title
-                            updated.authors = existing.authors
-                            updated.summary = existing.summary
-                            updated.blocks = existing.blocks
+                        if existing.contentVersion == remote.contentVersion, existing.accessState == remote.accessState,
+                           existing.sourceType == remote.sourceType, existing.canonicalURL == remote.canonicalURL,
+                           (remote.accessState == .publicFull || remote.accessState == .authorizedFull),
+                           TranscriptReusePolicy.shouldPreserveExistingTranscript(
+                               existingSegmentCount: existing.transcriptSegments.count
+                           ) {
                             updated.transcriptSegments = existing.transcriptSegments
                             updated.transcriptMetadata = existing.transcriptMetadata
-                            updated.estimatedMinutes = existing.estimatedMinutes
-                            updated.sourceType = existing.sourceType
-                            updated.canonicalURL = existing.canonicalURL
-                        } else {
-                            if updated.blocks.isEmpty && !existing.blocks.isEmpty {
-                                updated.blocks = existing.blocks
-                            }
-                            if TranscriptReusePolicy.shouldPreserveExistingTranscript(
-                                existingSegmentCount: existing.transcriptSegments.count
-                            ) {
-                                updated.transcriptSegments = existing.transcriptSegments
-                                if let existingMetadata = existing.transcriptMetadata {
-                                    updated.transcriptMetadata = existingMetadata
-                                }
-                            }
-                            if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
-                                updated.estimatedMinutes = existing.estimatedMinutes
-                            }
-                            if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
-                                updated.authors = existing.authors
-                            }
+                            updated.estimatedMinutes = max(existing.estimatedMinutes, updated.estimatedMinutes)
                         }
-                        updated.preserveReadableWebEdition(from: existing, in: remote)
+                        // An unknown legacy access label is not a revocation of an already saved public body.
+                        if remote.fallbackReason == "article_public_access_unverified",
+                           let context = existing.bodyContext, context.lease == lease {
+                            updated.preserveReadableWebEdition(from: existing, in: remote)
+                            if updated.hasVerifiedSavedWebBody { updated.bodyContext = context }
+                        }
                         // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
                         var seenTags = Set<String>()
                         let mergedTags = (existing.tags + updated.tags)
@@ -869,7 +885,7 @@ public final class ReaderPodAppStore {
                     persist(item, includeContent: !item.blocks.isEmpty)
                 }
             }
-            await refreshPrivateDocumentRows(lease: fileOwnerLease)
+            await refreshPrivateDocumentRows(lease: lease)
             await healIncompleteQueueItems()
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -1278,8 +1294,7 @@ public final class ReaderPodAppStore {
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
                 do {
-                    let importOwner = LiveServicesManager.currentUserID
-                    let importLease = LiveServicesManager.productReadLease
+                    guard let importLease = LiveServicesManager.productReadLease else { return }
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
                             url: normalizedURL,
@@ -1290,59 +1305,14 @@ public final class ReaderPodAppStore {
                         ),
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
+                    guard LiveServicesManager.hasProductAdmission(importLease), !Task.isCancelled else { return }
                     let dto = response.libraryItem
-                    let priorHold = items.contains {
-                        ($0.id == dto.id || $0.articleID == dto.articleID) && $0.needsConfirmedOwnerPaywallRemoval
-                    }
-                    let requiresApprovedRemoval = priorHold || dto.ownerPaywallRecoveryPending
-                        || dto.article.ownerPaywallDecision == "held"
-                    let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
-                    let content: ArticleContentPayload?
-                    if !requiresApprovedRemoval {
-                        content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
-                    } else {
-                        content = nil
-                    }
-                    guard importOwner == LiveServicesManager.currentUserID,
-                          !requiresApprovedRemoval || (importLease != nil && LiveServicesManager.productReadLease == importLease)
-                    else { return }
-                    let backendBlocks: [ContentBlock]
-                    if let content, content.articleID == dto.articleID,
-                       content.contentVersion == dto.article.contentVersion {
-                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                            payload: content,
-                            preferMarkdown: preferMarkdown
-                        )
-                        backendBlocks = projected.blocks
-                        self.persistArticleDocumentIfMarkdown(content)
-                    } else {
-                        backendBlocks = []
-                    }
+                    var synced = try await self.loadLibraryRow(dto, client: apiClient, lease: importLease)
+                    let backendBlocks = synced.blocks
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
                     let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
                     let existingItem = existingIdx.map { self.items[$0] }
                     let oldArticleID = existingItem?.articleID ?? newItem.articleID
-                    var synced = self.makeViewModel(
-                        from: dto,
-                        blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
-                        fallbackSummary: existingItem?.summary ?? newItem.summary
-                    )
-                    if requiresApprovedRemoval && backendBlocks.isEmpty && !synced.hasOwnerPaywallBadge {
-                        synced.markOwnerPaywallRemovalPending()
-                    }
-                    let hasVerifiedBackendBody = importOwner != nil
-                        && synced.sourceType == .web
-                        && synced.importStatus == "ready"
-                        && dto.article.id == dto.articleID
-                        && (synced.accessState == .publicFull || synced.accessState == .authorizedFull)
-                        && !backendBlocks.isEmpty
-                    if hasVerifiedBackendBody {
-                        synced.bodyCompleteness = .full
-                        if !synced.hasReadableAuthorizedWebBody(backendBlocks) {
-                            synced.bodyCompleteness = .unknown
-                        }
-                    }
-                    let shouldReuseBackendBody = hasVerifiedBackendBody && synced.hasVerifiedSavedWebBody
                     if let idx = existingIdx, let existing = existingItem {
                         synced.isFavorite = synced.isFavorite || existing.isFavorite
                         synced.isPinned = synced.isPinned || existing.isPinned
@@ -1388,7 +1358,7 @@ public final class ReaderPodAppStore {
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                    if !shouldReuseBackendBody && (backendTextCount < 2
+                    if !synced.hasVerifiedSavedWebBody && (backendTextCount < 2
                         || synced.accessState != .publicFull
                         || (synced.sourceType == .web && !backendHasCover)) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
@@ -1409,6 +1379,8 @@ public final class ReaderPodAppStore {
                             }
                         }
                     }
+                } catch is CancellationError {
+                    return
                 } catch {
                     if self.items.contains(where: {
                         ($0.id == localID || $0.canonicalURL == normalizedURL) && $0.needsConfirmedOwnerPaywallRemoval
@@ -2020,9 +1992,9 @@ public final class ReaderPodAppStore {
                 return
             }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
-            // A cached projection with the same ID/version is not the
-            // authenticated payload (legacy cache keys can match by count).
-            let projected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                payload: content, preferMarkdown: preferMarkdown
+            )
             var restored = items[index]
             restored.accessState = .publicFull
             restored.fallbackReason = nil
@@ -2034,13 +2006,10 @@ public final class ReaderPodAppStore {
                 keepPending()
                 return
             }
+            if let lease = LiveServicesManager.productReadLease, LiveServicesManager.hasProductAdmission(lease) {
+                restored.bodyContext = .init(lease: lease, preferMarkdown: preferMarkdown)
+            }
             items[index] = restored
-            ArticleDocumentProjectionCache.shared.cacheExtracted(
-                articleID: restored.articleID, contentVersion: restored.contentVersion,
-                blocks: projected.blocks, markdownBody: content.markdownBody, contentSha256: content.contentSha256,
-                tables: projected.tablesByLocator, codeLanguages: projected.codeLanguageByLocator,
-                locatorAliases: projected.locatorAliases
-            )
             persistArticleDocumentIfMarkdown(content)
             persist(restored, includeContent: true)
         } catch {
