@@ -82,3 +82,31 @@ private let ordinaryFixtureDate = Date(timeIntervalSince1970: 1_765_000_000)
     #expect(try queue.pending(owner: b) == [two])
     #expect(try reopened.fetchPendingImports() == [legacy])
 }
+
+@Test func completedAccountErasureDiscardsOnlyThatOwnersUnfinishedIntents() throws {
+    let db = try ReaderPodDatabase.inMemory()
+    let queue = OwnedOrdinaryImportOutbox(database: db)
+    let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
+    let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
+    let item = PendingImportRecord(idempotencyKey: "shared-key", submittedURL: "https://example.org/same",
+                                   note: "Synthetic pending note", createdAt: ordinaryFixtureDate)
+    let rejected = PendingImportRecord(idempotencyKey: "rejected-key", submittedURL: item.submittedURL,
+                                       createdAt: ordinaryFixtureDate)
+    let submitted = PendingImportRecord(idempotencyKey: "confirmed-key", submittedURL: item.submittedURL,
+                                        createdAt: ordinaryFixtureDate)
+    try db.enqueuePendingImport(item)
+    try queue.enqueue(item, owner: a)
+    try queue.enqueue(item, owner: b)
+    try queue.enqueue(rejected, owner: a)
+    #expect(try queue.markRejected(rejected.idempotencyKey, owner: a))
+    try queue.enqueue(submitted, owner: a)
+    #expect(try queue.recordReceipt("remote-a", for: submitted.idempotencyKey, owner: a))
+
+    #expect(try queue.discardPendingAfterVerifiedErasure(owner: a) == 2)
+    #expect(try queue.discardPendingAfterVerifiedErasure(owner: a) == 0)
+    #expect(try queue.pending(owner: a).isEmpty)
+    #expect(try queue.pending(owner: b) == [item])
+    #expect(try db.fetchPendingImports() == [item])
+    #expect(try queue.receiptItemIDs(owner: a) == ["remote-a"])
+    #expect(try queue.managedReceiptItemIDs() == ["remote-a"])
+}
