@@ -603,6 +603,39 @@ final class ReaderPodSnapshotTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+    func testReopeningCompletedPodcastPreservesOriginalTimedTranscriptWithoutTransport() async throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        var episode = makeSampleLibraryItem(
+            id: "synthetic-podcast", canonicalURL: "https://fixture.invalid/podcast/episode",
+            sourceDomain: "fixture.invalid", title: "Synthetic completed podcast",
+            authors: ["Fixture Author"], accessState: .publicFull, blocks: []
+        )
+        episode.sourceType = .podcast
+        let original = [
+            TranscriptSegment(locatorID: "segment-1", startMS: 1200, endMS: 2450, text: "First exact line."),
+            TranscriptSegment(locatorID: "segment-2", startMS: 3100, endMS: 5200, text: "Second exact line.")
+        ]
+        episode.transcriptSegments = original
+        var transport: [String] = []
+        store.transcriptReopenTransportProbe = { transport.append($0) }
+        store.items = [episode]
+
+        for _ in 0..<2 {
+            await store.ensureExtractedIfPlaceholder(for: episode.id)
+            XCTAssertEqual(store.items.first?.transcriptSegments, original)
+            XCTAssertTrue(transport.isEmpty)
+        }
+
+        // Sensitivity control: with no completed transcript, a real open
+        // reaches a transport seam; the DEBUG probe prevents the request.
+        episode.transcriptSegments = []
+        store.items = [episode]
+        await store.ensureExtractedIfPlaceholder(for: episode.id)
+        XCTAssertEqual(transport.count, 1)
+    }
+    #endif
+
     private func makeSampleLibraryItem(
         id: String,
         canonicalURL: String,
