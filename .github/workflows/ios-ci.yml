@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           # Keep this wall-clock benchmark separate from concurrent sanitizer stress tests.
-          benchmark='coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets(\(\))?$'
+          benchmark='[./]MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets(\(\))?(/|$)'
           logs="$(mktemp -d)"
           trap 'rm -rf "$logs"' EXIT
           swift test --sanitize=thread --skip "$benchmark" 2>&1 | tee "$logs/core.log"
