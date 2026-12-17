@@ -133,11 +133,13 @@ enum PrivateFileTransfer {
         LiveServicesManager.apiBaseURL.appendingPathComponent("library").appendingPathComponent("items")
     }
 
-    static func libraryItem(
-        for saved: SavedFile, format: LibraryFileDocument.Format, lease: LiveServicesManager.ProductReadLease
-    ) async throws -> LibraryItemDTO {
+    private static func listFileItems(
+        format: LibraryFileDocument.Format, lease: LiveServicesManager.ProductReadLease,
+        matching saved: SavedFile? = nil
+    ) async throws -> [LibraryItemDTO] {
         var cursor: String?
         var readCursors = Set<String>()
+        var matches: [LibraryItemDTO] = []
         repeat {
             guard var url = URLComponents(url: libraryItems, resolvingAgainstBaseURL: false) else {
                 throw URLError(.badURL)
@@ -149,14 +151,35 @@ enum PrivateFileTransfer {
             guard let target = url.url else { throw URLError(.badURL) }
             let page = try await request(URLRequest(url: target), lease: lease, status: 200,
                                          purpose: .documentLibrary, as: LibraryItemListResponseDTO.self)
-            if let item = page.items.first(where: { UUID(uuidString: $0.articleID) == saved.articleID }),
-               let file = LibraryFileDocument(canonicalURL: item.article.canonicalURL,
-                   sourceType: item.article.sourceType, savedVia: item.savedVia, access: item.article.accessState),
-               file.id == saved.documentID, file.format == format { return item }
+            for item in page.items {
+                guard let file = LibraryFileDocument(canonicalURL: item.article.canonicalURL,
+                    sourceType: item.article.sourceType, savedVia: item.savedVia, access: item.article.accessState),
+                    file.format == format else { continue }
+                if let saved {
+                    if UUID(uuidString: item.articleID) == saved.articleID, file.id == saved.documentID { return [item] }
+                } else {
+                    matches.append(item)
+                }
+            }
             cursor = page.nextCursor
             if let cursor, !readCursors.insert(cursor).inserted { throw URLError(.badServerResponse) }
         } while cursor != nil
-        throw URLError(.resourceUnavailable)
+        return matches
+    }
+
+    static func libraryItem(
+        for saved: SavedFile, format: LibraryFileDocument.Format, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> LibraryItemDTO {
+        guard let item = try await listFileItems(format: format, lease: lease, matching: saved).first else {
+            throw URLError(.resourceUnavailable)
+        }
+        return item
+    }
+
+    static func libraryFiles(lease: LiveServicesManager.ProductReadLease) async throws -> [LibraryItemDTO] {
+        let pdf = try await listFileItems(format: .pdf, lease: lease)
+        let epub = try await listFileItems(format: .epub, lease: lease)
+        return pdf + epub
     }
 
     static func content(for item: LibraryItemDTO, lease: LiveServicesManager.ProductReadLease) async throws -> ArticleContentPayload {
@@ -173,7 +196,10 @@ enum PrivateFileTransfer {
         let (data, response) = try await LiveServicesManager.dataForProductRead(
             URLRequest(url: endpoint(id, "download")), purpose: .document, expectedLease: lease
         )
+        let contentType = document.format == .pdf ? "application/pdf" : "application/epub+zip"
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.mimeType == contentType,
+              http.value(forHTTPHeaderField: "X-ReaderPod-Source-Type") == document.format.rawValue,
               !data.isEmpty, data.count <= document.format.maximumBytes else { throw URLError(.badServerResponse) }
         return data
     }

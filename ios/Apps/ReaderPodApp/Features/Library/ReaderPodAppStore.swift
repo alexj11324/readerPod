@@ -672,20 +672,20 @@ public final class ReaderPodAppStore {
         guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            guard !page.items.isEmpty else { return }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
-            for dto in page.items {
-                if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub {
-                    guard let fileOwnerLease, LiveServicesManager.hasProductAdmission(fileOwnerLease),
-                          LibraryFileDocument(canonicalURL: dto.article.canonicalURL,
-                              sourceType: dto.article.sourceType, savedVia: dto.savedVia,
-                              access: dto.article.accessState) != nil else { continue }
+            if let fileOwnerLease,
+               let files = try? await PrivateFileTransfer.libraryFiles(lease: fileOwnerLease) {
+                for dto in files {
+                    guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { break }
                     if let item = try? await makePrivateDocumentItem(dto, lease: fileOwnerLease) {
                         hydrated.append(item)
                     }
-                    continue
                 }
+            }
+            for dto in page.items {
+                // Owned file records use their independently authenticated typed pages above.
+                if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
                     let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
