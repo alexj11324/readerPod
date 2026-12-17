@@ -14,16 +14,22 @@ from apps.accounts.models import UserProfile
 from apps.sync.models import ExportJob
 from apps.sync.service import (
     REQUIRED_CONFIRMATION_PHRASE,
+    AccountErasureUnavailableError,
+    AccountErasureUpstreamError,
+    OwnerStorageReconciliationError,
     RecentHistoryChanged,
     create_and_build_export,
+    execute_permanent_account_erasure,
     get_or_create_entitlement,
     get_sync_snapshot,
+    process_clerk_user_deleted_webhook,
     process_revenuecat_webhook,
     pull_sync_deltas,
     push_sync_mutations,
     search_user_library,
     serialize_entitlement,
     serialize_export_job,
+    verify_clerk_svix_webhook_signature,
 )
 
 router = Router(tags=["sync-portability"])
@@ -185,6 +191,23 @@ class ExportJobSchema(Schema):
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
     recent_auth_token: str | None = None
+
+
+class ErasureCompletionReceiptSchema(Schema):
+    receipt_id: UUID
+    erasure_request_id: UUID
+    status: Literal["completed"]
+    clerk_deleted: bool
+    r2_verified_empty: bool
+    apple_token_revoked: bool
+    apple_manual_revocation_required: bool
+    completed_at: datetime
+
+
+class ClerkWebhookResponseSchema(Schema):
+    status: Literal["erased", "already_erased", "ignored"]
+    event_type: str
+    receipt_id: str | None = None
 
 
 def _get_current_user(request: Any) -> UserProfile:
@@ -393,7 +416,12 @@ def _account_erasure_unavailable(response: HttpResponse):
 @router.post(
     "/account/erasure-requests",
     auth=ExistingClerkBearerAuth(),
-    response={400: ErrorResponseSchema, 503: ErrorResponseSchema},
+    response={
+        200: ErasureCompletionReceiptSchema,
+        400: ErrorResponseSchema,
+        502: ErrorResponseSchema,
+        503: ErrorResponseSchema,
+    },
     operation_id="requestPermanentAccountErasure",
 )
 def request_permanent_account_erasure(
@@ -401,10 +429,10 @@ def request_permanent_account_erasure(
     payload: CreateErasureRequestSchema,
     response: HttpResponse,
 ):
-    _get_current_user(request)
+    user = _get_current_user(request)
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
     if payload.confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
-        response["Cache-Control"] = "private, no-store"
-        response["Vary"] = "Authorization"
         return Status(
             400,
             ErrorResponseSchema(
@@ -412,9 +440,39 @@ def request_permanent_account_erasure(
                 message="Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.",
             ),
         )
-    # Never delete data or fabricate a completion receipt before verified Clerk/Apple
-    # identity deletion and signed iOS release acceptance are wired (#336).
-    return _account_erasure_unavailable(response)
+    try:
+        outcome = execute_permanent_account_erasure(user=user)
+    except AccountErasureUnavailableError:
+        return _account_erasure_unavailable(response)
+    except AccountErasureUpstreamError:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                error_code="clerk_erasure_failed",
+                message="Could not confirm identity deletion with Clerk. Please retry or check deletion status.",
+            ),
+        )
+    except OwnerStorageReconciliationError:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                error_code="owner_storage_erasure_failed",
+                message="Owner storage could not be verified empty; deletion completion was not recorded and reconciliation remains queued.",
+            ),
+        )
+    return Status(
+        200,
+        ErasureCompletionReceiptSchema(
+            receipt_id=outcome.receipt_id,
+            erasure_request_id=outcome.erasure_request_id,
+            status="completed",
+            clerk_deleted=outcome.clerk_deleted,
+            r2_verified_empty=outcome.r2_verified_empty,
+            apple_token_revoked=outcome.apple_token_revoked,
+            apple_manual_revocation_required=outcome.apple_manual_revocation_required,
+            completed_at=outcome.completed_at,
+        ),
+    )
 
 
 @router.get(
@@ -429,5 +487,63 @@ def get_account_erasure_status(
     response: HttpResponse,
 ):
     _get_current_user(request)
-    # Reject unauthenticated/query-token lookups and never reissue unverified historical receipts (#336).
+    # Permanent erasure executes synchronously and returns its receipt directly on POST;
+    # reject legacy status/query-token lookups so historical receipts are never reissued (#336).
     return _account_erasure_unavailable(response)
+
+
+@router.post(
+    "/webhooks/clerk",
+    auth=None,
+    response={
+        200: ClerkWebhookResponseSchema,
+        400: ErrorResponseSchema,
+        401: ErrorResponseSchema,
+        502: ErrorResponseSchema,
+    },
+    operation_id="ingestClerkWebhook",
+)
+def ingest_clerk_webhook(request: Any, response: HttpResponse):
+    response["Cache-Control"] = "private, no-store"
+    raw_body = bytes(getattr(request, "body", b"") or b"")
+    svix_id = request.headers.get("svix-id", "")
+    svix_timestamp = request.headers.get("svix-timestamp", "")
+    svix_signature = request.headers.get("svix-signature", "")
+    if not verify_clerk_svix_webhook_signature(
+        raw_body,
+        svix_id=svix_id,
+        svix_timestamp=svix_timestamp,
+        svix_signature=svix_signature,
+    ):
+        return Status(
+            401,
+            ErrorResponseSchema(
+                error_code="invalid_webhook_auth",
+                message="Invalid Clerk Svix webhook signature.",
+            ),
+        )
+    try:
+        import json as _json
+
+        payload = _json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Expected JSON object")
+    except Exception:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_webhook_payload",
+                message="Webhook body must be a valid JSON object.",
+            ),
+        )
+    try:
+        res = process_clerk_user_deleted_webhook(payload)
+    except OwnerStorageReconciliationError:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                error_code="owner_storage_erasure_failed",
+                message="Owner storage reconciliation did not verify empty; retry scheduled.",
+            ),
+        )
+    return Status(200, ClerkWebhookResponseSchema(**res))

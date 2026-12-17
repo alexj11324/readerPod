@@ -242,6 +242,13 @@ public final class ReaderPodAppStore {
     }
 
     private let database: ReaderPodDatabase?
+
+    func prepareOwnedOfflineImportErasure(for lease: LiveServicesManager.ProductReadLease)
+        -> ((VerifiedAccountErasureReceipt) throws -> Void)? {
+        guard let database, let owner = LiveServicesManager.ordinaryImportOwner(for: lease) else { return nil }
+        let outbox = OwnedOrdinaryImportOutbox(database: database)
+        return { _ in _ = try outbox.discardPendingAfterVerifiedErasure(owner: owner) }
+    }
     private let libraryStore: LibraryStore?
     private let apiBaseURL: URL?
     private let authTokenProvider: (any AuthTokenProvider)?

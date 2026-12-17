@@ -14,6 +14,17 @@ import XCTest
 /// Run with `RECORD_SNAPSHOTS=1` to record or intentionally update reference snapshots.
 @MainActor
 final class ReaderPodSnapshotTests: XCTestCase {
+    func testDeletionNoticeStopsAtAccountOrSessionChange() {
+        XCTAssertTrue(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: "synthetic-a", exactLease: true))
+        XCTAssertFalse(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: nil, exactLease: false))
+        XCTAssertFalse(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: "synthetic-b", exactLease: false))
+        XCTAssertFalse(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: "synthetic-a", exactLease: false))
+    }
+
     private let iPhone16ProWidth: CGFloat = 393
     private let iPhone16ProHeight: CGFloat = 852
     private let iPadWidth: CGFloat = 820

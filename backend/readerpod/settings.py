@@ -128,6 +128,15 @@ AI_PROVIDER_API_KEY = os.environ.get("AI_PROVIDER_API_KEY", "")
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
 RSSHUB_BASE_URL = os.environ.get("RSSHUB_BASE_URL", "")
 
+# Clerk Backend API & Webhooks + optional Apple TN3194 token revocation (#336)
+CLERK_SECRET_KEY = os.environ.get("CLERK_SECRET_KEY", "")
+CLERK_WEBHOOK_SIGNING_SECRET = os.environ.get("CLERK_WEBHOOK_SIGNING_SECRET", "")
+CLERK_API_BASE_URL = os.environ.get("CLERK_API_BASE_URL", "https://api.clerk.com/v1")
+APPLE_CLIENT_ID = os.environ.get("APPLE_CLIENT_ID", "")
+APPLE_TEAM_ID = os.environ.get("APPLE_TEAM_ID", "")
+APPLE_KEY_ID = os.environ.get("APPLE_KEY_ID", "")
+APPLE_PRIVATE_KEY = os.environ.get("APPLE_PRIVATE_KEY", "")
+
 # Markdown-First Content Architecture (Expand-Contract rollout & instant rollback flags)
 CONTENT_READ_PREFER_MARKDOWN = (
     os.environ.get("CONTENT_READ_PREFER_MARKDOWN", "true").strip().lower() == "true"

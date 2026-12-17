@@ -216,6 +216,12 @@ export interface Env
   RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  CLERK_SECRET_KEY?: string;
+  CLERK_WEBHOOK_SIGNING_SECRET?: string;
+  APPLE_CLIENT_ID?: string;
+  APPLE_TEAM_ID?: string;
+  APPLE_KEY_ID?: string;
+  APPLE_PRIVATE_KEY?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   CLOUDFLARE_R2_ENDPOINT?: string;
   CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
@@ -4327,6 +4333,14 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
+      ...(env.CLERK_WEBHOOK_SIGNING_SECRET
+        ? { CLERK_WEBHOOK_SIGNING_SECRET: env.CLERK_WEBHOOK_SIGNING_SECRET }
+        : {}),
+      ...(env.APPLE_CLIENT_ID ? { APPLE_CLIENT_ID: env.APPLE_CLIENT_ID } : {}),
+      ...(env.APPLE_TEAM_ID ? { APPLE_TEAM_ID: env.APPLE_TEAM_ID } : {}),
+      ...(env.APPLE_KEY_ID ? { APPLE_KEY_ID: env.APPLE_KEY_ID } : {}),
+      ...(env.APPLE_PRIVATE_KEY ? { APPLE_PRIVATE_KEY: env.APPLE_PRIVATE_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
       ...(env.CLOUDFLARE_R2_ACCESS_KEY_ID

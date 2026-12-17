@@ -726,18 +726,19 @@ struct SettingsActionRow: View {
 }
 
 // MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
-
 struct AccountSettingsView: View {
-    private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount }
+    private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount(LiveServicesManager.ProductReadLease) }
     private enum AccountInfoAlert: Identifiable {
         case invalidEmail
         case actionError(AccountErrorPresentation, retryTarget: AccountRetryTarget)
         case message(title: String, message: String)
+        case deletionSuccess(LiveServicesManager.ProductReadLease, appleManual: Bool)
         var id: String {
             switch self {
             case .invalidEmail: "invalidEmail"
             case .actionError(let p, _): "err-\(p.title)-\(p.message)"
             case .message(let title, let message): "msg-\(title)-\(message)"
+            case .deletionSuccess(let lease, _): "deletionSuccess-\(lease.session)"
             }
         }
         var title: String {
@@ -745,6 +746,7 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Invalid Email Address"
             case .actionError(let p, _): p.title
             case .message(let title, _): title
+            case .deletionSuccess: "Account Deleted"
             }
         }
         var message: String {
@@ -752,33 +754,36 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Enter a valid email address."
             case .actionError(let p, _): p.message
             case .message(_, let message): message
+            case .deletionSuccess(_, let appleManual):
+                appleManual ? LiveServicesManager.AccountDeletionOutcome.appleRevocationInstructions
+                    : "ReaderPod confirmed account and server data deletion. Data on this device has not been verified removed."
             }
         }
     }
-
-    private enum AccountConfirmation: String, Identifiable {
+    private enum AccountConfirmation: Identifiable {
         case signOut
-        case deleteAccount
-
-        var id: String { rawValue }
-        var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
+        case deleteAccount(LiveServicesManager.ProductReadLease)
+        var id: String {
+            switch self { case .signOut: "signOut"; case .deleteAccount: "deleteAccount" }
+        }
+        var title: String {
+            switch self { case .signOut: "Sign Out?"; case .deleteAccount: "Delete Account?" }
+        }
         var message: String {
             switch self {
             case .signOut:
                 "You can sign back in anytime to access your library and highlights."
             case .deleteAccount:
-                "This permanently deletes your ReaderPod account and data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+                "This permanently deletes your ReaderPod account and server data. This does not cancel an App Store subscription. If ReaderPod is still listed under Sign in with Apple after deletion, open Settings → your Apple Account → Sign in with Apple → ReaderPod and stop using Sign in with Apple."
             }
         }
     }
-
     @Bindable var store: ReaderPodAppStore
     @Binding var userEmail: String
     let onAccountClosed: () -> Void
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-
+    @Environment(\.openURL) private var openURL
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
     @State private var isPresentingVerifyEmailAlert: Bool = false
@@ -792,17 +797,28 @@ struct AccountSettingsView: View {
     @State private var isPresentingExportSheet: Bool = false
     @State private var activeInfoAlert: AccountInfoAlert? = nil
     @State private var activeConfirmation: AccountConfirmation? = nil
-
-    private var isPresentingInfoAlert: Binding<Bool> {
-        Binding(get: { activeInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
+    private var visibleInfoAlert: AccountInfoAlert? {
+        switch activeInfoAlert {
+        case .deletionSuccess(let lease, _): return canPresentDeletionNotice(lease) ? activeInfoAlert : nil
+        case .actionError(_, .deleteAccount(let lease)):
+            return LiveServicesManager.productReadLease == lease ? activeInfoAlert : nil
+        default: return activeInfoAlert
+        }
     }
-
+    static func canPresentDeletionNotice(confirmedSubject: String, currentSubject: String?, exactLease: Bool) -> Bool {
+        currentSubject == confirmedSubject && exactLease
+    }
+    private func canPresentDeletionNotice(_ lease: LiveServicesManager.ProductReadLease) -> Bool {
+        Self.canPresentDeletionNotice(confirmedSubject: lease.subject, currentSubject: LiveServicesManager.currentUserID,
+                                      exactLease: LiveServicesManager.productReadLease == lease)
+    }
+    private var isPresentingInfoAlert: Binding<Bool> {
+        Binding(get: { visibleInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
+    }
     private var isPresentingConfirmation: Binding<Bool> {
         Binding(get: { activeConfirmation != nil }, set: { if !$0 { activeConfirmation = nil } })
     }
-
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
-
     private var displayedEmail: String {
         guard isSignedIn else { return "Not signed in" }
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
@@ -811,7 +827,6 @@ struct AccountSettingsView: View {
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         return stored.isEmpty ? "Signed in" : stored
     }
-
     private var authProviderCaption: String? {
         guard isSignedIn else { return nil }
         guard LiveServicesManager.currentUserID != nil, let user = Clerk.shared.user else {
@@ -832,7 +847,6 @@ struct AccountSettingsView: View {
         }
         return nil
     }
-
     private var monogramInitials: String? {
         guard isSignedIn else { return nil }
         let localPart = displayedEmail.split(separator: "@").first.map(String.init) ?? displayedEmail
@@ -850,7 +864,6 @@ struct AccountSettingsView: View {
         }
         return nil
     }
-
     var body: some View {
         List {
             Section {
@@ -858,7 +871,6 @@ struct AccountSettingsView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
             }
-
             Section {
                 if isSignedIn {
                     Button {
@@ -875,7 +887,6 @@ struct AccountSettingsView: View {
                     }
                     .disabled(isSendingEmailCode || isVerifyingEmailCode)
                 }
-
                 Button {
                     isPresentingExportSheet = true
                 } label: {
@@ -887,7 +898,6 @@ struct AccountSettingsView: View {
             } footer: {
                 Text("Download a copy of your saved articles, highlights, and notes.")
             }
-
             if isSignedIn {
                 Section {
                     Button {
@@ -902,10 +912,10 @@ struct AccountSettingsView: View {
                     }
                     .disabled(isSigningOut || isDeletingAccount)
                 }
-
                 Section {
                     Button(role: .destructive) {
-                        activeConfirmation = .deleteAccount
+                        guard let lease = LiveServicesManager.productReadLease else { return }
+                        activeConfirmation = .deleteAccount(lease)
                     } label: {
                         SettingsActionRow(
                             icon: "trash",
@@ -954,9 +964,9 @@ struct AccountSettingsView: View {
                         onAccountClosed()
                     }
                 }
-            case .deleteAccount:
+            case .deleteAccount(let lease):
                 Button("Delete Account", role: .destructive) {
-                    deleteAccount()
+                    deleteAccount(confirmedLease: lease)
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -964,9 +974,9 @@ struct AccountSettingsView: View {
             Text(confirmation.message)
         }
         .alert(
-            activeInfoAlert?.title ?? "",
+            visibleInfoAlert?.title ?? "",
             isPresented: isPresentingInfoAlert,
-            presenting: activeInfoAlert
+            presenting: visibleInfoAlert
         ) { alert in
             switch alert {
             case .invalidEmail:
@@ -993,6 +1003,15 @@ struct AccountSettingsView: View {
                 Button("Cancel", role: .cancel) {}
             case .message:
                 Button("OK", role: .cancel) {}
+            case .deletionSuccess(let lease, let appleManual):
+                if appleManual {
+                    Button("Open Settings") {
+                        guard canPresentDeletionNotice(lease) else { return }
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        onAccountClosed()
+                    }
+                }
+                Button("Done", role: .cancel) { if canPresentDeletionNotice(lease) { onAccountClosed() } }
             }
         } message: { Text($0.message) }
         .background(
@@ -1035,12 +1054,10 @@ struct AccountSettingsView: View {
             }
         )
     }
-
     private var identityHeader: some View {
         let borderWidth = contrast == .increased
             ? DesignTokens.Border.highContrast
             : DesignTokens.Border.hairline
-
         return VStack(spacing: DesignTokens.Spacing.sm) {
             ZStack {
                 Circle()
@@ -1062,14 +1079,12 @@ struct AccountSettingsView: View {
             }
             .frame(width: 64, height: 64)
             .accessibilityHidden(true)
-
             VStack(spacing: DesignTokens.Spacing.xs) {
                 Text(displayedEmail)
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-
                 if let authProviderCaption {
                     Text(authProviderCaption)
                         .font(DesignTokens.Typography.footnote)
@@ -1082,7 +1097,6 @@ struct AccountSettingsView: View {
         .padding(.vertical, DesignTokens.Spacing.sm)
         .accessibilityElement(children: .combine)
     }
-
     @MainActor
     private func waitForAlertTransitionIfNeeded(since startedAt: ContinuousClock.Instant) async {
         let elapsed = ContinuousClock.now - startedAt
@@ -1091,14 +1105,12 @@ struct AccountSettingsView: View {
             try? await Task.sleep(for: minimumDelay - elapsed)
         }
     }
-
     private func reopenChangeEmailAlert() {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             isPresentingChangeEmailAlert = true
         }
     }
-
     private func retryAccountMutation(_ target: AccountRetryTarget) {
         switch target {
         case .requestEmailChange(let email): requestEmailChange(to: email)
@@ -1108,7 +1120,7 @@ struct AccountSettingsView: View {
                 try? await Task.sleep(for: .milliseconds(350))
                 if pendingEmailAddress != nil { isPresentingVerifyEmailAlert = true }
             }
-        case .deleteAccount: deleteAccount()
+        case .deleteAccount(let lease): deleteAccount(confirmedLease: lease)
         }
     }
 
@@ -1159,38 +1171,25 @@ struct AccountSettingsView: View {
         }
     }
 
-    private func deleteAccount() {
-        guard !isDeletingAccount else { return }
-        isDeletingAccount = true
-        let startedAt = ContinuousClock.now
-        Task { @MainActor in
-            defer { isDeletingAccount = false }
-            do {
-                try await LiveServicesManager.deleteCurrentAccount()
-                userEmail = ""
-                await store.signOut()
-                store.deleteAccountAndWipeLocalData()
-                onAccountClosed()
-            } catch {
-                await waitForAlertTransitionIfNeeded(since: startedAt)
-                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
-                activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
-            }
-        }
+    private func deleteAccount(confirmedLease: LiveServicesManager.ProductReadLease) {
+                guard !isDeletingAccount else { return }
+                isDeletingAccount = true
+                let startedAt = ContinuousClock.now
+                Task { @MainActor in
+                    defer { isDeletingAccount = false }
+                    do {
+                        let outcome = try await LiveServicesManager.deleteCurrentAccount(
+                            confirmedLease: confirmedLease, eraseOwnedOfflineImports: store.prepareOwnedOfflineImportErasure(for: confirmedLease))
+                        if outcome.appleManualRevocationRequired { await waitForAlertTransitionIfNeeded(since: startedAt) }
+                        guard !Task.isCancelled, canPresentDeletionNotice(confirmedLease) else { return }
+                        activeInfoAlert = .deletionSuccess(confirmedLease, appleManual: outcome.appleManualRevocationRequired)
+                    } catch {
+                        await waitForAlertTransitionIfNeeded(since: startedAt)
+                        guard !Task.isCancelled, LiveServicesManager.productReadLease == confirmedLease else { return }
+                        let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
+                        activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount(confirmedLease))
+                    }
+                }
     }
-}
-
-func isValidEmailAddress(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
-    let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
-    guard parts.count == 2, !parts[0].isEmpty else { return false }
-    let domain = parts[1]
-    guard let dotIndex = domain.lastIndex(of: "."),
-          dotIndex > domain.startIndex,
-          domain.distance(from: domain.index(after: dotIndex), to: domain.endIndex) >= 2 else {
-        return false
-    }
-    return true
 }
 

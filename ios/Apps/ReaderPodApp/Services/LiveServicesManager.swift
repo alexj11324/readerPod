@@ -118,14 +118,14 @@ public enum LiveServicesManager {
                 return "Unable to verify your session before deleting your account. Please sign in again."
             case .serverErasureFailed(let code):
                 if let code {
-                    return "Server data erasure failed (HTTP \(code)). Your account was not deleted — please try again."
+                    return "Server data erasure failed (HTTP \(code)). ReaderPod has not confirmed account deletion."
                 }
-                return "Couldn't reach ReaderPod servers to erase your data. Your account was not deleted — please try again."
+                return "Couldn't reach ReaderPod servers to erase your data. ReaderPod has not confirmed account deletion."
             case .tokenRevocationFailed(let code):
                 if let code {
-                    return "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again."
+                    return "Couldn't revoke your personal API tokens (HTTP \(code)). ReaderPod has not confirmed account deletion."
                 }
-                return "Couldn't revoke your personal API tokens. Your account was not deleted — please try again."
+                return "Couldn't revoke your personal API tokens. ReaderPod has not confirmed account deletion."
             }
         }
     }
@@ -711,6 +711,31 @@ public enum LiveServicesManager {
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
+    public struct AccountDeletionOutcome: Sendable, Equatable {
+        public let receiptID: String?
+        public let clerkDeleted: Bool
+        public let signedInWithApple: Bool
+        public let appleTokenRevoked: Bool
+        public let appleManualRevocationRequired: Bool
+
+        public static let appleRevocationInstructions =
+            "Your ReaderPod account and its server data were deleted. To finish disconnecting Sign in with Apple, open Settings → Apple Account → Sign in with Apple → ReaderPod → Stop Using Apple ID."
+
+        public init(
+            receiptID: String?,
+            clerkDeleted: Bool,
+            signedInWithApple: Bool,
+            appleTokenRevoked: Bool,
+            appleManualRevocationRequired: Bool
+        ) {
+            self.receiptID = receiptID
+            self.clerkDeleted = clerkDeleted
+            self.signedInWithApple = signedInWithApple
+            self.appleTokenRevoked = appleTokenRevoked
+            self.appleManualRevocationRequired = appleManualRevocationRequired
+        }
+    }
+
     private struct AccountErasureRequestPayload: Encodable, Sendable {
         let confirmation_phrase: String
         let recent_auth_token: String
@@ -724,33 +749,52 @@ public enum LiveServicesManager {
         let tokens: [PersonalAPITokenSummary]?
     }
 
-    public static func deleteCurrentAccount() async throws {
-        configureIfNeeded()
-        guard isClerkConfigured, let user = Clerk.shared.user else {
+    @discardableResult
+    static func deleteCurrentAccount(
+        confirmedLease: ProductReadLease, eraseOwnedOfflineImports: ((VerifiedAccountErasureReceipt) throws -> Void)? = nil
+    ) async throws -> AccountDeletionOutcome {
+        guard productReadLease == confirmedLease, let user = Clerk.shared.user, !Task.isCancelled else {
             throw AccountActionError.notSignedIn
         }
-        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT, erase server-side Postgres/R2 data,
-        // and revoke all Edge personal API tokens BEFORE permanently deleting the Clerk user.
+        let signedInWithApple = VerifiedAccountErasureReceipt.hasAppleLink(
+            verifiedProviders: user.verifiedExternalAccounts.map(\.provider),
+            linkedProviders: user.externalAccounts.map(\.provider)
+        )
+
+        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT and revoke all Edge personal
+        // API tokens BEFORE server-orchestrated Clerk + Postgres/R2 erasure invalidates the session.
         let rawToken = try await Clerk.shared.auth.getToken()
         let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !bearerToken.isEmpty else {
             throw AccountDeletionError.missingAuthToken
         }
-        try await requestBackendAccountErasure(bearerToken: bearerToken)
-        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
+        guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
+        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken, confirmedLease: confirmedLease)
+        guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
+        // Strict fail-closed receipt verification: throws unless status=="completed", receipt_id is
+        // non-empty, clerk_deleted==true, and r2_verified_empty==true. Never falls back to client
+        // user.delete() or reports success without verified server completion.
+        let receipt = try await requestBackendAccountErasure(bearerToken: bearerToken)
+        // The successful Clerk deletion can already have ended A's session.
+        // This closure owns the original account namespace, never a fresh lookup.
+        if let eraseOwnedOfflineImports {
+            do { try eraseOwnedOfflineImports(receipt) }
+            catch { logger.error("Could not clear confirmed account's pending local imports") }
+        }
 
-        _ = try await user.delete()
-        if Purchases.isConfigured {
-            _ = try? await Purchases.shared.logOut()
-        }
-        postHogDispatchQueue.async {
-            PostHogSDK.shared.reset()
-        }
-        reliabilityTelemetry.reset()
-        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        // Clerk already deleted the target identity. Do not sign out or reset
+        // whichever account may be active after this network request.
+
+        return AccountDeletionOutcome(
+            receiptID: receipt.receiptID,
+            clerkDeleted: receipt.clerkDeleted,
+            signedInWithApple: signedInWithApple,
+            appleTokenRevoked: receipt.appleTokenRevoked,
+            appleManualRevocationRequired: signedInWithApple && receipt.appleManualRevocationRequired
+        )
     }
 
-    private static func requestBackendAccountErasure(bearerToken: String) async throws {
+    private static func requestBackendAccountErasure(bearerToken: String) async throws -> VerifiedAccountErasureReceipt {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -772,12 +816,21 @@ public enum LiveServicesManager {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (_, response) = try await ResilientHTTPClient.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
+        // Never replay an ambiguous destructive request or follow a redirect with its credential.
+        let (data, response) = try await productHTTP.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.url == request.url else {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
         if (200...299).contains(http.statusCode) {
-            return
+            do {
+                return try VerifiedAccountErasureReceipt.decodeAndValidate(
+                    from: data,
+                    statusCode: http.statusCode
+                )
+            } catch {
+                logger.error("Account erasure response failed strict receipt validation: \(String(describing: error), privacy: .public)")
+                throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
+            }
         }
         logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
         if http.statusCode == 401 || http.statusCode == 403 {
@@ -786,7 +839,7 @@ public enum LiveServicesManager {
         throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
     }
 
-    private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
+    private static func revokeEdgePersonalAPITokens(bearerToken: String, confirmedLease: ProductReadLease) async throws {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -797,12 +850,9 @@ public enum LiveServicesManager {
         listRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         listRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await ResilientHTTPClient.shared.data(for: listRequest)
-        guard let http = response as? HTTPURLResponse else {
+        let (data, response) = try await productHTTP.data(for: listRequest)
+        guard let http = response as? HTTPURLResponse, http.url == listRequest.url else {
             throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
-        }
-        if http.statusCode == 404 {
-            return
         }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw AccountActionError.notSignedIn
@@ -818,11 +868,12 @@ public enum LiveServicesManager {
         } else if let direct = try? JSONDecoder().decode([PersonalAPITokenSummary].self, from: data) {
             tokens = direct
         } else {
-            tokens = []
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: http.statusCode)
         }
         guard !tokens.isEmpty else { return }
 
         for token in tokens {
+            guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
             let encodedID = token.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token.id
             let revokeEndpoint = listEndpoint.appendingPathComponent(encodedID)
             var revokeRequest = URLRequest(url: revokeEndpoint)
@@ -831,8 +882,8 @@ public enum LiveServicesManager {
             revokeRequest.setValue("application/json", forHTTPHeaderField: "Accept")
             revokeRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-            let (_, revokeResponse) = try await ResilientHTTPClient.shared.data(for: revokeRequest)
-            guard let revokeHTTP = revokeResponse as? HTTPURLResponse else {
+            let (_, revokeResponse) = try await productHTTP.data(for: revokeRequest)
+            guard let revokeHTTP = revokeResponse as? HTTPURLResponse, revokeHTTP.url == revokeRequest.url else {
                 throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
             }
             if (200...299).contains(revokeHTTP.statusCode) || revokeHTTP.statusCode == 404 {
@@ -954,4 +1005,18 @@ public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
     public func bearerToken() async throws -> String? {
         try await LiveServicesManager.preparedProductToken()
     }
+}
+
+func isValidEmailAddress(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
+    let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+    guard parts.count == 2, !parts[0].isEmpty else { return false }
+    let domain = parts[1]
+    guard let dotIndex = domain.lastIndex(of: "."),
+          dotIndex > domain.startIndex,
+          domain.distance(from: domain.index(after: dotIndex), to: domain.endIndex) >= 2 else {
+        return false
+    }
+    return true
 }

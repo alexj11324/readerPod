@@ -280,6 +280,14 @@ struct SignInSheet: View {
                             .frame(minHeight: 44)
                         }
                     }
+                    if !reauthenticate {
+                        DisclosureGroup("Manage Sign in with Apple") {
+                            Text("To disconnect ReaderPod after deleting an account, open Settings → your Apple Account → Sign in with Apple → ReaderPod, then stop using Sign in with Apple. This does not delete a ReaderPod account.")
+                                .font(DesignTokens.Typography.footnote)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(minHeight: 44)
+                    }
                 }
                 .padding(.horizontal, DesignTokens.Spacing.xl)
                 .padding(.vertical, DesignTokens.Spacing.md)
