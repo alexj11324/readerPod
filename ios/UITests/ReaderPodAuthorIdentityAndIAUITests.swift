@@ -41,7 +41,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         // 1-tap + directly enters unified Add Sources without forcing detour through Following
         addBtn.tap()
         #if targetEnvironment(simulator)
-        captureBeforeStrictPicker(witness)
+        witness.mark("strict-picker-begin")
         #endif
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
@@ -89,7 +89,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         // Following + opens the EXACT SAME unified Add Sources sheet
         followingAddBtn.tap()
         #if targetEnvironment(simulator)
-        captureBeforeStrictPicker(witness)
+        witness.mark("strict-picker-begin")
         #endif
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
@@ -111,7 +111,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         #endif
         app.launch()
         #if targetEnvironment(simulator)
-        captureBeforeStrictPicker(witness)
+        witness.mark("strict-picker-begin")
         #endif
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
@@ -133,18 +133,6 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
 
-    #if targetEnvironment(simulator)
-    @MainActor
-    private func captureBeforeStrictPicker(_ witness: AddSourcesRunnerWitness) {
-        witness.mark("screen-capture-begin")
-        // The screen, not an accessibility-element screenshot or debug hierarchy.
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = "Add Sources before strict picker query"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        witness.mark("strict-picker-begin")
-    }
-    #endif
 
 }
 
