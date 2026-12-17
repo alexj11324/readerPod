@@ -286,6 +286,8 @@ public enum EditorialMastheadPolicy {
                 return "x.com"
             case .youtube:
                 return "youtube.com"
+            case .pdf, .epub:
+                return ""
             case .podcast, .web:
                 break
             }
@@ -316,7 +318,7 @@ public enum EditorialMastheadPolicy {
     ) -> Bool {
         if let sourceType {
             switch sourceType {
-            case .xPost, .xArticle:
+            case .xPost, .xArticle, .pdf, .epub:
                 return true
             case .podcast:
                 let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)

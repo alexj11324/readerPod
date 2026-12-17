@@ -751,6 +751,8 @@ public struct InboxListView: View {
         case .wechat: return "WeChat"
         case .youtube: return "YouTube"
         case .podcast: return "Podcasts"
+        case .pdf: return "PDFs"
+        case .epub: return "EPUBs"
         }
     }
 
