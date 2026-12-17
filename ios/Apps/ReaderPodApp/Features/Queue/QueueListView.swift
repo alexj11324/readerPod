@@ -400,7 +400,7 @@ public struct QueueListView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(LiveWebArticleExtractor.cleanFallbackTitle(for: URL(string: record.submittedURL) ?? URL(fileURLWithPath: "/")))
                         .font(.headline)
-                    Text("Waiting to sync")
+                    Text(record.lastError == nil ? "Waiting to sync" : "Couldn’t sync")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }

@@ -1079,15 +1079,28 @@ public final class ReaderPodAppStore {
         defer { if ordinaryFlushLease == session.lease { ordinaryFlushLease = nil } }
         var received: [ImportResponseDTO] = []
         var deferred: [String] = []
+        var rejected: [String] = []
         var attemptedKeys: Set<String> = []
         while session.isCurrent,
-              let row = (try? session.pending())?.first(where: { !attemptedKeys.contains($0.idempotencyKey) }) {
+              let row = (try? session.pending())?.first(where: { $0.lastError == nil && !attemptedKeys.contains($0.idempotencyKey) }) {
             attemptedKeys.insert(row.idempotencyKey)
             do {
                 let response = try await session.submit(row)
                 guard try session.recordReceipt(response, for: row) else { break }
                 received.append(response)
                 reloadOrdinaryPendingImports()
+            } catch let error as ReaderPodAPIError {
+                guard session.isCurrent else { break }
+                switch error {
+                case .serverError(let status, _) where status == 400 || status == 422,
+                     .unexpectedStatusCode(let status, _) where status == 400 || status == 422:
+                    if (try? session.markRejected(row)) == true {
+                        rejected.append(row.idempotencyKey)
+                        reloadOrdinaryPendingImports()
+                    }
+                default:
+                    deferred.append(row.idempotencyKey)
+                }
             } catch {
                 guard session.isCurrent else { break }
                 deferred.append(row.idempotencyKey)
@@ -1097,7 +1110,7 @@ public final class ReaderPodAppStore {
             await refreshFromCloud(expectedOrdinaryLease: session.lease)
         }
         guard session.isCurrent else { return OfflineFlushReport() }
-        return OfflineFlushReport(succeeded: received, deferredKeys: deferred)
+        return OfflineFlushReport(succeeded: received, deferredKeys: deferred, permanentlyFailedKeys: rejected)
     }
 
     public func flushPendingImports() async -> OfflineFlushReport {

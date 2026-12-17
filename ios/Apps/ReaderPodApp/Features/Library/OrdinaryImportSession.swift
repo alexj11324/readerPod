@@ -51,6 +51,11 @@ struct OrdinaryImportSession {
         ), idempotencyKey: row.idempotencyKey)
     }
 
+    func markRejected(_ row: PendingImportRecord) throws -> Bool {
+        guard isCurrent else { return false }
+        return try outbox.markRejected(row.idempotencyKey, owner: owner)
+    }
+
     func recordReceipt(_ response: ImportResponseDTO, for row: PendingImportRecord) throws -> Bool {
         guard isCurrent else { return false }
         return try outbox.recordReceipt(response.libraryItem.id, for: row.idempotencyKey, owner: owner)

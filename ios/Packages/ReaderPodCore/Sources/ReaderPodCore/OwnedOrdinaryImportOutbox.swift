@@ -89,4 +89,15 @@ public struct OwnedOrdinaryImportOutbox: Sendable {
                 """))
         }
     }
+
+    @discardableResult
+    public func markRejected(_ idempotencyKey: String, owner: Owner) throws -> Bool {
+        try database.dbWriter.write { db in
+            try db.execute(sql: """
+                UPDATE owned_ordinary_import_outbox SET lastError = 'server_rejected'
+                WHERE owner = ? AND idempotencyKey = ? AND remoteItemID IS NULL
+                """, arguments: [owner.value, idempotencyKey])
+            return db.changesCount == 1
+        }
+    }
 }
