@@ -803,8 +803,9 @@ public enum LiveServicesManager {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
+        // Never replay an ambiguous destructive request or follow a redirect with its credential.
+        let (data, response) = try await productHTTP.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.url == request.url else {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
         if (200...299).contains(http.statusCode) {
@@ -836,8 +837,8 @@ public enum LiveServicesManager {
         listRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         listRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await ResilientHTTPClient.shared.data(for: listRequest)
-        guard let http = response as? HTTPURLResponse else {
+        let (data, response) = try await productHTTP.data(for: listRequest)
+        guard let http = response as? HTTPURLResponse, http.url == listRequest.url else {
             throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
         }
         if http.statusCode == 401 || http.statusCode == 403 {
@@ -868,8 +869,8 @@ public enum LiveServicesManager {
             revokeRequest.setValue("application/json", forHTTPHeaderField: "Accept")
             revokeRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-            let (_, revokeResponse) = try await ResilientHTTPClient.shared.data(for: revokeRequest)
-            guard let revokeHTTP = revokeResponse as? HTTPURLResponse else {
+            let (_, revokeResponse) = try await productHTTP.data(for: revokeRequest)
+            guard let revokeHTTP = revokeResponse as? HTTPURLResponse, revokeHTTP.url == revokeRequest.url else {
                 throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
             }
             if (200...299).contains(revokeHTTP.statusCode) || revokeHTTP.statusCode == 404 {
