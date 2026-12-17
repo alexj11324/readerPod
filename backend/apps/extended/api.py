@@ -64,8 +64,16 @@ class ExtensionImportAuth(HttpBearer):
         return authenticate_browser_extension_token(token)
 
 
+class EmailWorkerSecretAuth(HttpBearer):
+    """Authenticates internal Cloudflare Email Routing Worker inbound deliveries before schema parsing."""
+
+    def authenticate(self, request: Any, token: str) -> str | None:
+        return "email_worker" if _verify_email_worker_auth(request) else None
+
+
 extension_import_auth = ExtensionImportAuth()
 existing_clerk_auth = ExistingClerkBearerAuth()
+email_worker_auth = EmailWorkerSecretAuth()
 
 
 class ErrorResponseSchema(Schema):
@@ -440,19 +448,11 @@ def get_forwarded_newsletter_inbox(
 
 @router.post(
     "/internal/newsletters/inbound",
-    auth=None,
+    auth=email_worker_auth,
     response={202: InboundNewsletterResponseSchema, 401: ErrorResponseSchema},
     operation_id="ingestInboundNewsletterEmail",
 )
 def ingest_inbound_newsletter_email(request: Any, payload: InboundNewsletterPayloadSchema):
-    if not _verify_email_worker_auth(request):
-        return Status(
-            401,
-            ErrorResponseSchema(
-                error_code="invalid_worker_secret",
-                message="Invalid Cloudflare Email Routing Worker secret.",
-            ),
-        )
     res = ingest_inbound_newsletter(payload.model_dump())
     return Status(202, InboundNewsletterResponseSchema(**res))
 

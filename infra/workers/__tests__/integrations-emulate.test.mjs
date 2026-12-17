@@ -1291,6 +1291,31 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     }
     assert.equal(backendCalls, callsBeforeUnauth, "Unauthenticated requests must fail at Edge before hitting Django");
 
+    // 3b. External HTTP traffic MUST NEVER reach internal-only /v1/extended/internal/* routes (even with empty {} or secrets)
+    for (const internalPath of [
+      "/v1/extended/internal/newsletters/inbound",
+      "/v1/extended/internal/newsletters/inbound/",
+      "/v1/extended/%69nternal/newsletters/inbound",
+    ]) {
+      for (const headers of [
+        { "Content-Type": "application/json" },
+        { "Content-Type": "application/json", Authorization: `Bearer ${emailSecret}` },
+      ]) {
+        const blockedInternal = await worker.fetch(
+          new Request(`https://edge.getreaderpod.app${internalPath}`, {
+            method: "POST",
+            headers,
+            body: "{}",
+          }),
+          env,
+          createFakeCtx()
+        );
+        assert.equal(blockedInternal.status, 404);
+        assert.equal(blockedInternal.headers.get("Cache-Control"), "private, no-store");
+      }
+    }
+    assert.equal(backendCalls, callsBeforeUnauth, "External /v1/extended/internal/* probes must be blocked at Edge");
+
     // 4. Cross-account (Bob -> Alice with spoofed X-ReaderPod-User-Id), disabled alias, unowned legacy token -> 403 with 0 body reads & 0 legacy R2 touches
     const bobCross = await worker.fetch(
       new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {

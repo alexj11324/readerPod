@@ -380,6 +380,16 @@ def test_distinct_email_and_worker_service_authentication_boundaries(
 
     settings.EMAIL_WORKER_SECRET = TEST_EMAIL_SECRET
 
+    # Inbound endpoint MUST reject empty/malformed payloads with 401 BEFORE schema validation (never 422)
+    for bad_headers in ({}, {"Authorization": "Bearer wrong-secret"}, alice_headers):
+        empty_resp = client.post(
+            INBOUND_ROUTE,
+            data={},
+            content_type="application/json",
+            headers=bad_headers,
+        )
+        assert empty_resp.status_code == 401
+
     # Inbound endpoint MUST reject Clerk JWT, X-Worker-Secret, and user-delegated headers
     for bad_headers in (
         alice_headers,
