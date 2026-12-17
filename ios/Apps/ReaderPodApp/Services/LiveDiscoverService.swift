@@ -9,24 +9,28 @@ public struct LiveDiscoverFeedResponse: Codable, Equatable, Sendable {
     public let rankingEngine: String?
     public let generatedAt: String?
     public let sections: [LiveDiscoverSection]
+    public let trendingPolicy: String?
 
     enum CodingKeys: String, CodingKey {
         case personalizationState = "personalization_state"
         case rankingEngine = "ranking_engine"
         case generatedAt = "generated_at"
         case sections
+        case trendingPolicy = "trending_policy"
     }
 
     public init(
         personalizationState: String? = nil,
         rankingEngine: String? = nil,
         generatedAt: String? = nil,
-        sections: [LiveDiscoverSection]
+        sections: [LiveDiscoverSection],
+        trendingPolicy: String? = nil
     ) {
         self.personalizationState = personalizationState
         self.rankingEngine = rankingEngine
         self.generatedAt = generatedAt
         self.sections = sections
+        self.trendingPolicy = trendingPolicy
     }
 }
 
@@ -113,8 +117,6 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
             return .timelessClassics
         case "five_min_reads":
             return .becauseYouRead
-        case "rising":
-            return .trending
         case "topics":
             return .favoriteAuthors
         default:
@@ -124,11 +126,10 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 
     public static func defaultTitle(for key: String) -> String {
         switch key {
-        case "top_picks": return "Top Picks"
+        case "top_picks": return "Worth Reading"
         case "for_you": return "For You"
         case "deep_reads": return "Deep Reads"
-        case "five_min_reads": return "5-Min Reads"
-        case "rising": return "Rising"
+        case "five_min_reads": return "Quick Reads"
         case "topics": return "Topics"
         case "because_you_read": return "Because You Read"
         case "trending": return "Trending"
@@ -473,8 +474,6 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             switch sectionKey {
             case "deep_reads", "timeless_classics":
                 return .timelessClassic
-            case "rising", "trending":
-                return .externalTrending
             case "for_you", "topics":
                 return .topicMatch
             case "five_min_reads", "because_you_read":
@@ -575,6 +574,7 @@ private struct LiveDiscoverSignalPayload: Encodable, Sendable {
 private struct CachedDiscoverFeedEnvelope: Codable, Sendable {
     let cachedAt: Date
     let topicsKey: String
+    let ownerID: String
     let response: LiveDiscoverFeedResponse
 }
 
@@ -602,79 +602,63 @@ public actor LiveDiscoverService {
     }
 
     /// Synchronously loads the persisted disk-cached Discover feed for instant launch hydration.
-    public nonisolated static func loadCachedFeedSnapshot(allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
-        guard let envelope = readCacheEnvelope() else { return nil }
+    nonisolated static func loadCachedFeedSnapshot(ownerID: String, allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
+        guard let envelope = readCacheEnvelope(), envelope.ownerID == ownerID else { return nil }
         if !allowExpired, Date().timeIntervalSince(envelope.cachedAt) > cacheTTLSeconds {
             return nil
         }
         return envelope.response
     }
 
-    /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL.
-    public func fetchFeed(topics: [String] = [], forceRefresh: Bool = false) async -> LiveDiscoverFeedResponse? {
-        let normalizedTopics = Self.normalizeTopics(topics)
-        let topicsKey = normalizedTopics.joined(separator: ",")
-
-        if !forceRefresh,
-           let cached = Self.readCacheEnvelope(),
-           cached.topicsKey == topicsKey,
-           Date().timeIntervalSince(cached.cachedAt) <= Self.cacheTTLSeconds,
-           !cached.response.sections.isEmpty {
-            return cached.response
-        }
-
+    /// Revalidates ordinary Home once. The disk snapshot is only provisional.
+    func fetchFeed(
+        topics: [String], forceRefresh: Bool, expectedLease: LiveServicesManager.ProductReadLease
+    ) async -> LiveDiscoverFeedResponse? {
+        let topicsKey = Self.normalizeTopics(topics).joined(separator: ",")
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
-        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-        }
-
-        var queryItems: [URLQueryItem] = []
-        if !topicsKey.isEmpty {
-            queryItems.append(URLQueryItem(name: "topics", value: topicsKey))
-        }
-        if let userID = await MainActor.run(body: { LiveServicesManager.currentUserID }), !userID.isEmpty {
-            queryItems.append(URLQueryItem(name: "user_id", value: userID))
-        }
-        if forceRefresh {
-            queryItems.append(URLQueryItem(name: "refresh", value: "1"))
-        }
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
-
-        guard let requestURL = components.url else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-        }
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        var query: [URLQueryItem] = []
+        if !topicsKey.isEmpty { query.append(.init(name: "topics", value: topicsKey)) }
+        if forceRefresh { query.append(.init(name: "refresh", value: "1")) }
+        if !query.isEmpty { components.queryItems = query }
+        guard let requestURL = components.url else { return nil }
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
-        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
         request.timeoutInterval = forceRefresh ? 25 : 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-
         do {
-            let (data, response) = try await httpClient.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                Self.logger.warning("Live discover feed returned HTTP \(status)")
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-            }
-            let decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
-            guard !decoded.sections.isEmpty else {
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
-            }
-            Self.writeCacheEnvelope(
-                CachedDiscoverFeedEnvelope(cachedAt: Date(), topicsKey: topicsKey, response: decoded)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .discoverHome, expectedLease: expectedLease
             )
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+            let decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
+            guard !decoded.sections.isEmpty else { return decoded }
+            Self.writeCacheEnvelope(CachedDiscoverFeedEnvelope(
+                cachedAt: Date(), topicsKey: topicsKey, ownerID: expectedLease.subject,
+                response: Self.provisionalFeed(decoded)
+            ))
             return decoded
         } catch {
-            Self.logger.warning("Live discover feed fetch failed: \(error.localizedDescription, privacy: .public)")
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            return nil
         }
+    }
+
+    nonisolated static func provisionalFeed(_ response: LiveDiscoverFeedResponse) -> LiveDiscoverFeedResponse {
+        LiveDiscoverFeedResponse(
+            personalizationState: response.personalizationState,
+            rankingEngine: response.rankingEngine,
+            generatedAt: response.generatedAt,
+            sections: response.sections.filter { !["rising", "trending"].contains($0.sectionKey) }
+        )
+    }
+
+    nonisolated static func feedForCurrentLease(
+        _ response: LiveDiscoverFeedResponse?,
+        expected: LiveServicesManager.ProductReadLease,
+        current: LiveServicesManager.ProductReadLease?
+    ) -> LiveDiscoverFeedResponse? {
+        expected == current ? response : nil
     }
 
     /// Fires a non-blocking user feedback signal (`open`, `save`, `thumbs_up`, `thumbs_down`, `dismiss`)
@@ -775,14 +759,23 @@ public actor LiveDiscoverService {
         var catalogOrder: [DiscoverSectionKey] = []
 
         for (sectionIndex, section) in response.sections.enumerated() {
-            let cards = section.cards.enumerated().map { idx, card in
+            guard section.sectionKey != "rising" else { continue }
+            let sourceCards: [LiveDiscoverCard]
+            if section.sectionKey == "trending" {
+                guard response.trendingPolicy == "verified-reads-v1" else { continue }
+                sourceCards = section.cards.filter { $0.reasonType == "platform_trending" }
+            } else {
+                sourceCards = section.cards
+            }
+            let cards = sourceCards.enumerated().map { idx, card in
                 card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
             }
             guard !cards.isEmpty else { continue }
             liveSections.append(
                 LiveDiscoverSectionModel(
                     slug: section.sectionKey,
-                    title: section.title,
+                    title: ["top_picks", "five_min_reads"].contains(section.sectionKey)
+                        ? LiveDiscoverSection.defaultTitle(for: section.sectionKey) : section.title,
                     subtitle: section.subtitle,
                     isPersonalized: section.isPersonalized,
                     items: cards
@@ -827,7 +820,11 @@ public actor LiveDiscoverService {
             }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
+            let envelope = try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
+            return CachedDiscoverFeedEnvelope(
+                cachedAt: envelope.cachedAt, topicsKey: envelope.topicsKey, ownerID: envelope.ownerID,
+                response: provisionalFeed(envelope.response)
+            )
         } catch {
             logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
             return nil

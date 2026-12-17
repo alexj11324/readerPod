@@ -27,7 +27,7 @@ public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .topPicks: return "Top Picks"
+        case .topPicks: return "Worth Reading"
         case .forYou: return "For You"
         case .becauseYouRead: return "Because You Read"
         case .trending: return "Trending"

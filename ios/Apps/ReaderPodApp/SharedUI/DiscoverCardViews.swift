@@ -37,7 +37,7 @@ public enum DiscoverAdaptiveLayoutPlanner {
         var remaining = cards
         var rows: [DiscoverAdaptiveRow] = []
 
-        // Promote a lead hero feature at the top of Top Picks (preferring a wide standout if present among top 3)
+        // Promote a lead hero feature at the top of Worth Reading (preferring a wide standout if present among top 3)
         if sectionSlug == "top_picks", !remaining.isEmpty {
             let leadIndex = remaining.prefix(3).firstIndex(where: \.isWideBannerArtwork) ?? 0
             let leadCard = remaining.remove(at: leadIndex)
@@ -254,10 +254,10 @@ public struct DiscoverEditorialCardView: View {
             return ("book.pages", "Deep Read", .teal)
         }
         if sectionSlug == "five_min_reads" || lower.contains("5-min") {
-            return ("bolt", "5-Min Read", .orange)
+            return ("bolt", "Quick Read", .orange)
         }
-        if sectionSlug == "rising" || card.reasonKind == .externalTrending {
-            return ("flame.fill", "Fresh Pick", .orange)
+        if sectionSlug == "trending" && card.reasonKind == .platformTrending {
+            return ("flame.fill", "Trending", .orange)
         }
         if lower.hasPrefix("matches ") || lower.hasPrefix("in ") {
             return ("sparkle", trimmed, .purple)
