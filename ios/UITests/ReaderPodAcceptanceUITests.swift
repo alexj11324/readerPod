@@ -137,7 +137,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Save from your phone"].exists)
         snap("queue_saved_large")
 
-        let menu = app.buttons["More Queue options"].firstMatch
+        let menu = app.buttons["More actions, sort, and filters"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         menu.tap()
         let fromPhone = app.buttons["From Phone"].firstMatch
