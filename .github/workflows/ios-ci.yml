@@ -58,7 +58,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Run iOS Architecture & Native-First AST Guard (69 Rules)
+      - name: Run iOS Architecture & Native-First AST Guard
         run: bash scripts/ios-architecture-guard.sh
       - name: Run Gate C Positive & Negative Guard Fixture Suite
         run: node scripts/test-gate-c-guards.mjs
@@ -331,7 +331,7 @@ jobs:
             echo "### iOS Core & Build Gate — Passed"
             echo "| Check | Status |"
             echo "|---|---|"
-            echo "| Architecture & Native-First AST Guard (69 rules) | \`${{ needs.architecture-guard.result }}\` |"
+            echo "| Architecture & Native-First AST Guard | \`${{ needs.architecture-guard.result }}\` |"
             echo "| ReaderPodCore TSan (iOS/macOS Core) | \`${{ needs.swift-package-tests.result }}\` |"
             echo "| Simulator Build & Effective Settings | \`${{ needs.ios-app-build.result }}\` |"
             echo "| RuntimeAPI Unit & Functional UI Gate (MTC/TPC) | \`${{ needs.ios-ui-tests.result }}\` |"

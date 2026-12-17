@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (69 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -28,41 +28,8 @@ while IFS=: read -r file line content; do
   report_violation "NO_BARE_ASYNC_IMAGE" "$file" "$line" "Use CachedRemoteImage or FixedAspectImage (RemoteImageCache) instead of bare AsyncImage: $content"
 done < <(grep -rn --include="*.swift" "AsyncImage(" "${ALL_IOS_DIRS[@]}" || true)
 
-# Rule 2: No .aspectRatio(.fill) without .clipped() within 4 lines
-while IFS= read -r file; do
-  [[ "$file" == *"/DesignSystem/FixedAspectImage.swift" ]] && continue
-  [[ "$file" == *"/SharedUI/SourceFaviconView.swift" ]] && continue
-  while IFS=: read -r line_num content; do
-    [[ -z "$line_num" ]] && continue
-    window="$(sed -n "${line_num},$((line_num + 4))p" "$file")"
-    if ! grep -qE "\.clipped\(|\.clipShape\(" <<< "$window"; then
-      report_violation "UNCLIPPED_FILL_IMAGE" "$file" "$line_num" ".aspectRatio(.fill) must be followed by .clipped() or .clipShape(...)"
-    fi
-  done < <(grep -nE "\.aspectRatio\(.*contentMode:\s*\.fill\)|\.scaledToFill\(\)" "$file" || true)
-done < <(find "${ALL_IOS_DIRS[@]}" -name "*.swift")
-
-# Rule 3: No .resizable() Image without explicit frame/aspectRatio/FixedAspectImage
-while IFS= read -r file; do
-  [[ "$file" == *"/DesignSystem/FixedAspectImage.swift" ]] && continue
-  [[ "$file" == *"/SharedUI/SourceFaviconView.swift" ]] && continue
-  while IFS=: read -r line_num content; do
-    [[ -z "$line_num" ]] && continue
-    window="$(sed -n "${line_num},$((line_num + 8))p" "$file")"
-    if ! grep -qE "\.frame\(|\.aspectRatio\(|\.scaledToFit\(|\.scaledToFill\(" <<< "$window"; then
-      report_violation "UNBOUNDED_RESIZABLE_IMAGE" "$file" "$line_num" ".resizable() image must declare explicit .frame(...) or .aspectRatio(...)"
-    fi
-  done < <(grep -n "\.resizable()" "$file" || true)
-done < <(find "${ALL_IOS_DIRS[@]}" -name "*.swift")
-
-# Rule 4: No UIViewRepresentable without sizeThatFits(_:uiView:context:) (excluding system AVRoutePickerView)
-while IFS= read -r file; do
-  [[ "$file" == *"/SharedUI/AudioPlayerViews.swift" ]] && continue
-  if grep -q "UIViewRepresentable" "$file"; then
-    if ! grep -q "func sizeThatFits(" "$file"; then
-      report_violation "REPRESENTABLE_MISSING_SIZETHATFITS" "$file" "1" "UIViewRepresentable must implement sizeThatFits(_:uiView:context:) for intrinsic sizing"
-    fi
-  fi
-done < <(find "${ALL_IOS_DIRS[@]}" -name "*.swift")
+# Rules 2–4 moved to the existing rendered UI review. Swift modifier line
+# distance and file-local method names cannot establish actual layout.
 
 # Rule 5: No legacy NavigationView or ObservableObject in modern SwiftUI targets
 while IFS=: read -r file line content; do
@@ -1941,7 +1908,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (69 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

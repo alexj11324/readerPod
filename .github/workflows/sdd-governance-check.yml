@@ -136,16 +136,14 @@ jobs:
           done
           echo "All feature spec directories validated."
 
-      - name: Check PR traceability (SDD Track or Lightweight Track)
+      - name: Check PR traceability
         if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/')
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          if echo "$PR_BODY" | grep -qiE '(specs/[0-9]{3}-|Lightweight Track)'; then
-            echo "PR declares either a feature spec link or the Lightweight Track."
-          else
-            echo "ERROR: PR description must either link a feature spec under specs/###-*/ or explicitly select the Lightweight Track."
+          if ! grep -qiE 'specs/[0-9]{3}-|(^|[[:space:](`])#[1-9][0-9]*\b|github\.com/alexj11324/readerPod/issues/[1-9][0-9]*\b|\[x\][[:space:]]+[*]*Lightweight Track' <<< "$PR_BODY"; then
+            echo "::error::Link the relevant issue or feature spec, or select the Lightweight Track for isolated changes."
             exit 1
           fi
 

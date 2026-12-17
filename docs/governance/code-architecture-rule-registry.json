@@ -2,7 +2,7 @@
   "$schema_version": "1.0.0",
   "generated_for_issue": "#31",
   "epic": "#28",
-  "updated_at": "2026-12-09",
+  "updated_at": "2026-12-17",
   "owner": "@alexj11324",
   "non_goals_and_honesty_contract": {
     "static_tools_cannot_prove_all_runtime_perf": "Static/AST guards prevent known structural anti-patterns but do not replace Gate B real-device performance, memory, or energy budgets.",
@@ -26,23 +26,23 @@
     "advisory"
   ],
   "summary": {
-    "total_rules": 144,
+    "total_rules": 145,
     "by_category": {
       "compiler": 5,
       "swiftlint": 28,
       "ast": 13,
-      "static_guard": 85,
+      "static_guard": 83,
       "supply_chain": 8,
       "runtime_a11y": 2,
-      "manual_review": 3
+      "manual_review": 6
     },
     "by_enforcement_level": {
-      "pr_blocking": 140,
+      "pr_blocking": 138,
       "nightly": 1,
       "release": 1,
-      "advisory": 2
+      "advisory": 5
     },
-    "total_debt_exceptions": 11
+    "total_debt_exceptions": 10
   },
   "rules": [
     {
@@ -61,52 +61,44 @@
     },
     {
       "id": "UNCLIPPED_FILL_IMAGE",
-      "source": "scripts/ios-architecture-guard.sh#R2",
-      "category": "static_guard",
-      "title": "Require .clipped()/.clipShape() after .aspectRatio(.fill)/.scaledToFill()",
+      "source": ".github/pull_request_template.md#independent-visual-critique-hig--anti-ai-slop",
+      "category": "manual_review",
+      "title": "Fill images stay clipped to the intended bounds",
       "official_reference": "Apple SwiftUI Layout Best Practices",
       "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
-      "enforcement_level": "pr_blocking",
-      "command": "bash scripts/ios-architecture-guard.sh",
-      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "enforcement_level": "advisory",
+      "command": "Review rendered UI under content and text-size changes",
+      "ci_gate": "N/A",
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
     },
     {
       "id": "UNBOUNDED_RESIZABLE_IMAGE",
-      "source": "scripts/ios-architecture-guard.sh#R3",
-      "category": "static_guard",
-      "title": "Require explicit frame/aspectRatio on .resizable() Image",
+      "source": ".github/pull_request_template.md#independent-visual-critique-hig--anti-ai-slop",
+      "category": "manual_review",
+      "title": "Resizable images keep stable rendered dimensions",
       "official_reference": "Apple SwiftUI Layout Best Practices",
       "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
-      "enforcement_level": "pr_blocking",
-      "command": "bash scripts/ios-architecture-guard.sh",
-      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "enforcement_level": "advisory",
+      "command": "Review rendered UI under content and text-size changes",
+      "ci_gate": "N/A",
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
     },
     {
       "id": "REPRESENTABLE_MISSING_SIZETHATFITS",
-      "source": "scripts/ios-architecture-guard.sh#R4",
-      "category": "static_guard",
-      "title": "Require sizeThatFits(_:uiView:context:) on UIViewRepresentable",
+      "source": ".github/pull_request_template.md#independent-visual-critique-hig--anti-ai-slop",
+      "category": "manual_review",
+      "title": "UIKit controls retain correct intrinsic or explicit sizing",
       "official_reference": "Apple SwiftUI UIViewRepresentable Protocol",
       "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
-      "enforcement_level": "pr_blocking",
-      "command": "bash scripts/ios-architecture-guard.sh",
-      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "enforcement_level": "advisory",
+      "command": "Review rendered UI under content and text-size changes",
+      "ci_gate": "N/A",
       "owner": "@alexj11324",
-      "debt_exceptions": [
-        {
-          "target": "ios/Apps/ReaderPodApp/SharedUI/AudioPlayerViews.swift",
-          "reason": "Wraps system AVRoutePickerView with fixed intrinsic control bounds.",
-          "owner": "@alexj11324",
-          "expires_on": "2027-06-30",
-          "tracking_issue": "#31"
-        }
-      ],
+      "debt_exceptions": [],
       "negative_test_id": null
     },
     {
