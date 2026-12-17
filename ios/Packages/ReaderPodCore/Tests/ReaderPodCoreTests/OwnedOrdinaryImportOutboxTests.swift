@@ -2,16 +2,18 @@ import Foundation
 import Testing
 @testable import ReaderPodCore
 
+private let ordinaryFixtureDate = Date(timeIntervalSince1970: 1_765_000_000)
+
 @Test func ordinaryImportOutboxNeverAdoptsLegacyOrReconcilesByURL() throws {
     let db = try ReaderPodDatabase.inMemory()
     let queue = OwnedOrdinaryImportOutbox(database: db)
     let ownerA = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "issuer-a/subject-a"))
     let ownerB = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "issuer-a/subject-b"))
     let sameURL = "https://example.org/same"
-    let legacy = PendingImportRecord(idempotencyKey: "legacy-key", submittedURL: sameURL, savedVia: "manual")
+    let legacy = PendingImportRecord(idempotencyKey: "legacy-key", submittedURL: sameURL, savedVia: "manual", createdAt: ordinaryFixtureDate)
     try db.enqueuePendingImport(legacy)
-    let a = PendingImportRecord(idempotencyKey: "original-a-key", submittedURL: sameURL, savedVia: "manual", note: "A")
-    let b = PendingImportRecord(idempotencyKey: "original-b-key", submittedURL: sameURL, savedVia: "manual", note: "B")
+    let a = PendingImportRecord(idempotencyKey: "original-a-key", submittedURL: sameURL, savedVia: "manual", note: "A", createdAt: ordinaryFixtureDate)
+    let b = PendingImportRecord(idempotencyKey: "original-b-key", submittedURL: sameURL, savedVia: "manual", note: "B", createdAt: ordinaryFixtureDate)
     try queue.enqueue(a, owner: ownerA)
     #expect(try queue.pending(owner: ownerB).isEmpty)
     try queue.enqueue(b, owner: ownerB)
@@ -30,9 +32,9 @@ import Testing
     let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
     let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
     let key = "same-stable-key"
-    let original = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first A")
-    let other = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first B")
-    let attemptedReplacement = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/changed")
+    let original = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first A", createdAt: ordinaryFixtureDate)
+    let other = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first B", createdAt: ordinaryFixtureDate)
+    let attemptedReplacement = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/changed", createdAt: ordinaryFixtureDate)
     try queue.enqueue(original, owner: a)
     try queue.enqueue(other, owner: b)
     #expect(throws: (any Error).self) { try queue.enqueue(attemptedReplacement, owner: a) }
@@ -46,7 +48,7 @@ import Testing
     let queue = OwnedOrdinaryImportOutbox(database: db)
     let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
     let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
-    let row = PendingImportRecord(idempotencyKey: "original-key", submittedURL: "https://example.org/same", note: "Private")
+    let row = PendingImportRecord(idempotencyKey: "original-key", submittedURL: "https://example.org/same", note: "Private", createdAt: ordinaryFixtureDate)
     try queue.enqueue(row, owner: a)
     try queue.enqueue(row, owner: b)
     #expect(try queue.recordReceipt("remote-a", for: row.idempotencyKey, owner: a))
@@ -63,9 +65,9 @@ import Testing
     let path = dir.appendingPathComponent("outbox.sqlite").path
     let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
     let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
-    let one = PendingImportRecord(idempotencyKey: "alice-original", submittedURL: "https://example.org/same", savedVia: "manual")
-    let two = PendingImportRecord(idempotencyKey: "bob-original", submittedURL: one.submittedURL, savedVia: "manual")
-    let legacy = PendingImportRecord(idempotencyKey: "legacy-original", submittedURL: one.submittedURL, savedVia: "manual")
+    let one = PendingImportRecord(idempotencyKey: "alice-original", submittedURL: "https://example.org/same", savedVia: "manual", createdAt: ordinaryFixtureDate)
+    let two = PendingImportRecord(idempotencyKey: "bob-original", submittedURL: one.submittedURL, savedVia: "manual", createdAt: ordinaryFixtureDate)
+    let legacy = PendingImportRecord(idempotencyKey: "legacy-original", submittedURL: one.submittedURL, savedVia: "manual", createdAt: ordinaryFixtureDate)
     do {
         let db = try ReaderPodDatabase.atPath(path)
         let queue = OwnedOrdinaryImportOutbox(database: db)

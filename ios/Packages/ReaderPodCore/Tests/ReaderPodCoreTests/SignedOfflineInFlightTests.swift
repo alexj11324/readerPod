@@ -2,6 +2,8 @@ import Foundation
 import Testing
 @testable import ReaderPodCore
 
+private let inFlightFixtureDate = Date(timeIntervalSince1970: 1_765_000_000)
+
 private actor SwitchingAccount {
     var current: String? = "alice-session-1"
     var executed: [String] = []
@@ -56,7 +58,7 @@ struct SignedOfflineInFlightTests {
         let owner = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/alice"))
         do {
             let queue = OwnedOrdinaryImportOutbox(database: db)
-            let row = PendingImportRecord(idempotencyKey: "alice-intent-01", submittedURL: "https://fixture.example/same")
+            let row = PendingImportRecord(idempotencyKey: "alice-intent-01", submittedURL: "https://fixture.example/same", createdAt: inFlightFixtureDate)
             try queue.enqueue(row, owner: owner)
             await accounts.switchTo("alice-session-2")
             let resumed = LeaseBoundOfflineImport(
@@ -78,8 +80,8 @@ func lateSuccessCannotCrossOrdinaryAccount() async throws {
     let queue = OwnedOrdinaryImportOutbox(database: db)
     let alice = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/alice"))
     let bob = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/bob"))
-    let a = PendingImportRecord(idempotencyKey: "alice-intent-01", submittedURL: "https://fixture.example/same")
-    let b = PendingImportRecord(idempotencyKey: "bob-intent-01", submittedURL: a.submittedURL, note: "Bob note")
+    let a = PendingImportRecord(idempotencyKey: "alice-intent-01", submittedURL: "https://fixture.example/same", createdAt: inFlightFixtureDate)
+    let b = PendingImportRecord(idempotencyKey: "bob-intent-01", submittedURL: a.submittedURL, note: "Bob note", createdAt: inFlightFixtureDate)
     try queue.enqueue(a, owner: alice)
     try queue.enqueue(b, owner: bob)
     let accounts = SwitchingAccount()
