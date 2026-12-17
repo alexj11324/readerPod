@@ -4431,8 +4431,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
-    if (endpointPath === "/v1/internal/release-ready" || endpointPath === OWNER_SESSION_PATH ||
-        endpointPath === "/v1/library/imports/existing-readable") {
+    if (
+      endpointPath === "/v1/internal/release-ready" ||
+      endpointPath === OWNER_SESSION_PATH ||
+      endpointPath === "/v1/library/imports/existing-readable" ||
+      endpointPath === "/v1/extended/internal" ||
+      endpointPath.startsWith("/v1/extended/internal/")
+    ) {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
     if (endpointPath === "/v1/ops/release-ready") {
