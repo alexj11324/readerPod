@@ -4,6 +4,12 @@ This file is the primary runtime instruction manual for coding agents working in
 
 **Project skills:** Load only the task-relevant [pinned skills](.agents/skills/README.md). Treat their commands as examples, not authority to access secrets, send feedback, change tools or dependencies, or bypass ReaderPod’s local test scope and protected CI/release gates. Use this repo’s existing Django API and pinned Wrangler conventions; do not migrate or redeploy because an upstream skill suggests it.
 
+## Deliver the verified outcome
+
+- Start from the requested user outcome and its measurable acceptance criteria. Change the smallest shared cause; keep the governing product, access, licensing, and release boundaries intact.
+- Carry the work through applicable verification and formal review rather than treating a plan, an intermediate checkpoint, a compile, or green CI as delivery. Report the exact commit, commands and observed results, what remains untested, and any actual blocker. A local or synthetic pass is not a native, provider, or production pass.
+- Use the ordinary protected GitHub path. Commit every publishable checkpoint and promptly push it to the authorized isolated work branch; include reviewable evidence. A checkpoint is not permission to merge, release, or stop. If blocked, keep the verified work resumable without skipping a required gate.
+
 ## 1. Product Positioning & Non-Negotiable Boundaries
 
 - **Matter-First & Canonical Naming**: ReaderPod is a Matter-first global content discovery, cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture), AI TTS, and **Folio** (our built-in AI reading assistant — ALWAYS name files, symbols, prompts, and user-facing copy `Folio*` / `Folio`, NEVER legacy `Co-Reader` / `CoReader`) product ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)). EPUB is a P1 supplement and MUST NOT block the article-first MVP.
@@ -41,32 +47,13 @@ ReaderPod uses official **GitHub Spec Kit `v1.4.8`** (MIT License) as an enginee
 ### Spec-First Change Rule
 When product or technical requirements change, **update `spec.md` and acceptance criteria FIRST**, then update `plan.md`, `contracts/`, `tasks.md`, and finally code.
 
-## 3. Repository Layout
+## 3. Repository Map
 
-```text
-.
-├── .agents/skills/speckit-*     # Official Spec Kit v1.4.8 agent skills (agy integration)
-├── .specify/
-│   ├── memory/constitution.md   # Binding project constitution (v1.0.0)
-│   ├── scripts/bash/            # Spec Kit helper scripts (resolve-template, create-new-feature, etc.)
-│   ├── templates/               # Official spec/plan/tasks/checklist/constitution templates
-│   └── integration.json         # Pinned integration state (agy, v1.4.8)
-├── docs/
-│   ├── architecture/governance.md  # Module ownership, contracts, migrations, privacy zones
-│   └── adr/                     # Architecture Decision Records (0000-template, 0001, 0002, ...)
-├── specs/
-│   ├── ROADMAP.md               # Issue #1 breakdown into 7 verifiable specs (001–007)
-│   └── 001-article-import-and-library/  # End-to-end P0 SDD walkthrough artifacts
-├── .github/
-│   ├── pull_request_template.md # PR governance & evidence checklist
-│   └── workflows/sdd-governance-check.yml  # Lightweight SDD & hygiene CI gate
-├── AGENTS.md                    # This file
-└── README.md                    # Project overview & reproducible Spec Kit setup
-```
+Use the [roadmap](specs/ROADMAP.md) to find the governing spec, the [architecture guide](docs/architecture/governance.md) for module boundaries, the [ADRs](docs/adr/) for decisions, and the [PR template](.github/pull_request_template.md) for required evidence.
 
 ## 4. How to Start a New Feature
 
-1. Check `specs/ROADMAP.md` for feature priority, dependencies, and open ADRs.
+1. Check the governing roadmap, spec and ADRs.
 2. **Dedicated Git Worktree & Single-Task Branch (MANDATORY)**: Every new feature, bugfix, or independent task MUST start in its own isolated `git worktree` and dedicated branch created from `origin/main`:
    ```bash
    git fetch origin main
@@ -75,9 +62,8 @@ When product or technical requirements change, **update `spec.md` and acceptance
    - **Xcode worktree builds (binding):** Use `scripts/readerpod-xcodebuild.sh` for local ReaderPod Xcode builds. Keep `DerivedData/` inside the current worktree; share only the per-user Xcode CAS using native Swift/Clang prefix mappings, including the worktree root. See [build and cache verification](docs/architecture/xcode-worktree-cache.md).
    - **One task = one worktree = one branch = one PR.** Never mix unrelated tasks in the same branch or worktree, never push unrelated fixes onto another open PR's branch, and never share a working tree across concurrent agents/sessions.
    - Remove the temporary worktree (`git worktree remove <worktree-path>`) once its PR is merged.
-3. Run the formal SDD flow via your coding agent starting with `/speckit-specify`, followed by `/speckit-clarify` -> `/speckit-plan` -> `/speckit-checklist` -> `/speckit-tasks` -> `/speckit-analyze`.
-4. Complete any required Phase 0 spikes and ADRs in `docs/adr/` before `/speckit-implement`.
-5. Execute `verification-plan.md` locally on real iOS/iPadOS simulators/devices and staging/local backend before opening a PR.
+3. Follow §2 (including required Phase 0 spikes and ADRs before implementation), or choose the Lightweight Track only when §5 permits it.
+4. Run the applicable verification plan locally before opening a PR. At this stage, run Worker, Django, and PostgreSQL development and verification in an authorized isolated Linux workspace; native Xcode, simulator, and device validation stay on the approved Apple host. A Linux result does not replace native evidence.
 
 ## 5. Lightweight Track (Docs & Small Fixes)
 
@@ -89,12 +75,11 @@ Pure documentation edits, typo fixes, dependency bumps without behavior changes,
 ## 6. Non-Skippable Quality Gates
 
 1. **Constitution & ADR Compliance**: Zero AWS, zero cross-platform UI frameworks, zero paywall bypassing, and clear separation of decided baseline vs. unverified candidates.
-2. **Worktree & Branch Isolation (MANDATORY)**: Every new feature, bugfix, or independent doc/infra change MUST be developed in its own dedicated `git worktree` + dedicated branch off `origin/main` (see §4). Working on unrelated tasks in the same branch or pushing unrelated commits to another open PR's branch is forbidden.
-3. **Traceability**: Every feature PR links to `specs/###-*/spec.md`, `plan.md`, `tasks.md`, and `verification-plan.md` (or declares Lightweight Track).
-4. **Local Real Acceptance Before CI**: For UI/E2E features, verify on real iPhone & iPad simulators/devices with real English long-form articles, failure paths, and screenshots/recordings. Compile-only or mock screenshots never substitute for real acceptance.
-5. **Repository Hygiene**: Never commit secrets, `.env` files, local caches, or hardcoded local machine paths (`/Users/...`, `/home/...`).
-6. **Non-Interactive Commands**: All shell commands executed by agents MUST be 100% non-interactive (no PTY prompts).
-7. **Simulator Inspection & Figma 1:1 Visual Audit Discipline (MANDATORY)**:
+2. **Traceability**: Every feature PR links to `specs/###-*/spec.md`, `plan.md`, `tasks.md`, and `verification-plan.md` (or declares Lightweight Track).
+3. **Local Real Acceptance Before CI**: For UI/E2E features, verify on real iPhone & iPad simulators/devices with real English long-form articles, failure paths, and screenshots/recordings. Compile-only or mock screenshots never substitute for real acceptance.
+4. **Repository Hygiene**: Never commit secrets, `.env` files, local caches, or hardcoded local machine paths (`/Users/...`, `/home/...`).
+5. **Non-Interactive Commands**: All shell commands executed by agents MUST be 100% non-interactive (no PTY prompts).
+6. **Simulator Inspection & Figma 1:1 Visual Audit Discipline (MANDATORY)**:
    - **Zero Kill-and-Restart Loops**: NEVER run `xcrun simctl terminate` + `xcrun simctl launch` in a loop to capture multiple screens. Launch `app.readerpod.ios` **once**, then switch screens in-process on the live running app via `scripts/sim-capture.sh <udid> <out_dir> <screens...>` (Darwin notification `app.readerpod.debug.navigate` — zero alerts, zero restarts). Only terminate/relaunch after a fresh `xcodebuild` binary install.
    - **Full Figma 1:1 Coverage (Never Subset-Audit)**: Visual parity audits MUST enumerate **all pages** in Figma (`JS5EViwJvH8J0uUVNWff23`, including Profile sub-screens `06A`/`06B`/`06C`/`06D`/`06E`, `04B`, `02A–02C`, `03A–03F`, `05`), fetch the actual Figma PNG via `figma_figma:get_screenshot`, and inspect side-by-side against live Simulator PNGs. Never report PASS from a partial screen subset or memory.
    - **Real Content First**: Never leave hardcoded fake/placeholder articles as the primary user-visible demo when real extracted articles from the live backend/feed can be displayed.
