@@ -210,15 +210,16 @@ public struct DiscoverView: View {
             .refreshable {
                 guard let lease, lease == store.currentDiscoverLease else { return }
                 let previousLead = visibleTopPicks.first?.id
-                if rotationLease != lease {
-                    rotationLease = lease
-                    previousLeads = []
+                await store.fetchDiscoverFromCloud(forceRefresh: true) {
+                    if rotationLease != lease {
+                        rotationLease = lease
+                        previousLeads = []
+                    }
+                    if let previousLead {
+                        previousLeads = Array((previousLeads + [previousLead]).suffix(2))
+                    }
+                    failedCoverCardIDs.removeAll()
                 }
-                if let previousLead {
-                    previousLeads = Array((previousLeads + [previousLead]).suffix(2))
-                }
-                failedCoverCardIDs.removeAll()
-                await store.fetchDiscoverFromCloud(forceRefresh: true)
                 guard !Task.isCancelled, lease == store.currentDiscoverLease else { return }
                 if store.hasCurrentDiscoverFeedLease, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)

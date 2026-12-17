@@ -15,6 +15,7 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         var errors: [String] = []
         var leads: [String] = []
         var forceRefreshValues: [Bool] = []
+        var refreshCommits = 0
         @ObservationIgnored var refresh: (@MainActor () async -> Void)?
         private var pending: [String: CheckedContinuation<LiveDiscoverFeedResponse?, Never>] = [:]
 
@@ -65,7 +66,8 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         store.discoverHomeTransport = { _, forceRefresh, lease in
             XCTAssertEqual(lease, model.lease)
             model.forceRefreshValues.append(forceRefresh)
-            // One fixed response: the fixture never rotates or replaces titles for the view.
+            if model.forceRefreshValues.count == 2 { return nil }
+            // One fixed success response: the fixture never rotates or replaces titles for the view.
             return fixed
         }
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -78,13 +80,41 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         try await waitUntil { model.refresh != nil && model.leads.last == titles[0] }
         let refresh = try XCTUnwrap(model.refresh)
         await refresh()
+        XCTAssertEqual(model.leads.last, titles[0], "A failed refresh cannot rotate the previously visible lead")
+        XCTAssertEqual(store.liveDiscoverSections.first?.items.map(\.title), titles)
+        XCTAssertNotNil(store.discoverErrorMessage)
+        await refresh()
         try await waitUntil { model.leads.last == titles[1] }
         await refresh()
         try await waitUntil { model.leads.last == titles[2] }
-        XCTAssertEqual(model.forceRefreshValues, [false, true, true])
+        XCTAssertEqual(model.forceRefreshValues, [false, true, true, true])
         XCTAssertEqual(Set(model.leads), Set(titles))
         XCTAssertEqual(store.liveDiscoverSections.first?.items.map(\.title), titles,
                        "Rotation changes the presentation lead, not the backend eligibility or membership")
+    }
+
+    func testCancelledExplicitRefreshKeepsLastVerifiedSameSessionSlate() async throws {
+        let model = Fixture()
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.discoverLeaseSource = { model.lease }
+        store.discoverHomeTransport = { _, _, _ in self.response("retained-unread") }
+        await store.fetchDiscoverFromCloud()
+        store.discoverHomeTransport = { _, forceRefresh, lease in
+            XCTAssertTrue(forceRefresh)
+            return await model.fetch(for: lease.subject)
+        }
+        let refresh = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true) { model.refreshCommits += 1 }
+        }
+        defer { model.release("synthetic-a", with: nil) }
+        try await waitUntil { model.started == ["synthetic-a"] }
+        refresh.cancel()
+        model.release("synthetic-a", with: response("cancelled-new-card"))
+        await refresh.value
+        XCTAssertEqual(model.refreshCommits, 0)
+        XCTAssertEqual(store.visibleLiveDiscoverSections.first?.items.map(\.title), ["retained-unread"])
+        XCTAssertNil(store.discoverErrorMessage)
+        XCTAssertFalse(store.isLoadingDiscover)
     }
 
     private func response(_ title: String) -> LiveDiscoverFeedResponse {

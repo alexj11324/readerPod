@@ -881,14 +881,19 @@ public final class ReaderPodAppStore {
         }
     }
 
-    public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
+    public func fetchDiscoverFromCloud(
+        forceRefresh: Bool = false, onCommit: (@MainActor () -> Void)? = nil
+    ) async {
         let requestID = UUID()
         discoverFeedRequestID = requestID
         let lease = currentDiscoverLease
+        let preserveCurrent = forceRefresh && lease != nil && discoverFeedLease == lease
         discoverFeedLease = lease
-        // Cached cards cannot attest the signed account's current completions.
-        liveDiscoverSections = []
-        discoverCatalog = []
+        // Never show an unverified cache on first render or after a session switch.
+        if !preserveCurrent {
+            liveDiscoverSections = []
+            discoverCatalog = []
+        }
         discoverErrorMessage = nil
         isLoadingDiscover = lease != nil
         guard let lease else { return }
@@ -900,6 +905,8 @@ public final class ReaderPodAppStore {
         let currentLease = currentDiscoverLease
         guard discoverFeedRequestID == requestID, currentLease == lease, !Task.isCancelled else { return }
         if let liveResponse = LiveDiscoverService.feedForCurrentLease(response, expected: lease, current: currentLease) {
+            // Presentation state and the fresh, verified slate commit together on MainActor.
+            onCommit?()
             applyLiveDiscoverResponse(liveResponse)
         } else {
             discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
@@ -927,7 +934,6 @@ public final class ReaderPodAppStore {
 
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
-        guard !mapped.liveSections.isEmpty else { return }
         let allCards = mapped.liveSections.flatMap(\.items)
         // Immediately hydrate Frame-0 author avatars & registry IDs for every Discover card.
         AuthorDirectory.hydrateDiscoverCards(allCards)
