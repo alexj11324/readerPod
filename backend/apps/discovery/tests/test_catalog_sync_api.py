@@ -2454,7 +2454,8 @@ def test_source_directory_bounds_author_and_substack_lookups_while_keeping_colli
         response = catalog_sync_client.get("/discover/catalog/source-directory", headers=_AUTH)
 
     assert response.status_code == 200
-    assert len(queries) <= 3
+    # 1 operating_policy PK read (#301) + 1 DiscoverySource query + 2 bounded IN lookups (#292)
+    assert len(queries) <= 4
     author_sql = next(q["sql"] for q in queries if "discovery_author_profile" in q["sql"])
     assert " IN (" in author_sql
     by_domain = {row["domain"]: row for row in response.json()["sources"]}
