@@ -191,19 +191,62 @@ public struct MainTabView: View {
 
 struct SignInSheet: View {
     private enum AuthAction { case apple, google, sendCode, verifyCode }
+    private enum FocusField: Hashable { case email, otp }
+    private enum AuthButtonStyle {
+        case applePrimary
+        case primaryAction(isReady: Bool)
+        case secondary
+        case secondaryDeferred
+    }
+
+    private struct AuthButtonBorder {
+        let color: Color
+        let width: CGFloat
+    }
+
+    private struct AuthButtonAppearance {
+        let foreground: Color
+        let background: Color
+        let border: AuthButtonBorder?
+    }
+
+    private static let defaultCompactSheetHeight: CGFloat = 560
+    private static let maximumCompactSheetHeight: CGFloat = 720
+    private static let sheetChromeAndSafeAreaAllowance: CGFloat = 108
+
     @Bindable var store: ReaderPodAppStore
     var reauthenticate: Bool = false
     var onSignedIn: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @FocusState private var focusedField: FocusField?
     @State private var emailInput: String = ""
     @State private var otpCode: String = ""
     @State private var emailFlow: ClerkEmailFlow? = nil
     @State private var activeAction: AuthAction? = nil
     @State private var lastFailedAction: AuthAction? = nil
     @State private var alertPresentation: AccountErrorPresentation? = nil
+    @State private var measuredContentHeight: CGFloat = 0
+    @State private var selectedDetent: PresentationDetent = .height(SignInSheet.defaultCompactSheetHeight)
 
     private var isBusy: Bool { activeAction != nil }
     private var trimmedEmail: String { emailInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedOTP: String { otpCode.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var compactDetent: PresentationDetent {
+        .height(Self.resolvedCompactHeight(for: measuredContentHeight))
+    }
+
+    private var hairlineBorderWidth: CGFloat {
+        colorSchemeContrast == .increased ? DesignTokens.Border.highContrast : DesignTokens.Border.hairline
+    }
+
+    private static func resolvedCompactHeight(for contentHeight: CGFloat) -> CGFloat {
+        guard contentHeight > 0 else { return defaultCompactSheetHeight }
+        let fitted = ceil(contentHeight + sheetChromeAndSafeAreaAllowance)
+        return min(max(fitted, defaultCompactSheetHeight), maximumCompactSheetHeight)
+    }
 
     var body: some View {
         NavigationStack {
@@ -214,48 +257,104 @@ struct SignInSheet: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+                            .accessibilityHidden(true)
                         Text(reauthenticate ? "Verify Your Identity" : "Sign in to ReaderPod")
                             .font(DesignTokens.Typography.sectionHeader)
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text(
                             reauthenticate
                                 ? "Sign in again to confirm this account change."
                                 : "Sync your library, highlights, and reading progress across devices."
                         )
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .multilineTextAlignment(.center)
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, DesignTokens.Spacing.sm)
+                    .padding(.top, DesignTokens.Spacing.xs)
 
                     if emailFlow == nil {
                         VStack(spacing: DesignTokens.Spacing.sm) {
-                            authProviderButton(action: .apple, title: "Continue with Apple", isPrimary: true) {
+                            authProviderButton(
+                                action: .apple,
+                                title: "Continue with Apple",
+                                style: .applePrimary
+                            ) {
                                 Image(systemName: "apple.logo").font(.body.weight(.semibold))
                             }
-                            authProviderButton(action: .google, title: "Continue with Google", isPrimary: false) {
+                            .accessibilityIdentifier("signin.apple")
+
+                            authProviderButton(
+                                action: .google,
+                                title: "Continue with Google",
+                                style: .secondary
+                            ) {
                                 Image("BrandGoogle").resizable().scaledToFit().frame(width: 18, height: 18)
                             }
+                            .accessibilityIdentifier("signin.google")
                         }
 
                         HStack(spacing: DesignTokens.Spacing.sm) {
-                            Rectangle().fill(Color.secondary.opacity(0.25)).frame(height: 0.5)
-                            Text("or").font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary)
-                            Rectangle().fill(Color.secondary.opacity(0.25)).frame(height: 0.5)
+                            Rectangle()
+                                .fill(Color.secondary.opacity(0.25))
+                                .frame(height: 0.5)
+                                .accessibilityHidden(true)
+                            Text("or")
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            Rectangle()
+                                .fill(Color.secondary.opacity(0.25))
+                                .frame(height: 0.5)
+                                .accessibilityHidden(true)
                         }
 
                         VStack(spacing: DesignTokens.Spacing.sm) {
                             TextField("Email address", text: $emailInput)
-                                .textContentType(.emailAddress).keyboardType(.emailAddress)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .submitLabel(.continue).onSubmit { run(.sendCode) }
-                                .padding(.horizontal, 14).frame(minHeight: 46)
-                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            authProviderButton(action: .sendCode, title: "Continue with Email", isPrimary: false) {
+                                .textContentType(.emailAddress)
+                                .keyboardType(.emailAddress)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.continue)
+                                .focused($focusedField, equals: .email)
+                                .onSubmit { run(.sendCode) }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 48)
+                                .background(
+                                    Color(uiColor: .tertiarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                                        .strokeBorder(
+                                            focusedField == .email
+                                                ? DesignTokens.Colors.textPrimary.opacity(0.45)
+                                                : DesignTokens.Colors.hairlineBorder(
+                                                    for: colorScheme,
+                                                    contrast: colorSchemeContrast
+                                                ),
+                                            lineWidth: focusedField == .email ? 1.25 : hairlineBorderWidth
+                                        )
+                                )
+                                .accessibilityIdentifier("signin.emailField")
+
+                            authProviderButton(
+                                action: .sendCode,
+                                title: "Continue with Email",
+                                style: trimmedEmail.isEmpty ? .secondaryDeferred : .secondary,
+                                onTapOverride: trimmedEmail.isEmpty ? { focusedField = .email } : nil
+                            ) {
                                 Image(systemName: "envelope.fill").font(.subheadline.weight(.semibold))
                             }
-                            .disabled(trimmedEmail.isEmpty || isBusy)
+                            .accessibilityIdentifier("signin.emailSubmit")
+                            .accessibilityHint(
+                                trimmedEmail.isEmpty
+                                    ? "Focuses the email address field"
+                                    : "Sends a 6-digit verification code to your email"
+                            )
+                            .animation(.smooth(duration: 0.18), value: trimmedEmail.isEmpty)
                         }
                     } else {
                         VStack(spacing: DesignTokens.Spacing.md) {
@@ -263,27 +362,79 @@ struct SignInSheet: View {
                                 .font(DesignTokens.Typography.subheadline)
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
                             TextField("6-digit code", text: $otpCode)
-                                .keyboardType(.numberPad).textContentType(.oneTimeCode)
-                                .padding(.horizontal, 14).frame(minHeight: 46)
-                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            authProviderButton(action: .verifyCode, title: "Verify & Sign In", isPrimary: true) {
+                                .keyboardType(.numberPad)
+                                .textContentType(.oneTimeCode)
+                                .submitLabel(.done)
+                                .focused($focusedField, equals: .otp)
+                                .onSubmit {
+                                    if !trimmedOTP.isEmpty {
+                                        run(.verifyCode)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 48)
+                                .background(
+                                    Color(uiColor: .tertiarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                                        .strokeBorder(
+                                            focusedField == .otp
+                                                ? DesignTokens.Colors.textPrimary.opacity(0.45)
+                                                : DesignTokens.Colors.hairlineBorder(
+                                                    for: colorScheme,
+                                                    contrast: colorSchemeContrast
+                                                ),
+                                            lineWidth: focusedField == .otp ? 1.25 : hairlineBorderWidth
+                                        )
+                                )
+                                .accessibilityIdentifier("signin.otpField")
+
+                            authProviderButton(
+                                action: .verifyCode,
+                                title: "Verify & Sign In",
+                                style: .primaryAction(isReady: !trimmedOTP.isEmpty),
+                                onTapOverride: trimmedOTP.isEmpty ? { focusedField = .otp } : nil
+                            ) {
                                 Image(systemName: "checkmark.shield").font(.subheadline.weight(.semibold))
                             }
-                            .disabled(otpCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
-                            Button("Use a Different Email") {
+                            .accessibilityIdentifier("signin.otpVerify")
+                            .animation(.smooth(duration: 0.18), value: trimmedOTP.isEmpty)
+
+                            Button {
                                 emailFlow = nil
                                 otpCode = ""
+                                focusedField = .email
+                            } label: {
+                                Text("Use a Different Email")
+                                    .font(DesignTokens.Typography.subheadline)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .font(DesignTokens.Typography.subheadline)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .frame(minHeight: 44)
+                            .buttonStyle(.plain)
+                            .disabled(isBusy)
                         }
                     }
                 }
                 .padding(.horizontal, DesignTokens.Spacing.xl)
-                .padding(.vertical, DesignTokens.Spacing.md)
+                .padding(.top, DesignTokens.Spacing.md)
+                .padding(.bottom, DesignTokens.Spacing.xxl)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { newHeight in
+                    guard newHeight > 0, abs(newHeight - measuredContentHeight) > 4 else { return }
+                    let wasCompact = selectedDetent != .large
+                    measuredContentHeight = newHeight
+                    if wasCompact {
+                        selectedDetent = .height(Self.resolvedCompactHeight(for: newHeight))
+                    }
+                }
             }
+            .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(reauthenticate ? "Verify Account" : "Sign In")
             .navigationBarTitleDisplayMode(.inline)
@@ -291,9 +442,16 @@ struct SignInSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([compactDetent, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(isBusy)
+        .onChange(of: focusedField) { _, newFocus in
+            if newFocus != nil {
+                withAnimation(.smooth(duration: 0.25)) {
+                    selectedDetent = .large
+                }
+            }
+        }
         .alert(
             alertPresentation?.title ?? "Sign In Failed",
             isPresented: Binding(get: { alertPresentation != nil }, set: { if !$0 { alertPresentation = nil } }),
@@ -309,28 +467,85 @@ struct SignInSheet: View {
     }
 
     private func authProviderButton<Icon: View>(
-        action: AuthAction, title: String, isPrimary: Bool, @ViewBuilder icon: () -> Icon
+        action: AuthAction,
+        title: String,
+        style: AuthButtonStyle,
+        onTapOverride: (() -> Void)? = nil,
+        @ViewBuilder icon: () -> Icon
     ) -> some View {
-        Button { run(action) } label: {
+        let appearance = buttonAppearance(for: style)
+        return Button {
+            if let onTapOverride {
+                onTapOverride()
+            } else {
+                run(action)
+            }
+        } label: {
             HStack(spacing: 10) {
                 if activeAction == action {
-                    ProgressView().tint(isPrimary ? Color(uiColor: .systemBackground) : .primary)
+                    ProgressView().tint(appearance.foreground)
                 } else {
                     icon()
-                    Text(title).font(DesignTokens.Typography.subheadlineSemibold)
+                    Text(title)
+                        .font(DesignTokens.Typography.subheadlineSemibold)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .foregroundStyle(isPrimary ? Color(uiColor: .systemBackground) : DesignTokens.Colors.textPrimary)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background(isPrimary ? Color.primary : Color(.tertiarySystemFill), in: Capsule())
+            .foregroundStyle(appearance.foreground)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.vertical, DesignTokens.Spacing.sm)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(appearance.background, in: Capsule())
+            .overlay {
+                if let border = appearance.border {
+                    Capsule()
+                        .strokeBorder(border.color, lineWidth: border.width)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(isBusy)
+        .opacity(isBusy && activeAction != action ? 0.5 : 1.0)
+    }
+
+    private func buttonAppearance(for style: AuthButtonStyle) -> AuthButtonAppearance {
+        // Apple HIG Sign in with Apple contrast:
+        // Dark Mode -> crisp white fill with black Apple logo & label;
+        // Light Mode -> crisp black fill with white Apple logo & label.
+        let highContrastFill: Color = colorScheme == .dark ? .white : .black
+        let highContrastInk: Color = colorScheme == .dark ? .black : .white
+        let standardBorder = AuthButtonBorder(
+            color: DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
+            width: hairlineBorderWidth
+        )
+
+        switch style {
+        case .applePrimary, .primaryAction(isReady: true):
+            let border = colorSchemeContrast == .increased
+                ? AuthButtonBorder(color: highContrastInk.opacity(0.35), width: DesignTokens.Border.highContrast)
+                : nil
+            return AuthButtonAppearance(foreground: highContrastInk, background: highContrastFill, border: border)
+        case .secondary:
+            return AuthButtonAppearance(
+                foreground: DesignTokens.Colors.textPrimary,
+                background: Color(uiColor: .secondarySystemFill),
+                border: standardBorder
+            )
+        case .secondaryDeferred, .primaryAction(isReady: false):
+            return AuthButtonAppearance(
+                foreground: DesignTokens.Colors.textPrimary.opacity(colorScheme == .dark ? 0.78 : 0.72),
+                background: Color(uiColor: .tertiarySystemFill),
+                border: standardBorder
+            )
+        }
     }
 
     private func run(_ action: AuthAction) {
         guard !isBusy else { return }
+        if action == .apple || action == .google {
+            focusedField = nil
+        }
         if action == .sendCode, !isValidEmailAddress(trimmedEmail) {
             lastFailedAction = nil
             alertPresentation = AccountErrorPresentation(
@@ -351,6 +566,7 @@ struct SignInSheet: View {
                 case .sendCode:
                     emailFlow = try await LiveServicesManager.sendEmailCode(to: trimmedEmail, reauthenticate: reauthenticate)
                     otpCode = ""
+                    focusedField = .otp
                 case .verifyCode:
                     guard let flow = emailFlow else { return }
                     let cleanCode = otpCode.trimmingCharacters(in: .whitespacesAndNewlines)
