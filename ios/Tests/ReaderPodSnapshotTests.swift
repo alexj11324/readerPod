@@ -89,6 +89,25 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ]
     }
 
+    func testQueueProfileAvatarUsesOnlyTheActiveAccountsActualImage() throws {
+        let raw = "https://avatar.example.invalid/portrait"
+        let first = try XCTUnwrap(QueueProfilePortrait(subject: "a", userID: "a", hasImage: true, imageURL: raw))
+        let second = try XCTUnwrap(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: raw))
+        XCTAssertNotEqual(first, second, "Changing account must reset the image view's identity")
+        XCTAssertNil(QueueProfilePortrait(subject: nil, userID: "a", hasImage: true, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "a", hasImage: true, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: false, imageURL: raw))
+        XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: ""))
+
+        let portrait = makeDeterministicHeroImage(size: CGSize(width: 40, height: 40))
+        RemoteImageCache.shared.seedMemoryCache(portrait, for: first.url, maxPixelSize: 96)
+        for trait in multiTraitMatrix {
+            let photo = try renderSwiftUIView(QueueProfileLabel(portrait: first).labelStyle(.iconOnly), minHeight: 44, trait: trait)
+            let fallback = try renderSwiftUIView(QueueProfileLabel(portrait: nil).labelStyle(.iconOnly), minHeight: 44, trait: trait)
+            XCTAssertNotEqual(photo.pngData(), fallback.pngData(), trait.suffix)
+        }
+    }
+
     // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
 
     func testPaywallPreviewHandoffSectionSnapshot() throws {

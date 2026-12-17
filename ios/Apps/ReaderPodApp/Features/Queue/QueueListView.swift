@@ -222,7 +222,7 @@ public struct QueueListView: View {
                     Button {
                         store.isPresentingProfileSheet = true
                     } label: {
-                        Label("Profile", systemImage: "person")
+                        QueueProfileLabel(portrait: store.isAuthenticated ? .current : nil)
                     }
                     .accessibilityLabel("Profile and settings")
                 }
