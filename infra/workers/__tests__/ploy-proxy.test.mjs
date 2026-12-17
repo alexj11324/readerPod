@@ -74,20 +74,20 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
   assert.match(body, /href="https:\/\/getreaderpod\.app\/"/);
 });
 
-test("handlePloySiteProxy falls back to built-in legal page when Ploy upstream returns 502", async () => {
+test("handlePloySiteProxy falls back to built-in home page when Ploy upstream returns 502", async () => {
   const mockFetch = async () => new Response("Bad Gateway", { status: 502 });
-  const req = new Request("https://getreaderpod.app/terms", { method: "GET" });
+  const req = new Request("https://getreaderpod.app/", { method: "GET" });
   const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
   assert.equal(res.status, 200);
   const body = await res.text();
-  assert.match(body, /Terms of Service/);
+  assert.match(body, /ReaderPod/);
 });
 
-test("handlePloySiteProxy serves versioned /privacy disclosure directly for GET and HEAD even when origin is healthy", async () => {
+test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclosures directly for GET and HEAD even when origin is healthy", async () => {
   let originCalls = 0;
   const healthyOrigin = async () => {
     originCalls += 1;
-    return new Response("stale marketing privacy copy", { status: 200 });
+    return new Response("stale marketing Co-Reader copy", { status: 200 });
   };
 
   for (const path of ["/privacy", "/privacy/"]) {
@@ -106,16 +106,49 @@ test("handlePloySiteProxy serves versioned /privacy disclosure directly for GET 
     assert.match(body, /Google Vertex AI/);
     assert.match(body, /Saved private translations can remain/);
     assert.match(body, /cannot confirm end-to-end account deletion/);
-    assert.doesNotMatch(body, /stale marketing privacy copy/);
+    assert.doesNotMatch(body, /stale marketing Co-Reader copy/);
   }
 
-  const head = await handlePloySiteProxy(
-    new Request("https://getreaderpod.app/privacy", { method: "HEAD" }),
-    DEFAULT_PLOY_SITE_ORIGIN,
-    healthyOrigin
-  );
-  assert.equal(head.status, 200);
-  assert.match(head.headers.get("content-type") || "", /text\/html/);
-  assert.equal(await head.text(), "");
+  for (const path of ["/terms", "/terms/"]) {
+    const res = await handlePloySiteProxy(
+      new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      healthyOrigin
+    );
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.match(body, /Terms of Service/);
+    assert.match(body, /ReaderPod Plus/);
+    assert.match(body, /ReaderPod Pro/);
+    assert.match(body, /Folio/);
+    assert.doesNotMatch(body, /Co-Reader/i);
+    assert.doesNotMatch(body, /stale marketing Co-Reader copy/);
+  }
+
+  for (const path of ["/support", "/support/"]) {
+    const res = await handlePloySiteProxy(
+      new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      healthyOrigin
+    );
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.match(body, /Support/);
+    assert.match(body, /support@getreaderpod\.app/);
+    assert.match(body, /ReaderPod Plus/);
+    assert.doesNotMatch(body, /Co-Reader/i);
+    assert.doesNotMatch(body, /stale marketing Co-Reader copy/);
+  }
+
+  for (const path of ["/privacy", "/terms", "/support"]) {
+    const head = await handlePloySiteProxy(
+      new Request(`https://getreaderpod.app${path}`, { method: "HEAD" }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      healthyOrigin
+    );
+    assert.equal(head.status, 200);
+    assert.match(head.headers.get("content-type") || "", /text\/html/);
+    assert.equal(await head.text(), "");
+  }
   assert.equal(originCalls, 0);
 });
