@@ -56,3 +56,27 @@ import Testing
     #expect(try queue.pending(owner: b) == [row])
     #expect(try !queue.recordReceipt("other-item", for: row.idempotencyKey, owner: a))
 }
+
+@Test func ordinaryIntentAndUnassignedRowsSurviveSignOutAndDatabaseReopen() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let path = dir.appendingPathComponent("outbox.sqlite").path
+    let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
+    let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
+    let one = PendingImportRecord(idempotencyKey: "alice-original", submittedURL: "https://example.org/same", savedVia: "manual")
+    let two = PendingImportRecord(idempotencyKey: "bob-original", submittedURL: one.submittedURL, savedVia: "manual")
+    let legacy = PendingImportRecord(idempotencyKey: "legacy-original", submittedURL: one.submittedURL, savedVia: "manual")
+    do {
+        let db = try ReaderPodDatabase.atPath(path)
+        let queue = OwnedOrdinaryImportOutbox(database: db)
+        try queue.enqueue(one, owner: a)
+        try queue.enqueue(two, owner: b)
+        try db.enqueuePendingImport(legacy)
+        try db.wipeAllTables(preservingUnassignedOrdinaryImports: true)
+    }
+    let reopened = try ReaderPodDatabase.atPath(path)
+    let queue = OwnedOrdinaryImportOutbox(database: reopened)
+    #expect(try queue.pending(owner: a) == [one])
+    #expect(try queue.pending(owner: b) == [two])
+    #expect(try reopened.fetchPendingImports() == [legacy])
+}
