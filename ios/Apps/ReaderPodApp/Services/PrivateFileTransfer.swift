@@ -187,9 +187,9 @@ enum PrivateFileTransfer {
         return pdf + epub
     }
 
-    static func content(for item: LibraryItemDTO, lease: LiveServicesManager.ProductReadLease) async throws -> ArticleContentPayload {
-        guard UUID(uuidString: item.id) != nil else { throw URLError(.badURL) }
-        let target = libraryItems.appendingPathComponent(item.id).appendingPathComponent("content")
+    static func content(for itemID: String, lease: LiveServicesManager.ProductReadLease) async throws -> ArticleContentPayload {
+        guard UUID(uuidString: itemID) != nil else { throw URLError(.badURL) }
+        let target = libraryItems.appendingPathComponent(itemID).appendingPathComponent("content")
         return try await request(URLRequest(url: target), lease: lease, status: 200,
                                  purpose: .documentLibrary, as: ArticleContentPayload.self)
     }

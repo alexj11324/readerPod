@@ -20,6 +20,7 @@ public struct ArticleReaderView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
 
+    @State private var privateDocumentLoadFailed = false
     @State private var showOriginalPDF = false
     @State private var originalPDFLease: LiveServicesManager.ProductReadLease?
     @State var activeSheet: ReaderActiveSheet? = nil
@@ -154,12 +155,17 @@ public struct ArticleReaderView: View {
 
     var liveItem: LibraryItemViewModel { store.resolvedLibraryItem(for: previewItem ?? item) }
     private var originalPDF: LibraryFileDocument? {
-        guard store.isAuthenticated,
-              store.items.contains(where: { $0.id == liveItem.id && $0.articleID == liveItem.articleID }),
+        guard store.canReadPrivateDocument(liveItem),
               let document = LibraryFileDocument(canonicalURL: liveItem.canonicalURL, sourceType: liveItem.sourceType,
                                                  savedVia: liveItem.savedVia, access: liveItem.accessState),
               document.format == .pdf else { return nil }
         return document
+    }
+
+    private func openOriginalPDF() {
+        guard originalPDF != nil else { return }
+        originalPDFLease = LiveServicesManager.productReadLease
+        showOriginalPDF = originalPDFLease != nil
     }
 
     private var pdfAuthority: String {
@@ -214,6 +220,16 @@ public struct ArticleReaderView: View {
     }
 
     public var body: some View {
+        let resolved = liveItem
+        if (resolved.savedVia == .fileImport || resolved.sourceType == .pdf || resolved.sourceType == .epub)
+            && !store.canReadPrivateDocument(resolved) {
+            ContentUnavailableView("Document Unavailable", systemImage: "lock.doc")
+        } else {
+            readerBody
+        }
+    }
+
+    private var readerBody: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
@@ -258,7 +274,23 @@ public struct ArticleReaderView: View {
                             )
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            if isAwaitingExtraction {
+                            if blocks.isEmpty, originalPDF != nil, currentItem.importStatus == "fallback" || privateDocumentLoadFailed {
+                                articleHeader(isPaywallHandoff: false)
+                                Button("Open Original PDF", systemImage: "doc.viewfinder", action: openOriginalPDF)
+                                    .buttonStyle(.bordered)
+                                    .accessibilityIdentifier("reader.openOriginalPDF")
+                            } else if currentItem.savedVia == .fileImport, blocks.isEmpty {
+                                articleHeader(isPaywallHandoff: false)
+                                if currentItem.importStatus == "fallback" {
+                                    Text("No readable text is available for this document.")
+                                        .foregroundStyle(.secondary)
+                                } else if privateDocumentLoadFailed {
+                                    Text("Couldn’t open this document.")
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ProgressView("Opening document")
+                                }
+                            } else if isAwaitingExtraction {
                                 if !currentItem.title.isEmpty {
                                     Text(currentItem.title)
                                         .font(store.appearance.fontFamily.titleFont(size: CGFloat(store.appearance.fontSize) + 8))
@@ -698,10 +730,7 @@ public struct ArticleReaderView: View {
                     if !isBookmarked { readerBookmarkButton }
                     if canRunFullArticleFeatures { readerPlayButton }
                     if originalPDF != nil {
-                        Button {
-                            originalPDFLease = LiveServicesManager.productReadLease
-                            showOriginalPDF = originalPDFLease != nil
-                        } label: {
+                        Button(action: openOriginalPDF) {
                             Image(systemName: "doc.viewfinder")
                         }
                         .accessibilityLabel("Original PDF")
@@ -1144,6 +1173,23 @@ public struct ArticleReaderView: View {
     private func runContentExtraction(taskKey: String, forceResetAnchors: Bool) async {
         hasCompletedExtractionCheck = false
         let initialItem = liveItem
+        if initialItem.savedVia == .fileImport {
+            privateDocumentLoadFailed = false
+            if initialItem.importStatus != "fallback" {
+                do {
+                    try await store.loadPrivateDocumentBody(for: initialItem)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if !Task.isCancelled, store.canReadPrivateDocument(initialItem) {
+                        privateDocumentLoadFailed = true
+                    }
+                }
+            }
+            hasCompletedExtractionCheck = true
+            completedExtractionTaskKey = taskKey
+            return
+        }
         let initialProseCount = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let initialBodyCompleteness = resolvedBodyCompleteness(for: initialItem, blocks: displayBlocks)
         let initialAction = BodyCompletenessPolicy.decideReaderOpenAction(
