@@ -690,8 +690,13 @@ public final class ReaderPodAppStore {
                             if updated.blocks.isEmpty && !existing.blocks.isEmpty {
                                 updated.blocks = existing.blocks
                             }
-                            if updated.transcriptSegments.isEmpty && !existing.transcriptSegments.isEmpty {
+                            if TranscriptReusePolicy.shouldPreserveExistingTranscript(
+                                existingSegmentCount: existing.transcriptSegments.count
+                            ) {
                                 updated.transcriptSegments = existing.transcriptSegments
+                                if let existingMetadata = existing.transcriptMetadata {
+                                    updated.transcriptMetadata = existingMetadata
+                                }
                             }
                             if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
                                 updated.estimatedMinutes = existing.estimatedMinutes
@@ -1882,13 +1887,25 @@ public final class ReaderPodAppStore {
             bodyCompleteness: effectiveBodyCompleteness,
             importStatus: refreshedItemForCheck.importStatus,
             proseBlockCount: proseBlockCount,
-            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem
+            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem,
+            transcriptSegmentCount: refreshedItemForCheck.transcriptSegments.count
         )
-        let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
-            && refreshedItemForCheck.transcriptSegments.isEmpty
-            && !hasSubstantialContent
-        // Issue #49: NEVER trigger full-article refetch solely because an inline image failed or is missing.
-        let needsExtraction = !isReadyPaywallHandoff && (
+        let isMediaOrTranscript = refreshedItemForCheck.sourceType == .podcast
+            || refreshedItemForCheck.sourceType == .youtube
+            || refreshedItemForCheck.isTranscriptItem
+        let hasCompletedTranscript = isMediaOrTranscript
+            && TranscriptReusePolicy.hasCompletedTranscript(
+                segmentCount: refreshedItemForCheck.transcriptSegments.count
+            )
+        let needsPodcastTranscript = TranscriptReusePolicy.shouldRefetchOriginOnOpen(
+            isMediaOrTranscript: refreshedItemForCheck.sourceType == .podcast
+                || refreshedItemForCheck.sourceType == .youtube,
+            existingSegmentCount: refreshedItemForCheck.transcriptSegments.count,
+            openAction: openAction,
+            hasSubstantialContent: hasSubstantialContent
+        )
+        // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
+        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || isLegacyPaywallNeedingHeal
                 || isLegacyXScrape
@@ -2257,7 +2274,10 @@ public final class ReaderPodAppStore {
                 )
             }
         }
-        if updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast {
+        if (updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast),
+           !TranscriptReusePolicy.shouldPreserveExistingTranscript(
+               existingSegmentCount: updated.transcriptSegments.count
+           ) {
             let parsedSegments = Self.parseTranscriptSegments(from: extracted.blocks)
             if !parsedSegments.isEmpty {
                 updated.transcriptSegments = parsedSegments
