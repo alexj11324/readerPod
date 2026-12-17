@@ -23,7 +23,7 @@ struct ReaderPodApp: App {
     @State private var saveLinkInput: String = ""
     @State private var sharedLinkConfirmation: SharedLinkConfirmation?
 
-    private struct SharedLinkConfirmation {
+    private struct SharedLinkConfirmation: Sendable {
         let payload: ImportContentRequest
         let lease: LiveServicesManager.ProductReadLease
     }
@@ -187,60 +187,8 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
-                .onOpenURL { url in
-                    guard url.scheme?.lowercased() == "readerpod" else { return }
-                    let host = url.host?.lowercased()
-                    if host == "debug" || host == "screen" {
-                        return
-                    }
-                    if host == "oauth" {
-                        handleOAuthCallbackURL(url)
-                        return
-                    }
-                    if host == "article" {
-                        handleSpotlightDeepLinkURL(url)
-                        return
-                    }
-                    guard host == "save",
-                          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                          let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                          !targetURL.isEmpty else {
-                        store.bannerMessage = "Unsupported ReaderPod link."
-                        return
-                    }
-                    guard let webURL = URLComponents(string: targetURL),
-                          let scheme = webURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
-                          let host = webURL.host, !host.isEmpty, webURL.user == nil, webURL.password == nil,
-                          let validated = webURL.url else {
-                        store.bannerMessage = "Share a valid web link."
-                        return
-                    }
-                    guard let lease = LiveServicesManager.productReadLease else {
-                        sharedLinkConfirmation = nil
-                        scheduleSignInPresentation(reauthenticate: false)
-                        store.bannerMessage = "Sign in, then share the link again. It has not been saved."
-                        return
-                    }
-                    let tagsValue = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
-                    let tags = tagsValue.split(separator: ",").map(String.init)
-                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value
-                    sharedLinkConfirmation = SharedLinkConfirmation(
-                        payload: ImportContentRequest(
-                            url: validated.absoluteString, savedVia: .shareExtension, tags: tags, note: note
-                        ),
-                        lease: lease
-                    )
-                }
-                .confirmationDialog("Save this link to your Queue?", isPresented: Binding(
-                    get: { sharedLinkConfirmation != nil },
-                    set: { if !$0 { sharedLinkConfirmation = nil } }
-                ), presenting: sharedLinkConfirmation) { confirmation in
-                    Button("Save to Queue") {
-                        sharedLinkConfirmation = nil
-                        Task { await confirmSharedLink(confirmation) }
-                    }
-                    Button("Cancel", role: .cancel) { sharedLinkConfirmation = nil }
-                }
+                .onOpenURL(perform: handleIncomingURL)
+                .modifier(SharedLinkDialog(confirmation: $sharedLinkConfirmation, save: confirmSharedLink))
                 .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                     handleSpotlightUserActivity(userActivity)
                 }
@@ -489,6 +437,75 @@ struct ReaderPodApp: App {
             presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
+        }
+    }
+
+    private func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "readerpod" else { return }
+        let host = url.host?.lowercased()
+        if host == "debug" || host == "screen" {
+            return
+        }
+        if host == "oauth" {
+            handleOAuthCallbackURL(url)
+            return
+        }
+        if host == "article" {
+            handleSpotlightDeepLinkURL(url)
+            return
+        }
+        guard host == "save",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
+              !targetURL.isEmpty else {
+            store.bannerMessage = "Unsupported ReaderPod link."
+            return
+        }
+        guard let webURL = URLComponents(string: targetURL),
+              let scheme = webURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = webURL.host, !host.isEmpty, webURL.user == nil, webURL.password == nil,
+              let validated = webURL.url else {
+            store.bannerMessage = "Share a valid web link."
+            return
+        }
+        guard let lease = LiveServicesManager.productReadLease else {
+            sharedLinkConfirmation = nil
+            scheduleSignInPresentation(reauthenticate: false)
+            store.bannerMessage = "Sign in, then share the link again. It has not been saved."
+            return
+        }
+        let tagsValue = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
+        let tags = tagsValue.split(separator: ",").map(String.init)
+        let note = components.queryItems?.first(where: { $0.name == "note" })?.value
+        sharedLinkConfirmation = SharedLinkConfirmation(
+            payload: ImportContentRequest(
+                url: validated.absoluteString, savedVia: .shareExtension, tags: tags, note: note
+            ),
+            lease: lease
+        )
+    }
+
+    @MainActor
+    private struct SharedLinkDialog: ViewModifier {
+        @Binding var confirmation: SharedLinkConfirmation?
+        let save: @MainActor (SharedLinkConfirmation) async -> Void
+
+        private var isPresented: Binding<Bool> {
+            Binding(
+                get: { confirmation != nil },
+                set: { showing in if !showing { confirmation = nil } }
+            )
+        }
+
+        func body(content: Content) -> some View {
+            content.confirmationDialog("Save this link to your Queue?", isPresented: isPresented,
+                                       presenting: confirmation) { request in
+                Button("Save to Queue") {
+                    confirmation = nil
+                    Task { await save(request) }
+                }
+                Button("Cancel", role: .cancel) { confirmation = nil }
+            }
         }
     }
 
