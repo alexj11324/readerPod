@@ -1341,7 +1341,7 @@ public final class AudioPlayerController: NSObject {
             case .authRequired:
                 transcriptGenerationError = .authRequired("Your session expired. Please sign in to transcribe audio.")
             case .audioTooLong:
-                transcriptGenerationError = .retryable("This recording exceeds Fish Audio's 60-minute single-file transcription limit.")
+                transcriptGenerationError = .retryable("This recording exceeds the 60-minute single-file transcription limit.")
             case .requestTooLarge:
                 transcriptGenerationError = .retryable("This audio file exceeds the 60 MB transcription size limit.")
             case .invalidAudio:

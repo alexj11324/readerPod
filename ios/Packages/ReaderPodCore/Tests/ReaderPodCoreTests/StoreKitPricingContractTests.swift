@@ -313,6 +313,155 @@ private func containsRegexMatch(_ pattern: String, in text: String) throws -> Bo
     return text.firstMatch(of: regex) != nil
 }
 
+/// Extracts all Swift string literal text segments from source code while skipping `//`, `///`,
+/// and nested `/* ... */` comments. Handles raw (`#"..."#`), multiline (`"""..."""`), escaped,
+/// and interpolated (`\(...)`) string literals accurately.
+private func extractSwiftStringLiterals(from source: String) -> [String] {
+    struct StringContext {
+        let hashes: Int
+        let isMultiline: Bool
+        var interpolationParenDepth: Int
+    }
+
+    let chars = Array(source)
+    let count = chars.count
+    var index = 0
+    var literals: [String] = []
+    var currentLiteral = ""
+    var blockCommentDepth = 0
+    var stringStack: [StringContext] = []
+
+    func isInsideStringText() -> Bool {
+        guard let top = stringStack.last else { return false }
+        return top.interpolationParenDepth == 0
+    }
+
+    func matches(at pos: Int, _ target: Character, repeat times: Int) -> Bool {
+        guard times >= 0, pos + times <= count else { return false }
+        for offset in 0..<times where chars[pos + offset] != target {
+            return false
+        }
+        return true
+    }
+
+    while index < count {
+        let ch = chars[index]
+
+        if blockCommentDepth > 0 {
+            if ch == "/", index + 1 < count, chars[index + 1] == "*" {
+                blockCommentDepth += 1
+                index += 2
+            } else if ch == "*", index + 1 < count, chars[index + 1] == "/" {
+                blockCommentDepth -= 1
+                index += 2
+            } else {
+                index += 1
+            }
+            continue
+        }
+
+        if isInsideStringText() {
+            let ctx = stringStack[stringStack.count - 1]
+            if ctx.isMultiline {
+                if matches(at: index, "\"", repeat: 3) && matches(at: index + 3, "#", repeat: ctx.hashes) {
+                    literals.append(currentLiteral)
+                    currentLiteral = ""
+                    stringStack.removeLast()
+                    index += 3 + ctx.hashes
+                    continue
+                }
+            } else if ch == "\"" && matches(at: index + 1, "#", repeat: ctx.hashes) {
+                literals.append(currentLiteral)
+                currentLiteral = ""
+                stringStack.removeLast()
+                index += 1 + ctx.hashes
+                continue
+            }
+
+            if ch == "\\" && matches(at: index + 1, "#", repeat: ctx.hashes) {
+                let afterHashes = index + 1 + ctx.hashes
+                if afterHashes < count && chars[afterHashes] == "(" {
+                    literals.append(currentLiteral)
+                    currentLiteral = ""
+                    stringStack[stringStack.count - 1].interpolationParenDepth = 1
+                    index = afterHashes + 1
+                    continue
+                } else if afterHashes < count {
+                    for k in index...afterHashes {
+                        currentLiteral.append(chars[k])
+                    }
+                    index = afterHashes + 1
+                    continue
+                }
+            }
+
+            currentLiteral.append(ch)
+            index += 1
+            continue
+        }
+
+        if ch == "/", index + 1 < count, chars[index + 1] == "/" {
+            index += 2
+            while index < count && chars[index] != "\n" {
+                index += 1
+            }
+            continue
+        }
+        if ch == "/", index + 1 < count, chars[index + 1] == "*" {
+            blockCommentDepth = 1
+            index += 2
+            continue
+        }
+
+        if !stringStack.isEmpty {
+            if ch == "(" {
+                stringStack[stringStack.count - 1].interpolationParenDepth += 1
+                index += 1
+                continue
+            } else if ch == ")" {
+                stringStack[stringStack.count - 1].interpolationParenDepth -= 1
+                index += 1
+                continue
+            }
+        }
+
+        var hashCount = 0
+        if ch == "#" {
+            while index + hashCount < count && chars[index + hashCount] == "#" {
+                hashCount += 1
+            }
+        }
+        let quotePos = index + hashCount
+        if quotePos < count && chars[quotePos] == "\"" {
+            if matches(at: quotePos, "\"", repeat: 3) {
+                stringStack.append(StringContext(hashes: hashCount, isMultiline: true, interpolationParenDepth: 0))
+                currentLiteral = ""
+                index = quotePos + 3
+                continue
+            } else {
+                stringStack.append(StringContext(hashes: hashCount, isMultiline: false, interpolationParenDepth: 0))
+                currentLiteral = ""
+                index = quotePos + 1
+                continue
+            }
+        }
+
+        index += 1
+    }
+
+    return literals
+}
+
+private func findBannedVendorStringLiterals(in source: String) throws -> [String] {
+    // Matches third-party AI/TTS/STT vendor names in user-facing copy while ignoring internal
+    // snake_case wire identifiers like `"fish_audio"`, `"edge_tts"`, `"xiaomi_mimo"`, or `"mimo_en_chloe"`.
+    let bannedPattern = #"(?i)(?:fish\s+audio|edge\s+tts|microsoft\s+edge|edge\s+neural|xiaomi\s+mimo|\bmimo\b|\bxiaomi\b|\bgemini\b|\bvertex\b|\bopenai\b|\banthropic\b|\belevenlabs\b|\bdeepseek\b|\bazure\b)"#
+    let regex = try Regex(bannedPattern)
+    return extractSwiftStringLiterals(from: source).filter { literal in
+        literal.firstMatch(of: regex) != nil
+    }
+}
+
 // MARK: - Gate D StoreKit Pricing & Entitlement Contract Tests
 
 struct StoreKitPricingContractTests {
@@ -495,6 +644,70 @@ struct StoreKitPricingContractTests {
         #expect(gateSrc.contains(#"requires Plus or Pro"#))
         #expect(gateSrc.contains("normalizedTitle(for:"))
         #expect(!gateSrc.contains("Co-Reader"))
+    }
+
+    @Test func userFacingStringsContainZeroThirdPartyAIVendorNames() throws {
+        let iosDir = iosDirectoryURL()
+        let guardedFiles = [
+            "Apps/ReaderPodApp/SharedUI/ProPaywallView.swift",
+            "Apps/ReaderPodApp/SharedUI/ProPaywallComponents.swift",
+            "Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift",
+            "Apps/ReaderPodApp/SharedUI/ProFeatureGateOverlay.swift",
+            "Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift",
+            "Apps/ReaderPodApp/SharedUI/AudioPlayerViews.swift",
+            "Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift",
+            "Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileSubscriptionStatusView.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileAppearanceView.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/CloudSTTClient.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/SubscriptionTier.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/QuotaStatusModels.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/PromotionalOfferPolicy.swift"
+        ]
+
+        for relativePath in guardedFiles {
+            let fileURL = iosDir.appendingPathComponent(relativePath)
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let violations = try findBannedVendorStringLiterals(in: source)
+            #expect(
+                violations.isEmpty,
+                "Found banned third-party AI/TTS/STT vendor name(s) in \(relativePath): \(violations)"
+            )
+        }
+
+        // Verify ProPaywall uses vendor-free "frontier models" copy and clean header breathing room
+        let paywallSrc = try String(
+            contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift"),
+            encoding: .utf8
+        )
+        #expect(paywallSrc.contains("Lifelike frontier models for immersive long-form listening."))
+        #expect(paywallSrc.contains(".padding(.top, DesignTokens.Spacing.md)"))
+        #expect(paywallSrc.contains(".padding(.bottom, DesignTokens.Spacing.md)"))
+
+        // Self-test: prove the guard fires on injected vendor-name literals, ignores comments,
+        // and allows internal snake_case wire identifiers.
+        let injectedViolations = """
+        // Fish Audio and Edge TTS in comments must be ignored
+        /// Xiaomi MiMo and Microsoft Edge doc comments must be ignored
+        /* Nested /* Fish Audio */ block comments must be ignored */
+        let wire1 = "fish_audio"
+        let wire2 = "edge_tts"
+        let wire3 = "xiaomi_mimo"
+        let wire4 = "mimo_en_chloe"
+        let bad1 = "Lifelike Fish Audio voices for immersive long-form listening."
+        let bad2 = "Powered by Edge TTS"
+        let bad3 = "Microsoft Edge neural synthesis"
+        let bad4 = "Xiaomi MiMo voice"
+        let bad5 = "MiMo speech model"
+        """
+        let detected = try findBannedVendorStringLiterals(in: injectedViolations)
+        #expect(detected.count == 5)
+        #expect(detected.contains("Lifelike Fish Audio voices for immersive long-form listening."))
+        #expect(detected.contains("Powered by Edge TTS"))
+        #expect(detected.contains("Microsoft Edge neural synthesis"))
+        #expect(detected.contains("Xiaomi MiMo voice"))
+        #expect(detected.contains("MiMo speech model"))
     }
 
     @Test func promotionalOfferPopupAndReviewSettingsComplyWithAppleGuidelines() throws {

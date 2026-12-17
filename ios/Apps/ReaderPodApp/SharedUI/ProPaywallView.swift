@@ -155,7 +155,7 @@ public struct ProPaywallView: View {
             id: "tts_frontier",
             icon: "waveform.badge.mic",
             title: "Frontier AI Voices",
-            subtitle: "Lifelike Fish Audio voices for immersive long-form listening."
+            subtitle: "Lifelike frontier models for immersive long-form listening."
         ),
         PaywallTierBenefit(
             id: "discover_inbox_following",
@@ -284,7 +284,7 @@ public struct ProPaywallView: View {
                     comparePlansButton
                         .padding(.bottom, DesignTokens.Spacing.lg)
                 }
-                .padding(.top, DesignTokens.Spacing.xs)
+                .padding(.top, DesignTokens.Spacing.md)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 topHeaderBar
@@ -356,12 +356,13 @@ public struct ProPaywallView: View {
         }
         .padding(.leading, DesignTokens.Spacing.xl)
         .padding(.trailing, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.top, DesignTokens.Spacing.sm)
+        .padding(.bottom, DesignTokens.Spacing.md)
         .background {
             LinearGradient(
                 stops: [
                     .init(color: DesignTokens.Colors.obsidianCanvas, location: 0.0),
-                    .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.92), location: 0.72),
+                    .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.92), location: 0.78),
                     .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.0), location: 1.0)
                 ],
                 startPoint: .top,
