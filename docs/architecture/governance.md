@@ -30,7 +30,7 @@ ReaderPod strictly separates **locked architectural decisions** from **unverifie
   - Audio playback state machine & text-audio locator mapper.
   - **Rule**: Zero `UIKit`/`SwiftUI` layout assumptions (e.g., no hardcoded iPhone tab bar or iPad split-column assumptions).
 - **`Apps/ReaderPodApp/` (Platform-Adaptive Presentation)**:
-  - `iPhone/`: Native tab navigation, compact reader chrome, Share Extension, Spotlight/system search integration.
+  - `iPhone/`: Native 4-entrypoint tab navigation (`Discover`, `Feeds`, `Queue`, `Search`), compact reader chrome, Share Extension, Spotlight/system search integration.
   - `iPad/`: Responsive `NavigationSplitView` / multi-column sidebar, Split View & Stage Manager ergonomics, keyboard shortcut commands.
   - `SharedUI/`: Design tokens, typography controls, Dynamic Type / VoiceOver / Reduce Motion primitives, Liquid Glass surfaces.
 
@@ -41,11 +41,11 @@ Each Django app owns its tables, domain services, and serializers. Cross-app acc
 | :--- | :--- | :--- |
 | `ingestion` | Public source directory, RSS/HN fetchers, dedup, language detection, dead-link checks, editorial curation | User private library state |
 | `extraction` | URL fetch (authorized/public), Readability/Defuddle normalization, canonical block + `locator_id` generation | Paywall credential storage |
-| `library` | User `Inbox`, `Queue`, `Archive`, favorites, tags, full-text search index, RSS subscriptions, author follows | Public discovery ranking weights |
+| `library` | Backward-compatible user library states (`inbox`, `queue`, `archive` — wire/DB enum values where `inbox` backs user-facing `Feeds` alongside `Queue` and `Archive`), favorites, tags, notebook/highlights, full-text search index, RSS subscriptions, author follows | Public discovery ranking weights |
 | `discovery` | Discover sections, cold-start curation, anti-bot trending aggregation, explainable recall/rerank, negative feedback | Private user article full text |
 | `translation` | On-demand segmented translation, terminology consistency, translation versions, permission-scoped cache | Unbounded background web pre-translation |
 | `audio` | On-demand Original/Translated TTS synthesis, segment audio files in R2, word/paragraph timestamps, cost & quota tracking | Bypassing per-user quota checks |
-| `ai_companion` | Co-Reader Q&A, term/background explanations, strict locator-grounded citations, in-article vs. external retrieval separation | Unverified/fabricated citations |
+| `ai_companion` | Folio Q&A, term/background explanations, strict locator-grounded citations, in-article vs. external retrieval separation | Unverified/fabricated citations |
 | `sync` | iPhone/iPad delta sync, conflict resolution, reading/listening progress, full user data export & hard deletion | Cross-tenant data sharing |
 
 ### Infrastructure (`infra/`)
@@ -101,7 +101,7 @@ Every provider adapter MUST implement:
 | Zone | Contents | R2 Prefix / DB Scope | Caching & Sharing Rule |
 | :--- | :--- | :--- | :--- |
 | **Zone A: Public Catalog** | Public RSS/HN metadata, public headlines/summaries, editorial picks, anonymized/deduped trending signals | `r2://public-catalog/...` / `visibility=public` | Cacheable at edge; translated titles/summaries labeled as machine-translated |
-| **Zone B: User Private Library** | User's saved URLs, Inbox/Queue/Archive state, highlights, notes, tags, reading/listening progress, history | `user_id` row-level scoping | Strictly authenticated per-user; exportable & deletable on demand |
+| **Zone B: User Private Library** | User's saved URLs and PDFs, `Feeds` / `Queue` / `Archive` state (backward-compatible wire/DB enums `inbox`/`queue`/`archive`), highlights, notes, tags, reading/listening progress, history | `user_id` row-level scoping | Strictly authenticated per-user; exportable & deletable on demand |
 | **Zone C: Authorized Full Text & Derivatives** | Full extracted text, full translations, and TTS audio for user-saved or paywalled articles | `r2://private/<user_id>/<article_hash>/...` (or shared ONLY when license/public-domain authorization is verified) | Private content cache MUST be isolated by `(user_id, article_version, lang)`; NEVER leaked to Zone A |
 
 ---
