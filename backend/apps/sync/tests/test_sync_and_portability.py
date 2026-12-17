@@ -1516,7 +1516,9 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
 
     def fake_clerk_delete(url: str, *, headers: dict[str, str], timeout: float):
         clerk_calls.append((url, headers.get("Authorization", "")))
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        )
 
     monkeypatch.setattr("apps.sync.service.httpx.delete", fake_clerk_delete)
 
@@ -1606,8 +1608,70 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     assert resp.json()["error_code"] == "clerk_erasure_failed"
     assert UserProfile.objects.filter(id=alice.id).exists()
     assert LibraryItem.objects.filter(id=item.id, user=alice).exists()
-    assert not ErasureRequest.objects.filter(clerk_user_id=alice.clerk_user_id).exists()
+    fence = ErasureRequest.objects.get(clerk_user_id=alice.clerk_user_id)
+    assert fence.status == ErasureRequest.Status.DELETING_CLERK
     assert not ErasureAuditReceipt.objects.exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_status, acknowledgement", [
+    (200, {"id": "clerk_some_other_owner", "deleted": True}),
+    (200, {"deleted": True}), (200, {}), (204, {}), (404, {}),
+])
+def test_unconfirmed_clerk_response_never_admits_first_party_erasure(
+    sync_client, sync_users, settings, monkeypatch, provider_status, acknowledgement,
+):
+    alice = sync_users["alice"]
+    settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr(
+        "apps.sync.service.httpx.delete",
+        lambda *args, **kwargs: SimpleNamespace(status_code=provider_status, json=lambda: acknowledgement),
+    )
+    resp = sync_client.post(
+        "/account/erasure-requests",
+        json={"confirmation_phrase": "DELETE MY ACCOUNT"},
+        headers=_auth("tok-alice"),
+    )
+    assert resp.status_code == 502
+    assert "receipt_id" not in resp.json()
+    assert UserProfile.objects.filter(id=alice.id).exists()
+    assert ErasureRequest.objects.get(user_id=alice.id).status == ErasureRequest.Status.DELETING_CLERK
+    assert not ErasureAuditReceipt.objects.exists()
+
+
+@pytest.mark.django_db
+def test_verified_provider_then_failed_owner_storage_keeps_durable_resume_stage(
+    sync_users, settings, monkeypatch,
+):
+    from apps.sync import service
+
+    alice = sync_users["alice"]
+    settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr(
+        service.httpx, "delete",
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        ),
+    )
+    with monkeypatch.context() as fault:
+        def fail_owned_storage(**_kwargs):
+            raise RuntimeError("synthetic R2 verification unavailable")
+
+        fault.setattr(service, "_purge_owner_application_storage", fail_owned_storage)
+        with pytest.raises(RuntimeError, match="synthetic R2"):
+            service.execute_permanent_account_erasure(user=alice)
+    state = ErasureRequest.objects.get(user_id=alice.id)
+    assert state.status == ErasureRequest.Status.PURGING_PG
+    assert UserProfile.objects.filter(id=alice.id).exists()
+    assert not ErasureAuditReceipt.objects.exists()
+
+    # Production recovery only invokes this service handler after signature verification.
+    result = service.process_clerk_user_deleted_webhook(
+        {"type": "user.deleted", "data": {"id": alice.clerk_user_id, "deleted": True}}
+    )
+    assert result["status"] == "erased"
+    assert ErasureAuditReceipt.objects.get().erasure_request_id == state.id
+    assert not UserProfile.objects.filter(id=alice.id).exists()
 
 
 @pytest.mark.django_db

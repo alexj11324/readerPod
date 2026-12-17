@@ -16,13 +16,12 @@ from uuid import UUID, uuid4
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
-import jwt
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from apps.accounts.auth import hash_clerk_subject_id, is_clerk_subject_erased
+from apps.accounts.auth import hash_clerk_subject_id
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
@@ -1876,149 +1875,104 @@ def delete_clerk_user_account(clerk_user_id: str) -> bool:
     except httpx.HTTPError as exc:
         raise AccountErasureUpstreamError(f"Clerk user deletion request failed: {type(exc).__name__}") from exc
 
-    if resp.status_code in (200, 204, 404):
-        return True
-    raise AccountErasureUpstreamError(
-        f"Clerk user deletion returned HTTP {resp.status_code}."
-    )
+    if resp.status_code == 200:
+        try:
+            receipt = resp.json()
+        except (ValueError, AttributeError):
+            receipt = None
+        if (
+            isinstance(receipt, dict)
+            and receipt.get("id") == normalized_id
+            and receipt.get("deleted") is True
+        ):
+            return True
+    # A missing user or ambiguous response is not an acknowledgement for this request.
+    raise AccountErasureUpstreamError("Clerk did not confirm deletion for this account.")
 
 
-def revoke_apple_authorization_code(authorization_code: str | None) -> bool:
-    """Optionally revoke Sign in with Apple credentials server-side (Apple TN3194) when configured."""
-    code = (authorization_code or "").strip()
-    if not code:
-        return False
-
-    client_id = str(getattr(settings, "APPLE_CLIENT_ID", "") or os.environ.get("APPLE_CLIENT_ID", "")).strip()
-    team_id = str(getattr(settings, "APPLE_TEAM_ID", "") or os.environ.get("APPLE_TEAM_ID", "")).strip()
-    key_id = str(getattr(settings, "APPLE_KEY_ID", "") or os.environ.get("APPLE_KEY_ID", "")).strip()
-    private_key = str(
-        getattr(settings, "APPLE_PRIVATE_KEY", "") or os.environ.get("APPLE_PRIVATE_KEY", "")
-    ).strip()
-    if not (client_id and team_id and key_id and private_key):
-        return False
-
-    now = int(time.time())
-    client_secret = jwt.encode(
-        {
-            "iss": team_id,
-            "iat": now,
-            "exp": now + 300,
-            "aud": "https://appleid.apple.com",
-            "sub": client_id,
-        },
-        private_key.replace("\\n", "\n"),
-        algorithm="ES256",
-        headers={"kid": key_id},
-    )
-    try:
-        token_resp = httpx.post(
-            "https://appleid.apple.com/auth/token",
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "code": code,
-                "grant_type": "authorization_code",
-            },
-            timeout=10.0,
-        )
-        if token_resp.status_code != 200:
-            return False
-        token_json = token_resp.json()
-        refresh_or_access = token_json.get("refresh_token") or token_json.get("access_token")
-        token_type_hint = "refresh_token" if token_json.get("refresh_token") else "access_token"
-        if not refresh_or_access:
-            return False
-        revoke_resp = httpx.post(
-            "https://appleid.apple.com/auth/revoke",
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "token": refresh_or_access,
-                "token_type_hint": token_type_hint,
-            },
-            timeout=10.0,
-        )
-        return revoke_resp.status_code == 200
-    except Exception:
-        return False
+# Use an existing durable request state to distinguish independently verified
+# identity deletion from potentially ambiguous provider activity.
+_ERASURE_VERIFIED_IDENTITY = ErasureRequest.Status.PURGING_PG
 
 
-def execute_permanent_account_erasure(
-    *,
-    user: UserProfile,
-    apple_authorization_code: str | None = None,
-) -> AccountErasureOutcome:
-    """Server-orchestrated permanent account erasure with anti-resurrection fencing (#336).
+def _record_erasure_identity_verified(*, request_id: UUID, user_id: UUID, subject: str) -> None:
+    ErasureRequest.objects.filter(
+        id=request_id, user_id=user_id, clerk_user_id=subject,
+        status=ErasureRequest.Status.DELETING_CLERK,
+    ).update(status=_ERASURE_VERIFIED_IDENTITY, updated_at=timezone.now())
 
-    Order of operations:
-    1. Fail closed (503) immediately if CLERK_SECRET_KEY is not configured.
-    2. Record an IN_PROGRESS ErasureRequest keyed to clerk_user_id to block concurrent session
-       resurrection while external identity deletion runs.
-    3. Delete the Clerk user via Clerk Backend API (502 + release IN_PROGRESS fence on transient failure).
-    4. Atomically purge all Zone B/C PG rows and R2 private/export prefixes, finalize the
-       ErasureRequest (preserving clerk_user_id for exact anti-resurrection fencing), and persist
-       the non-PII ErasureAuditReceipt.
-    """
-    if not _get_clerk_secret_key():
-        raise AccountErasureUnavailableError(
-            "CLERK_SECRET_KEY is not configured; permanent account deletion is unavailable."
-        )
 
-    user_id = user.id
-    clerk_user_id = user.clerk_user_id.strip()
-    receipt_token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
-
+def _complete_verified_owner_erasure(
+    *, request_id: UUID, user_id: UUID, subject: str
+) -> ErasureAuditReceipt:
     with transaction.atomic():
-        locked_user = UserProfile.objects.select_for_update().filter(id=user_id).first()
-        if locked_user is None:
-            raise AccountErasureUpstreamError("Account profile is no longer present.")
-        erasure_req, _ = ErasureRequest.objects.update_or_create(
-            user_id=user_id,
-            defaults={
-                "clerk_user_id": clerk_user_id,
-                "status": ErasureRequest.Status.DELETING_CLERK,
-                "receipt_token_hash": receipt_token_hash,
-                "workflow_instance_id": "sync-inline-erasure-v1",
-            },
-        )
-
-    apple_revoked = revoke_apple_authorization_code(apple_authorization_code)
-
-    try:
-        clerk_deleted = delete_clerk_user_account(clerk_user_id)
-    except Exception:
-        # Clerk user was NOT confirmed deleted — release the DELETING_CLERK fence so the owner can retry cleanly.
-        ErasureRequest.objects.filter(
-            id=erasure_req.id,
-            status=ErasureRequest.Status.DELETING_CLERK,
-        ).delete()
-        raise
-
-    with transaction.atomic():
-        purge = _purge_owner_application_storage(user=user)
-        ErasureRequest.objects.filter(id=erasure_req.id).update(
-            clerk_user_id=clerk_user_id,
-            status=ErasureRequest.Status.COMPLETED,
-            updated_at=timezone.now(),
-        )
+        # Always acquire the profile before its request, as initial binding does.
+        owner = UserProfile.objects.select_for_update().filter(id=user_id).first()
+        state = ErasureRequest.objects.select_for_update().filter(
+            id=request_id, user_id=user_id, clerk_user_id=subject,
+        ).first()
+        if state is None:
+            raise AccountErasureUpstreamError("No bound erasure request.")
+        if state.status == ErasureRequest.Status.COMPLETED:
+            verified = ErasureAuditReceipt.objects.filter(
+                erasure_request_id=state.id, user_id_sha256=hash_clerk_subject_id(subject),
+                clerk_deleted=True, r2_verified_empty=True,
+            ).first()
+            if verified is not None and owner is None:
+                return verified
+            raise AccountErasureUpstreamError("Unable to verify the recorded completion.")
+        if state.status != _ERASURE_VERIFIED_IDENTITY or owner is None or owner.clerk_user_id != subject:
+            raise AccountErasureUpstreamError("Unable to verify the bound owner.")
+        purge = _purge_owner_application_storage(user=owner)
+        if not purge.r2_verified_empty:
+            raise AccountErasureUpstreamError("Owner storage has not verified empty.")
         receipt = ErasureAuditReceipt.objects.create(
-            erasure_request_id=erasure_req.id,
-            user_id_sha256=hash_clerk_subject_id(clerk_user_id),
+            erasure_request_id=state.id,
+            user_id_sha256=hash_clerk_subject_id(subject),
             pg_rows_deleted_json=purge.pg_rows_deleted,
             r2_deleted_prefixes_json=purge.deleted_r2_prefixes,
             r2_objects_deleted=purge.r2_objects_deleted,
-            r2_verified_empty=purge.r2_verified_empty,
-            clerk_deleted=clerk_deleted,
+            r2_verified_empty=True,
+            clerk_deleted=True,
+        )
+        state.status = ErasureRequest.Status.COMPLETED
+        state.save(update_fields=["status", "updated_at"])
+        return receipt
+
+
+def execute_permanent_account_erasure(*, user: UserProfile) -> AccountErasureOutcome:
+    """Fence first; persist verified identity deletion before attempting storage cleanup."""
+    if not _get_clerk_secret_key():
+        raise AccountErasureUnavailableError("Permanent account deletion is unavailable.")
+    subject = user.clerk_user_id
+    if not subject or subject != subject.strip():
+        raise AccountErasureUpstreamError("Unable to verify the bound owner.")
+    with transaction.atomic():
+        owner = UserProfile.objects.select_for_update().filter(id=user.id, clerk_user_id=subject).first()
+        if owner is None or ErasureRequest.objects.filter(user_id=user.id).exists():
+            raise AccountErasureUpstreamError("Account erasure is pending or unidentified.")
+        state = ErasureRequest.objects.create(
+            user_id=user.id,
+            clerk_user_id=subject,
+            status=ErasureRequest.Status.DELETING_CLERK,
+            receipt_token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
+            workflow_instance_id="sync-verified-erasure-v2",
         )
 
+    # No exception on this network action can safely release the fence.
+    if not delete_clerk_user_account(subject):
+        raise AccountErasureUpstreamError("Clerk did not confirm deletion for this account.")
+    _record_erasure_identity_verified(request_id=state.id, user_id=user.id, subject=subject)
+    receipt = _complete_verified_owner_erasure(request_id=state.id, user_id=user.id, subject=subject)
+    # Clerk's native Apple sign-in wrapper does not supply a bound Apple credential.
+    # Do not claim Apple revocation or revoke an arbitrary caller-provided code.
     return AccountErasureOutcome(
         receipt_id=receipt.receipt_id,
-        erasure_request_id=erasure_req.id,
-        clerk_deleted=clerk_deleted,
-        r2_verified_empty=purge.r2_verified_empty,
-        apple_token_revoked=apple_revoked,
-        apple_manual_revocation_required=not apple_revoked,
+        erasure_request_id=state.id,
+        clerk_deleted=True,
+        r2_verified_empty=True,
+        apple_token_revoked=False,
+        apple_manual_revocation_required=True,
         completed_at=receipt.completed_at,
     )
 
@@ -2044,13 +1998,13 @@ def verify_clerk_svix_webhook_signature(
 
     secret_b64 = secret[len("whsec_") :] if secret.startswith("whsec_") else secret
     try:
-        secret_bytes = base64.b64decode(secret_b64)
+        secret_bytes = base64.b64decode(secret_b64, validate=True)
     except Exception:
         return False
 
-    signed_payload = f"{svix_id.strip()}.{svix_timestamp.strip()}.{raw_body.decode('utf-8', errors='strict')}".encode(
-        "utf-8"
-    )
+    if not secret_bytes:
+        return False
+    signed_payload = f"{svix_id.strip()}.{svix_timestamp.strip()}.".encode("utf-8") + raw_body
     expected_sig = base64.b64encode(
         hmac.new(secret_bytes, signed_payload, hashlib.sha256).digest()
     ).decode("ascii")
@@ -2072,56 +2026,44 @@ def process_clerk_user_deleted_webhook(payload: dict[str, Any]) -> dict[str, Any
         return {"status": "ignored", "event_type": event_type}
 
     data = payload.get("data")
-    clerk_user_id = str(data.get("id") if isinstance(data, dict) else "").strip()
-    if not clerk_user_id:
+    subject = data.get("id") if isinstance(data, dict) and data.get("deleted") is True else None
+    clerk_user_id = subject if isinstance(subject, str) and subject == subject.strip() else ""
+    if not clerk_user_id or len(clerk_user_id) > 128:
         return {"status": "ignored", "event_type": event_type}
 
-    subject_hash = hash_clerk_subject_id(clerk_user_id)
     with transaction.atomic():
         user = UserProfile.objects.select_for_update().filter(clerk_user_id=clerk_user_id).first()
         if user is None:
-            if not is_clerk_subject_erased(clerk_user_id):
-                erasure_req = ErasureRequest.objects.create(
-                    user_id=uuid4(),
-                    clerk_user_id=clerk_user_id,
-                    status=ErasureRequest.Status.COMPLETED,
-                    receipt_token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
-                    workflow_instance_id="clerk-webhook-user-deleted-v1",
+            # No local owner uses this subject. A provider event alone does not prove
+            # storage cleanup; it may only retain an anti-resurrection fence.
+            if ErasureAuditReceipt.objects.filter(
+                user_id_sha256=hash_clerk_subject_id(clerk_user_id),
+                clerk_deleted=True, r2_verified_empty=True,
+            ).exists():
+                return {"status": "already_erased", "event_type": event_type}
+            if not ErasureRequest.objects.filter(clerk_user_id=clerk_user_id).exists():
+                ErasureRequest.objects.create(
+                    user_id=uuid4(), clerk_user_id=clerk_user_id,
+                    status=_ERASURE_VERIFIED_IDENTITY, workflow_instance_id="clerk-webhook-unmapped-v2",
                 )
-                ErasureAuditReceipt.objects.create(
-                    erasure_request_id=erasure_req.id,
-                    user_id_sha256=subject_hash,
-                    pg_rows_deleted_json={},
-                    r2_deleted_prefixes_json=[],
-                    r2_objects_deleted=0,
-                    r2_verified_empty=True,
-                    clerk_deleted=True,
-                )
-            return {"status": "already_erased", "event_type": event_type}
-
-        erasure_req, _ = ErasureRequest.objects.update_or_create(
+            return {"status": "ignored", "event_type": event_type}
+        erasure_req, _ = ErasureRequest.objects.get_or_create(
             user_id=user.id,
             defaults={
                 "clerk_user_id": clerk_user_id,
-                "status": ErasureRequest.Status.COMPLETED,
-                "receipt_token_hash": hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
-                "workflow_instance_id": "clerk-webhook-user-deleted-v1",
+                "status": _ERASURE_VERIFIED_IDENTITY,
+                "workflow_instance_id": "clerk-webhook-user-deleted-v2",
             },
         )
-        purge = _purge_owner_application_storage(user=user)
-        receipt, _ = ErasureAuditReceipt.objects.get_or_create(
-            erasure_request_id=erasure_req.id,
-            defaults={
-                "user_id_sha256": subject_hash,
-                "pg_rows_deleted_json": purge.pg_rows_deleted,
-                "r2_deleted_prefixes_json": purge.deleted_r2_prefixes,
-                "r2_objects_deleted": purge.r2_objects_deleted,
-                "r2_verified_empty": purge.r2_verified_empty,
-                "clerk_deleted": True,
-            },
+        if erasure_req.clerk_user_id != clerk_user_id:
+            return {"status": "ignored", "event_type": event_type}
+        _record_erasure_identity_verified(
+            request_id=erasure_req.id, user_id=user.id, subject=clerk_user_id,
         )
-        return {
-            "status": "erased",
-            "event_type": event_type,
-            "receipt_id": str(receipt.receipt_id),
-        }
+
+    # The provider-confirmed state survives rollback or outage in local cleanup.
+    # A repeated authentic webhook can finish the same owner-bound request.
+    receipt = _complete_verified_owner_erasure(
+        request_id=erasure_req.id, user_id=user.id, subject=clerk_user_id,
+    )
+    return {"status": "erased", "event_type": event_type, "receipt_id": str(receipt.receipt_id)}

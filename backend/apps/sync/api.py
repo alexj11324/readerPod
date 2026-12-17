@@ -190,7 +190,6 @@ class ExportJobSchema(Schema):
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
     recent_auth_token: str | None = None
-    apple_authorization_code: str | None = None
 
 
 class ErasureCompletionReceiptSchema(Schema):
@@ -441,10 +440,7 @@ def request_permanent_account_erasure(
             ),
         )
     try:
-        outcome = execute_permanent_account_erasure(
-            user=user,
-            apple_authorization_code=payload.apple_authorization_code,
-        )
+        outcome = execute_permanent_account_erasure(user=user)
     except AccountErasureUnavailableError:
         return _account_erasure_unavailable(response)
     except AccountErasureUpstreamError:
@@ -452,7 +448,7 @@ def request_permanent_account_erasure(
             502,
             ErrorResponseSchema(
                 error_code="clerk_erasure_failed",
-                message="Could not confirm identity deletion with Clerk. Your account data was not deleted; please try again.",
+                message="Account deletion could not be confirmed. It may still be pending.",
             ),
         )
     return Status(
