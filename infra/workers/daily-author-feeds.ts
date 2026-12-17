@@ -341,13 +341,14 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   if (!canContinue()) return { outcome: "expired" };
   const { items, future } = arrivals(doc, feed, env);
   // A clipped prefix or a future-dated work must be revisited without a 304.
-  const validators: Validators = clipped || future ? {} : {
+  const incomplete = clipped || !!observed?.preview.next_page_url;
+  const validators: Validators = incomplete || future ? {} : {
     etag: response.headers.get("etag") || "", modified: response.headers.get("last-modified") || "",
   };
-  if (!items.length) return finish({ outcome: clipped || observed?.preview.next_page_url ? "partial_feed" :
+  if (!items.length) return finish({ outcome: incomplete ? "partial_feed" :
     observed && rawEntries === 0 ? "verified_empty_feed" : "no_recent_items" }, validators);
   const snapshot: Snapshot = { day: job.day, chunks: await stage(env, job, items, namespace), total: items.length,
-    substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped, validators };
+    substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped: incomplete, validators };
   await persist({ pending: snapshot });
   return "continue";
 }
