@@ -6,15 +6,14 @@ set -euo pipefail
 # L1 extraction regression gate (when present), physical device build, install,
 # live launch stability (6s soak), and zero new ReaderPod crash logs.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 IOS_DIR="$ROOT_DIR/ios"
-XCODEPROJ="$IOS_DIR/ReaderPod.xcodeproj"
 SCHEME="${IOS_SCHEME:-ReaderPodApp}"
 BUNDLE_ID="${IOS_BUNDLE_ID:-app.readerpod.ios}"
 PROCESS_NAME="${IOS_PROCESS_NAME:-ReaderPod}"
 IOS_DEST_ID="${IOS_DEST_ID:-00008160-000A015C0CA0000A}"
 IOS_DEVICE_UUID="${IOS_DEVICE_UUID:-EADFEBB4-2EBE-541E-B301-CE33C5481CAF}"
-DERIVED_DATA_PATH="${IOS_DERIVED_DATA_PATH:-$IOS_DIR/.derivedData}"
+DERIVED_DATA_PATH="$ROOT_DIR/DerivedData"
 SMOKE_WAIT_SECONDS="${IOS_SMOKE_WAIT_SECONDS:-6}"
 
 TMP_DIR="$(mktemp -d)"
@@ -98,12 +97,10 @@ fi
 # Step 4: Build ReaderPodApp for physical iPhone
 # ---------------------------------------------------------------------------
 step_banner "Step 4/6: xcodebuild ${SCHEME} for physical iPhone (id=${IOS_DEST_ID})"
-xcodebuild \
-  -project "$XCODEPROJ" \
+"$ROOT_DIR/scripts/readerpod-xcodebuild.sh" \
   -scheme "$SCHEME" \
   -configuration Debug \
   -destination "platform=iOS,id=${IOS_DEST_ID}" \
-  -derivedDataPath "$DERIVED_DATA_PATH" \
   -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="${IOS_DEVELOPMENT_TEAM:-72UN4PF4BL}" \
   CODE_SIGN_IDENTITY="${IOS_CODE_SIGN_IDENTITY:-Apple Development}" \
