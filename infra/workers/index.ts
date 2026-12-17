@@ -4759,7 +4759,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const limited = checkEdgeRateLimit(request, env, "integrations");
       if (limited) return limited;
       const integrationResp = await handleIntegrationsRoute(request, env, {
-        verifiedApiUserId, verifiedApiTokenScopes,
         admitted: verifiedApiUserId ? { userId: verifiedApiUserId, source: "personal_api_token" }
           : productSubject ? { userId: productSubject, source: "jwt" } : undefined,
       });
