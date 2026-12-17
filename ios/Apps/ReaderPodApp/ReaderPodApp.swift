@@ -150,11 +150,10 @@ struct ReaderPodApp: App {
                 }
                 .task(id: LiveServicesManager.productSessionExpiry) {
                     guard let expiry = LiveServicesManager.productSessionExpiry else { return }
-                    do {
-                        try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
-                        guard !Task.isCancelled, LiveServicesManager.productSessionExpiry == expiry else { return }
-                        expiredProductSessionAt = expiry
-                    } catch { }
+                    let elapsed: Void? = try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+                    guard elapsed != nil, !Task.isCancelled,
+                          LiveServicesManager.productSessionExpiry == expiry else { return }
+                    expiredProductSessionAt = expiry
                 }
                 .onChange(of: activeProductLease) { previous, current in
                     if ReaderPodRootAdmission.discardsProductPresentation(previous: previous, current: current) {
