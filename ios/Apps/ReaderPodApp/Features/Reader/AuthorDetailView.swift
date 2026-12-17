@@ -1,6 +1,5 @@
 import ReaderPodCore
 import SwiftUI
-import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -9,7 +8,6 @@ import UIKit
 
 public struct AuthorDetailView: View {
     private enum AuthorAlert: String, Identifiable {
-        case notificationsDisabled = "Notifications Disabled"
         case mailUnavailable = "Mail Unavailable"
         var id: String { rawValue }
     }
@@ -25,7 +23,6 @@ public struct AuthorDetailView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
-    @State private var notificationsEnabled: Bool = false
     @State private var toastMessage: String? = nil
     @State private var toastSystemImage: String? = "checkmark.circle.fill"
     @State private var toastUndoAction: (() -> Void)? = nil
@@ -143,12 +140,6 @@ public struct AuthorDetailView: View {
 
     private var activeNextCursor: String? {
         selectedFilter == .all ? nextArticlesCursor : (filterNextCursor[selectedFilter] ?? String(visibleEssays.count))
-    }
-
-    private var notificationDefaultsKey: String {
-        let domainKey = AuthorDirectory.normalizedDomain(from: existingSubscription?.siteDomain ?? cachedPrimaryDomain)
-        let key = domainKey.isEmpty ? displayAuthorName.lowercased().replacingOccurrences(of: " ", with: "-") : domainKey
-        return "readerpod.notifications.feed.\(key)"
     }
 
     private var resolvedFeedURL: String? {
@@ -447,7 +438,7 @@ public struct AuthorDetailView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     authorHeaderView.padding(.top, DesignTokens.Spacing.md)
-                    splitFollowPillView
+                    followPillView
                         .padding(.top, DesignTokens.Spacing.xs)
                         .padding(.bottom, shouldShowContentFilter ? DesignTokens.Spacing.xs : 14)
                     if shouldShowContentFilter {
@@ -485,7 +476,6 @@ public struct AuthorDetailView: View {
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $pushedArticle) { ArticleReaderView(item: $0, store: store) }
         .onAppear {
-            syncNotificationPreference()
             if hasPreparedInitialState { refreshSavedStates() }
         }
         .onDisappear {
@@ -506,12 +496,6 @@ public struct AuthorDetailView: View {
             presenting: activeAlert
         ) { alert in
             switch alert {
-            case .notificationsDisabled:
-                #if canImport(UIKit)
-                Button("Open Settings") {
-                    if let settingsURL = URL(string: UIApplication.openSettingsURLString) { openURL(settingsURL) }
-                }
-                #endif
             case .mailUnavailable:
                 Button("Copy Email") {
                     #if canImport(UIKit)
@@ -521,20 +505,14 @@ public struct AuthorDetailView: View {
                 }
             }
             Button("OK", role: .cancel) {}
-        } message: { alert in
-            Text(alert == .notificationsDisabled
-                ? "Enable notifications for ReaderPod in Settings to get alerts when \(displayAuthorName) publishes."
-                : "Please email support@getreaderpod.app to report an issue with \(displayAuthorName).")
+        } message: { _ in
+            Text("Please email support@getreaderpod.app to report an issue with \(displayAuthorName).")
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button(role: isFollowing ? .destructive : nil) { toggleFollow() } label: {
                         Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
-                    }
-                    Button { toggleNotifications() } label: {
-                        Label(notificationsEnabled ? "Turn off Notifications" : "Get Notifications",
-                              systemImage: notificationsEnabled ? "bell.slash" : "bell")
                     }
                     Divider()
                     Button { reportAuthorIssue() } label: {
@@ -637,44 +615,27 @@ public struct AuthorDetailView: View {
         .padding(.horizontal, DesignTokens.Spacing.xl)
     }
 
-    @ViewBuilder
-    private var splitFollowPillView: some View {
+    private var followPillView: some View {
         let foreground = isFollowing ? Color.primary : Color(uiColor: .systemBackground)
-        let dividerColor = isFollowing ? Color.primary.opacity(0.18) : Color(uiColor: .systemBackground).opacity(0.26)
 
-        HStack(spacing: 0) {
-            Button { toggleFollow() } label: {
-                Group {
-                    if isResolvingFollow {
-                        ProgressView().controlSize(.small).tint(foreground)
-                    } else {
-                        Text(isFollowing ? "Following" : "Follow").font(.subheadline.weight(.semibold))
-                    }
+        return Button { toggleFollow() } label: {
+            Group {
+                if isResolvingFollow {
+                    ProgressView().controlSize(.small).tint(foreground)
+                } else {
+                    Text(isFollowing ? "Following" : "Follow").font(.subheadline.weight(.semibold))
                 }
-                .foregroundStyle(foreground)
-                .padding(.leading, 20)
-                .padding(.trailing, 14)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(isResolvingFollow)
-
-            Rectangle().fill(dividerColor).frame(width: 0.75, height: 18)
-
-            Button { toggleNotifications() } label: {
-                Image(systemName: notificationsEnabled ? "bell.fill" : "bell")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(foreground)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(notificationsEnabled ? "Turn off notifications" : "Get notifications")
+            .foregroundStyle(foreground)
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
+            .padding(.vertical, DesignTokens.Spacing.sm)
+            .frame(minWidth: 110, minHeight: 44)
+            .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
+            .contentShape(Capsule())
         }
-        .clipShape(Capsule())
-        .contentShape(Capsule())
-        .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
+        .buttonStyle(.plain)
+        .disabled(isResolvingFollow)
+        .accessibilityIdentifier("author.detail.followButton")
     }
 
     @ViewBuilder
@@ -872,7 +833,6 @@ public struct AuthorDetailView: View {
             }
         }
 
-        syncNotificationPreference()
         let targetAuthor = compatibleResolvedProfile?.displayName ?? authorName
         let fallbackDomain = AuthorDirectory.normalizedDomain(from: compatibleResolvedProfile?.domain ?? cachedPrimaryDomain)
 
@@ -1068,20 +1028,10 @@ public struct AuthorDetailView: View {
         showToast(saved ? "Saved to your Queue" : "Removed from Queue")
     }
 
-    private func syncNotificationPreference() {
-        notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
-    }
-
-    private func setNotificationsEnabled(_ enabled: Bool) {
-        notificationsEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: notificationDefaultsKey)
-    }
-
     private func toggleFollow() {
         if let existing = existingSubscription {
-            let priorNotifications = notificationsEnabled
-            withAnimation(.snappy) { store.unsubscribeFeed(existing.id, clearUnreadInbox: false); setNotificationsEnabled(false) }
-            showToast("Unfollowed \(displayAuthorName)", undoAction: { store.restoreSubscription(existing); setNotificationsEnabled(priorNotifications) })
+            withAnimation(.snappy) { store.unsubscribeFeed(existing.id, clearUnreadInbox: false) }
+            showToast("Unfollowed \(displayAuthorName)", undoAction: { store.restoreSubscription(existing) })
         } else {
             Task { @MainActor in if await followAuthorWithDiscovery() { showToast("Following \(displayAuthorName)") } }
         }
@@ -1112,24 +1062,6 @@ public struct AuthorDetailView: View {
         } catch {
             showToast(ReaderPodAppStore.friendlyFeedErrorMessage(for: error), systemImage: "exclamationmark.triangle.fill")
             return false
-        }
-    }
-
-    private func toggleNotifications() {
-        if notificationsEnabled { setNotificationsEnabled(false); showToast("Notifications turned off"); return }
-        guard isFollowing || resolvedFeedURL != nil else { showNoFeedToast(); return }
-        Task { @MainActor in
-            do {
-                let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
-                guard granted else { setNotificationsEnabled(false); activeAlert = .notificationsDisabled; return }
-                let didAutoFollow = isFollowing ? false : await followAuthorWithDiscovery()
-                guard isFollowing || didAutoFollow else { setNotificationsEnabled(false); return }
-                setNotificationsEnabled(true)
-                showToast(didAutoFollow ? "Following & notifications turned on" : "Notifications turned on")
-            } catch {
-                setNotificationsEnabled(false)
-                activeAlert = .notificationsDisabled
-            }
         }
     }
 
