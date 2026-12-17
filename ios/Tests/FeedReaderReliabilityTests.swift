@@ -62,9 +62,19 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let offline = try await store.hydrateLibraryRow(listed(4, title: "Latest"), context: first) { throw unavailable }
         XCTAssertEqual(offline.blocks, original.blocks)
         XCTAssertEqual(offline.title, "Latest")
-        XCTAssertNil(offline.bodyContext, "An outage is not a fresh content receipt")
+        XCTAssertEqual(offline.bodyContext?.lease, first.lease)
+        XCTAssertEqual(offline.bodyContext?.isCacheFallback, true, "An outage is not a fresh content receipt")
+        store.items = [offline]
         let timeout = try await store.hydrateLibraryRow(listed(4), context: first) { throw URLError(.timedOut) }
         XCTAssertEqual(timeout.blocks, original.blocks)
+        for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
+            store.items = [timeout]
+            store.reconcileLibraryReads(for: first.lease, with: page)
+            XCTAssertEqual(store.items[0].bodyCompleteness, .empty)
+            store.reloadFromDatabase()
+            XCTAssertEqual(store.item(for: original.id)?.blocks, [])
+        }
+        store.items = [offline]
         for mismatch in [listed(5), listed(4, id: "other"), listed(4, access: .paywallPreview)] {
             let missing = try await store.hydrateLibraryRow(mismatch, context: first) { throw unavailable }
             XCTAssertTrue(missing.blocks.isEmpty)
@@ -103,7 +113,7 @@ final class FeedReaderReliabilityTests: XCTestCase {
             lease: .init(subject: "alice", session: "session-a", generation: 1), preferMarkdown: true
         )
         let block = ContentBlock(locatorID: "code", position: 0, blockType: "code", plainText: "\tprint(42)  \n")
-        func row(id: String = "item", article: String) async throws -> LibraryItemViewModel {
+        func row(id: String = "item", article: String, outage: Bool = false) async throws -> LibraryItemViewModel {
             let dto = LibraryItemDTO(
                 id: id, articleID: article, state: .queue,
                 article: ArticleSummaryDTO(
@@ -112,7 +122,8 @@ final class FeedReaderReliabilityTests: XCTestCase {
                 )
             )
             return try await store.hydrateLibraryRow(dto, context: first) {
-                ArticleContentPayload(articleID: article, contentVersion: 3, detectedLanguage: "en", blocks: [block])
+                if outage { throw ReaderPodAPIError.unexpectedStatusCode(statusCode: 503, body: "") }
+                return ArticleContentPayload(articleID: article, contentVersion: 3, detectedLanguage: "en", blocks: [block])
             }
         }
         let visible = try await row(article: articleID)
@@ -127,13 +138,20 @@ final class FeedReaderReliabilityTests: XCTestCase {
         local.state = .queue
         XCTAssertEqual(local.copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
         XCTAssertNil(local.copyableCode(block, displayedIn: preview, lease: first.lease))
-        for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
-            store.items = [visible, local]
-            store.reconcileLibraryReads(for: first.lease, with: page)
-            let revoked = store.items[0]
-            XCTAssertNil(revoked.copyableCode(block, displayedIn: visible, lease: first.lease))
-            XCTAssertNil(revoked.copyableCode(block, displayedIn: revoked, lease: first.lease))
-            XCTAssertEqual(store.items[1].copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
+        store.persist(visible, includeContent: true)
+        store.reloadFromDatabase()
+        let retained = try await row(article: articleID, outage: true)
+        XCTAssertEqual(retained.bodyContext?.isCacheFallback, true)
+        XCTAssertEqual(retained.copyableCode(block, displayedIn: retained, lease: first.lease), block.plainText)
+        for saved in [visible, retained] {
+            for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
+                store.items = [saved, local]
+                store.reconcileLibraryReads(for: first.lease, with: page)
+                let revoked = store.items[0]
+                XCTAssertNil(revoked.copyableCode(block, displayedIn: saved, lease: first.lease))
+                XCTAssertNil(revoked.copyableCode(block, displayedIn: revoked, lease: first.lease))
+                XCTAssertEqual(store.items[1].copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
+            }
         }
         store.items = []
         var stale = preview
