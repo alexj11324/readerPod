@@ -161,3 +161,7 @@ Acceptance: a same-URL sibling and its annotations survive normal refresh, recon
 ## Reuse of an existing readable save (#9)
 
 An authenticated ordinary import must return the existing same-owner public save without contacting the origin when the request’s normalized URL is the exact stored canonical URL, current access checks permit reuse, and the stored body is readable. Pending, unavailable, private, other-owner and nonmatching URLs stay on the existing import path. Known resolver wrappers, including Apple News, still use normal URL resolution and final-publisher policy; this fast path does not infer new aliases or redirect destinations.
+
+## Confirm a readable article save (#354)
+
+A successful submission is not proof of a saved article. The existing import receipt may acknowledge work with a 201 and a queued, fallback, or failed item; only a ready item backed by a readable, authorized body is a completed article save. Metadata-only, unsupported, media-only web artifacts, inaccessible storage, and another owner's item do not satisfy this contract. Keep historical items, notes, and independent bookmarks unchanged; do not turn an unsuccessful article save into a new link-only save. For eligible bodies, opening without saving may populate the existing owner-scoped device cache, but must not create a Library item or imply a new entitlement.
