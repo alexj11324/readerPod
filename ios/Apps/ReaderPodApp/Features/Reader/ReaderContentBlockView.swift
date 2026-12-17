@@ -68,6 +68,7 @@ struct ReaderContentBlockView: View {
     var isDeviceOffline: Bool = false
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var theme: ReaderTheme { appearance.theme }
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
@@ -364,35 +365,38 @@ struct ReaderContentBlockView: View {
 
         case "code":
             VStack(alignment: .leading, spacing: 0) {
-                if codeLanguage?.isEmpty == false || onCopyCode != nil {
-                    HStack {
+                if let onCopyCode {
+                    let layout = dynamicTypeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                        : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.sm))
+                    layout {
                         if let codeLanguage, !codeLanguage.isEmpty {
                             Text(codeLanguage)
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         }
-                        Spacer(minLength: DesignTokens.Spacing.sm)
-                        #if canImport(UIKit)
-                        if let onCopyCode {
-                            let copyButton = Button(action: onCopyCode) {
-                                Label("Copy code", systemImage: "doc.on.doc")
-                                    .labelStyle(.titleAndIcon)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .accessibilityIdentifier("reader.code.copy")
-                            #if DEBUG && targetEnvironment(simulator)
-                            copyButton.modifier(SignedReaderCopySizeWitness())
-                            #else
-                            copyButton
-                            #endif
+                        let copyButton = Button(action: onCopyCode) {
+                            Label("Copy code", systemImage: "doc.on.doc")
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .accessibilityIdentifier("reader.code.copy")
+                        #if DEBUG && targetEnvironment(simulator)
+                        copyButton.modifier(SignedReaderCopySizeWitness())
+                        #else
+                        copyButton
                         #endif
                     }
                     .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.top, onCopyCode == nil ? DesignTokens.Spacing.sm : 0)
+                } else if let codeLanguage, !codeLanguage.isEmpty {
+                    Text(codeLanguage)
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.top, DesignTokens.Spacing.sm)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(highlightedAttributedString(block.plainText, track: .original))

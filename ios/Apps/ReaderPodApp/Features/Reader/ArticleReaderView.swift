@@ -290,10 +290,7 @@ public struct ArticleReaderView: View {
     // A current saved edition can temporarily lose its body without
     // changing identity. Only the exact still-renderable UTF-8 may copy.
     static func currentCodeCopyText(for rendered: ContentBlock, in blocks: [ContentBlock]) -> String? {
-        guard rendered.blockType == "code",
-              let current = blocks.first(where: { $0.blockType == "code" && $0.locatorID == rendered.locatorID }),
-              current.plainText.utf8.elementsEqual(rendered.plainText.utf8) else { return nil }
-        return current.plainText
+        FencedCodeCopy.matchingText(for: rendered, in: blocks)
     }
 
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
