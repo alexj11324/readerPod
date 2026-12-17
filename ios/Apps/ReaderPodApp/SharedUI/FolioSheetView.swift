@@ -379,21 +379,7 @@ public struct FolioSheetView: View {
                             }
 
                             if !message.externalSources.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(isChineseUI ? "网页来源" : "Web Sources")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    ForEach(message.externalSources) { source in
-                                        if let url = URL(string: source.url) {
-                                            Link(destination: url) {
-                                                externalSourceRow(source, isLink: true)
-                                            }
-                                            .buttonStyle(.plain)
-                                        } else {
-                                            externalSourceRow(source, isLink: false)
-                                        }
-                                    }
-                                }
+                                externalSourcesSection(for: message.externalSources)
                             }
 
                             if !isSending,
@@ -551,7 +537,73 @@ public struct FolioSheetView: View {
         }
     }
 
-    private func externalSourceRow(_ source: FolioExternalSource, isLink: Bool) -> some View {
+    private struct VerifiedExternalSource: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let url: URL
+        let disclaimer: String
+    }
+
+    @ViewBuilder
+    private func externalSourcesSection(for sources: [FolioExternalSource]) -> some View {
+        let webSources = verifiedExternalSources(from: sources)
+        if !webSources.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(isChineseUI ? "网页来源" : "Web Sources")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(webSources) { source in
+                    Link(destination: source.url) {
+                        externalSourceRow(source)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    /// Fail-closed gate for Web Sources chrome (`ADR-0107 §7`):
+    /// Migrated `/compat` Folio Q&A currently emits zero web-search `source-url` parts (`grounding_used: false`).
+    /// Render the Web Sources section strictly when verified `http`/`https` retrieval sources are present,
+    /// suppressing empty headers and non-navigable rows.
+    private func verifiedExternalSources(from sources: [FolioExternalSource]) -> [VerifiedExternalSource] {
+        let defaultEnglishDisclaimer = "External background — not stated in the article."
+        var seenURLs: Set<String> = []
+        return sources.compactMap { source in
+            let rawURL = source.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty,
+                  let parsedURL = URL(string: rawURL),
+                  let scheme = parsedURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsedURL.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            let dedupeKey = parsedURL.absoluteString.lowercased()
+            guard seenURLs.insert(dedupeKey).inserted else {
+                return nil
+            }
+            let trimmedTitle = source.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? host : trimmedTitle
+            let rawDisclaimer = source.disclaimer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedDisclaimer: String
+            if rawDisclaimer.isEmpty || rawDisclaimer == defaultEnglishDisclaimer {
+                resolvedDisclaimer = isChineseUI
+                    ? "外部背景信息——原文未提及。"
+                    : defaultEnglishDisclaimer
+            } else {
+                resolvedDisclaimer = rawDisclaimer
+            }
+            return VerifiedExternalSource(
+                id: source.id,
+                title: resolvedTitle,
+                url: parsedURL,
+                disclaimer: resolvedDisclaimer
+            )
+        }
+    }
+
+    private func externalSourceRow(_ source: VerifiedExternalSource) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(source.title)
@@ -564,11 +616,9 @@ public struct FolioSheetView: View {
                     .multilineTextAlignment(.leading)
             }
             Spacer(minLength: 4)
-            if isLink {
-                Image(systemName: "arrow.up.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
+            Image(systemName: "arrow.up.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
         }
         .padding(10)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
