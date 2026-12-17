@@ -185,6 +185,7 @@ class DiscoverUrlSignalRequestSchema(Schema):
 
 class DiscoverUrlSignalResponseSchema(Schema):
     accepted: bool
+    receipt: Literal["catalog_signal_v1"] | None = None
 
 
 class PublishedReadSchema(Schema):
@@ -478,6 +479,7 @@ def get_discover_related(
     "/signals",
     response={202: DiscoverUrlSignalResponseSchema},
     operation_id="recordDiscoverUrlSignal",
+    exclude_none=True,
 )
 def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignalRequestSchema):
     user = _get_required_user(request)
@@ -487,7 +489,10 @@ def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignal
         signal=payload.signal,
         occurred_at=payload.timestamp,
     )
-    return Status(202, DiscoverUrlSignalResponseSchema(accepted=accepted))
+    return Status(202, DiscoverUrlSignalResponseSchema(
+        accepted=accepted,
+        receipt="catalog_signal_v1" if payload.signal == "thumbs_up" else None,
+    ))
 
 
 @router.post(

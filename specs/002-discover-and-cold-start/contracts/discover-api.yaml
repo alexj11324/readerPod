@@ -372,6 +372,8 @@ paths:
         the authoritative long-term personalization store. The backend resolves item_url to the
         canonical Zone A catalog item, records positive open/save/thumbs_up activity as deduplicated
         engagement evidence, records thumbs_down/dismiss as immediate article suppression, and undo_not_interested as idempotent article restoration.
+        An explicit thumbs_up is confirmed synchronously using the existing canonical event.
+        A previous save alone cannot confirm a thumbs_up; success needs that reader's durable explicit recommendation evidence.
         user_id in the payload is ignored; the authenticated Bearer/worker-forwarded identity is authoritative.
       requestBody:
         required: true
@@ -381,7 +383,7 @@ paths:
               $ref: '#/components/schemas/DiscoverUrlSignalRequest'
       responses:
         '202':
-          description: Signal accepted or ignored idempotently when the canonical catalog item is unavailable
+          description: Accepted or refused. For thumbs_up, only the marked canonical response confirms the outcome; accepted false does not confirm a recommendation.
           content:
             application/json:
               schema:
@@ -392,6 +394,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The gateway could not confirm the explicit recommendation. The server may have committed; the client must not report success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code:
+                    type: string
+                    enum: [discover_feedback_unconfirmed]
 
   /discover/reading-events:
     post:
@@ -792,6 +805,10 @@ components:
       properties:
         accepted:
           type: boolean
+        receipt:
+          type: string
+          enum: [catalog_signal_v1]
+          description: Returned only for explicit thumbs_up by the canonical writer and preserved by the gateway; an unmarked older response never confirms a recommendation.
 
     DiscoverFeedbackRequest:
       type: object

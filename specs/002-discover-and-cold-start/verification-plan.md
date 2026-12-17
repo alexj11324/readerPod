@@ -2,6 +2,8 @@
 
 **FR-019 refresh.** Run Django discovery tests and Worker typecheck/tests. Compare a seeded full feed to the authenticated projection; assert identical consumed cards, dismissals, saved flags and disabled preferences. Inspect captured queries for discarded rails and article bodies. Count by-key writes on warm canonical hits, verify the live author and test stale and aliased keys. Benchmark the same isolated 303-card fixture before/after (report query counts and synthetic timing separately from production). Confirm the normal signed-in merge still checks readable URLs and retains its malformed/unavailable backend fallback.
 
+**#375 card action verification.** On the exact candidate in an isolated fixture, migrate a synthetic database from the prior schema; historical rows must remain NULL. Verify one owned FAVORITE row with a stable original recommendation time in both Save/Recommend orders, repeat, independent account, missing item, and no new Hide behavior. Verify Worker rejection of unmarked legacy receipts and native rejection of older Worker responses and stale account results. Separately require actual signed menu taps plus a fresh same-account Queue opening of the exact saved article; a screenshot, optimistic toast or missing fixture cannot pass. Do not run a production migration as verification.
+
 [FR-014 and acceptance criteria](spec.md#issue-12-acceptance-for-substack-rss) apply to acquisition of author bibliographies. Reader-initiated article imports, access controls and other publishers' acquisition rules remain unchanged.
 
 ## Regression checks

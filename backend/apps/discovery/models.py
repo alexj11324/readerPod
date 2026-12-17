@@ -333,6 +333,8 @@ class UserSignal(models.Model):
     # A first-party, currently published full body was verified for this
     # measured reading. NULL is unknown; never an article-display permission.
     published_body_verified = models.BooleanField(null=True, editable=False)
+    # NULL includes old Save/Like aliases; never infer historical intent.
+    explicit_recommendation_at = models.DateTimeField(null=True, editable=False)
     is_anomaly_flagged = models.BooleanField(default=False, db_index=True)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
