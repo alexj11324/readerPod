@@ -63,4 +63,37 @@ struct AccountErasureReceiptTests {
         #expect(verified.appleTokenRevoked == false)
         #expect(verified.appleManualRevocationRequired == true)
     }
+
+    @Test("Apple linkage is recognized even alongside a different verified provider")
+    func recognizesAppleLinkAcrossBothClerkCollections() {
+        #expect(VerifiedAccountErasureReceipt.hasAppleLink(
+            verifiedProviders: ["oauth_google"], linkedProviders: ["oauth_apple"]
+        ))
+        #expect(VerifiedAccountErasureReceipt.hasAppleLink(
+            verifiedProviders: ["apple"], linkedProviders: []
+        ))
+        #expect(!VerifiedAccountErasureReceipt.hasAppleLink(
+            verifiedProviders: ["oauth_google"], linkedProviders: ["custom_apple", "pineapple"]
+        ))
+    }
+
+    @Test("Apple revocation is explicitly confirmed or manual guidance, never missing or contradictory")
+    func requiresCoherentAppleRevocationStatus() throws {
+        func payload(_ apple: String) -> Data {
+            Data("""
+            {"receipt_id":"rcpt-1","status":"completed","clerk_deleted":true,"r2_verified_empty":true\(apple)}
+            """.utf8)
+        }
+        for flags in ["", #","apple_token_revoked":false"#, #","apple_token_revoked":true,"apple_manual_revocation_required":true"#,
+                      #","apple_token_revoked":false,"apple_manual_revocation_required":false"#] {
+            #expect(throws: AccountErasureReceiptValidationError.invalidAppleRevocationStatus) {
+                _ = try VerifiedAccountErasureReceipt.decodeAndValidate(from: payload(flags), statusCode: 200)
+            }
+        }
+        let revoked = try VerifiedAccountErasureReceipt.decodeAndValidate(
+            from: payload(#","apple_token_revoked":true,"apple_manual_revocation_required":false"#), statusCode: 200
+        )
+        #expect(revoked.appleTokenRevoked)
+        #expect(!revoked.appleManualRevocationRequired)
+    }
 }

@@ -747,12 +747,10 @@ public enum LiveServicesManager {
         guard productReadLease == confirmedLease, let user = Clerk.shared.user, !Task.isCancelled else {
             throw AccountActionError.notSignedIn
         }
-        let externalAccounts = user.verifiedExternalAccounts.isEmpty
-            ? user.externalAccounts
-            : user.verifiedExternalAccounts
-        let signedInWithApple = externalAccounts.contains {
-            $0.provider.lowercased().contains("apple")
-        }
+        let signedInWithApple = VerifiedAccountErasureReceipt.hasAppleLink(
+            verifiedProviders: user.verifiedExternalAccounts.map(\.provider),
+            linkedProviders: user.externalAccounts.map(\.provider)
+        )
 
         // Fail-closed preconditions: obtain a valid Clerk Bearer JWT and revoke all Edge personal
         // API tokens BEFORE server-orchestrated Clerk + Postgres/R2 erasure invalidates the session.
@@ -777,7 +775,7 @@ public enum LiveServicesManager {
             clerkDeleted: receipt.clerkDeleted,
             signedInWithApple: signedInWithApple,
             appleTokenRevoked: receipt.appleTokenRevoked,
-            appleManualRevocationRequired: signedInWithApple && !receipt.appleTokenRevoked
+            appleManualRevocationRequired: signedInWithApple && receipt.appleManualRevocationRequired
         )
     }
 

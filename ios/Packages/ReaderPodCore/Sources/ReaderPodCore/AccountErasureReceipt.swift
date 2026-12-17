@@ -9,6 +9,7 @@ public enum AccountErasureReceiptValidationError: Error, Equatable, Sendable {
     case missingReceiptID
     case clerkDeletionNotConfirmed
     case storageNotVerifiedEmpty
+    case invalidAppleRevocationStatus
 }
 
 /// Verified server completion proof for permanent account erasure.
@@ -29,6 +30,13 @@ public struct VerifiedAccountErasureReceipt: Equatable, Sendable {
         let r2_verified_empty: Bool?
         let apple_token_revoked: Bool?
         let apple_manual_revocation_required: Bool?
+    }
+
+    public static func hasAppleLink(verifiedProviders: [String], linkedProviders: [String]) -> Bool {
+        (verifiedProviders + linkedProviders).contains {
+            let provider = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return provider == "apple" || provider == "oauth_apple"
+        }
     }
 
     public static func decodeAndValidate(
@@ -55,8 +63,11 @@ public struct VerifiedAccountErasureReceipt: Equatable, Sendable {
         guard raw.r2_verified_empty == true else {
             throw AccountErasureReceiptValidationError.storageNotVerifiedEmpty
         }
-        let appleRevoked = raw.apple_token_revoked == true
-        let manualRequired = raw.apple_manual_revocation_required ?? !appleRevoked
+        guard let appleRevoked = raw.apple_token_revoked,
+              let manualRequired = raw.apple_manual_revocation_required,
+              appleRevoked != manualRequired else {
+            throw AccountErasureReceiptValidationError.invalidAppleRevocationStatus
+        }
         return VerifiedAccountErasureReceipt(
             receiptID: receiptID,
             clerkDeleted: true,
