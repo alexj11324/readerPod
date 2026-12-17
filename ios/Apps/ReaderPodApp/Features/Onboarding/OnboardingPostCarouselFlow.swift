@@ -64,6 +64,11 @@ struct OnboardingPostCarouselFlow: View {
         }
     }
 
+    private struct SessionInitializeReceipt: Decodable, Sendable {
+        let policy: String
+        let ready: Bool
+    }
+
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var email: String = ""
@@ -952,6 +957,11 @@ struct OnboardingPostCarouselFlow: View {
         .task(id: forwardingAliasReloadToken) {
             await loadNewsletterForwardingAlias(force: forwardingAliasReloadToken > 0)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasReloadToken += 1
+        }
     }
 
     @ViewBuilder
@@ -999,7 +1009,7 @@ struct OnboardingPostCarouselFlow: View {
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         case .failed:
-            Text("Couldn’t load your personal forwarding address right now.")
+            Text("Couldn’t load your forwarding address yet.")
                 .font(DesignTokens.Typography.footnote)
                 .foregroundStyle(Color.white.opacity(0.76))
                 .multilineTextAlignment(.center)
@@ -1007,6 +1017,7 @@ struct OnboardingPostCarouselFlow: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityIdentifier("onboarding.newsletters.failedPrompt")
         }
     }
 
@@ -1243,7 +1254,11 @@ struct OnboardingPostCarouselFlow: View {
                 copiedForwardingAddress = true
             }
         case .signedOut:
-            onDismissToCarousel()
+            if LiveServicesManager.isSignedIn {
+                forwardingAliasReloadToken += 1
+            } else {
+                onDismissToCarousel()
+            }
         case .disabled:
             step = .proIntro
         case .failed:
@@ -1251,38 +1266,17 @@ struct OnboardingPostCarouselFlow: View {
         }
     }
 
-    private func loadNewsletterForwardingAlias(force: Bool = false) async {
-        guard let userID = LiveServicesManager.currentUserID, !userID.isEmpty else {
-            loadedForwardingAliasUserID = nil
-            copiedForwardingAddress = false
-            forwardingAliasState = .signedOut
-            return
-        }
-        if !force, loadedForwardingAliasUserID == userID, case .ready = forwardingAliasState {
-            return
-        }
-
-        forwardingAliasState = .loading
-        let rawToken: String?
-        do {
-            rawToken = try await ClerkAuthTokenProvider().bearerToken()
-        } catch is CancellationError {
-            return
-        } catch {
-            forwardingAliasState = LiveServicesManager.productReadLease == nil ? .signedOut : .failed
-            return
-        }
-        guard !Task.isCancelled else { return }
-
-        let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !bearerToken.isEmpty else {
-            forwardingAliasState = LiveServicesManager.productReadLease == nil ? .signedOut : .failed
-            return
-        }
-
-        let versionedBase = LiveServicesManager.apiBaseURL.path.contains("/v1")
+    private var versionedAPIBaseURL: URL {
+        LiveServicesManager.apiBaseURL.path.contains("/v1")
             ? LiveServicesManager.apiBaseURL
             : LiveServicesManager.apiBaseURL.appendingPathComponent("v1")
+    }
+
+    private func makeNewsletterAliasRequest(
+        versionedBase: URL,
+        bearerToken: String,
+        userID: String
+    ) -> URLRequest {
         let endpoint = versionedBase
             .appendingPathComponent("extended")
             .appendingPathComponent("newsletters")
@@ -1292,25 +1286,190 @@ struct OnboardingPostCarouselFlow: View {
         request.httpMethod = "GET"
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         request.setValue(userID, forHTTPHeaderField: "X-ReaderPod-User-Id")
+        return request
+    }
+
+    private func initializeBackendProductSession(
+        versionedBase: URL,
+        bearerToken: String
+    ) async throws -> Bool {
+        let endpoint = versionedBase
+            .appendingPathComponent("users")
+            .appendingPathComponent("session")
+            .appendingPathComponent("initialize")
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.httpBody = Data("{}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard let http = response as? HTTPURLResponse,
+              http.url == request.url,
+              http.statusCode == 200,
+              data.count <= 1_024
+        else {
+            return false
+        }
+        let cache = Set(
+            (http.value(forHTTPHeaderField: "Cache-Control") ?? "")
+                .lowercased()
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+        )
+        let vary = (http.value(forHTTPHeaderField: "Vary") ?? "")
+            .lowercased()
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cache.contains("private"),
+              cache.contains("no-store"),
+              !cache.contains("public"),
+              vary.contains("authorization")
+        else {
+            return false
+        }
+        guard let receipt = try? JSONDecoder().decode(SessionInitializeReceipt.self, from: data),
+              receipt.policy == "readerpod-account-v1",
+              receipt.ready
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func resolveRetryBearerToken(fallback: String) async throws -> String {
+        do {
+            if let refreshed = try await ClerkAuthTokenProvider().bearerToken()?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !refreshed.isEmpty
+            {
+                return refreshed
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return fallback
+        }
+        return fallback
+    }
+
+    private func setUnresolvedForwardingAliasState() {
+        if LiveServicesManager.isSignedIn {
+            forwardingAliasState = .failed
+        } else {
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasState = .signedOut
+        }
+    }
+
+    private func loadNewsletterForwardingAlias(force: Bool = false) async {
+        guard LiveServicesManager.isSignedIn,
+              let userID = LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !userID.isEmpty
+        else {
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasState = .signedOut
+            return
+        }
+        if !force, loadedForwardingAliasUserID == userID, case .ready = forwardingAliasState {
+            return
+        }
+        if loadedForwardingAliasUserID != userID {
+            copiedForwardingAddress = false
+        }
+
+        forwardingAliasState = .loading
+        let rawToken: String?
+        do {
+            rawToken = try await ClerkAuthTokenProvider().bearerToken()
+        } catch is CancellationError {
+            return
+        } catch {
+            setUnresolvedForwardingAliasState()
+            return
+        }
+        guard !Task.isCancelled else { return }
+
+        let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bearerToken.isEmpty else {
+            setUnresolvedForwardingAliasState()
+            return
+        }
+
+        let versionedBase = versionedAPIBaseURL
+        let request = makeNewsletterAliasRequest(
+            versionedBase: versionedBase,
+            bearerToken: bearerToken,
+            userID: userID
+        )
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            var (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard !Task.isCancelled else { return }
-            guard let http = response as? HTTPURLResponse else {
-                forwardingAliasState = .failed
+            guard var http = response as? HTTPURLResponse else {
+                setUnresolvedForwardingAliasState()
                 return
             }
+
+            if http.statusCode == 401 {
+                guard LiveServicesManager.isSignedIn else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                // Brand-new accounts can receive 401 before POST /v1/users/session/initialize
+                // creates the backend user row (ADR-0307). Initialize and retry GET once.
+                let retryToken = try await resolveRetryBearerToken(fallback: bearerToken)
+                guard !Task.isCancelled else { return }
+                let initialized = try await initializeBackendProductSession(
+                    versionedBase: versionedBase,
+                    bearerToken: retryToken
+                )
+                guard !Task.isCancelled else { return }
+                guard initialized else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                let retryRequest = makeNewsletterAliasRequest(
+                    versionedBase: versionedBase,
+                    bearerToken: retryToken,
+                    userID: userID
+                )
+                (data, response) = try await ResilientHTTPClient.shared.data(for: retryRequest)
+                guard !Task.isCancelled else { return }
+                guard let retriedHTTP = response as? HTTPURLResponse else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                http = retriedHTTP
+            }
+
             if http.statusCode == 401 || http.statusCode == 403 {
-                forwardingAliasState = LiveServicesManager.productReadLease == nil ? .signedOut : .failed
+                setUnresolvedForwardingAliasState()
                 return
             }
             guard (200...299).contains(http.statusCode),
                   let decoded = try? JSONDecoder().decode(OnboardingNewsletterAliasResponse.self, from: data)
             else {
-                forwardingAliasState = .failed
+                setUnresolvedForwardingAliasState()
+                return
+            }
+            guard LiveServicesManager.isSignedIn,
+                  LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines) == userID
+            else {
+                setUnresolvedForwardingAliasState()
                 return
             }
             guard decoded.isActive else {
@@ -1320,7 +1479,7 @@ struct OnboardingPostCarouselFlow: View {
                 return
             }
             guard let address = decoded.resolvedAddress else {
-                forwardingAliasState = .failed
+                setUnresolvedForwardingAliasState()
                 return
             }
             loadedForwardingAliasUserID = userID
@@ -1332,7 +1491,7 @@ struct OnboardingPostCarouselFlow: View {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            forwardingAliasState = .failed
+            setUnresolvedForwardingAliasState()
         }
     }
 
