@@ -2158,6 +2158,34 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
+    },
+    {
+      "id": "REQUIRE_PROMO_POPUP_COMPLIANCE_LINKS",
+      "source": "scripts/ios-architecture-guard.sh",
+      "category": "static_guard",
+      "title": "Require Restore Purchases, Offer Code Redemption, Privacy, and Terms compliance links in PromotionalOfferPopupView",
+      "official_reference": "App Store Review Guidelines 3.1.1 / 3.1.2",
+      "scope": "ios/Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": null
+    },
+    {
+      "id": "NO_MAINACTOR_POSTHOG_RELOAD_CALLBACK",
+      "source": "scripts/ios-architecture-guard.sh",
+      "category": "ast",
+      "title": "Require nonisolated helper outside @MainActor/View types for PostHogSDK.shared.reloadFeatureFlags(_:) background completion callbacks",
+      "official_reference": "Swift 6 MainActor Isolation / Background Queue SIGTRAP Prevention",
+      "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": null
     }
   ]
 }

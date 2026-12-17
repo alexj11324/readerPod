@@ -33,9 +33,18 @@ public final class ReaderPodAppStore {
     private static let annotationsDefaultsKey = "readerpod.persisted.annotations.v1"
     private static let languagePreferencesDefaultsKey = "readerpod.persisted.languagePreferences.v1"
     internal nonisolated static let forwardingAliasDefaultsKey = "readerpod.forwarding.inboxAlias"
+    internal nonisolated static let forwardingAliasOwnerDefaultsKey = "readerpod.forwarding.inboxAliasOwnerID"
+    private nonisolated static let cloudRefreshMaxPages = 25
+    private nonisolated static let cloudRefreshMaxItems = 500
+    private nonisolated static let cloudRefreshMaxEagerContentFetches = 50
+    private nonisolated static let maxCloudNoteLength = 4_000
+    private nonisolated static let maxCloudLocatorLength = 48
+    private nonisolated static let maxBulkActionBatchSize = 200
     private static let currentSeedVersion = 5
 
     private var isHydratingPersistedState: Bool = true
+
+    private static let reverseTrialStateDefaultsKey = "readerpod.growth.reverseTrialState.v1"
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
@@ -46,8 +55,62 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
         }
     }
+    /// Active verified StoreKit 2 / RevenueCat paid tier (`.free`, `.plus`, or `.pro`).
+    public var paidSubscriptionTier: SubscriptionTier = .free {
+        didSet {
+            let paid = paidSubscriptionTier.isPaid
+            if isProEntitled != paid {
+                isProEntitled = paid
+            }
+        }
+    }
+    /// Preferred tier tab to pre-select when opening the subscription paywall (e.g., `.pro` from Frontier TTS).
+    public var paywallPreferredTier: SubscriptionTier = .pro
+    /// True when the user holds any verified StoreKit 2 / RevenueCat paid subscription (Plus or Pro).
     public var isProEntitled: Bool = false
+    /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
     public var trialDaysRemaining: Int = 0
+    /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
+    public var reverseTrialExpiresAt: Date? = nil
+    /// Whether the user's silent 7-day complimentary trial is currently active.
+    public var isReverseTrialActive: Bool {
+        !paidSubscriptionTier.isPaid && trialDaysRemaining > 0
+    }
+    /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
+    public var hasPlusAccess: Bool {
+        paidSubscriptionTier >= .plus || isReverseTrialActive
+    }
+    /// Unlocks Frontier TTS models (Fish Audio, MiMo) — Pro tier or active 7-day complimentary trial.
+    public var hasFrontierTTSAccess: Bool {
+        paidSubscriptionTier == .pro || isReverseTrialActive
+    }
+    /// Effective paid/trial feature access for Discover, Inbox, and Following surfaces.
+    public var hasProAccess: Bool {
+        hasPlusAccess
+    }
+
+    /// Presents the subscription paywall pre-selected to the requested tier (`.plus` or `.pro`).
+    public func openSubscriptionPaywall(preferredTier: SubscriptionTier = .pro) {
+        paywallPreferredTier = preferredTier == .free ? .plus : preferredTier
+        isPresentingProPaywall = true
+    }
+
+    #if DEBUG
+    /// Debug-only override used during App Store marketing capture to keep Pro unlocked across live RevenueCat stream ticks.
+    public var isDebugProOverrideEnabled: Bool = false
+    #endif
+
+    /// Updates the live verified subscription tier from RevenueCat and reconciles trial state.
+    public func applyPaidSubscriptionTier(_ tier: SubscriptionTier) {
+        #if DEBUG
+        if isDebugProOverrideEnabled && tier != .pro {
+            return
+        }
+        #endif
+        paidSubscriptionTier = tier
+        isProEntitled = tier.isPaid
+        syncSilentAutoTrial()
+    }
     public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
         didSet {
             UserDefaults.standard.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
@@ -187,6 +250,7 @@ public final class ReaderPodAppStore {
         }
     }
     public var audioPlayer = AudioPlayerController()
+    public var growthCoordinator = GrowthEngagementCoordinator()
     public var folioThreads: [String: [FolioMessage]] = [:]
     public var isOfflineMode: Bool = false
     public var pendingJumpLocatorID: String? = nil
@@ -198,21 +262,39 @@ public final class ReaderPodAppStore {
     public var isUpdatingSpotlightIndex: Bool = false
     public var spotlightStatusMessage: String? = nil
 
-    public nonisolated static func generateForwardingAlias() -> String {
-        let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        return String(raw.prefix(8))
+    /// Validates that a cached forwarding address is a real server-provisioned `rp-*@<domain>`
+    /// alias from `/v1/extended/newsletters/alias` (rejecting legacy local `reader-*` fabrications).
+    internal nonisolated static func validatedServerForwardingAddress(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 254, !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let localPart = String(parts[0])
+        let domain = String(parts[1])
+        guard localPart.wholeMatch(of: /^rp-[a-z0-9][a-z0-9_-]{1,60}$/) != nil,
+              !domain.isEmpty,
+              domain.contains("."),
+              !domain.hasPrefix("."),
+              !domain.hasSuffix("."),
+              !domain.contains("/"),
+              !domain.contains("\\") else {
+            return nil
+        }
+        return "\(localPart)@\(domain)"
     }
 
+    /// Returns ONLY a previously cached server-provisioned `rp-*` forwarding address from
+    /// `UserDefaults` (never fabricating a local `reader-*` address). Returns `""` until
+    /// `/v1/extended/newsletters/alias` has been fetched for the signed-in account.
     public nonisolated static func loadOrCreateForwardingAddress() -> String {
-        if let existing = UserDefaults.standard.string(forKey: forwardingAliasDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           existing.count >= 6 {
-            return "reader-\(existing)@mail.getreaderpod.app"
+        guard let existing = UserDefaults.standard.string(forKey: forwardingAliasDefaultsKey),
+              let valid = validatedServerForwardingAddress(existing) else {
+            return ""
         }
-        let alias = generateForwardingAlias()
-        UserDefaults.standard.set(alias, forKey: forwardingAliasDefaultsKey)
-        return "reader-\(alias)@mail.getreaderpod.app"
+        return valid
     }
 
     private let database: ReaderPodDatabase?
@@ -226,8 +308,8 @@ public final class ReaderPodAppStore {
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
     @ObservationIgnored internal var activeSpotlightOperationCount: Int = 0
     @ObservationIgnored internal var spotlightPreferenceMutationVersion: Int = 0
-    private var autoTagAttemptedItemIDs: Set<String> = []
-    private var isBackfillingAutoTags: Bool = false
+    @ObservationIgnored private var pendingProgressSyncTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingNoteSyncTasks: [String: Task<Void, Never>] = [:]
     private var isHealingIncompleteQueueItems: Bool = false
     private var healQueueAttemptedItemIDs: Set<String> = []
     private var mediaHealAttemptedItemIDs: Set<String> = []
@@ -392,8 +474,23 @@ public final class ReaderPodAppStore {
                !email.isEmpty {
                 UserDefaults.standard.set(email, forKey: "readerpod.account.email")
             }
+            let defaults = UserDefaults.standard
+            let cachedOwner = defaults.string(forKey: Self.forwardingAliasOwnerDefaultsKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let currentUserID = LiveServicesManager.currentUserID?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cachedOwner, !cachedOwner.isEmpty,
+               let currentUserID, !currentUserID.isEmpty,
+               cachedOwner != currentUserID {
+                defaults.removeObject(forKey: Self.forwardingAliasDefaultsKey)
+                defaults.removeObject(forKey: Self.forwardingAliasOwnerDefaultsKey)
+                newsletterForwardingAddress = ""
+            } else {
+                newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
+            }
         } else {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
+            newsletterForwardingAddress = ""
         }
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil
         lastReconciledSpotlightAccountID = currentAccountID
@@ -402,6 +499,65 @@ public final class ReaderPodAppStore {
             currentAccountID: currentAccountID,
             isAuthorized: isAuthorizedForSpotlight
         )
+        syncSilentAutoTrial()
+    }
+
+    /// Silently activates a one-time 7-day complimentary Pro trial when a user signs in (Gmail / Apple / Email),
+    /// and silently stops it after expiration with zero billing prompts or charges.
+    public func syncSilentAutoTrial(now: Date = Date()) {
+        var state = Self.loadReverseTrialState()
+        let cachedEmail = UserDefaults.standard.string(forKey: "readerpod.account.email")
+        let accountKey = ReverseTrialPolicyEngine.normalizedAccountKey(
+            userID: LiveServicesManager.currentUserID,
+            email: LiveServicesManager.currentUserEmail ?? cachedEmail
+        )
+        let config = LiveServicesManager.reverseTrialRemoteConfig()
+        let isEnabled = LiveServicesManager.isFeatureEnabled(.autoFreeTrialEnabled)
+
+        let evaluation = ReverseTrialPolicyEngine.reconcile(
+            state: &state,
+            accountKey: accountKey,
+            isAuthenticated: isAuthenticated,
+            isPaidSubscriber: isProEntitled,
+            isFeatureEnabled: isEnabled,
+            config: config,
+            now: now
+        )
+
+        switch evaluation {
+        case .active(let daysRemaining, let expiresAt, let newlyActivated):
+            trialDaysRemaining = daysRemaining
+            reverseTrialExpiresAt = expiresAt
+            if newlyActivated {
+                Self.saveReverseTrialState(state)
+                LiveServicesManager.track(
+                    "reverse_trial_activated",
+                    properties: [
+                        "trial_days": config.trialDays,
+                        "expires_at": expiresAt.formatted(.iso8601),
+                        "source": "auto_sign_in"
+                    ]
+                )
+            }
+        case .paidSubscriptionActive, .notSignedIn, .expired, .disabled:
+            trialDaysRemaining = 0
+            reverseTrialExpiresAt = nil
+        }
+    }
+
+    private static func loadReverseTrialState() -> ReverseTrialStoreState {
+        guard let data = UserDefaults.standard.data(forKey: reverseTrialStateDefaultsKey),
+              let decoded = try? JSONDecoder().decode(ReverseTrialStoreState.self, from: data)
+        else {
+            return ReverseTrialStoreState()
+        }
+        return decoded
+    }
+
+    private static func saveReverseTrialState(_ state: ReverseTrialStoreState) {
+        if let encoded = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(encoded, forKey: reverseTrialStateDefaultsKey)
+        }
     }
 
     public func completeSignIn() {
@@ -429,9 +585,13 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
+        cancelPendingMutationSyncTasks()
         await LiveServicesManager.signOut()
         isAuthenticated = false
+        paidSubscriptionTier = .free
         isProEntitled = false
+        trialDaysRemaining = 0
+        reverseTrialExpiresAt = nil
         hasCompletedOnboarding = false
         spotlightPreferenceMutationVersion &+= 1
         isSpotlightIndexingEnabled = false
@@ -484,7 +644,8 @@ public final class ReaderPodAppStore {
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
         defaults.removeObject(forKey: Self.forwardingAliasDefaultsKey)
-        newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
+        defaults.removeObject(forKey: Self.forwardingAliasOwnerDefaultsKey)
+        newsletterForwardingAddress = ""
 
         clearLocalCachesAndNotifications()
 
@@ -502,6 +663,7 @@ public final class ReaderPodAppStore {
         isHydratingPersistedState = true
         defer { isHydratingPersistedState = false }
 
+        cancelPendingMutationSyncTasks()
         try? database?.wipeAllTables()
 
         items.removeAll()
@@ -527,7 +689,14 @@ public final class ReaderPodAppStore {
         isGetStartedDismissed = false
         hasEnabledSaveFromPhone = false
         hasCompletedOnboarding = false
+        paidSubscriptionTier = .free
         isProEntitled = false
+        trialDaysRemaining = 0
+        reverseTrialExpiresAt = nil
+        UserDefaults.standard.removeObject(forKey: Self.reverseTrialStateDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.forwardingAliasDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.forwardingAliasOwnerDefaultsKey)
+        newsletterForwardingAddress = ""
         isAuthenticated = false
     }
 
@@ -629,6 +798,7 @@ public final class ReaderPodAppStore {
             contentVersion: art.contentVersion
         )
         vm.savedVia = dto.savedVia
+        vm.contentVersion = max(1, art.contentVersion)
         if dto.savedVia == .fileImport {
             vm.bodyCompleteness = blocks.contains { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 ? .full : .empty
@@ -758,23 +928,25 @@ public final class ReaderPodAppStore {
             && (article.accessState == .publicFull || article.accessState == .authorizedFull)
         // The signed list includes the globally unique, owner-scoped LibraryItem ID.
         // A URL, article ID or locally inferred paragraph count alone is not a match.
-        func cachedRow(_ cached: LibraryItemViewModel?, afterOutage: Bool) -> LibraryItemViewModel? {
+        func cachedRow(_ cached: LibraryItemViewModel?, fallback: Bool) -> LibraryItemViewModel? {
             var receipt = context
-            receipt.isCacheFallback = afterOutage
+            receipt.isCacheFallback = fallback
             guard readable, !recovering, let cached, cached.contentVersion == article.contentVersion,
                   cached.accessState == article.accessState, cached.sourceType == article.sourceType,
                   cached.canonicalURL == article.canonicalURL, cached.savedVia == dto.savedVia,
                   cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty,
-                  cached.bodyContext == receipt || (afterOutage && cached.bodyContext == nil) else { return nil }
+                  cached.bodyContext == receipt || (fallback && cached.bodyContext == nil) else { return nil }
             var row = makeViewModel(from: dto, blocks: cached.blocks)
             row.bodyCompleteness = .full
             row.bodyContext = receipt
             return row
         }
-        if let row = cachedRow(cached, afterOutage: false) { return row }
+        if let row = cachedRow(cached, fallback: false) { return row }
         let payload: ArticleContentPayload?
         do {
             payload = try await fetch()
+            // A deferred GET is not an access denial or permission to borrow a different edition.
+            if payload == nil, let row = cachedRow(currentRow(), fallback: true) { return row }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -787,7 +959,7 @@ public final class ReaderPodAppStore {
             default:
                 transient = false
             }
-            if transient, let row = cachedRow(currentRow(), afterOutage: true) { return row }
+            if transient, let row = cachedRow(currentRow(), fallback: true) { return row }
             payload = nil
         }
         guard let payload, payload.articleID == dto.articleID,
@@ -816,12 +988,14 @@ public final class ReaderPodAppStore {
     }
 
     private func loadLibraryRow(
-        _ dto: LibraryItemDTO, client: ReaderPodAPIClient, lease: LiveServicesManager.ProductReadLease
+        _ dto: LibraryItemDTO, client: ReaderPodAPIClient, lease: LiveServicesManager.ProductReadLease,
+        takeRequest: () -> Bool = { true }
     ) async throws -> LibraryItemViewModel {
         let context = LibraryItemViewModel.BodyContext(
             lease: lease, preferMarkdown: LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
         )
         return try await hydrateLibraryRow(dto, context: context) {
+            guard takeRequest() else { return nil }
             let result: Result<ArticleContentPayload, Error>
             do {
                 result = .success(try await client.getArticleContent(itemID: dto.id, preferMarkdown: context.preferMarkdown))
@@ -830,6 +1004,15 @@ public final class ReaderPodAppStore {
             }
             guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
             return try result.get()
+        }
+    }
+
+    private static func deniedLibraryRead(_ error: Error) -> Bool {
+        switch error {
+        case ReaderPodAPIError.serverError(let status, _), ReaderPodAPIError.unexpectedStatusCode(let status, _):
+            return status == 401 || status == 403
+        default:
+            return false
         }
     }
 
@@ -851,14 +1034,44 @@ public final class ReaderPodAppStore {
         await fetchDiscoverFromCloud()
         guard let apiClient, let lease = admission, LiveServicesManager.hasProductAdmission(lease) else { return }
         do {
-            let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
-            reconcileLibraryReads(for: lease, with: page)
+            var remoteDTOs: [LibraryItemDTO] = []
+            var seenDTOIDs = Set<String>()
+            var seenCursors = Set<String>()
+            var nextCursor: String?
+            pages: for _ in 0..<Self.cloudRefreshMaxPages {
+                guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return }
+                let page: LibraryItemListResponseDTO
+                do {
+                    page = try await apiClient.listLibraryItems(query: LibraryItemsQuery(cursor: nextCursor))
+                } catch {
+                    if remoteDTOs.isEmpty || Self.deniedLibraryRead(error) { throw error }
+                    break
+                }
+                guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return }
+                for dto in page.items where seenDTOIDs.insert(dto.id).inserted {
+                    guard remoteDTOs.count < Self.cloudRefreshMaxItems else { break pages }
+                    remoteDTOs.append(dto)
+                }
+                guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines), !cursor.isEmpty else {
+                    reconcileLibraryReads(for: lease, with: .init(items: remoteDTOs))
+                    break
+                }
+                guard remoteDTOs.count < Self.cloudRefreshMaxItems, seenCursors.insert(cursor).inserted else { break }
+                nextCursor = cursor
+            }
+
             var hydrated: [LibraryItemViewModel] = []
-            for dto in page.items {
+            hydrated.reserveCapacity(remoteDTOs.count)
+            var eagerContentFetchCount = 0
+            for dto in remoteDTOs {
+                guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return }
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
-                hydrated.append(try await loadLibraryRow(dto, client: apiClient, lease: lease))
+                hydrated.append(try await loadLibraryRow(dto, client: apiClient, lease: lease) {
+                    guard eagerContentFetchCount < Self.cloudRefreshMaxEagerContentFetches else { return false }
+                    eagerContentFetchCount += 1
+                    return true
+                })
             }
             if !hydrated.isEmpty {
                 var merged = items
@@ -911,7 +1124,7 @@ public final class ReaderPodAppStore {
                         updated.queueOrder = existing.queueOrder
                         updated.savedAt = max(updated.savedAt, existing.savedAt)
                         merged[idx] = updated
-                        if shouldPushLocalTags {
+                        if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
                             let itemID = updated.id
                             Task { [apiClient] in
                                 _ = try? await apiClient.updateLibraryItem(
@@ -932,8 +1145,7 @@ public final class ReaderPodAppStore {
             }
             await refreshPrivateDocumentRows(lease: lease)
             await healIncompleteQueueItems()
-        } catch ReaderPodAPIError.serverError(401, _), ReaderPodAPIError.serverError(403, _),
-                ReaderPodAPIError.unexpectedStatusCode(401, _), ReaderPodAPIError.unexpectedStatusCode(403, _) {
+        } catch where Self.deniedLibraryRead(error) && LiveServicesManager.hasProductAdmission(lease) {
             reconcileLibraryReads(for: lease, with: nil)
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -1108,6 +1320,13 @@ public final class ReaderPodAppStore {
                     if needsPersist {
                         items[idx] = updated
                         persist(updated, includeContent: false)
+                        syncLibraryItemPatch(
+                            UpdateLibraryItemPatch(
+                                state: record.isArchived ? .archive : nil,
+                                isFavorite: record.isFavorite ? true : nil
+                            ),
+                            for: updated.id
+                        )
                     }
                 }
                 try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
@@ -1259,6 +1478,15 @@ public final class ReaderPodAppStore {
             if changed {
                 items[existingIndex] = updated
                 persist(updated, includeContent: false)
+                syncLibraryItemPatch(
+                    UpdateLibraryItemPatch(
+                        state: updated.state,
+                        queueOrder: updated.queueOrder,
+                        tags: updated.tags,
+                        note: Self.sanitizedCloudNote(updated.note)
+                    ),
+                    for: updated.id
+                )
             }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
             let needsReExtract = updated.sourceType == .web
@@ -1332,6 +1560,7 @@ public final class ReaderPodAppStore {
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
+        growthCoordinator.recordArticleSaved()
         let localID = newItem.id
         activeSaveCount += 1
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
@@ -1618,7 +1847,7 @@ public final class ReaderPodAppStore {
         items = kept
         for id in deletedIDs {
             try? libraryStore?.deleteItem(id: id)
-            if let apiClient {
+            if let apiClient, Self.isCloudLibraryItemID(id) {
                 Task { try? await apiClient.deleteLibraryItem(itemID: id) }
             }
         }
@@ -1812,165 +2041,11 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private struct AutoTagClassifyCandidate: Sendable {
-        let itemID: String
-        let title: String
-        let summary: String?
-        let content: String?
-        let url: String?
-    }
-
-    private struct AutoTagClassifyRequest: Encodable, Sendable {
-        let title: String
-        let summary: String?
-        let content: String?
-        let url: String?
-        let max_tags: Int
-    }
-
-    private struct AutoTagClassifyResponse: Decodable, Sendable {
-        let tags: [String]?
-        let status: String?
-    }
-
-    /// Backfills canonical Gemini Decisions auto-tags (`POST /v1/articles/classify`) for existing
-    /// untagged Queue items in visible top-to-bottom order (Unread -> Pinned -> `queueOrder`).
-    /// Caps each pass at 12 unattempted items with bounded concurrency (max 3 in-flight) and
-    /// never overwrites user-entered manual tags.
+    /// Retained as a public no-op for caller compatibility.
+    /// `POST /v1/articles/classify` was permanently retired (`410 RAW_CLASSIFICATION_RETIRED`);
+    /// do not issue background classification requests from the client.
     public func backfillMissingAutoTagsIfNeeded() async {
-        guard !isBackfillingAutoTags, let apiBaseURL else { return }
-        isBackfillingAutoTags = true
-        defer { isBackfillingAutoTags = false }
-
-        let candidates: [AutoTagClassifyCandidate] = items
-            .filter { item in
-                item.state == .queue
-                    && item.tags.isEmpty
-                    && !autoTagAttemptedItemIDs.contains(item.id)
-                    && !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            .sorted { lhs, rhs in
-                let lhsUnread = lhs.progressRatio < 0.95
-                let rhsUnread = rhs.progressRatio < 0.95
-                if lhsUnread != rhsUnread { return lhsUnread }
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-                if lhs.queueOrder != rhs.queueOrder { return lhs.queueOrder < rhs.queueOrder }
-                return lhs.savedAt > rhs.savedAt
-            }
-            .prefix(12)
-            .map { item in
-                autoTagAttemptedItemIDs.insert(item.id)
-                let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                let snippet = item.blocks
-                    .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .prefix(8)
-                    .joined(separator: "\n")
-                let boundedContent = snippet.isEmpty ? nil : String(snippet.prefix(1500))
-                let trimmedURL = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                return AutoTagClassifyCandidate(
-                    itemID: item.id,
-                    title: trimmedTitle,
-                    summary: trimmedSummary.isEmpty ? nil : trimmedSummary,
-                    content: boundedContent,
-                    url: trimmedURL.isEmpty ? nil : trimmedURL
-                )
-            }
-
-        guard !candidates.isEmpty else { return }
-
-        let versionedBase = apiBaseURL.path.contains("/v1")
-            ? apiBaseURL
-            : apiBaseURL.appendingPathComponent("v1")
-        let endpoint = versionedBase
-            .appendingPathComponent("articles")
-            .appendingPathComponent("classify")
-        let bearerToken = try? await authTokenProvider?.bearerToken()
-
-        let maxConcurrency = 3
-        let results: [(String, [String])] = await withTaskGroup(of: (String, [String])?.self) { group in
-            var collected: [(String, [String])] = []
-            var nextIndex = 0
-
-            func enqueueNext() {
-                guard nextIndex < candidates.count else { return }
-                let candidate = candidates[nextIndex]
-                nextIndex += 1
-                group.addTask {
-                    guard let tags = await Self.fetchAutoTags(
-                        for: candidate,
-                        endpoint: endpoint,
-                        bearerToken: bearerToken
-                    ) else { return nil }
-                    return (candidate.itemID, tags)
-                }
-            }
-
-            for _ in 0..<min(maxConcurrency, candidates.count) {
-                enqueueNext()
-            }
-
-            for await result in group {
-                if let result {
-                    collected.append(result)
-                }
-                enqueueNext()
-            }
-            return collected
-        }
-
-        for (itemID, tags) in results {
-            guard let idx = items.firstIndex(where: { $0.id == itemID }),
-                  items[idx].tags.isEmpty else { continue }
-            items[idx].tags = tags
-            persist(items[idx], includeContent: false)
-            if let apiClient {
-                Task {
-                    _ = try? await apiClient.updateLibraryItem(
-                        itemID: itemID,
-                        patch: UpdateLibraryItemPatch(tags: tags)
-                    )
-                }
-            }
-        }
-    }
-
-    private nonisolated static func fetchAutoTags(
-        for candidate: AutoTagClassifyCandidate,
-        endpoint: URL,
-        bearerToken: String?
-    ) async -> [String]? {
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let bearerToken, !bearerToken.isEmpty {
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
-        let payload = AutoTagClassifyRequest(
-            title: candidate.title,
-            summary: candidate.summary,
-            content: candidate.content,
-            url: candidate.url,
-            max_tags: 3
-        )
-        guard let body = try? JSONEncoder().encode(payload) else { return nil }
-        request.httpBody = body
-
-        guard let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(AutoTagClassifyResponse.self, from: data),
-              decoded.status == "ok" else {
-            return nil
-        }
-
-        var seen = Set<String>()
-        let normalized = (decoded.tags ?? [])
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-        return normalized.isEmpty ? nil : normalized
+        // Intentionally empty: server classification endpoint was permanently retired (HTTP 410).
     }
 
     /// A historic hold needs a current approval decision, not a publisher
@@ -2719,37 +2794,142 @@ public final class ReaderPodAppStore {
 
     // MARK: - Single-Item Triage & Reader Progress
 
+    private nonisolated static func isCloudLibraryItemID(_ id: String) -> Bool {
+        UUID(uuidString: id) != nil
+    }
+
+    private nonisolated static func sanitizedCloudLocatorID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxCloudLocatorLength else { return nil }
+        return trimmed
+    }
+
+    private nonisolated static func sanitizedCloudNote(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= maxCloudNoteLength {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxCloudNoteLength))
+    }
+
+    private func cancelPendingMutationSyncTasks() {
+        for task in pendingProgressSyncTasks.values {
+            task.cancel()
+        }
+        pendingProgressSyncTasks.removeAll()
+        for task in pendingNoteSyncTasks.values {
+            task.cancel()
+        }
+        pendingNoteSyncTasks.removeAll()
+    }
+
+    private func syncLibraryItemPatch(_ patch: UpdateLibraryItemPatch, for itemID: String) {
+        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        Task {
+            _ = try? await apiClient.updateLibraryItem(itemID: itemID, patch: patch)
+        }
+    }
+
+    private func syncBulkLibraryAction(_ action: BulkActionKind, itemIDs: Set<String>, tags: [String]? = nil) {
+        guard let apiClient else { return }
+        let cloudIDs = itemIDs.filter { Self.isCloudLibraryItemID($0) }.sorted()
+        guard !cloudIDs.isEmpty else { return }
+        let batchSize = Self.maxBulkActionBatchSize
+        Task {
+            var offset = 0
+            while offset < cloudIDs.count {
+                let end = min(offset + batchSize, cloudIDs.count)
+                let chunk = Array(cloudIDs[offset..<end])
+                _ = try? await apiClient.bulkUpdateLibraryItems(
+                    BulkUpdateLibraryItemsRequest(itemIDs: chunk, action: action, tags: tags)
+                )
+                offset = end
+            }
+        }
+    }
+
+    private func scheduleProgressCloudSync(
+        itemID: String,
+        locatorID: String?,
+        clearProgressLocator: Bool = false,
+        ratio: Double,
+        immediate: Bool
+    ) {
+        pendingProgressSyncTasks.removeValue(forKey: itemID)?.cancel()
+        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        let clampedRatio = min(max(ratio, 0.0), 1.0)
+        let validLocator = clearProgressLocator ? nil : Self.sanitizedCloudLocatorID(locatorID)
+        let patch = UpdateLibraryItemPatch(
+            progressLocatorID: validLocator,
+            clearProgressLocator: clearProgressLocator,
+            progressRatio: clampedRatio
+        )
+        if immediate {
+            Task {
+                _ = try? await apiClient.updateLibraryItem(itemID: itemID, patch: patch)
+            }
+            return
+        }
+        pendingProgressSyncTasks[itemID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingProgressSyncTasks.removeValue(forKey: itemID)
+            _ = try? await apiClient.updateLibraryItem(itemID: itemID, patch: patch)
+        }
+    }
+
+    private func scheduleNoteCloudSync(itemID: String, note: String) {
+        pendingNoteSyncTasks.removeValue(forKey: itemID)?.cancel()
+        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        let patch = UpdateLibraryItemPatch(note: Self.sanitizedCloudNote(note))
+        pendingNoteSyncTasks[itemID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingNoteSyncTasks.removeValue(forKey: itemID)
+            _ = try? await apiClient.updateLibraryItem(itemID: itemID, patch: patch)
+        }
+    }
+
     public func moveItem(_ id: String, to newState: LibraryState) {
         recordUndo(actionLabel: "Moved to \(newState.rawValue.capitalized)")
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = newState
+        var updatedQueueOrder: Double?
         if newState == .queue {
             let topOrder = items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0
-            items[index].queueOrder = topOrder - 100.0
+            let nextOrder = topOrder - 100.0
+            items[index].queueOrder = nextOrder
+            updatedQueueOrder = nextOrder
         }
         _ = try? libraryStore?.triage(itemID: id, to: newState)
         persist(items[index])
-        if newState == .queue && items[index].tags.isEmpty {
-            Task { [weak self] in
-                await self?.backfillMissingAutoTagsIfNeeded()
-            }
-        }
+        syncLibraryItemPatch(
+            UpdateLibraryItemPatch(state: newState, queueOrder: updatedQueueOrder),
+            for: id
+        )
     }
 
     public func togglePin(_ id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isPinned.toggle()
-        _ = try? libraryStore?.setPinned(itemID: id, isPinned: items[index].isPinned)
+        let newPinned = items[index].isPinned
+        _ = try? libraryStore?.setPinned(itemID: id, isPinned: newPinned)
+        syncLibraryItemPatch(UpdateLibraryItemPatch(isPinned: newPinned), for: id)
     }
 
     public func toggleFavorite(_ id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isFavorite.toggle()
-        _ = try? libraryStore?.setFavorite(itemID: id, isFavorite: items[index].isFavorite)
+        let newFavorite = items[index].isFavorite
+        _ = try? libraryStore?.setFavorite(itemID: id, isFavorite: newFavorite)
+        syncLibraryItemPatch(UpdateLibraryItemPatch(isFavorite: newFavorite), for: id)
     }
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: "Deleted item")
+        pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
+        pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
         let removedArticleID = items.first(where: { $0.id == id })?.articleID
         items.removeAll { $0.id == id }
         lastReadTimestamps.removeValue(forKey: id)
@@ -2762,7 +2942,7 @@ public final class ReaderPodAppStore {
         }
         try? libraryStore?.deleteItem(id: id)
         scheduleSpotlightDelete(canonicalIDs: [id, removedArticleID].compactMap { $0 })
-        if let apiClient {
+        if let apiClient, Self.isCloudLibraryItemID(id) {
             Task {
                 try? await apiClient.deleteLibraryItem(itemID: id)
             }
@@ -2773,10 +2953,28 @@ public final class ReaderPodAppStore {
         UserDefaults.standard.set(true, forKey: "readerpod.queue.hasManualOrder")
         var reordered = visibleIDs
         reordered.move(fromOffsets: source, toOffset: destination)
+        var changedCloudOrders: [(String, Double)] = []
         for (offset, id) in reordered.enumerated() {
             if let idx = items.firstIndex(where: { $0.id == id }) {
-                items[idx].queueOrder = Double((offset + 1) * 1000)
-                persist(items[idx])
+                let newOrder = Double((offset + 1) * 1000)
+                if items[idx].queueOrder != newOrder {
+                    items[idx].queueOrder = newOrder
+                    persist(items[idx])
+                    if Self.isCloudLibraryItemID(id) {
+                        changedCloudOrders.append((id, newOrder))
+                    }
+                }
+            }
+        }
+        if let apiClient, !changedCloudOrders.isEmpty {
+            let ordersToSync = changedCloudOrders
+            Task {
+                for (itemID, queueOrder) in ordersToSync {
+                    _ = try? await apiClient.updateLibraryItem(
+                        itemID: itemID,
+                        patch: UpdateLibraryItemPatch(queueOrder: queueOrder)
+                    )
+                }
             }
         }
     }
@@ -2792,16 +2990,29 @@ public final class ReaderPodAppStore {
         let previousRatio = current.progressRatio
         let maxAllowedRatio = canComplete ? 1.0 : 0.85
         let clamped = min(max(ratio, 0), maxAllowedRatio)
+        if current.progressLocatorID == locatorID && abs(previousRatio - clamped) < 0.001 {
+            return
+        }
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
         if clamped > previousRatio || (clamped > 0 && lastReadTimestamps[itemID] == nil) {
             lastReadTimestamps[itemID] = Date().timeIntervalSince1970
         }
+        if previousRatio < 0.90 && clamped >= 0.90 {
+            growthCoordinator.recordArticleCompleted(itemID: itemID)
+        }
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
+        scheduleProgressCloudSync(
+            itemID: itemID,
+            locatorID: locatorID,
+            ratio: clamped,
+            immediate: clamped >= 0.99
+        )
     }
 
     public func setReadStatus(itemID: String, isRead: Bool) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let wasAlreadyRead = items[index].progressRatio >= 0.90
         recordUndo(actionLabel: isRead ? "Marked as read" : "Marked as unread")
         let newRatio = isRead ? 1.0 : 0.0
         let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
@@ -2809,6 +3020,9 @@ public final class ReaderPodAppStore {
         items[index].progressLocatorID = newLocator
         if isRead {
             lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+            if !wasAlreadyRead {
+                growthCoordinator.recordArticleCompleted(itemID: itemID)
+            }
         } else {
             lastReadTimestamps.removeValue(forKey: itemID)
             lastReadTimestamps.removeValue(forKey: items[index].articleID)
@@ -2819,6 +3033,13 @@ public final class ReaderPodAppStore {
             ratio: newRatio
         )
         persist(items[index], includeContent: false)
+        scheduleProgressCloudSync(
+            itemID: itemID,
+            locatorID: newLocator,
+            clearProgressLocator: !isRead,
+            ratio: newRatio,
+            immediate: true
+        )
     }
 
     public func setTags(_ tags: [String], for itemID: String) {
@@ -2833,20 +3054,15 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         items[index].tags = normalized
         persist(items[index])
-        if let apiClient {
-            Task {
-                _ = try? await apiClient.updateLibraryItem(
-                    itemID: itemID,
-                    patch: UpdateLibraryItemPatch(tags: normalized)
-                )
-            }
-        }
+        syncLibraryItemPatch(UpdateLibraryItemPatch(tags: normalized), for: itemID)
     }
 
     public func updateNote(_ note: String, for itemID: String) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
-        items[index].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        items[index].note = trimmedNote
         persist(items[index])
+        scheduleNoteCloudSync(itemID: itemID, note: trimmedNote)
     }
 
     // MARK: - Bulk Actions with Undo
@@ -2859,6 +3075,7 @@ public final class ReaderPodAppStore {
             items[idx].state = .archive
         }
         _ = try? libraryStore?.performBulkAction(.archive, itemIDs: Array(ids))
+        syncBulkLibraryAction(.archive, itemIDs: ids)
     }
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
@@ -2869,6 +3086,7 @@ public final class ReaderPodAppStore {
             items[idx].state = .queue
         }
         _ = try? libraryStore?.performBulkAction(.queue, itemIDs: Array(ids))
+        syncBulkLibraryAction(.queue, itemIDs: ids)
     }
 
     public func bulkAddTag(_ tag: String, to ids: Set<String>) {
@@ -2884,20 +3102,17 @@ public final class ReaderPodAppStore {
             persist(items[idx], includeContent: false)
         }
         _ = try? libraryStore?.performBulkAction(.addTags([normalized]), itemIDs: Array(ids))
-        if let apiClient {
-            let itemIDs = Array(ids)
-            Task {
-                _ = try? await apiClient.bulkUpdateLibraryItems(
-                    BulkUpdateLibraryItemsRequest(itemIDs: itemIDs, action: .addTags, tags: [normalized])
-                )
-            }
-        }
+        syncBulkLibraryAction(.addTags, itemIDs: ids, tags: [normalized])
     }
 
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Deleted \(label)")
+        for id in ids {
+            pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
+            pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
+        }
         let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
         items.removeAll { ids.contains($0.id) }
         for id in ids {
@@ -2912,19 +3127,13 @@ public final class ReaderPodAppStore {
         }
         _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
         scheduleSpotlightDelete(canonicalIDs: Array(ids) + Array(removedArticleIDs))
-        if let apiClient {
-            let itemIDs = Array(ids)
-            Task {
-                _ = try? await apiClient.bulkUpdateLibraryItems(
-                    BulkUpdateLibraryItemsRequest(itemIDs: itemIDs, action: .delete)
-                )
-            }
-        }
+        syncBulkLibraryAction(.delete, itemIDs: ids)
     }
 
     public func performUndo() {
         guard let snapshot = undoSnapshot else { return }
-        let currentIDs = Set(items.map(\.id))
+        let currentByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let currentIDs = Set(currentByID.keys)
         let restoredIDs = Set(snapshot.previousItems.map(\.id))
         let idsToDelete = currentIDs.subtracting(restoredIDs)
         let deletedArticleIDs = items.filter { idsToDelete.contains($0.id) }.map(\.articleID)
@@ -2943,6 +3152,44 @@ public final class ReaderPodAppStore {
         undoSnapshot = nil
         undoPreviousAnnotations = nil
         persistAllToLocalDatabase(includeContent: true)
+
+        for restored in snapshot.previousItems {
+            guard Self.isCloudLibraryItemID(restored.id),
+                  let current = currentByID[restored.id] else { continue }
+            let stateChanged = restored.state != current.state
+            let orderChanged = restored.queueOrder != current.queueOrder
+            let pinChanged = restored.isPinned != current.isPinned
+            let favChanged = restored.isFavorite != current.isFavorite
+            let tagsChanged = restored.tags != current.tags
+            let noteChanged = restored.note != current.note
+            let progressChanged = restored.progressRatio != current.progressRatio
+                || restored.progressLocatorID != current.progressLocatorID
+            guard stateChanged || orderChanged || pinChanged || favChanged || tagsChanged || noteChanged || progressChanged else {
+                continue
+            }
+            if progressChanged {
+                pendingProgressSyncTasks.removeValue(forKey: restored.id)?.cancel()
+            }
+            if noteChanged {
+                pendingNoteSyncTasks.removeValue(forKey: restored.id)?.cancel()
+            }
+            let validLocator = progressChanged ? Self.sanitizedCloudLocatorID(restored.progressLocatorID) : nil
+            let shouldClearLocator = progressChanged && validLocator == nil
+            syncLibraryItemPatch(
+                UpdateLibraryItemPatch(
+                    state: stateChanged ? restored.state : nil,
+                    queueOrder: orderChanged ? restored.queueOrder : nil,
+                    isPinned: pinChanged ? restored.isPinned : nil,
+                    isFavorite: favChanged ? restored.isFavorite : nil,
+                    tags: tagsChanged ? restored.tags : nil,
+                    note: noteChanged ? Self.sanitizedCloudNote(restored.note) : nil,
+                    progressLocatorID: validLocator,
+                    clearProgressLocator: shouldClearLocator,
+                    progressRatio: progressChanged ? min(max(restored.progressRatio, 0.0), 1.0) : nil
+                ),
+                for: restored.id
+            )
+        }
     }
 
     public func dismissUndo() {

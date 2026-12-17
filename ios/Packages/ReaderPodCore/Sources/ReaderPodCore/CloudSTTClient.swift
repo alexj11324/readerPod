@@ -233,7 +233,7 @@ public enum CloudSTTClient {
         var streamedSegments: [CloudSTTSegment] = []
         var doneResult: CloudSTTResult? = nil
         var lastStage = "transcribing"
-        var lastMessage = "Transcribing with Fish Audio…"
+        var lastMessage = "Transcribing audio…"
         let decoder = JSONDecoder()
 
         func processEvent(_ event: SSEEvent) async -> CloudSTTError? {

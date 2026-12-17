@@ -1,3 +1,4 @@
+import AuthenticationServices
 import ClerkKit
 import ReaderPodCore
 import ReaderPodShaders
@@ -23,6 +24,49 @@ struct OnboardingPostCarouselFlow: View {
         case sendNewCode
         case retryOTPOrResend
         case retryImport
+        case retryConnectGmail
+    }
+
+    private enum ForwardingAliasState: Equatable {
+        case loading
+        case ready(String)
+        case signedOut
+        case disabled
+        case failed
+    }
+
+    private struct OnboardingNewsletterAliasResponse: Decodable, Sendable {
+        let address: String?
+        let aliasEmail: String?
+        let status: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case address
+            case aliasEmail = "alias_email"
+            case status
+        }
+
+        var resolvedAddress: String? {
+            let candidate = (address ?? aliasEmail)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            guard !candidate.isEmpty, candidate.contains("@"), !candidate.hasPrefix("reader-") else { return nil }
+            return candidate
+        }
+
+        var isActive: Bool {
+            guard let normalized = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !normalized.isEmpty
+            else {
+                return true
+            }
+            return normalized == "active"
+        }
+    }
+
+    private struct SessionInitializeReceipt: Decodable, Sendable {
+        let policy: String
+        let ready: Bool
     }
 
     @Environment(\.openURL) private var openURL
@@ -43,6 +87,13 @@ struct OnboardingPostCarouselFlow: View {
     @State private var activeImportTask: Task<Void, Never>?
     @State private var hasOpenedShareMenu: Bool = false
     @State private var copiedForwardingAddress: Bool = false
+    @State private var forwardingAliasState: ForwardingAliasState = .loading
+    @State private var forwardingAliasReloadToken: Int = 0
+    @State private var loadedForwardingAliasUserID: String?
+    @State private var isConnectingGmail: Bool = false
+    @State private var isGmailConnectedInOnboarding: Bool = false
+    @State private var activeGmailConnectTask: Task<Void, Never>?
+    @State private var gmailOAuthCoordinator = GmailOAuthSessionCoordinator()
     @FocusState private var isEmailFocused: Bool
     @FocusState private var isOTPFocused: Bool
 
@@ -77,9 +128,12 @@ struct OnboardingPostCarouselFlow: View {
         isValidEmailAddress(cleanEmail)
     }
 
-    private var onboardingForwardingAddress: String {
-        ReaderPodAppStore.current?.newsletterForwardingAddress
-            ?? ReaderPodAppStore.loadOrCreateForwardingAddress()
+    private var isExternalAppImportEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+    }
+
+    private var isGmailNewsletterSyncEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
     }
 
     private var sanitizedOTP: String {
@@ -153,6 +207,12 @@ struct OnboardingPostCarouselFlow: View {
                     isPresentingImportPicker = true
                 }
                 Button("Cancel", role: .cancel) { alertAction = .none }
+            case .retryConnectGmail:
+                Button("Try Again") {
+                    alertAction = .none
+                    connectGmailInOnboarding()
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
             case .none:
                 Button("OK", role: .cancel) {}
             }
@@ -168,6 +228,8 @@ struct OnboardingPostCarouselFlow: View {
         .onDisappear {
             activeImportTask?.cancel()
             activeImportTask = nil
+            activeGmailConnectTask?.cancel()
+            activeGmailConnectTask = nil
         }
     }
 
@@ -414,6 +476,19 @@ struct OnboardingPostCarouselFlow: View {
                         }
                     }
                     Spacer()
+                    Button {
+                        completeUseCaseSurvey(skipped: true)
+                    } label: {
+                        Text("Skip")
+                            .font(DesignTokens.Typography.subheadlineMedium)
+                            .foregroundStyle(Color.white.opacity(0.78))
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 12)
+                    .accessibilityIdentifier("onboarding.survey.skip")
                 }
 
                 Spacer(minLength: 20)
@@ -476,8 +551,7 @@ struct OnboardingPostCarouselFlow: View {
                 Spacer(minLength: 24)
 
                 Button {
-                    UserDefaults.standard.set(Array(selectedUseCases), forKey: "readerpod.onboarding.useCases")
-                    step = .importLibrary
+                    completeUseCaseSurvey(skipped: false)
                 } label: {
                     Text("Continue")
                         .font(.system(size: 16, weight: .semibold))
@@ -488,6 +562,7 @@ struct OnboardingPostCarouselFlow: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 22)
+                .accessibilityIdentifier("onboarding.survey.continue")
             }
             .padding(.horizontal, 20)
         }
@@ -612,7 +687,7 @@ struct OnboardingPostCarouselFlow: View {
             VStack(spacing: 0) {
                 HStack {
                     circularBackButton {
-                        step = .importLibrary
+                        step = isExternalAppImportEnabled ? .importLibrary : .survey
                     }
                     Spacer()
                 }
@@ -781,7 +856,11 @@ struct OnboardingPostCarouselFlow: View {
                     }
                     HStack(spacing: 14) {
                         brandNewsletterIcon("BrandNYT")
-                        brandNewsletterIcon("BrandGmail", size: 72, cornerRadius: 18)
+                        brandNewsletterIcon(
+                            isGmailNewsletterSyncEnabled ? "BrandGmail" : "BrandAppIcon",
+                            size: 72,
+                            cornerRadius: 18
+                        )
                         brandNewsletterIcon("BrandAtlantic")
                     }
                     HStack(spacing: 14) {
@@ -803,50 +882,65 @@ struct OnboardingPostCarouselFlow: View {
                     .multilineTextAlignment(.center)
                     .padding(.top, 10)
 
-                Text(onboardingForwardingAddress)
-                    .font(DesignTokens.Typography.footnote.monospaced())
-                    .foregroundStyle(Color.white.opacity(0.72))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                forwardingAddressStatusView
                     .padding(.top, 14)
+
+                if isGmailNewsletterSyncEnabled {
+                    Button {
+                        if isGmailConnectedInOnboarding {
+                            step = .proIntro
+                        } else {
+                            connectGmailInOnboarding()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isConnectingGmail {
+                                ProgressView()
+                                    .tint(.white)
+                            } else if isGmailConnectedInOnboarding {
+                                Image(systemName: "checkmark")
+                                    .font(DesignTokens.Typography.subheadlineSemibold)
+                            } else {
+                                Image("BrandGmail")
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 18, height: 18)
+                            }
+                            Text(isGmailConnectedInOnboarding ? "Gmail Connected · Continue" : "Connect Gmail")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .readerPodGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isConnectingGmail)
+                    .accessibilityIdentifier("onboarding.newsletters.connectGmail")
+                    .padding(.top, 16)
+                }
 
                 glassButtonRow {
                     Button {
-                        if copiedForwardingAddress {
-                            step = .proIntro
-                        } else {
-                            #if canImport(UIKit)
-                            UIPasteboard.general.string = onboardingForwardingAddress
-                            ClipboardLinkPromptModifier.markInternalCopyHandled()
-                            #endif
-                            copiedForwardingAddress = true
-                        }
+                        handleForwardingPrimaryAction()
                     } label: {
-                        Group {
-                            if copiedForwardingAddress {
-                                Label("Copied · Continue", systemImage: "checkmark")
-                            } else {
-                                Label("Copy Forwarding Address", systemImage: "doc.on.doc")
-                            }
-                        }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .padding(.horizontal, 14)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                        forwardingPrimaryButtonLabel
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .padding(.horizontal, 14)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
                     }
                     .buttonStyle(.plain)
+                    .disabled(forwardingAliasState == .loading)
 
                     Button {
                         step = .proIntro
                     } label: {
-                        Text(copiedForwardingAddress ? "Next" : "Skip")
+                        Text(copiedForwardingAddress || isGmailConnectedInOnboarding ? "Next" : "Skip")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 96)
@@ -855,17 +949,104 @@ struct OnboardingPostCarouselFlow: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.top, 26)
+                .padding(.top, isGmailNewsletterSyncEnabled ? 12 : 26)
                 .padding(.bottom, 22)
             }
             .padding(.horizontal, 20)
+        }
+        .task(id: forwardingAliasReloadToken) {
+            await loadNewsletterForwardingAlias(force: forwardingAliasReloadToken > 0)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasReloadToken += 1
+        }
+    }
+
+    @ViewBuilder
+    private var forwardingAddressStatusView: some View {
+        switch forwardingAliasState {
+        case .loading:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                Text("Loading your personal address...")
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(Color.white.opacity(0.72))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(0.08), in: Capsule())
+        case .ready(let address):
+            Text(address)
+                .font(DesignTokens.Typography.footnote.monospaced())
+                .foregroundStyle(Color.white.opacity(0.82))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.08), in: Capsule())
+                .accessibilityIdentifier("onboarding.newsletters.forwardingAddress")
+        case .signedOut:
+            Text("Sign in to get your personal @mail.getreaderpod.app address")
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(Color.white.opacity(0.76))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityIdentifier("onboarding.newsletters.signInPrompt")
+        case .disabled:
+            Text("Your forwarding address is disabled. You can re-enable it anytime in Settings.")
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(Color.white.opacity(0.76))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        case .failed:
+            Text("Couldn’t load your forwarding address yet.")
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(Color.white.opacity(0.76))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityIdentifier("onboarding.newsletters.failedPrompt")
+        }
+    }
+
+    @ViewBuilder
+    private var forwardingPrimaryButtonLabel: some View {
+        switch forwardingAliasState {
+        case .loading:
+            Text("Loading Address...")
+        case .ready:
+            if copiedForwardingAddress {
+                Label("Copied · Continue", systemImage: "checkmark")
+            } else {
+                Label("Copy Forwarding Address", systemImage: "doc.on.doc")
+            }
+        case .signedOut:
+            Text("Sign In")
+        case .disabled:
+            Text("Continue")
+        case .failed:
+            Label("Try Again", systemImage: "arrow.clockwise")
         }
     }
 
     // MARK: 16 · Pro Intro (Figma 31:1744)
 
     private var proIntroScreen: some View {
-        ZStack(alignment: .top) {
+        let isAutoTrialEnabled = LiveServicesManager.isFeatureEnabled(.autoFreeTrialEnabled)
+        let trialDays = LiveServicesManager.reverseTrialRemoteConfig().trialDays
+        return ZStack(alignment: .top) {
             proTopGlow
 
             onboardingScrollContainer {
@@ -879,18 +1060,22 @@ struct OnboardingPostCarouselFlow: View {
 
                     Spacer(minLength: 20)
 
-                    Text("PRO")
+                    Text(isAutoTrialEnabled ? "PRO · \(trialDays)-DAY TRIAL" : "PRO")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                    Text("Basic ReaderPod is free to use")
+                    Text(isAutoTrialEnabled ? "Your \(trialDays)-day Pro trial is active" : "Basic ReaderPod is free to use")
                         .font(.subheadline)
                         .foregroundStyle(Color.white.opacity(0.75))
 
-                    Text("But we'd love for you to\ntry ReaderPod Pro too")
+                    Text(
+                        isAutoTrialEnabled
+                            ? "All Pro features are unlocked —\nno card required"
+                            : "But we'd love for you to\ntry ReaderPod Pro too"
+                    )
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
@@ -899,9 +1084,13 @@ struct OnboardingPostCarouselFlow: View {
 
                     VStack(spacing: 12) {
                         Button {
-                            onExplorePro()
+                            if isAutoTrialEnabled {
+                                onComplete()
+                            } else {
+                                onExplorePro()
+                            }
                         } label: {
-                            Text("Explore ReaderPod Pro")
+                            Text(isAutoTrialEnabled ? "Start Reading" : "Explore ReaderPod Pro")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                                 .frame(maxWidth: .infinity)
@@ -911,9 +1100,13 @@ struct OnboardingPostCarouselFlow: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            onComplete()
+                            if isAutoTrialEnabled {
+                                onExplorePro()
+                            } else {
+                                onComplete()
+                            }
                         } label: {
-                            Text("Continue Free")
+                            Text(isAutoTrialEnabled ? "View Pro Plans" : "Continue Free")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.white.opacity(0.72))
                                 .frame(maxWidth: .infinity)
@@ -1028,6 +1221,339 @@ struct OnboardingPostCarouselFlow: View {
             Text(text)
                 .font(.system(size: 14))
                 .foregroundStyle(.white.opacity(0.82))
+        }
+    }
+
+    private func completeUseCaseSurvey(skipped: Bool) {
+        let allowedIDs = Set(useCaseOptions.map(\.id))
+        let selected = skipped ? Set<String>() : selectedUseCases.intersection(allowedIDs)
+        let sortedSelection = selected.sorted()
+        UserDefaults.standard.set(sortedSelection, forKey: "readerpod.onboarding.useCases")
+        LiveServicesManager.track(
+            "onboarding_use_cases_selected",
+            properties: [
+                "count": selected.count,
+                "use_cases": sortedSelection.joined(separator: ",")
+            ]
+        )
+        step = isExternalAppImportEnabled ? .importLibrary : .linkSaving
+    }
+
+    private func handleForwardingPrimaryAction() {
+        switch forwardingAliasState {
+        case .loading:
+            return
+        case .ready(let address):
+            if copiedForwardingAddress {
+                step = .proIntro
+            } else {
+                #if canImport(UIKit)
+                UIPasteboard.general.string = address
+                ClipboardLinkPromptModifier.markInternalCopyHandled()
+                #endif
+                copiedForwardingAddress = true
+            }
+        case .signedOut:
+            if LiveServicesManager.isSignedIn {
+                forwardingAliasReloadToken += 1
+            } else {
+                onDismissToCarousel()
+            }
+        case .disabled:
+            step = .proIntro
+        case .failed:
+            forwardingAliasReloadToken += 1
+        }
+    }
+
+    private var versionedAPIBaseURL: URL {
+        LiveServicesManager.apiBaseURL.path.contains("/v1")
+            ? LiveServicesManager.apiBaseURL
+            : LiveServicesManager.apiBaseURL.appendingPathComponent("v1")
+    }
+
+    private func makeNewsletterAliasRequest(
+        versionedBase: URL,
+        bearerToken: String,
+        userID: String
+    ) -> URLRequest {
+        let endpoint = versionedBase
+            .appendingPathComponent("extended")
+            .appendingPathComponent("newsletters")
+            .appendingPathComponent("alias")
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(userID, forHTTPHeaderField: "X-ReaderPod-User-Id")
+        return request
+    }
+
+    private func initializeBackendProductSession(
+        versionedBase: URL,
+        bearerToken: String
+    ) async throws -> Bool {
+        let endpoint = versionedBase
+            .appendingPathComponent("users")
+            .appendingPathComponent("session")
+            .appendingPathComponent("initialize")
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.httpBody = Data("{}".utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard let http = response as? HTTPURLResponse,
+              http.url == request.url,
+              http.statusCode == 200,
+              data.count <= 1_024
+        else {
+            return false
+        }
+        let cache = Set(
+            (http.value(forHTTPHeaderField: "Cache-Control") ?? "")
+                .lowercased()
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+        )
+        let vary = (http.value(forHTTPHeaderField: "Vary") ?? "")
+            .lowercased()
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cache.contains("private"),
+              cache.contains("no-store"),
+              !cache.contains("public"),
+              vary.contains("authorization")
+        else {
+            return false
+        }
+        guard let receipt = try? JSONDecoder().decode(SessionInitializeReceipt.self, from: data),
+              receipt.policy == "readerpod-account-v1",
+              receipt.ready
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func resolveRetryBearerToken(fallback: String) async throws -> String {
+        do {
+            if let refreshed = try await ClerkAuthTokenProvider().bearerToken()?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !refreshed.isEmpty
+            {
+                return refreshed
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return fallback
+        }
+        return fallback
+    }
+
+    private func setUnresolvedForwardingAliasState() {
+        if LiveServicesManager.isSignedIn {
+            forwardingAliasState = .failed
+        } else {
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasState = .signedOut
+        }
+    }
+
+    private func loadNewsletterForwardingAlias(force: Bool = false) async {
+        guard LiveServicesManager.isSignedIn,
+              let userID = LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !userID.isEmpty
+        else {
+            loadedForwardingAliasUserID = nil
+            copiedForwardingAddress = false
+            forwardingAliasState = .signedOut
+            return
+        }
+        if !force, loadedForwardingAliasUserID == userID, case .ready = forwardingAliasState {
+            return
+        }
+        if loadedForwardingAliasUserID != userID {
+            copiedForwardingAddress = false
+        }
+
+        forwardingAliasState = .loading
+        let rawToken: String?
+        do {
+            rawToken = try await ClerkAuthTokenProvider().bearerToken()
+        } catch is CancellationError {
+            return
+        } catch {
+            setUnresolvedForwardingAliasState()
+            return
+        }
+        guard !Task.isCancelled else { return }
+
+        let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bearerToken.isEmpty else {
+            setUnresolvedForwardingAliasState()
+            return
+        }
+
+        let versionedBase = versionedAPIBaseURL
+        let request = makeNewsletterAliasRequest(
+            versionedBase: versionedBase,
+            bearerToken: bearerToken,
+            userID: userID
+        )
+
+        do {
+            var (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            guard !Task.isCancelled else { return }
+            guard var http = response as? HTTPURLResponse else {
+                setUnresolvedForwardingAliasState()
+                return
+            }
+
+            if http.statusCode == 401 {
+                guard LiveServicesManager.isSignedIn else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                // Brand-new accounts can receive 401 before POST /v1/users/session/initialize
+                // creates the backend user row (ADR-0307). Initialize and retry GET once.
+                let retryToken = try await resolveRetryBearerToken(fallback: bearerToken)
+                guard !Task.isCancelled else { return }
+                let initialized = try await initializeBackendProductSession(
+                    versionedBase: versionedBase,
+                    bearerToken: retryToken
+                )
+                guard !Task.isCancelled else { return }
+                guard initialized else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                let retryRequest = makeNewsletterAliasRequest(
+                    versionedBase: versionedBase,
+                    bearerToken: retryToken,
+                    userID: userID
+                )
+                (data, response) = try await ResilientHTTPClient.shared.data(for: retryRequest)
+                guard !Task.isCancelled else { return }
+                guard let retriedHTTP = response as? HTTPURLResponse else {
+                    setUnresolvedForwardingAliasState()
+                    return
+                }
+                http = retriedHTTP
+            }
+
+            if http.statusCode == 401 || http.statusCode == 403 {
+                setUnresolvedForwardingAliasState()
+                return
+            }
+            guard (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(OnboardingNewsletterAliasResponse.self, from: data)
+            else {
+                setUnresolvedForwardingAliasState()
+                return
+            }
+            guard LiveServicesManager.isSignedIn,
+                  LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines) == userID
+            else {
+                setUnresolvedForwardingAliasState()
+                return
+            }
+            guard decoded.isActive else {
+                loadedForwardingAliasUserID = userID
+                copiedForwardingAddress = false
+                forwardingAliasState = .disabled
+                return
+            }
+            guard let address = decoded.resolvedAddress else {
+                setUnresolvedForwardingAliasState()
+                return
+            }
+            loadedForwardingAliasUserID = userID
+            forwardingAliasState = .ready(address)
+            ReaderPodAppStore.current?.newsletterForwardingAddress = address
+            UserDefaults.standard.set(address, forKey: ReaderPodAppStore.forwardingAliasDefaultsKey)
+            UserDefaults.standard.set(userID, forKey: "readerpod.forwarding.inboxAliasOwnerID")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            setUnresolvedForwardingAliasState()
+        }
+    }
+
+    private func connectGmailInOnboarding() {
+        guard isGmailNewsletterSyncEnabled, !isConnectingGmail else { return }
+        guard LiveServicesManager.currentUserID != nil else {
+            alertAction = .none
+            alertTitle = "Sign In Required"
+            alertMessage = "Sign in first to connect Gmail or get your personal forwarding address."
+            isShowingAlert = true
+            return
+        }
+        activeGmailConnectTask?.cancel()
+        activeGmailConnectTask = Task { @MainActor in
+            isConnectingGmail = true
+            defer {
+                isConnectingGmail = false
+                if !Task.isCancelled {
+                    activeGmailConnectTask = nil
+                }
+            }
+            do {
+                guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
+                    alertAction = .none
+                    alertTitle = "Gmail Sync Unavailable"
+                    alertMessage = "Gmail sync isn’t available right now. You can use your personal ReaderPod forwarding address instead."
+                    isShowingAlert = true
+                    return
+                }
+                let callbackURL = try await gmailOAuthCoordinator.startOAuth(url: connectURL)
+                guard !Task.isCancelled else { return }
+                switch GmailOAuthCallbackParser.parse(callbackURL) {
+                case .token(let token):
+                    if let payload = GmailOAuthCallbackParser.parseTokenPayload(callbackURL) {
+                        IntegrationsService.storeGmailTokens(payload)
+                    } else {
+                        IntegrationCredentialStore.save(token, for: .gmailAccessToken)
+                        IntegrationsService.setGmailSessionExpired(false)
+                    }
+                    isGmailConnectedInOnboarding = true
+                case .error:
+                    alertAction = .retryConnectGmail
+                    alertTitle = "Couldn’t Connect Gmail"
+                    alertMessage = "Gmail authorization didn’t complete. Please try again or continue with email forwarding."
+                    isShowingAlert = true
+                case .missingToken:
+                    alertAction = .retryConnectGmail
+                    alertTitle = "Couldn’t Finish Sign-In"
+                    alertMessage = "Google sign-in didn’t finish connecting your account. Please try again."
+                    isShowingAlert = true
+                }
+            } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                alertAction = .retryConnectGmail
+                alertTitle = "Couldn’t Connect Gmail"
+                alertMessage = "We couldn’t connect to Gmail right now. Please check your connection and try again."
+                isShowingAlert = true
+            }
         }
     }
 

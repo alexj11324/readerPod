@@ -106,6 +106,11 @@ final class FeedReaderReliabilityTests: XCTestCase {
         store.persist(original, includeContent: true)
         store.reloadFromDatabase()
         XCTAssertNil(store.item(for: original.id)?.bodyContext)
+        let deferred = try await store.hydrateLibraryRow(listed(4), context: first) { nil }
+        XCTAssertEqual(deferred.blocks, original.blocks)
+        XCTAssertEqual(deferred.bodyContext?.isCacheFallback, true)
+        let deferredNewer = try await store.hydrateLibraryRow(listed(5), context: first) { nil }
+        XCTAssertTrue(deferredNewer.blocks.isEmpty)
         let unavailable = ReaderPodAPIError.unexpectedStatusCode(statusCode: 503, body: "")
         let offline = try await store.hydrateLibraryRow(listed(4, title: "Latest"), context: first) { throw unavailable }
         XCTAssertEqual(offline.blocks, original.blocks)

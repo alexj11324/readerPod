@@ -163,6 +163,16 @@ import {
   type EdgeSkuPricingSpec,
 } from "./cost-budget-guard";
 import {
+  enforceEdgeUserQuota,
+  reconcileEdgeUserQuota,
+  resolveAuthoritativePaidTier,
+  resolveQuotaStub,
+  UserQuotaLedgerDO,
+  utf8ByteLength,
+  type QuotaLedgerEnv,
+  type QuotaStatusResponse,
+} from "./user-quota-do";
+import {
   hasMarkdownTranslationSyntax,
   parseMarkdownToCanonicalDocument,
   verifyMarkdownMarkerIntegrity,
@@ -185,7 +195,9 @@ import {
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
     Omit<IntegrationsEnv, "CONTENT_BUCKET">,
-    CostGuardEnv, ManualCollectionConfig {
+    CostGuardEnv,
+    QuotaLedgerEnv,
+    ManualCollectionConfig {
   IMPORT_QUEUE: Queue<
     | ImportJobQueueMessage
     | EditorialBackfillMessage
@@ -217,6 +229,7 @@ export interface Env
   RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  CLERK_SECRET_KEY?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   CLOUDFLARE_R2_ENDPOINT?: string;
   CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
@@ -304,7 +317,12 @@ function getClientIp(request: Request): string {
   return "unknown";
 }
 
-export { resetClerkJwksCacheForTests, setClerkJwtVerifierForTests, verifyClerkJWT };
+export {
+  resetClerkJwksCacheForTests,
+  setClerkJwtVerifierForTests,
+  UserQuotaLedgerDO,
+  verifyClerkJWT,
+};
 
 type ContainerFetchHook = (request: Request, env: Env) => Promise<Response>;
 let containerFetchOverride: ContainerFetchHook | null = null;
@@ -3852,8 +3870,13 @@ export async function handleCachedTtsSynthesize(
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
   upstreamFetcher?: (req: Request) => Promise<Response>,
-  options?: { nowMs?: number }
+  optionsOrUserId?: string | { nowMs?: number; authenticatedUserId?: string }
 ): Promise<Response> {
+  const options =
+    typeof optionsOrUserId === "string"
+      ? { authenticatedUserId: optionsOrUserId }
+      : optionsOrUserId;
+  const authenticatedUserId = options?.authenticatedUserId;
   if (request.signal?.aborted) {
     return Response.json(
       { code: "TTS_REQUEST_CANCELLED", message: "TTS synthesis request was cancelled." },
@@ -4119,9 +4142,27 @@ export async function handleCachedTtsSynthesize(
   // STRICT SAME-VOICE POLICY (Zero silent cross-voice fallback):
   //   `fish_audio`:
   //     1. Fail-closed upfront policy check (kill-switch, promo expiry, input bounds, gateway URL).
-  //     2. Parallel same-voice hedge between Fish native HTTP chunked stream and Vercel Fish s3-pro.
+  //     2. User quota ledger admission check (anti-abuse tier & multi-model spend cap).
+  //     3. Parallel same-voice hedge between Fish native HTTP chunked stream and Vercel Fish s3-pro.
   //     NEVER falls back to `edge_tts` or any different voice.
   if (requestedProvider === "fish_audio") {
+    const utf8Bytes = utf8ByteLength(rawText);
+    const quotaGate = await enforceEdgeUserQuota({
+      env,
+      userId: authenticatedUserId,
+      clientIp: getClientIp(request),
+      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: utf8Bytes,
+      cacheHit: false,
+    });
+    if (!quotaGate.allowed) {
+      return quotaGate.response;
+    }
+
     if (env.CF_AIG_TOKEN) {
       const nativeEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
       const vercelEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
@@ -4159,6 +4200,7 @@ export async function handleCachedTtsSynthesize(
       }
 
       if (!allowedNative && !allowedVercel) {
+        await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
         return firstPolicyErr
           ? policyErrorResponse(firstPolicyErr, "fish_audio")
           : Response.json(
@@ -4181,18 +4223,28 @@ export async function handleCachedTtsSynthesize(
         request.signal
       );
       if (winner.kind === "stream") {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
       }
       if (winner.kind === "bytes") {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         return persistBytesAndReturn(winner.bytes, winner.contentType, winner.ttsProvider);
       }
       if (winner.aborted) {
+        await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
         return Response.json(
           { code: "TTS_REQUEST_CANCELLED", provider: "fish_audio", voice_id: requestedVoice, message: "Request cancelled." },
           { status: 499, headers: { "Cache-Control": "no-store" } }
         );
       }
       if (winner.status === 429) {
+        await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
         const retryAfter = String(Math.max(1, Math.ceil(winner.retryAfterSeconds ?? 2)));
         return Response.json(
           {
@@ -4214,11 +4266,16 @@ export async function handleCachedTtsSynthesize(
       });
       const upstreamResp = await fetchUpstream(sameVoiceReq);
       if (upstreamResp.ok && upstreamResp.body) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         const contentType = upstreamResp.headers.get("Content-Type") || "audio/mpeg";
         return streamAndCacheResponse(upstreamResp.body, contentType, "fish_audio_stream", upstreamResp.status);
       }
     }
 
+    await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
     return Response.json(
       {
         code: "TTS_UPSTREAM_UNAVAILABLE",
@@ -4230,7 +4287,7 @@ export async function handleCachedTtsSynthesize(
     );
   }
 
-  // `xiaomi_mimo`: fail-closed billing governance + direct Cloudflare AI Gateway stream (ZERO fallback to edge_tts)
+  // `xiaomi_mimo`: fail-closed billing governance + user quota ledger + direct Cloudflare AI Gateway stream (ZERO fallback to edge_tts)
   if (requestedProvider === "xiaomi_mimo") {
     const mimoEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-xiaomi-mimo/v1/audio/speech`;
     try {
@@ -4255,18 +4312,41 @@ export async function handleCachedTtsSynthesize(
       );
     }
 
+    const utf8Bytes = utf8ByteLength(rawText);
+    const quotaGate = await enforceEdgeUserQuota({
+      env,
+      userId: authenticatedUserId,
+      clientIp: getClientIp(request),
+      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null,
+      skuId: "xiaomi_mimo:mimo-v2.6-tts",
+      capability: "tts_frontier",
+      estimatedUnits: utf8Bytes,
+      cacheHit: false,
+    });
+    if (!quotaGate.allowed) {
+      return quotaGate.response;
+    }
+
     if (env.CF_AIG_TOKEN) {
       const mimoResult = await openXiaomiMimoStream(env, rawText, requestedVoice, mimoEndpoint, request.signal);
       if (mimoResult.ok) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, { succeeded: true, actualUnits: utf8Bytes })
+        );
         return streamAndCacheResponse(mimoResult.stream, mimoResult.contentType, "xiaomi_mimo_stream");
       }
       if (mimoResult.aborted) {
+        await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
         return Response.json(
           { code: "TTS_REQUEST_CANCELLED", provider: "xiaomi_mimo", voice_id: requestedVoice, message: "Request cancelled." },
           { status: 499, headers: { "Cache-Control": "no-store" } }
         );
       }
       if (mimoResult.status === 429) {
+        await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
         const retryAfter = String(Math.max(1, Math.ceil(mimoResult.retryAfterSeconds ?? 2)));
         return Response.json(
           {
@@ -4281,6 +4361,7 @@ export async function handleCachedTtsSynthesize(
       }
     }
 
+    await reconcileEdgeUserQuota(quotaGate, { succeeded: false, actualMicroUsd: 0, actualUnits: 0 });
     return Response.json(
       {
         code: "TTS_UPSTREAM_UNAVAILABLE",
@@ -4364,6 +4445,7 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
       ...(env.CLOUDFLARE_R2_ACCESS_KEY_ID
@@ -4668,19 +4750,127 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
     }
+    if (request.method === "GET" && url.pathname === "/v1/quota/me") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const ledgerKey = auth.userId
+        ? `user:${auth.userId}`
+        : `anon:${getClientIp(request)}`;
+      const stub = resolveQuotaStub(env, ledgerKey);
+      if (!stub) {
+        return Response.json(
+          {
+            effective_tier: auth.userId ? "trial" : "free",
+            paid_tier: "free",
+            trial_active: Boolean(auth.userId),
+            trial_started_at: null,
+            trial_expires_at: null,
+            trial_days_remaining: auth.userId ? 7 : 0,
+            frontier_tts_allowed: Boolean(auth.userId),
+          },
+          { status: 200, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const paidTier = await resolveAuthoritativePaidTier({
+        env,
+        stub,
+        userId: auth.userId,
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+      });
+      const statusResp = await stub.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(auth.userId) }),
+      });
+      if (!statusResp.ok) {
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const snap = (await statusResp.json()) as QuotaStatusResponse;
+      return Response.json(
+        {
+          effective_tier: snap.effectiveTier,
+          paid_tier: snap.paidTier,
+          trial_active: snap.trialActive,
+          trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
+          trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
+          trial_days_remaining: snap.trialDaysRemaining,
+          frontier_tts_allowed: snap.frontierTtsAllowed,
+          daily_remaining_ratio:
+            snap.dailyCapMicroUsd > 0
+              ? Math.max(0, Number(((snap.dailyCapMicroUsd - snap.dailyUsedMicroUsd) / snap.dailyCapMicroUsd).toFixed(4)))
+              : 0,
+          monthly_remaining_ratio:
+            snap.monthlyCapMicroUsd > 0
+              ? Math.max(0, Number(((snap.monthlyCapMicroUsd - snap.monthlyUsedMicroUsd) / snap.monthlyCapMicroUsd).toFixed(4)))
+              : 0,
+          period: snap.period,
+          reset_at: snap.resetAtIso,
+        },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslationStream(request, env, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveBlockTranslationStream(request, env, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveBlockTranslation(request, env, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (
       request.method === "POST" &&
@@ -4690,7 +4880,29 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, false, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: 1024,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveCoReaderAsk(request, env, false, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
     if (
       request.method === "POST" &&
@@ -4700,13 +4912,46 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, true, ctx);
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: auth.userId,
+        clientIp: getClientIp(request),
+        trustedWorkerTierHeader: auth.trustedWorker
+          ? request.headers.get("X-ReaderPod-Verified-Tier")
+          : null,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: 1024,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleLiveCoReaderAsk(request, env, true, ctx);
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
     }
-    const synthesizeAuthorizedClip = (clip: Request) => handleCachedTtsSynthesize(clip, env, ctx, forwarded =>
-      fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
-        pathname: "/v1/reader-audio/audio/synthesize",
-        verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
-      })));
+    const synthesizeAuthorizedClip = (clip: Request, authenticatedUserId?: string) =>
+      handleCachedTtsSynthesize(
+        clip,
+        env,
+        ctx,
+        forwarded =>
+          fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(forwarded, {
+              pathname: "/v1/reader-audio/audio/synthesize",
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          ),
+        { authenticatedUserId }
+      );
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
@@ -4715,7 +4960,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "tts");
       if (limited) return limited;
-      return synthesizeAuthorizedClip(request);
+      return synthesizeAuthorizedClip(request, auth.userId);
     }
     if (
       request.method === "GET" &&
