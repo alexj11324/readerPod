@@ -110,9 +110,19 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let offline = try await store.hydrateLibraryRow(listed(4, title: "Latest"), context: first) { throw unavailable }
         XCTAssertEqual(offline.blocks, original.blocks)
         XCTAssertEqual(offline.title, "Latest")
-        XCTAssertNil(offline.bodyContext, "An outage is not a fresh content receipt")
+        XCTAssertEqual(offline.bodyContext?.lease, first.lease)
+        XCTAssertEqual(offline.bodyContext?.isCacheFallback, true, "An outage is not a fresh content receipt")
+        store.items = [offline]
         let timeout = try await store.hydrateLibraryRow(listed(4), context: first) { throw URLError(.timedOut) }
         XCTAssertEqual(timeout.blocks, original.blocks)
+        for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
+            store.items = [timeout]
+            store.reconcileLibraryReads(for: first.lease, with: page)
+            XCTAssertEqual(store.items[0].bodyCompleteness, .empty)
+            store.reloadFromDatabase()
+            XCTAssertEqual(store.item(for: original.id)?.blocks, [])
+        }
+        store.items = [offline]
         for mismatch in [listed(5), listed(4, id: "other"), listed(4, access: .paywallPreview)] {
             let missing = try await store.hydrateLibraryRow(mismatch, context: first) { throw unavailable }
             XCTAssertTrue(missing.blocks.isEmpty)

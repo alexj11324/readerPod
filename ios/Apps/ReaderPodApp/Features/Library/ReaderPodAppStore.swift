@@ -758,15 +758,16 @@ public final class ReaderPodAppStore {
         // The signed list includes the globally unique, owner-scoped LibraryItem ID.
         // A URL, article ID or locally inferred paragraph count alone is not a match.
         func cachedRow(afterOutage: Bool) -> LibraryItemViewModel? {
-            guard readable, !recovering, let cached = items.first(where: { $0.id == dto.id }),
-                  cached.articleID == dto.articleID, cached.contentVersion == article.contentVersion,
+            var receipt = context
+            receipt.isCacheFallback = afterOutage
+            guard readable, !recovering, let cached, cached.contentVersion == article.contentVersion,
                   cached.accessState == article.accessState, cached.sourceType == article.sourceType,
                   cached.canonicalURL == article.canonicalURL, cached.savedVia == dto.savedVia,
                   cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty,
-                  cached.bodyContext == context || (afterOutage && cached.bodyContext == nil) else { return nil }
+                  cached.bodyContext == receipt || (afterOutage && cached.bodyContext == nil) else { return nil }
             var row = makeViewModel(from: dto, blocks: cached.blocks)
             row.bodyCompleteness = .full
-            row.bodyContext = cached.bodyContext
+            row.bodyContext = receipt
             return row
         }
         if let cached = cachedRow(afterOutage: false) { return cached }

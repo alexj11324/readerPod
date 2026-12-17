@@ -313,11 +313,12 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var bodyCompleteness: BodyCompleteness = .unknown
     public var contentVersion: Int = 1 { didSet { if contentVersion != oldValue { bodyContext = nil } } }
 
-    // Only the signed Library read that supplied these blocks can make them reusable.
-    // Never reconstructed from an unscoped row on disk.
+    // The signed list identifies the owner even if a content read fails.
+    // Only a successful body read may skip the next content request.
     struct BodyContext: Equatable, Sendable {
         let lease: LiveServicesManager.ProductReadLease
         let preferMarkdown: Bool
+        var isCacheFallback = false
     }
     var bodyContext: BodyContext?
 
