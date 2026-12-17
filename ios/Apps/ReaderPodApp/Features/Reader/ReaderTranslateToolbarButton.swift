@@ -313,6 +313,7 @@ public struct ReaderHeaderTranslatePill: View {
     public let secondaryTextColor: Color
     public let surfaceColor: Color
     public let onToggleTranslate: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         languageMode: ReaderLanguageMode,
@@ -341,8 +342,9 @@ public struct ReaderHeaderTranslatePill: View {
                         .tint(Color(uiColor: .systemBlue))
                     Text("Translating")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                        .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.85)
                     Image(systemName: "stop.circle.fill")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Color(uiColor: .systemBlue))
@@ -352,8 +354,9 @@ public struct ReaderHeaderTranslatePill: View {
                         .foregroundStyle(Color(uiColor: .systemBlue))
                     Text(languageMode == .bilingual ? "Bilingual" : "Translated")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                        .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.85)
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(secondaryTextColor)
@@ -362,8 +365,9 @@ public struct ReaderHeaderTranslatePill: View {
                         .font(.footnote.weight(.semibold))
                     Text("Translate")
                         .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                        .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.85)
                 }
             }
             .foregroundStyle(isActive ? Color(uiColor: .systemBlue) : primaryTextColor)
