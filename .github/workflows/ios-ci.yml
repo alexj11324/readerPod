@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.filter.outputs.should_run }}
+      benchmark: ${{ steps.filter.outputs.benchmark }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,6 +42,9 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          if grep -qE '^(ios/Packages/ReaderPodCore/|\.github/workflows/ios-ci\.yml$)' <<< "$CHANGED"; then
+            echo "benchmark=true" >> "$GITHUB_OUTPUT"
+          fi
           if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
@@ -94,22 +98,14 @@ jobs:
             ${{ runner.os }}-spm-core-
       - name: Run SwiftPM unit tests with Thread Sanitizer
         working-directory: ios/Packages/ReaderPodCore
+        run: swift test --sanitize=thread
+      - name: Measure Markdown latency without sanitizer instrumentation
+        if: github.event_name == 'push' || needs.changes.outputs.benchmark == 'true'
+        working-directory: ios/Packages/ReaderPodCore
         run: |
           set -euo pipefail
-          # Keep this wall-clock benchmark separate from concurrent sanitizer stress tests.
-          benchmark='[./]MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets(\(\))?(/|$)'
-          logs="$(mktemp -d)"
-          trap 'rm -rf "$logs"' EXIT
-          swift test --sanitize=thread --skip "$benchmark" 2>&1 | tee "$logs/core.log"
-          if grep -Fq '[MarkdownBench] 140-block ' "$logs/core.log"; then
-            echo "::error::Markdown latency benchmark ran in the concurrent suite."
-            exit 1
-          fi
-          swift test --sanitize=thread --skip-build --filter "$benchmark" 2>&1 | tee "$logs/benchmark.log"
-          if [[ "$(grep -Fc '[MarkdownBench] 140-block ' "$logs/benchmark.log" || true)" != 1 ]]; then
-            echo "::error::Expected exactly one Markdown latency benchmark result."
-            exit 1
-          fi
+          swift test -c release --filter 'MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets' 2>&1 | tee "$RUNNER_TEMP/markdown.log"
+          grep -Fq '[MarkdownBench] 140-block ' "$RUNNER_TEMP/markdown.log"
 
   ios-app-build:
     name: Build ReaderPodApp (iOS Simulator)
