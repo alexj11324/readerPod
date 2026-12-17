@@ -422,6 +422,7 @@ public struct ArticleReaderView: View {
                         })
                     }
                 }
+                .accessibilityIdentifier("reader.article.scroll")
                 .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { visibleIDs in
                     let latest = liveItem
                     guard renderedReadLease == LiveServicesManager.productReadLease,
