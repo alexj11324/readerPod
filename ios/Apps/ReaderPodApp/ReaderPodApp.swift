@@ -106,6 +106,9 @@ struct ReaderPodApp: App {
             AdaptiveRootView(store: store)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
+                    #if DEBUG && targetEnvironment(simulator)
+                    AddSourcesSnapshotWitness.startRootHeartbeat()
+                    #endif
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
                     store.reconcileAuthenticationState()

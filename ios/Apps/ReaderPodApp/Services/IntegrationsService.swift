@@ -1528,6 +1528,12 @@ public actor IntegrationsService {
             || IntegrationCredentialStore.hasCredential(.gmailRefreshToken)
     }
 
+    /// Actor-isolated because the credential reads are synchronous Security calls.
+    func gmailConnectionSnapshot() -> (health: GmailConnectionHealth, email: String?) {
+        let health = Self.gmailConnectionHealth
+        return (health, health == .disconnected ? nil : IntegrationCredentialStore.load(.gmailAccountEmail))
+    }
+
     public static var gmailConnectionHealth: GmailConnectionHealth {
         guard hasGmailCredentials() else { return .disconnected }
         if UserDefaults.standard.bool(forKey: gmailSessionExpiredKey) {
