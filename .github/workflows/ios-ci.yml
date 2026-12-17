@@ -97,11 +97,11 @@ jobs:
         run: swift test --sanitize=thread
 
   ios-app-build:
-    name: Build ReaderPodApp (iOS Simulator)
+    name: Build ReaderPodApp & RuntimeAPI Test Bundle (iOS Simulator)
     runs-on: macos-26
     needs: [changes, architecture-guard]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -110,6 +110,30 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install XcodeGen
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Resolve Xcode Toolchain & Cache Keys
+        id: meta
+        env:
+          RUNNER_OS_NAME: ${{ runner.os }}
+          GIT_REF: ${{ github.ref }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          XCODE_BUILD="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+          XCODE_BUILD="${XCODE_BUILD:-unknown}"
+          DEPS_HASH="$(shasum -a 256 ios/project.yml ios/Packages/ReaderPodCore/Package.swift ios/Packages/ReaderPodCore/Package.resolved | shasum -a 256 | awk '{print substr($1, 1, 16)}')"
+          CAS_PREFIX="${RUNNER_OS_NAME}-xcode-cas-v1-${XCODE_BUILD}-${DEPS_HASH}-"
+          if [ "$GIT_REF" = "refs/heads/main" ]; then
+            CAS_SAVE_KEY="${CAS_PREFIX}main-${GIT_SHA:0:12}"
+          else
+            CAS_SAVE_KEY="${CAS_PREFIX}pr-base"
+          fi
+          {
+            echo "xcode_build=${XCODE_BUILD}"
+            echo "deps_hash=${DEPS_HASH}"
+            echo "cas_prefix=${CAS_PREFIX}"
+            echo "cas_save_key=${CAS_SAVE_KEY}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Xcode build=${XCODE_BUILD}, deps_hash=${DEPS_HASH}, cas_save_key=${CAS_SAVE_KEY}"
       - name: Cache XcodeGen SPM SourcePackages
         uses: actions/cache@v6
         with:
@@ -119,6 +143,16 @@ jobs:
           key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-app-
+      - name: Restore Xcode Compilation Cache (LLVM CAS)
+        id: cas-restore
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-xcode-cas
+          key: ${{ steps.meta.outputs.cas_save_key }}
+          restore-keys: |
+            ${{ steps.meta.outputs.cas_prefix }}main-
+            ${{ steps.meta.outputs.cas_prefix }}
+            ${{ runner.os }}-xcode-cas-v1-${{ steps.meta.outputs.xcode_build }}-
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate
@@ -134,6 +168,7 @@ jobs:
             -scheme ReaderPodApp \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.ci-derived-data" \
             -clonedSourcePackagesDirPath .spm-cache \
             -showBuildSettings > "$TMP_APP"
           grep -Fq 'SWIFT_VERSION = 6.0' "$TMP_APP"
@@ -148,52 +183,74 @@ jobs:
             -showBuildSettings > "$TMP_EXT"
           grep -Fq 'APPLICATION_EXTENSION_API_ONLY = YES' "$TMP_EXT"
           echo "PASS: Effective Debug build settings verified (Swift 6 complete, warnings-as-errors, extension-safe ShareExtension)."
-      - name: Build ReaderPodApp for Simulator
+      - name: Build ReaderPodApp, ShareExtension & RuntimeAPI Test Products Once (arm64 Simulator + LLVM CAS)
         working-directory: ios
         run: |
-          xcodebuild \
+          set -euo pipefail
+          rm -rf ../build/ReaderPod-RuntimeAPI.xctestproducts ../build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          mkdir -p ../build "$GITHUB_WORKSPACE/.ci-xcode-cas"
+          xcodebuild build-for-testing \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.ci-derived-data" \
             -clonedSourcePackagesDirPath .spm-cache \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+            -testProductsPath ../build/ReaderPod-RuntimeAPI.xctestproducts \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$GITHUB_WORKSPACE/.ci-xcode-cas" \
+            COMPILATION_CACHE_LIMIT_SIZE=2G \
+            CODE_SIGNING_ALLOWED=NO
+          du -sh ../build/ReaderPod-RuntimeAPI.xctestproducts "$GITHUB_WORKSPACE/.ci-xcode-cas" || true
+          tar -cf ../build/ReaderPod-RuntimeAPI.xctestproducts.tar -C ../build ReaderPod-RuntimeAPI.xctestproducts
+          ls -lh ../build/ReaderPod-RuntimeAPI.xctestproducts.tar
+      - name: Upload Shared RuntimeAPI Test Products
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReaderPod-RuntimeAPI-xctestproducts
+          path: build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+      - name: Save Xcode Compilation Cache (LLVM CAS)
+        if: steps.cas-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || !startsWith(steps.cas-restore.outputs.cache-matched-key, steps.meta.outputs.cas_prefix))
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: .ci-xcode-cas
+          key: ${{ steps.meta.outputs.cas_save_key }}
 
   ios-ui-tests:
-    name: Run RuntimeAPI Unit & Functional UI Tests (iOS Simulator)
+    name: Run RuntimeAPI Tests (${{ matrix.shard }})
     runs-on: macos-26
-    needs: [changes, architecture-guard]
+    needs: [changes, architecture-guard, ios-app-build]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
-    timeout-minutes: 35
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_ENV_HINTS: "1"
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: unit-and-feature-ui
+            run_app_tests: true
+            ui_mode: remaining
+          - shard: acceptance-ui
+            run_app_tests: false
+            ui_mode: acceptance
+          - shard: accessibility-fuzz-ui
+            run_app_tests: false
+            ui_mode: accessibility-fuzz
     steps:
-      - uses: actions/checkout@v7
-      - name: Install XcodeGen
-        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-      - name: Cache XcodeGen SPM SourcePackages
-        uses: actions/cache@v6
-        with:
-          path: |
-            ios/.spm-cache
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-spm-app-
-      - name: Generate Xcode project
-        working-directory: ios
-        run: xcodegen generate
-      - name: Resolve Available iPhone Simulator
+      - name: Resolve & Start Booting iPhone Simulator (Overlapped with Checkout & Download)
         id: sim
         run: |
           set -euo pipefail
           SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
-          preferred = ["iPhone 16 Pro", "iPhone 16", "iPhone 15 Pro", "iPhone 15"]
+          preferred = ["iPhone 17 Pro", "iPhone 17", "iPhone 16 Pro", "iPhone 16", "iPhone 15 Pro", "iPhone 15"]
           candidates = []
           for runtime, devices in data.get("devices", {}).items():
               if "iOS" not in runtime:
@@ -212,27 +269,35 @@ jobs:
           sys.exit(1)
           ')
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
-          echo "Selected iOS Simulator UDID: ${SIM_UDID}"
+          echo "Selected iOS Simulator UDID: ${SIM_UDID} (booting in background)"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
+      - uses: actions/checkout@v7
+      - name: Download Shared RuntimeAPI Test Products
+        uses: actions/download-artifact@v7
+        with:
+          name: ReaderPod-RuntimeAPI-xctestproducts
+          path: build
+      - name: Extract Shared RuntimeAPI Test Products
+        run: |
+          set -euo pipefail
+          test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
+          rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          test -d build/ReaderPod-RuntimeAPI.xctestproducts
+      - name: Wait for iPhone Simulator Boot Completion
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
           xcrun simctl bootstatus "${SIM_UDID}" -b
-      - name: Build Testing Bundle Once (RuntimeAPI Test Plan)
-        working-directory: ios
-        run: |
-          set -euo pipefail
-          xcodebuild build-for-testing \
-            -project ReaderPod.xcodeproj \
-            -scheme ReaderPodApp \
-            -testPlan RuntimeAPI \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -clonedSourcePackagesDirPath .spm-cache \
-            CODE_SIGNING_ALLOWED=NO
       - name: Run ReaderPodAppTests under RuntimeAPI (Zero Retries — Unit, Snapshot & Runtime Diagnostics)
-        working-directory: ios
+        if: matrix.run_app_tests == true
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
         run: |
           set -euo pipefail
-          rm -rf ../build/ReaderPodAppTests-RuntimeAPI.xcresult ../build/ReaderPodAppTests-RuntimeAPI.log
-          mkdir -p ../build
+          rm -rf build/ReaderPodAppTests-RuntimeAPI.xcresult build/ReaderPodAppTests-RuntimeAPI.log
+          mkdir -p build
           TMP_HELP="$(mktemp)"
           trap 'rm -f "$TMP_HELP"' EXIT
           xcodebuild -help > "$TMP_HELP" 2>&1 || true
@@ -241,22 +306,24 @@ jobs:
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           xcodebuild test-without-building \
-            -project ReaderPod.xcodeproj \
-            -scheme ReaderPodApp \
+            -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
             -testPlan RuntimeAPI \
             -only-testing:ReaderPodAppTests \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -clonedSourcePackagesDirPath .spm-cache \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
-            -resultBundlePath ../build/ReaderPodAppTests-RuntimeAPI.xcresult \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodAppTests-RuntimeAPI.log
-      - name: Run Functional ReaderPodUITests under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
-        working-directory: ios
+            -resultBundlePath build/ReaderPodAppTests-RuntimeAPI.xcresult \
+            2>&1 | tee build/ReaderPodAppTests-RuntimeAPI.log
+      - name: Run Functional ReaderPodUITests Shard (${{ matrix.shard }}) under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
+        env:
+          UI_MODE: ${{ matrix.ui_mode }}
+          SHARD_NAME: ${{ matrix.shard }}
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
         run: |
           set -euo pipefail
-          rm -rf ../build/ReaderPodUITests-RuntimeAPI.xcresult ../build/ReaderPodUITests-RuntimeAPI.log
-          mkdir -p ../build
+          RESULT_PATH="build/ReaderPodUITests-RuntimeAPI-${SHARD_NAME}.xcresult"
+          LOG_PATH="build/ReaderPodUITests-RuntimeAPI-${SHARD_NAME}.log"
+          rm -rf "$RESULT_PATH" "$LOG_PATH"
+          mkdir -p build
           TMP_HELP="$(mktemp)"
           trap 'rm -f "$TMP_HELP"' EXIT
           xcodebuild -help > "$TMP_HELP" 2>&1 || true
@@ -264,39 +331,88 @@ jobs:
           if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
+          case "$UI_MODE" in
+            acceptance)
+              FILTER_ARGS=(
+                -only-testing:ReaderPodUITests/ReaderPodAcceptanceUITests
+              )
+              ;;
+            accessibility-fuzz)
+              FILTER_ARGS=(
+                -only-testing:ReaderPodUITests/ReaderPodAccessibilityAndFuzzUITests
+                -only-testing:ReaderPodUITests/ReaderPodNativeReaderUITests
+              )
+              ;;
+            remaining)
+              # Catch-all shard: covers AuthorIdentity, LayoutStability, SpotlightSettings,
+              # plus any newly added ios/UITests/* class (while RuntimeAPI.xctestplan skips ReaderPodPerformanceUITests).
+              FILTER_ARGS=(
+                -skip-testing:ReaderPodAppTests
+                -skip-testing:ReaderPodUITests/ReaderPodAcceptanceUITests
+                -skip-testing:ReaderPodUITests/ReaderPodAccessibilityAndFuzzUITests
+                -skip-testing:ReaderPodUITests/ReaderPodNativeReaderUITests
+              )
+              ;;
+            *)
+              echo "::error::Unknown UI shard mode: ${UI_MODE}"
+              exit 2
+              ;;
+          esac
           xcodebuild test-without-building \
-            -project ReaderPod.xcodeproj \
-            -scheme ReaderPodApp \
+            -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
             -testPlan RuntimeAPI \
-            -only-testing:ReaderPodUITests \
+            "${FILTER_ARGS[@]}" \
             -retry-tests-on-failure \
             -test-iterations 2 \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -clonedSourcePackagesDirPath .spm-cache \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
-            -resultBundlePath ../build/ReaderPodUITests-RuntimeAPI.xcresult \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodUITests-RuntimeAPI.log
-      - name: Verify Fail-Closed .xcresult Artifacts & Clean Runtime Diagnostic Logs (Attempt 1 + 2)
+            -resultBundlePath "$RESULT_PATH" \
+            2>&1 | tee "$LOG_PATH"
+      - name: Verify Fail-Closed .xcresult Artifacts, Executed Coverage & Clean Runtime Diagnostic Logs (Attempt 1 + 2)
+        env:
+          RUN_APP_TESTS: ${{ matrix.run_app_tests }}
+          SHARD_NAME: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          bash scripts/verify-apple-gates.sh \
-            --ci-mode \
-            --require-tool xcodebuild \
-            --require-xcresult build/ReaderPodAppTests-RuntimeAPI.xcresult \
-            --require-xcresult build/ReaderPodUITests-RuntimeAPI.xcresult \
-            --require-clean-runtime-log build/ReaderPodAppTests-RuntimeAPI.log \
-            --require-clean-runtime-log build/ReaderPodUITests-RuntimeAPI.log
-      - name: Upload RuntimeAPI xcresults & Logs
+          UI_XCRESULT="build/ReaderPodUITests-RuntimeAPI-${SHARD_NAME}.xcresult"
+          UI_LOG="build/ReaderPodUITests-RuntimeAPI-${SHARD_NAME}.log"
+          if ! grep -qE "Executed [1-9][0-9]* tests?" "$UI_LOG"; then
+            echo "::error::UI shard '${SHARD_NAME}' executed 0 tests (fail-closed shard coverage guard)."
+            exit 1
+          fi
+          if grep -Fq "Test Suite 'ReaderPodPerformanceUITests'" "$UI_LOG"; then
+            echo "::error::Heavy Simulator ReaderPodPerformanceUITests unexpectedly executed inside PR shard '${SHARD_NAME}'."
+            exit 1
+          fi
+          if [ "$RUN_APP_TESTS" = "true" ]; then
+            if ! grep -qE "Executed [1-9][0-9]* tests?" build/ReaderPodAppTests-RuntimeAPI.log; then
+              echo "::error::ReaderPodAppTests executed 0 tests (fail-closed unit coverage guard)."
+              exit 1
+            fi
+            bash scripts/verify-apple-gates.sh \
+              --ci-mode \
+              --require-tool xcodebuild \
+              --require-xcresult build/ReaderPodAppTests-RuntimeAPI.xcresult \
+              --require-xcresult "$UI_XCRESULT" \
+              --require-clean-runtime-log build/ReaderPodAppTests-RuntimeAPI.log \
+              --require-clean-runtime-log "$UI_LOG"
+          else
+            bash scripts/verify-apple-gates.sh \
+              --ci-mode \
+              --require-tool xcodebuild \
+              --require-xcresult "$UI_XCRESULT" \
+              --require-clean-runtime-log "$UI_LOG"
+          fi
+      - name: Upload RuntimeAPI xcresults & Logs (${{ matrix.shard }})
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ReaderPod-RuntimeAPI-xcresult
+          name: ReaderPod-RuntimeAPI-xcresult-${{ matrix.shard }}
           path: |
             build/ReaderPodAppTests-RuntimeAPI.xcresult
             build/ReaderPodAppTests-RuntimeAPI.log
-            build/ReaderPodUITests-RuntimeAPI.xcresult
-            build/ReaderPodUITests-RuntimeAPI.log
+            build/ReaderPodUITests-RuntimeAPI-${{ matrix.shard }}.xcresult
+            build/ReaderPodUITests-RuntimeAPI-${{ matrix.shard }}.log
           retention-days: 7
           if-no-files-found: ignore
 
@@ -326,13 +442,13 @@ jobs:
             echo "::error::iOS Core & Build Gate failed (architecture-guard=${{ needs.architecture-guard.result }}, swift-package-tests=${{ needs.swift-package-tests.result }}, ios-app-build=${{ needs.ios-app-build.result }}, ios-ui-tests=${{ needs.ios-ui-tests.result }})."
             exit 1
           fi
-          echo "PASS: iOS Core & Build Gate green (69-rule architecture guard + Gate C fixtures + TSan Core + Simulator build + RuntimeAPI MTC/TPC/UI gate)."
+          echo "PASS: iOS Core & Build Gate green (69-rule architecture guard + Gate C fixtures + TSan Core + single arm64 CAS build + 3-shard RuntimeAPI MTC/TPC/UI gate)."
           {
             echo "### iOS Core & Build Gate — Passed"
             echo "| Check | Status |"
             echo "|---|---|"
             echo "| Architecture & Native-First AST Guard (69 rules) | \`${{ needs.architecture-guard.result }}\` |"
             echo "| ReaderPodCore TSan (iOS/macOS Core) | \`${{ needs.swift-package-tests.result }}\` |"
-            echo "| Simulator Build & Effective Settings | \`${{ needs.ios-app-build.result }}\` |"
-            echo "| RuntimeAPI Unit & Functional UI Gate (MTC/TPC) | \`${{ needs.ios-ui-tests.result }}\` |"
+            echo "| Single Simulator Build, Effective Settings & .xctestproducts (LLVM CAS) | \`${{ needs.ios-app-build.result }}\` |"
+            echo "| RuntimeAPI Unit & Sharded Functional UI Gate (MTC/TPC, 3 shards) | \`${{ needs.ios-ui-tests.result }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
