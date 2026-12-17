@@ -4083,7 +4083,7 @@ function discoverDirectoryCategory(raw: string | undefined): DiscoverSourceDef["
     : undefined;
 }
 
-type SourcePollingDisposition = "active" | "withdrawn" | "paused" | "unverified" | "policy_hold";
+export type SourcePollingDisposition = "active" | "withdrawn" | "paused" | "unverified" | "policy_hold";
 
 // Use the same read-only decision for origin attempts and their receipts.
 // Removing list membership may undo only this overlay, never durable lifecycle.
@@ -4444,11 +4444,12 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver; operatorCapture?: OperatorCapture }
+  options?: { dailyRunDate?: string; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver; operatorCapture?: OperatorCapture; ownerPaywallPolicy?: ReadonlySet<string> }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
     const runDateUtc = options?.dailyRunDate || nowIso.slice(0, 10);
+    const ownerPaywallPolicy = options?.ownerPaywallPolicy;
 
     // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
     // retain previous valid metadata instead of dropping items or escalating to paid providers.
@@ -4525,7 +4526,7 @@ export async function refreshDiscoverCatalog(
       const feed = directoryFeedKey(src.feedUrl);
       const lifecycle = lifecycleStates.get(feed);
       const hasCurrentAuthority = !requiresDirectoryAuthority || (!!lifecycle && exactDirectoryFeeds.has(feed));
-      const disposition = sourcePollingDisposition(src, lifecycle, hasCurrentAuthority);
+      const disposition = sourcePollingDisposition(src, lifecycle, hasCurrentAuthority, ownerPaywallPolicy);
       dispositions.set(src, disposition);
       if (disposition === "active") {
         activeSources.push(src);
@@ -4701,7 +4702,7 @@ export async function refreshDiscoverCatalog(
           (latest?.publisherOwned && (!latest.ok || !latest.publisherBinding)) ||
           conditional?.publisherBinding !== latest?.publisherBinding ||
           isBlocklistedDomain(oldItem.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
-          discoverOwnerPaywallHeld(oldItem.source_domain) || discoverOwnerPaywallHeld(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
+          discoverOwnerPaywallHeld(oldItem.source_domain, ownerPaywallPolicy) || discoverOwnerPaywallUrl(oldItem.canonical_url, ownerPaywallPolicy) || isNonEssayDiscoverCandidate(oldItem)) {
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
@@ -4715,7 +4716,7 @@ export async function refreshDiscoverCatalog(
 
     if (recovered) for (const row of recovered) {
       if (!row.daily_feed_key || !activeDigests.has(row.daily_feed_key) || rssOnlyItem(row, feedOnly) ||
-          discoverOwnerPaywallHeld(row.source_domain) || discoverOwnerPaywallUrl(row.canonical_url) ||
+          discoverOwnerPaywallHeld(row.source_domain, ownerPaywallPolicy) || discoverOwnerPaywallUrl(row.canonical_url, ownerPaywallPolicy) ||
           isBlocklistedDomain(row.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
           isNonEssayDiscoverCandidate(row)) continue;
       for (const rows of [priorByUrl, byUrl]) {
@@ -4767,7 +4768,7 @@ export async function refreshDiscoverCatalog(
         failures.set(res.source.slug, res.failure ?? "unavailable");
       }
       for (const item of res.items) {
-        if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallHeld(new URL(item.canonical_url).hostname)) continue;
+        if (discoverOwnerPaywallHeld(item.source_domain, ownerPaywallPolicy) || discoverOwnerPaywallUrl(item.canonical_url, ownerPaywallPolicy)) continue;
         if (
           isBlocklistedDomain(
             item.canonical_url,
@@ -7202,25 +7203,27 @@ export async function handleDiscoverRelated(
 
 // Current directory is the same source authority used by the scheduled collector.
 // Return opaque exact endpoint references; no caller-selected URLs or slugs.
-export async function currentManualDiscoverSources(env: DiscoverEnv) {
+export async function currentManualDiscoverSources(env: DiscoverEnv, policy?: ReadonlySet<string>) {
   const [directory, states] = await Promise.all([
     fetchDiscoverCatalogSourceDirectory(env, "current"), fetchDiscoverCatalogSourceStates(env, "current"),
   ]);
   if (!directory.length || !states.size) throw new Error("manual_directory_unavailable");
+  const exactDirectoryFeeds = new Set(directory.map(row => directoryFeedKey(row.feed_url)));
   return mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, directory)
     .filter(source => {
-      const state = states.get(directoryFeedKey(source.feedUrl));
-      return source.isActive === true && state?.is_active === true && state.is_withdrawn === false &&
-        !discoverOwnerPaywallHeld(source.domain) && !discoverOwnerPaywallUrl(source.feedUrl) &&
+      const feed = directoryFeedKey(source.feedUrl);
+      const state = states.get(feed);
+      const hasCurrentAuthority = !!state && exactDirectoryFeeds.has(feed);
+      return sourcePollingDisposition(source, state, hasCurrentAuthority, policy) === "active" &&
         !isBlocklistedDomain(source.feedUrl, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA);
     })
     .map(source => ({ reference: sourceStateDigest(source), source }));
 }
 
 export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>,
-  pendingIndex?: IndexCaptureContinuation,
+  pendingIndex?: IndexCaptureContinuation, policy?: ReadonlySet<string>,
 ) {
-  const source = (await currentManualDiscoverSources(env)).find(row => row.reference === reference)?.source;
+  const source = (await currentManualDiscoverSources(env, policy)).find(row => row.reference === reference)?.source;
   if (!source) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
   await beforeOrigin?.();
   const indexed = source.adapter === "publication_index";
@@ -7229,8 +7232,8 @@ export async function captureManualDiscoverSource(env: DiscoverEnv, reference: s
     ? { sourceDigest: reference, indexContinuation: { ...pendingIndex, resume: true } } : undefined;
   const result = await fetchSingleFeed(source, new Date().toISOString(), state, undefined, undefined, true, indexed);
   const rssOnlyFacts = await rssOnlyOrigins(env.CONTENT_BUCKET, result.rssOnlyOrigins || []);
-  const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain) &&
-    !discoverOwnerPaywallUrl(item.canonical_url) && !isNonEssayDiscoverCandidate(item) &&
+  const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain, policy) &&
+    !discoverOwnerPaywallUrl(item.canonical_url, policy) && !isNonEssayDiscoverCandidate(item) &&
     !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
     .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
   return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items,

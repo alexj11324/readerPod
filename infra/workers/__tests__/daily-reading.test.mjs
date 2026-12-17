@@ -4356,3 +4356,130 @@ test("ordinary scheduled polling will not use an incomplete or cached directory 
   assert.equal(reasonFor(missingLifecycle.domain), "unverified");
   assert.equal(reasons(embedded.feedUrl), "unverified");
 });
+
+test("#341 scheduled refreshDiscoverCatalog restores policy-only exclusions without waking paused, withdrawn, or alias-vetoed sources", async t => {
+  const f = await setup(t, []);
+  const blockedDomain = "overlay-policy.fixture.example";
+  const nextDay = new Date(Date.parse(day + "T00:00:00Z") + 86400_000).toISOString().slice(0, 10);
+  const nextMarker = "discover/daily-run/v1/" + nextDay + ".json";
+  const row = (slug, domain, feedUrl, flags) => ({
+    slug, name: "Synthetic " + slug, domain, feed_url: feedUrl,
+    adapter: "rss", kind: "publisher", source_category: "traditional_media", ...flags,
+  });
+  const activeMatched = row("active-matched", blockedDomain, "https://feeds." + blockedDomain + "/rss", { is_active: true, is_withdrawn: false });
+  const activeByFeed = row("active-by-feed", "display-open.fixture.example", "https://syndication." + blockedDomain + "/feed", { is_active: true, is_withdrawn: false });
+  const neighbor = row("neighbor-open", "neighbor-open.fixture.example", "https://neighbor-open.fixture.example/rss", { is_active: true, is_withdrawn: false });
+  const manualPaused = row("manual-paused", blockedDomain, "https://" + blockedDomain + "/paused.xml", { is_active: false, is_withdrawn: false });
+  const historicalPaused = row("historical-0016", blockedDomain, "https://" + blockedDomain + "/legacy-0016.xml", { is_active: false, is_withdrawn: false });
+  const withdrawn = row("withdrawn-src", blockedDomain, "https://" + blockedDomain + "/withdrawn.xml", { is_active: false, is_withdrawn: true });
+  const conflictActive = row("conflict-src", blockedDomain, "https://" + blockedDomain + "/conflict.xml", { is_active: true, is_withdrawn: false });
+  const conflictPausedAlias = { ...conflictActive, feed_url: conflictActive.feed_url + "/", is_active: false };
+  const rows = [activeMatched, activeByFeed, neighbor, manualPaused, historicalPaused, withdrawn, conflictActive, conflictPausedAlias];
+  const initialSnapshot = rows.map(r => ({ feed_url: r.feed_url, is_active: r.is_active, is_withdrawn: r.is_withdrawn }));
+
+  let requests = [];
+  const rssFor = (title, link) => `<rss version="2.0"><channel><title>${title}</title><item><title>${title} Deep Report</title><link>${link}</link><description>Substantive independent reporting on public systems.</description><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`;
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/catalog/source-directory")) return Response.json({ sources: rows });
+    if (url.endsWith("/catalog/source-states")) {
+      return Response.json({ sources: rows.map(r => ({ feed_url: r.feed_url, is_active: r.is_active, is_withdrawn: r.is_withdrawn })) });
+    }
+    if (url === activeMatched.feed_url || url === activeByFeed.feed_url || url === neighbor.feed_url) {
+      requests.push(url);
+      const itemHost = url === activeByFeed.feed_url ? activeByFeed.domain : url === activeMatched.feed_url ? activeMatched.domain : neighbor.domain;
+      return new Response(rssFor("Feed " + itemHost, "https://" + itemHost + "/essays/story-1"), { headers: { "content-type": "application/rss+xml" } });
+    }
+    if (url.includes(".fixture.example/")) {
+      requests.push(url);
+      throw Error("ineligible fixture source was fetched: " + url);
+    }
+    return baseFetch(input, init);
+  });
+
+  // Pass 1: synthetic domain IN overlay -> both matching active sources held as policy_hold; neighbor still collected.
+  await f.bucket.delete(marker);
+  await refreshDiscoverCatalog(f.env, undefined, undefined, { dailyRunDate: day, ownerPaywallPolicy: new Set([blockedDomain]) });
+  assert.deepEqual(requests, [neighbor.feed_url]);
+  const day1Receipt = await f.read(marker);
+  const day1Reason = feedUrl => day1Receipt.sourceSettlement.find(e => e.feedRef === readingDigest(feedUrl))?.notAttempted;
+  assert.equal(day1Reason(activeMatched.feed_url), "policy_hold");
+  assert.equal(day1Reason(activeByFeed.feed_url), "policy_hold");
+  assert.equal(day1Reason(neighbor.feed_url), undefined);
+  assert.equal(day1Reason(manualPaused.feed_url), "paused");
+  assert.equal(day1Reason(historicalPaused.feed_url), "paused");
+  assert.equal(day1Reason(withdrawn.feed_url), "withdrawn");
+  assert.equal(day1Reason(conflictPausedAlias.feed_url), "paused");
+
+  // Pass 2: synthetic domain REMOVED from overlay on next pass with ZERO lifecycle edits -> active sources restore automatically; paused/withdrawn/conflict stay off.
+  requests = [];
+  await refreshDiscoverCatalog(f.env, undefined, undefined, { dailyRunDate: nextDay, ownerPaywallPolicy: new Set() });
+  assert.deepEqual(new Set(requests), new Set([activeMatched.feed_url, activeByFeed.feed_url, neighbor.feed_url]));
+  const day2Receipt = await f.read(nextMarker);
+  const day2Reason = feedUrl => day2Receipt.sourceSettlement.find(e => e.feedRef === readingDigest(feedUrl))?.notAttempted;
+  assert.equal(day2Reason(activeMatched.feed_url), undefined);
+  assert.equal(day2Reason(activeByFeed.feed_url), undefined);
+  assert.equal(day2Reason(neighbor.feed_url), undefined);
+  assert.equal(day2Reason(manualPaused.feed_url), "paused");
+  assert.equal(day2Reason(historicalPaused.feed_url), "paused");
+  assert.equal(day2Reason(withdrawn.feed_url), "withdrawn");
+  assert.equal(day2Reason(conflictPausedAlias.feed_url), "paused");
+  assert.deepEqual(rows.map(r => ({ feed_url: r.feed_url, is_active: r.is_active, is_withdrawn: r.is_withdrawn })), initialSnapshot);
+});
+
+test("#341 manual discover collection shares exact directory authority and restores paywall-only exclusions", async t => {
+  const { currentManualDiscoverSources, captureManualDiscoverSource } = await import("../discover.ts");
+  const f = await setup(t, []);
+  const blockedDomain = "manual-overlay.fixture.example";
+  const row = (slug, domain, feedUrl, flags) => ({
+    slug, name: "Manual " + slug, domain, feed_url: feedUrl,
+    adapter: "rss", kind: "publisher", source_category: "traditional_media", ...flags,
+  });
+  const activeMatched = row("m-matched", blockedDomain, "https://feeds." + blockedDomain + "/rss", { is_active: true, is_withdrawn: false });
+  const activeByFeed = row("m-by-feed", "manual-open.fixture.example", "https://rss." + blockedDomain + "/feed", { is_active: true, is_withdrawn: false });
+  const paused = row("m-paused", blockedDomain, "https://" + blockedDomain + "/paused", { is_active: false, is_withdrawn: false });
+  const withdrawn = row("m-withdrawn", blockedDomain, "https://" + blockedDomain + "/withdrawn", { is_active: false, is_withdrawn: true });
+  const conflict = row("m-conflict", blockedDomain, "https://" + blockedDomain + "/conflict", { is_active: true, is_withdrawn: false });
+  const conflictAlias = { ...conflict, feed_url: conflict.feed_url + "/", is_active: false };
+  const embedded = CURATED_DISCOVER_SOURCES.find(s => s.adapter === "rss" && s.isActive !== false);
+  assert.ok(embedded);
+
+  const directoryRows = [activeMatched, activeByFeed, paused, withdrawn, conflict, conflictAlias];
+  const stateRows = [
+    ...directoryRows.map(r => ({ feed_url: r.feed_url, is_active: r.is_active, is_withdrawn: r.is_withdrawn })),
+    // Present in source-states ONLY, missing from source-directory (partial directory refresh must not grant embedded fallback!)
+    { feed_url: embedded.feedUrl, is_active: true, is_withdrawn: false },
+  ];
+  let fetchedFeeds = [];
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/catalog/source-directory")) return Response.json({ sources: directoryRows });
+    if (url.endsWith("/catalog/source-states")) return Response.json({ sources: stateRows });
+    if (url === activeMatched.feed_url || url === activeByFeed.feed_url) {
+      fetchedFeeds.push(url);
+      const itemHost = url === activeMatched.feed_url ? activeMatched.domain : activeByFeed.domain;
+      return new Response(`<rss version="2.0"><channel><title>Manual Feed</title><item><title>Recovered Analysis Essay</title><link>https://${itemHost}/articles/recovered-1</link><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`, { headers: { "content-type": "application/rss+xml" } });
+    }
+    return baseFetch(input, init);
+  });
+
+  const held = new Set([blockedDomain]);
+  const removed = new Set();
+  const whileHeld = await currentManualDiscoverSources(f.env, held);
+  assert.deepEqual(whileHeld, [], "blocked sources, paused/withdrawn/conflict, and missing-directory embedded fallback must all be excluded");
+
+  const afterRemoved = await currentManualDiscoverSources(f.env, removed);
+  assert.deepEqual(new Set(afterRemoved.map(r => r.source.feedUrl)), new Set([activeMatched.feed_url, activeByFeed.feed_url]));
+  assert.ok(!afterRemoved.some(r => r.source.feedUrl === embedded.feedUrl), "missing-directory embedded fallback stays excluded");
+
+  // Capturing with held policy refuses origin contact; capturing after removal succeeds automatically.
+  const matchedRef = afterRemoved.find(r => r.source.feedUrl === activeMatched.feed_url).reference;
+  assert.equal((await captureManualDiscoverSource(f.env, matchedRef, undefined, undefined, held)).outcome, "source_changed");
+  assert.deepEqual(fetchedFeeds, []);
+  const captured = await captureManualDiscoverSource(f.env, matchedRef, undefined, undefined, removed);
+  assert.equal(captured.outcome, "captured");
+  assert.equal(captured.items.length, 1);
+  assert.deepEqual(fetchedFeeds, [activeMatched.feed_url]);
+});

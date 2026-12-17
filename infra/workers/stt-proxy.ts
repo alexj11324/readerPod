@@ -1,4 +1,4 @@
-import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 
 export interface SttProxyEnv {
   CONTENT_BUCKET?: R2Bucket;
@@ -9,6 +9,8 @@ export interface SttTranscribeRequestBody {
   language?: string | null;
   verbatim?: boolean;
   keyterms?: string[] | null;
+  visibility_zone?: string;
+  privacy_zone?: string;
 }
 
 export interface SttCachedSegment {
@@ -106,11 +108,12 @@ export async function handleCachedSttTranscribe(
   const audioUrl = typeof parsedBody?.audio_url === "string" ? parsedBody.audio_url.trim() : "";
   const language = typeof parsedBody?.language === "string" ? parsedBody.language.trim() : "";
   const verbatim = Boolean(parsedBody?.verbatim);
+  const isPrivate = isPrivateVisibilityZone(parsedBody?.visibility_zone, parsedBody?.privacy_zone);
   const wantsSse = (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
   const bucket = env.CONTENT_BUCKET;
 
   let r2Key: string | null = null;
-  if (bucket && audioUrl) {
+  if (bucket && audioUrl && !isPrivate) {
     const hash = await sha256Hex(`${audioUrl}|${language || ""}|${Boolean(verbatim)}`);
     r2Key = `cache/stt/v2/${hash}.json`;
 
@@ -144,14 +147,21 @@ export async function handleCachedSttTranscribe(
   });
 
   const upstream = await forwardToContainer(reconstructedRequest);
+  const upstreamCacheControl = (upstream.headers.get("Cache-Control") || "").toLowerCase();
+  const upstreamForbidsSharedCache =
+    upstreamCacheControl.includes("private") || upstreamCacheControl.includes("no-store");
+  const allowSharedCacheWrite = Boolean(bucket && r2Key && !isPrivate && !upstreamForbidsSharedCache);
   const outHeaders = new Headers(upstream.headers);
-  outHeaders.set("X-ReaderPod-Cache", "MISS");
+  outHeaders.set("X-ReaderPod-Cache", isPrivate ? "BYPASS" : "MISS");
+  if (isPrivate) {
+    outHeaders.set("Cache-Control", "private, no-store");
+  }
 
   const upstreamContentType = (upstream.headers.get("Content-Type") || "").toLowerCase();
 
   // Streaming SSE pass-through with in-flight "done" event capture for R2 cache persistence
   if (upstream.status === 200 && upstreamContentType.includes("text/event-stream") && upstream.body) {
-    outHeaders.set("Cache-Control", "no-cache");
+    outHeaders.set("Cache-Control", isPrivate ? "private, no-store" : "no-cache");
     outHeaders.set("X-Accel-Buffering", "no");
 
     const decoder = new TextDecoder("utf-8");
@@ -197,7 +207,7 @@ export async function handleCachedSttTranscribe(
             inspectLine(line);
           }
         }
-        if (bucket && r2Key && capturedDonePayload) {
+        if (allowSharedCacheWrite && bucket && r2Key && capturedDonePayload) {
           await scheduleR2Write(
             ctx,
             bucket.put(r2Key, JSON.stringify(capturedDonePayload), {
@@ -223,7 +233,7 @@ export async function handleCachedSttTranscribe(
   // Synchronous JSON 200 OK response: cache in R2 and return
   if (upstream.status === 200 && upstreamContentType.includes("application/json")) {
     const responseText = await upstream.text();
-    if (bucket && r2Key) {
+    if (allowSharedCacheWrite && bucket && r2Key) {
       try {
         const parsed = JSON.parse(responseText) as Record<string, unknown>;
         const normalized = normalizeTranscriptForCache(parsed);

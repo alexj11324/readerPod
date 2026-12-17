@@ -96,7 +96,7 @@ import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
-import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import { isPrivateVisibilityZone, normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
 import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
 import {
@@ -267,6 +267,8 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   extract: 30,
   translation: 120,
   coreader: 25,
+  tts: 40,
+  stt: 20,
   entities: 40,
   classify: 40,
   integrations: 40,
@@ -1055,6 +1057,8 @@ export function checkEdgeRateLimit(
     | "extract"
     | "translation"
     | "coreader"
+    | "tts"
+    | "stt"
     | "entities"
     | "classify"
     | "integrations"
@@ -1472,20 +1476,33 @@ async function resolveTranslationCacheAndSingleFlight(params: {
   articleTitle: string;
   articleContext: string;
   contentFormat: TranslationContentFormat;
+  bypassSharedCache?: boolean;
 }): Promise<TranslationCachePlan> {
-  const { blocks, env, ctx, targetLang, articleTitle, articleContext, contentFormat } = params;
+  const { blocks, env, ctx, targetLang, articleTitle, articleContext, contentFormat, bypassSharedCache } = params;
   const startedAt = Date.now();
-  const bucket = env.CONTENT_BUCKET;
-  const model = translationModelId(env);
-  const allowV1Fallback = canUseLegacyTranslationV1Cache(env);
-  const contextDigest = await computeTranslationContextDigest(articleTitle, articleContext);
-
   const blockWriteKeys = new Map<string, string>();
   const verified = new Map<string, string>();
   const r2HitLocators: string[] = [];
   const coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }> = [];
   const missBlocks: TranslationBlockInput[] = [];
   const ownedInFlight = new Map<string, DeferredTranslationEntry>();
+
+  if (bypassSharedCache) {
+    return {
+      blockWriteKeys,
+      verified,
+      r2HitLocators,
+      coalescedWaiters,
+      missBlocks: [...blocks],
+      ownedInFlight,
+      cacheLookupMs: 0,
+    };
+  }
+
+  const bucket = env.CONTENT_BUCKET;
+  const model = translationModelId(env);
+  const allowV1Fallback = canUseLegacyTranslationV1Cache(env);
+  const contextDigest = await computeTranslationContextDigest(articleTitle, articleContext);
 
   const lookups = await Promise.all(
     blocks.map(async (block) => {
@@ -1613,6 +1630,8 @@ export async function handleLiveBlockTranslationStream(
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
+    visibility_zone?: string;
+    privacy_zone?: string;
     blocks?: TranslationBlockInput[];
   };
   try {
@@ -1629,6 +1648,7 @@ export async function handleLiveBlockTranslationStream(
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
   const contentFormat: TranslationContentFormat =
     body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
+  const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
   const blocks = (body.blocks || [])
     .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
     .filter((b) => b.locator_id && b.text?.trim());
@@ -1655,9 +1675,9 @@ export async function handleLiveBlockTranslationStream(
       status: 200,
       headers: {
         "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
+        "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        "X-ReaderPod-Cache": "HIT",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
       },
     });
   }
@@ -1670,12 +1690,14 @@ export async function handleLiveBlockTranslationStream(
     articleTitle,
     articleContext,
     contentFormat,
+    bypassSharedCache: isPrivate,
   });
 
-  const bucket = env.CONTENT_BUCKET;
+  const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
   const providerModel = translationModelId(env);
-  const initialCacheHeader =
-    plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
+  const initialCacheHeader = isPrivate
+    ? "BYPASS"
+    : plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
       ? "HIT"
       : plan.r2HitLocators.length > 0 || plan.coalescedWaiters.length > 0
         ? "PARTIAL"
@@ -1919,7 +1941,7 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
       "X-Accel-Buffering": "no",
       "X-ReaderPod-Cache": initialCacheHeader,
       "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
@@ -1939,6 +1961,8 @@ export async function handleLiveBlockTranslation(
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
+      visibility_zone?: string;
+      privacy_zone?: string;
       blocks?: TranslationBlockInput[];
     };
     const targetLang = body.target_lang || "zh-Hans";
@@ -1946,21 +1970,30 @@ export async function handleLiveBlockTranslation(
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
     const contentFormat: TranslationContentFormat =
       body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
+    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
     const blocks = (body.blocks || [])
       .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
       .filter((b) => b.locator_id && b.text?.trim());
     const providerModel = translationModelId(env);
 
     if (blocks.length === 0) {
-      return Response.json({
-        target_lang: targetLang,
-        provider_model: providerModel,
-        validated_count: 0,
-        retried_count: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        blocks: [],
-      });
+      return Response.json(
+        {
+          target_lang: targetLang,
+          provider_model: providerModel,
+          validated_count: 0,
+          retried_count: 0,
+          cache_hits: 0,
+          cache_misses: 0,
+          blocks: [],
+        },
+        {
+          headers: {
+            "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
+            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
+          },
+        }
+      );
     }
 
     const plan = await resolveTranslationCacheAndSingleFlight({
@@ -1971,9 +2004,10 @@ export async function handleLiveBlockTranslation(
       articleTitle,
       articleContext,
       contentFormat,
+      bypassSharedCache: isPrivate,
     });
 
-    const bucket = env.CONTENT_BUCKET;
+    const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
     const verified = plan.verified;
     let cacheHits = plan.r2HitLocators.length;
     const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
@@ -2136,9 +2170,15 @@ export async function handleLiveBlockTranslation(
         },
         {
           headers: {
-            "X-ReaderPod-Cache":
-              cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+            "X-ReaderPod-Cache": isPrivate
+              ? "BYPASS"
+              : cacheMisses === 0 && cacheHits > 0
+                ? "HIT"
+                : cacheHits > 0
+                  ? "PARTIAL"
+                  : "MISS",
             "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
           },
         }
       );
@@ -2203,12 +2243,15 @@ export async function handleLiveCoReaderAsk(
       force_refresh?: boolean;
       allow_external_context?: boolean;
       response_language?: string;
+      visibility_zone?: string;
+      privacy_zone?: string;
       history?: Array<{ role?: string; content?: string; text?: string }>;
       markdown_body?: string;
       sidecar?: MarkdownSidecar | null;
       blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
+    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
     const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
 
@@ -2278,7 +2321,7 @@ export async function handleLiveCoReaderAsk(
     // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
       const bucket = env.CONTENT_BUCKET;
-      const canUseSummaryCache = Boolean(bucket);
+      const canUseSummaryCache = Boolean(bucket) && !isPrivate;
       const summaryLang = responseLanguage || "default";
       let summaryCacheKey: string | null = null;
 
@@ -2377,7 +2420,12 @@ export async function handleLiveCoReaderAsk(
           grounding_sources: [],
           cached: false,
         },
-        { headers: { "X-ReaderPod-Cache": "MISS" } }
+        {
+          headers: {
+            "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
+            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
+          },
+        }
       );
     }
 
@@ -3648,6 +3696,8 @@ export async function handleCachedTtsSynthesize(
     language?: string;
     lang?: string;
     speed?: number | string;
+    visibility_zone?: string;
+    privacy_zone?: string;
   }
 
   let parsedBody: TtsProxyBody | null = null;
@@ -3699,7 +3749,8 @@ export async function handleCachedTtsSynthesize(
 
   const requestedProvider = voiceCheck.provider;
   const requestedVoice = voiceCheck.providerVoiceId;
-  const bucket = env.CONTENT_BUCKET;
+  const isPrivate = isPrivateVisibilityZone(parsedBody.visibility_zone, parsedBody.privacy_zone);
+  const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
   let r2Key: string | null = null;
 
   if (bucket && normalizedText) {
@@ -3758,8 +3809,9 @@ export async function handleCachedTtsSynthesize(
       status,
       headers: {
         "Content-Type": contentType,
-        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
         "X-ReaderPod-TTS-Provider": ttsProvider,
+        ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
       },
     });
   };
@@ -3866,8 +3918,9 @@ export async function handleCachedTtsSynthesize(
       status,
       headers: {
         "Content-Type": contentType,
-        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
         "X-ReaderPod-TTS-Provider": ttsProvider,
+        ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
       },
     });
   };
@@ -4436,6 +4489,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "tts");
+      if (limited) return limited;
       return synthesizeAuthorizedClip(request);
     }
     if (
@@ -4826,6 +4883,22 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/stt/transcribe" || url.pathname === "/v1/reader-audio/audio/transcribe")
     ) {
+      const hasWorkerSecret = hasValidWorkerSecret(request, env);
+      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
+      if (!hasWorkerSecret && !hasAuthHeader) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
+          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
+        );
+      }
+      const sttAuthEnv =
+        env.CLERK_JWKS_URL || env.CLERK_ISSUER
+          ? Object.assign(Object.create(env) as Env, { EDGE_REQUIRE_AUTH: "true" })
+          : env;
+      const auth = await verifyOptionalEdgeAuth(request, sttAuthEnv, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "stt");
+      if (limited) return limited;
       return handleCachedSttTranscribe(request, env, ctx, (forwarded) =>
         fetchDjangoContainer(
           env,
