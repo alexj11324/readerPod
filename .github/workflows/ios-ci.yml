@@ -225,6 +225,7 @@ jobs:
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             -clonedSourcePackagesDirPath .spm-cache \
+            ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO
       - name: Wait for selected iPhone simulator before RuntimeAPI tests
         run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
