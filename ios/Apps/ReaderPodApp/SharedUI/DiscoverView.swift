@@ -34,6 +34,7 @@ public struct DiscoverView: View {
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
     @State private var feedbackToastMessage: String? = nil
+    @State private var feedbackToastLease: LiveServicesManager.ProductReadLease?
     @State private var feedbackToastIsError: Bool = false
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
@@ -63,8 +64,12 @@ public struct DiscoverView: View {
             .filter { isQualifiedVisualCard($0) && seen.insert($0.id).inserted }
     }
 
+    static func worthReadingCards(in sections: [LiveDiscoverSectionModel]) -> [DiscoverCardItem] {
+        sections.first(where: { $0.slug == "top_picks" })?.items ?? []
+    }
+
     private var visibleTopPicks: [DiscoverCardItem] {
-        let raw = visibleLiveSections.first(where: { $0.slug == "top_picks" })?.items ?? allVisibleCards
+        let raw = Self.worthReadingCards(in: visibleLiveSections)
         return raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
     }
 
@@ -105,14 +110,17 @@ public struct DiscoverView: View {
     }
 
     public var body: some View {
+        let lease = LiveServicesManager.productReadLease
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
 
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
-                    if needsFirstFeed || (store.isLoadingDiscover && allVisibleCards.isEmpty) {
+                    if needsFirstFeed || (lease != nil && !store.hasCurrentDiscoverFeedLease) ||
+                        (store.hasCurrentDiscoverFeedLease && store.isLoadingDiscover && allVisibleCards.isEmpty) {
                         discoverLoadingSkeleton
-                    } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
+                    } else if store.hasCurrentDiscoverFeedLease,
+                              let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
                         ContentUnavailableView {
                             Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
                         } description: {
@@ -173,26 +181,26 @@ public struct DiscoverView: View {
                 .padding(.top, DesignTokens.Spacing.sm)
                 .padding(.bottom, 112)
             }
-            .task {
+            .task(id: lease) {
+                needsFirstFeed = true
                 await store.fetchDiscoverFromCloud(forceRefresh: false)
-                if !Task.isCancelled { needsFirstFeed = false }
+                guard !Task.isCancelled, lease == LiveServicesManager.productReadLease else { return }
+                needsFirstFeed = false
             }
             .onDisappear { needsFirstFeed = true }
             .refreshable {
                 failedCoverCardIDs.removeAll()
-                let refreshTask = Task {
-                    await store.fetchDiscoverFromCloud(forceRefresh: true)
-                }
-                await refreshTask.value
-                if !Task.isCancelled { needsFirstFeed = false }
-                if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
+                await store.fetchDiscoverFromCloud(forceRefresh: true)
+                guard !Task.isCancelled, lease == LiveServicesManager.productReadLease else { return }
+                needsFirstFeed = false
+                if store.hasCurrentDiscoverFeedLease, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }
             }
             .readerPodSoftScrollEdges()
 
             let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
-            if let message = feedbackToastMessage {
+            if let message = feedbackToastMessage, feedbackToastLease == lease {
                 DiscoverDarkToastBar(
                     systemImage: feedbackToastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
                     message: message
@@ -427,13 +435,15 @@ public struct DiscoverView: View {
     }
 
     private func showFeedbackToast(_ message: String, isError: Bool = false) {
+        let lease = LiveServicesManager.productReadLease
         withAnimation(.snappy) {
+            feedbackToastLease = lease
             feedbackToastIsError = isError
             feedbackToastMessage = message
         }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            if feedbackToastMessage == message {
+            if feedbackToastMessage == message, feedbackToastLease == lease {
                 withAnimation(.snappy) {
                     feedbackToastMessage = nil
                     feedbackToastIsError = false

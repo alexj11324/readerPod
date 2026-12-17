@@ -40,6 +40,11 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: personB))
         XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: newSessionA))
         XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: nil))
+        let trendingOnly = LiveDiscoverFeedResponse(sections: [trend], trendingPolicy: "verified-reads-v1")
+        let trendSections = LiveDiscoverService.mapSections(from: trendingOnly).liveSections
+        XCTAssertEqual(trendSections.map(\.slug), ["trending"])
+        XCTAssertTrue(DiscoverView.worthReadingCards(in: trendSections).isEmpty)
+        XCTAssertEqual(DiscoverView.worthReadingCards(in: LiveDiscoverService.mapSections(from: fresh).liveSections).count, 1)
         for proof in [nil, "unverified", "verified-reads-v1"] as [String?] {
             let supplied = proof == "verified-reads-v1" ? [top] : [top, trend]
             let sparse = LiveDiscoverFeedResponse(sections: supplied, trendingPolicy: proof)
