@@ -266,7 +266,7 @@ public extension ReaderPodAppStore {
             indexedDomainIdentifier: indexedDomain,
             authorizedArticleIDs: authorizedIDs
         )
-        return await applySpotlightOpenDecision(decision, fallbackStaleIdentifier: identifier)
+        return await applySpotlightOpenDecision(decision, fallbackStaleIdentifier: identifier, while: isCurrent)
     }
 
     /// Routes an incoming `readerpod://article/<id>` URL using the exact same fail-closed authorization gate.
@@ -292,10 +292,10 @@ public extension ReaderPodAppStore {
         case .openArticle(let articleID, let deepLinkURL):
             return await applySpotlightOpenDecision(
                 .allow(articleID: articleID, deepLinkURL: deepLinkURL),
-                fallbackStaleIdentifier: CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID)
+                fallbackStaleIdentifier: CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID), while: isCurrent
             )
         case .denied(let reason, let staleID):
-            return await applySpotlightOpenDecision(.deny(reason), fallbackStaleIdentifier: staleID)
+            return await applySpotlightOpenDecision(.deny(reason), fallbackStaleIdentifier: staleID, while: isCurrent)
         case .notHandled:
             return .notHandled
         }
@@ -303,14 +303,16 @@ public extension ReaderPodAppStore {
 
     private func applySpotlightOpenDecision(
         _ decision: SpotlightOpenDecision,
-        fallbackStaleIdentifier: String?
+        fallbackStaleIdentifier: String?, while isCurrent: @MainActor () -> Bool
     ) async -> SpotlightDeepLinkResolution {
+        guard isCurrent(), !Task.isCancelled else { return .notHandled }
         switch decision {
         case .allow(let articleID, let deepLinkURL):
             guard let matchedItemID = SpotlightActivityRouter.resolveLibraryItemID(for: articleID, in: items) else {
                 if let stale = fallbackStaleIdentifier ?? CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID) {
                     await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
                 }
+                guard isCurrent(), !Task.isCancelled else { return .notHandled }
                 bannerMessage = "This article is no longer available in your library."
                 return .denied(
                     reason: .articleNotAuthorizedOrMissing,
@@ -327,6 +329,7 @@ public extension ReaderPodAppStore {
                reason == .accountMismatch || reason == .articleNotAuthorizedOrMissing {
                 await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
             }
+            guard isCurrent(), !Task.isCancelled else { return .notHandled }
             switch reason {
             case .unauthenticated, .missingAccountIdentity:
                 bannerMessage = "Sign in to open saved articles from Spotlight."
