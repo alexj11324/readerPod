@@ -178,4 +178,4 @@ jobs:
       - name: Document TestFlight Archive & dSYM Symbolication Handoff
         run: |
           echo "Release preflight, dSYM build settings, and Crash-Free Session Rate >= 99.8% gate passed."
-          echo "To upload signed TestFlight archives & dSYMs automatically, configure ASC_KEY_ID, ASC_ISSUER_ID, and ASC_PRIVATE_KEY repository secrets."
+          echo "This workflow proves unsigned Release configuration and compilation only; sign and validate the app archive in the existing Xcode Organizer release path."
