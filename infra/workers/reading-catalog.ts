@@ -8,7 +8,7 @@ import {
 import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
-import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL } from "./public-reading";
+import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVerify } from "./reading-verify-observation";
@@ -310,8 +310,9 @@ export async function explicitlyRevokedArticles(env: DiscoverEnv, items: Discove
 export async function revalidateArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
   directory?: Awaited<ReturnType<typeof activeReadingSources>>, traceServingVerify = false,
+  requestCache?: DiscoverRequestProofCache,
 ) {
-  return verifyArticles(env, day, articles, directory, undefined, traceServingVerify);
+  return verifyArticles(env, day, articles, directory, undefined, traceServingVerify, undefined, undefined, requestCache);
 }
 
 // The caller already read and validated this day's snapshot in this Worker
@@ -334,6 +335,29 @@ export function publicationReadingEvidence(env: DiscoverEnv, day: string, snapsh
   };
 }
 
+function cachedRssOnlyFacts(env: DiscoverEnv, requestCache?: DiscoverRequestProofCache) {
+  if (!requestCache) return rssOnlyOrigins(env.CONTENT_BUCKET);
+  if (requestCache.rssOnlyFacts) return requestCache.rssOnlyFacts;
+  const pending = rssOnlyOrigins(env.CONTENT_BUCKET).catch(error => {
+    if (requestCache.rssOnlyFacts === pending) requestCache.rssOnlyFacts = undefined;
+    throw error;
+  });
+  requestCache.rssOnlyFacts = pending;
+  return pending;
+}
+
+function cachedDailyCatalogEvidence(env: DiscoverEnv, day: string, requestCache?: DiscoverRequestProofCache, pin?: CatalogPin) {
+  if (!requestCache || pin) return readCatalogEvidence(env, day, pin);
+  const existing = requestCache.dailyCatalog.get(day);
+  if (existing) return existing;
+  const pending = readCatalogEvidence(env, day).catch(error => {
+    if (requestCache.dailyCatalog.get(day) === pending) requestCache.dailyCatalog.delete(day);
+    throw error;
+  });
+  requestCache.dailyCatalog.set(day, pending);
+  return pending;
+}
+
 async function verifyArticles(
   env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
   directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin, traceServingVerify = false,
@@ -342,15 +366,18 @@ async function verifyArticles(
     facts: () => ReturnType<typeof rssOnlyOrigins>;
     directory: () => ReturnType<typeof activeReadingSources>;
   }, purpose?: "acquisition",
+  requestCache?: DiscoverRequestProofCache,
 ) {
   const valid = new Set<string>();
   if (!articles.length) return valid;
-  const facts = await (publication?.facts() ?? rssOnlyOrigins(env.CONTENT_BUCKET));
+  const facts = await (publication?.facts() ?? cachedRssOnlyFacts(env, requestCache));
   const candidates = articles.filter(i => !rssOnlyItem(i, facts));
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
-    const snapshot = publication ? undefined : await readCatalogEvidence(env, day, pin);
-    const active = directory === undefined ? await (publication?.directory() ?? activeReadingSources(env, "active", undefined, purpose)) : directory;
+    const snapshot = publication ? undefined : await cachedDailyCatalogEvidence(env, day, requestCache, pin);
+    const active = directory === undefined
+      ? await (publication?.directory() ?? activeReadingSources(env, "active", facts, purpose))
+      : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {
