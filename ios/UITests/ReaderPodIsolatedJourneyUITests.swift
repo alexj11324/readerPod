@@ -1713,15 +1713,18 @@ extension ReaderPodIsolatedJourneyUITests {
             let paragraphs = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label BEGINSWITH %@", "Reader fixture anchor "))
             var positions: [String: CGFloat] = [:]
+            var ambiguous: Set<String> = []
             for paragraph in paragraphs.allElementsBoundByIndex {
                 guard paragraph.exists else { continue }
                 let text = paragraph.label
                 let key = String(text.dropFirst("Reader fixture anchor ".count).prefix(3))
                 guard key.count == 3, let ordinal = Int(key), ordinal >= 4 else { continue }
                 let frame = paragraph.frame
-                guard !frame.isEmpty && !frame.isInfinite, viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
-                positions[key] = frame.midY
+                guard !frame.isEmpty, !frame.isInfinite, frame.midX.isFinite, frame.midY.isFinite,
+                      viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
+                if positions.updateValue(frame.midY, forKey: key) != nil { ambiguous.insert(key) }
             }
+            for key in ambiguous { positions.removeValue(forKey: key) }
             return positions
         }
 
@@ -1749,21 +1752,18 @@ extension ReaderPodIsolatedJourneyUITests {
             XCTAssertTrue(bar.waitForNonExistence(timeout: 6), "Appearance sheet must dismiss")
         }
 
-        func assertSectionRetained(
-            previous: [String: CGFloat], current: [String: CGFloat], label: String
-        ) {
-            XCTAssertFalse(previous.isEmpty, "Must measure a real body section below the code fences")
-            let shared = Set(previous.keys).intersection(current.keys).sorted()
-            XCTAssertFalse(shared.isEmpty, "The same prose section must remain visible after " + label)
-            let annotated = shared.compactMap { key -> String? in
-                guard let before = previous[key], let after = current[key] else { return nil }
-                return key + ": " + String(format: "%+.1fpt", Double(after - before))
-            }
-            let attachment = XCTAttachment(string: annotated.joined(separator: "\n"))
-            attachment.name = label + " / shared anchor vertical displacement"
+        func assertAnchorRetained(
+            _ anchor: String, before: CGFloat, current: [String: CGFloat], maxDelta: CGFloat, label: String
+        ) throws -> CGFloat {
+            let after = try XCTUnwrap(current[anchor], "The same unambiguous interior prose anchor must remain visible after " + label)
+            let delta = after - before
+            let attachment = XCTAttachment(string: anchor + ": " + String(format: "%+.1fpt", Double(delta)))
+            attachment.name = label + " / same anchor vertical displacement"
             attachment.lifetime = .keepAlways
             add(attachment)
+            XCTAssertLessThanOrEqual(abs(delta), maxDelta, "Unexpected displacement after " + label)
             evidence(app, label + " / visible prose")
+            return after
         }
 
         var beforeControl = visibleAnchors()
@@ -1771,12 +1771,21 @@ extension ReaderPodIsolatedJourneyUITests {
             app.swipeUp()
             beforeControl = visibleAnchors()
         }
-        XCTAssertFalse(beforeControl.isEmpty, "Ordinary scroll must reach a visible prose section past the fences")
+        let middle = app.frame.midY
+        let anchor = try XCTUnwrap(beforeControl.keys.sorted().min { lhs, rhs in
+            abs((beforeControl[lhs] ?? .infinity) - middle) < abs((beforeControl[rhs] ?? .infinity) - middle)
+        }, "Ordinary scroll must reach unambiguous interior prose past the fences")
+        let originalY = try XCTUnwrap(beforeControl[anchor])
         try dismissAppearance(increaseSize: false)
-        let afterControl = visibleAnchors()
-        assertSectionRetained(previous: beforeControl, current: afterControl, label: "Dismiss Appearance unchanged")
+        // Unchanged appearance must not jump. The real reflow allows the existing
+        // Reader layout guard's 80pt functional budget, not a performance target.
+        let afterControl = try assertAnchorRetained(
+            anchor, before: originalY, current: visibleAnchors(), maxDelta: 12, label: "Dismiss Appearance unchanged"
+        )
         try dismissAppearance(increaseSize: true)
-        assertSectionRetained(previous: afterControl, current: visibleAnchors(), label: "Increase Reader text size")
+        _ = try assertAnchorRetained(
+            anchor, before: afterControl, current: visibleAnchors(), maxDelta: 80, label: "Increase Reader text size"
+        )
     }
 
     @MainActor func testReaderMixedFixtureTraversesCodeBoundaryAndReturnsToAnchor() throws {
