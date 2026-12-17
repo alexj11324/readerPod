@@ -80,4 +80,13 @@ public struct OwnedOrdinaryImportOutbox: Sendable {
             return Set(ids)
         }
     }
+
+    /// Only item identities, never another owner's pending requests or content.
+    public func managedReceiptItemIDs() throws -> Set<String> {
+        try database.dbWriter.read { db in
+            Set(try String.fetchAll(db, sql: """
+                SELECT DISTINCT remoteItemID FROM owned_ordinary_import_outbox WHERE remoteItemID IS NOT NULL
+                """))
+        }
+    }
 }
