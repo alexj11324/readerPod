@@ -1022,6 +1022,12 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_native_viewport":
+            NavigationStack {
+                ArticleReaderView(item: ReaderNativeAcceptanceSeed.makeSeedItem(forViewport: true), store: store,
+                                  initialLanguageMode: .original)
+            }
+            .id(screen)
         case "reader_native_highlights":
             let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
                 ?? ReaderNativeAcceptanceSeed.makeSeedItem()
