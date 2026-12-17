@@ -214,7 +214,6 @@ jobs:
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
-          xcrun simctl bootstatus "${SIM_UDID}" -b
       - name: Build Testing Bundle Once (RuntimeAPI Test Plan)
         working-directory: ios
         run: |
@@ -224,9 +223,11 @@ jobs:
             -scheme ReaderPodApp \
             -testPlan RuntimeAPI \
             -configuration Debug \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -destination 'generic/platform=iOS Simulator' \
             -clonedSourcePackagesDirPath .spm-cache \
             CODE_SIGNING_ALLOWED=NO
+      - name: Wait for selected iPhone simulator before RuntimeAPI tests
+        run: xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
       - name: Run ReaderPodAppTests under RuntimeAPI (Zero Retries — Unit, Snapshot & Runtime Diagnostics)
         working-directory: ios
         run: |
