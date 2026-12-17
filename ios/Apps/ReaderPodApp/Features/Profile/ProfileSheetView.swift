@@ -6,7 +6,6 @@ import StoreKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-
 /// Mobbin Matter & Figma Profile + sub-screens:
 /// - 06A Profile & Account (`34:1569`–`34:2561`)
 /// - 06B Subscription Status (`33:1848`)
@@ -19,17 +18,13 @@ public struct ProfileSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.requestReview) private var requestReview
     @Environment(\.colorScheme) private var colorScheme
-
     private enum ProfileNestedSheet: String, Identifiable {
         case feedback, paywall, signIn, reauthenticate
         var id: String { rawValue }
     }
-
     @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
-
     public init(store: ReaderPodAppStore) { self.store = store }
-
     private var displayedEmail: String {
         guard store.isAuthenticated && LiveServicesManager.isSignedIn else { return "Not signed in" }
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
@@ -38,7 +33,6 @@ public struct ProfileSheetView: View {
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         return stored.isEmpty ? "Signed in" : stored
     }
-
     private var todayReadMinutes: Int {
         let calendar = Calendar.current
         let total = store.items.reduce(0.0) { partial, item in
@@ -49,7 +43,6 @@ public struct ProfileSheetView: View {
         }
         return Int(total.rounded())
     }
-
     private var thisWeekReadMinutes: Int {
         let weekAgo = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
         let total = store.items.reduce(0.0) { partial, item in
@@ -60,7 +53,6 @@ public struct ProfileSheetView: View {
         }
         return max(todayReadMinutes, Int(total.rounded()))
     }
-
     public var body: some View {
         NavigationStack {
             List {
@@ -72,7 +64,6 @@ public struct ProfileSheetView: View {
                             .listRowBackground(proBannerBackground)
                     }
                 }
-
                 // Unified Reading Activity card (hidden when both are 0 min so settings stay above the fold)
                 if todayReadMinutes > 0 || thisWeekReadMinutes > 0 {
                     Section {
@@ -83,7 +74,6 @@ public struct ProfileSheetView: View {
                         .listRowInsets(EdgeInsets())
                     }
                 }
-
                 // Section 1: Account & Subscription
                 Section {
                     NavigationLink {
@@ -91,14 +81,12 @@ public struct ProfileSheetView: View {
                     } label: {
                         ProfileSettingsRow(icon: "person.circle", title: "Account", subtitle: displayedEmail)
                     }
-
                     NavigationLink {
                         SubscriptionStatusView(store: store) { activeNestedSheet = .paywall }
                     } label: {
                         ProfileSettingsRow(icon: "creditcard", title: "Subscription", subtitle: store.isProEntitled ? "Pro" : "Free")
                     }
                 }
-
                 // Section 2: Preferences
                 Section {
                     NavigationLink { AppAppearanceSettingsView(store: store) } label: {
@@ -114,14 +102,12 @@ public struct ProfileSheetView: View {
                         ProfileSettingsRow(icon: "slider.horizontal.3", title: "General")
                     }
                 }
-
                 // Section 3: Imports & Connections
                 Section {
                     NavigationLink { ConnectionsSettingsView(store: store) } label: {
                         ProfileSettingsRow(icon: "powerplug", title: "Imports & Connections")
                     }
                 }
-
                 // Section 4: Support & Share
                 Section {
                     Button { activeNestedSheet = .feedback } label: {
@@ -155,7 +141,6 @@ public struct ProfileSheetView: View {
                             }
                         }
                         .font(DesignTokens.Typography.footnote)
-
                         Text(appVersionLabel)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -213,13 +198,11 @@ public struct ProfileSheetView: View {
             }
         }
     }
-
     private var appVersionLabel: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "ReaderPod \(version) (\(build))"
     }
-
     private var proBannerBackground: some View {
         LinearGradient(
             colors: [
@@ -240,21 +223,18 @@ public struct ProfileSheetView: View {
             )
         )
     }
-
     private var proMembershipCard: some View {
         HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text("ReaderPod Pro")
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(.white)
-
                 Text("Natural audio, translation & AI reading tools")
                     .font(DesignTokens.Typography.footnote)
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
             Spacer(minLength: DesignTokens.Spacing.sm)
 
             Button {
@@ -793,6 +773,8 @@ struct AccountSettingsView: View {
     @State private var isSendingEmailCode: Bool = false
     @State private var isVerifyingEmailCode: Bool = false
     @State private var isDeletingAccount: Bool = false
+    @State private var deletionNoticeReplaced = false
+    @State private var deletionNoticeObserver: Task<Void, Never>?
     @State private var isSigningOut: Bool = false
     @State private var isPresentingExportSheet: Bool = false
     @State private var activeInfoAlert: AccountInfoAlert? = nil
@@ -805,12 +787,17 @@ struct AccountSettingsView: View {
         default: return activeInfoAlert
         }
     }
-    static func canPresentDeletionNotice(confirmedSubject: String, currentSubject: String?, exactLease: Bool) -> Bool {
-        currentSubject == nil || (currentSubject == confirmedSubject && exactLease)
+    static func recordDeletionNoticeSession(_ session: String?, original: String, replaced: Bool) -> Bool {
+        replaced || (session != nil && session != original)
+    }
+    static func canPresentDeletionNotice(confirmedSubject: String, currentSubject: String?, exactLease: Bool,
+                                         uninterrupted: Bool = true) -> Bool {
+        uninterrupted && (currentSubject == nil || (currentSubject == confirmedSubject && exactLease))
     }
     private func canPresentDeletionNotice(_ lease: LiveServicesManager.ProductReadLease) -> Bool {
         Self.canPresentDeletionNotice(confirmedSubject: lease.subject, currentSubject: LiveServicesManager.currentUserID,
-                                      exactLease: LiveServicesManager.productReadLease == lease)
+                                      exactLease: LiveServicesManager.productReadLease == lease,
+                                      uninterrupted: !deletionNoticeReplaced && LiveServicesManager.hasUnchangedProductGeneration(lease))
     }
     private var isPresentingInfoAlert: Binding<Bool> {
         Binding(get: { visibleInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
@@ -1014,6 +1001,7 @@ struct AccountSettingsView: View {
                 Button("Done", role: .cancel) { if canPresentDeletionNotice(lease) { onAccountClosed() } }
             }
         } message: { Text($0.message) }
+        .onDisappear { deletionNoticeObserver?.cancel(); deletionNoticeReplaced = true }
         .onChange(of: LiveServicesManager.currentUserID) { _, subject in
             if case .deletionSuccess(let lease, _) = activeInfoAlert, let subject, subject != lease.subject {
                 activeInfoAlert = nil
@@ -1177,8 +1165,20 @@ struct AccountSettingsView: View {
     }
 
     private func deleteAccount(confirmedLease: LiveServicesManager.ProductReadLease) {
-                guard !isDeletingAccount else { return }
+                guard !isDeletingAccount, LiveServicesManager.productReadLease == confirmedLease else { return }
                 isDeletingAccount = true
+                deletionNoticeReplaced = false
+                deletionNoticeObserver?.cancel()
+                let events = Clerk.shared.auth.events
+                deletionNoticeObserver = Task { @MainActor in
+                    for await event in events {
+                        guard !Task.isCancelled else { return }
+                        if case .sessionChanged(_, let next) = event {
+                            deletionNoticeReplaced = Self.recordDeletionNoticeSession(
+                                next?.id, original: confirmedLease.session, replaced: deletionNoticeReplaced)
+                        }
+                    }
+                }
                 let startedAt = ContinuousClock.now
                 Task { @MainActor in
                     defer { isDeletingAccount = false }
