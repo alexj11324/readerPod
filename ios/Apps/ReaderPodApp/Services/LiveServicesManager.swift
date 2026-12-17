@@ -157,6 +157,7 @@ public enum LiveServicesManager {
     }
 
     private static var productGeneration: UInt64 = 0
+    static func hasUnchangedProductGeneration(_ lease: ProductReadLease) -> Bool { productGeneration == lease.generation }
     private static var productSigningOut = false
 
     // Pin the SDK-owned user and active session before and after token retrieval.
