@@ -746,3 +746,74 @@ def test_reading_candidates_obey_feed_url_paywall_overlay_and_restore_active_onl
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == [101]
     paused_item.source.refresh_from_db()
     assert paused_item.source.is_active is False
+def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_plus_1(client):
+    parent_author = AuthorProfile.objects.create(
+        display_name="Parent Writer",
+        normalized_name="parent writer",
+        primary_domain="custom-parent.example",
+    )
+    AuthorIdentity.objects.create(
+        author=parent_author,
+        domain="CUSTOM-PARENT.EXAMPLE",
+        platform="substack",
+        feed_url="",
+    )
+    AuthorIdentity.objects.create(
+        author=parent_author,
+        domain="hosted-alias.substack.com",
+        platform="substack",
+        feed_url="https://www.custom-feed.example/feed",
+    )
+    AuthorIdentity.objects.bulk_create([
+        AuthorIdentity(
+            author=parent_author,
+            domain=f"noise-{i}.substack.com",
+            platform="substack",
+            feed_url=f"https://noise-{i}.substack.com/feed",
+            profile_url_hash="",
+        )
+        for i in range(120)
+    ])
+    make_articles(1, "blog.custom-parent.example", start=1)
+    make_articles(1, "news.custom-feed.example", start=2)
+    make_articles(40, "open-journal.example", start=3)
+    requested = [str(UUID(int=i)) for i in range(1, 43)]
+
+    with CaptureQueriesContext(connection) as queries:
+        result = page(client, "verify", ids=requested)
+
+    assert len(queries) <= 4
+    assert ids(result) == list(range(3, 43))
+    identity_sql = next(q["sql"] for q in queries if "discovery_author_identity" in q["sql"] and "substack" in q["sql"])
+    assert ".substack.com/" in identity_sql
+
+
+def test_public_host_and_publisher_domain_reject_unsafe_and_noncanonical_inputs():
+    from apps.discovery.public_metadata import public_host, publisher_domain
+
+    assert publisher_domain("WWW.Example.ORG") == "example.org"
+    assert publisher_domain("www.www.example.org") == "www.example.org"
+    for bad_domain in ("", "example.org.", "https://example.org", "127.0.0.1", " example.org ", "a..b.org"):
+        assert publisher_domain(bad_domain) == ""
+
+    assert public_host("https://www.example.org/essays/one") == "example.org"
+    assert public_host("https://example.org/") == "example.org"
+    assert public_host("https://example.org/a/.hidden") == "example.org"
+    for bad_url in (
+        "",
+        "http://example.org/essays/one",
+        "HTTPS://example.org/essays/one",
+        "https://Example.org/essays/one",
+        "https://example.org",
+        "https://example.org/essays/one/",
+        "https://example.org/essays/../secret",
+        "https://example.org/essays/.",
+        "https://example.org/essays/one?x=1",
+        "https://example.org/essays/one#frag",
+        "https://example.org:443/essays/one",
+        "https://user@example.org/essays/one",
+        "https://localhost/essays/one",
+        "https://service.internal/essays/one",
+        "https://127.0.0.1/essays/one",
+    ):
+        assert public_host(bad_url) == "", bad_url

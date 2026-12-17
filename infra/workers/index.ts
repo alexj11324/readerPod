@@ -53,6 +53,7 @@ import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
   extractPersonalApiToken,
+  handleForwardingInbox,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
   retiredIntegration,
@@ -4254,6 +4255,10 @@ export class DjangoBackendContainer extends Container<Env> {
             INTERNAL_WORKER_SECRET: workerSharedSecret,
           }
         : {}),
+      ...(env.EMAIL_WORKER_SECRET ? { EMAIL_WORKER_SECRET: env.EMAIL_WORKER_SECRET } : {}),
+      ...(env.READERPOD_NEWSLETTER_DOMAIN
+        ? { READERPOD_NEWSLETTER_DOMAIN: env.READERPOD_NEWSLETTER_DOMAIN }
+        : {}),
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
       ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
       ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
@@ -4373,6 +4378,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     let verifiedApiUserId: string | undefined;
+    let verifiedApiTokenScopes: string[] | undefined;
     if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
       if (!verified.ok || !verified.userId) {
@@ -4388,6 +4394,34 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       verifiedApiUserId = verified.userId;
+      verifiedApiTokenScopes = verified.scopes;
+    }
+
+    if (
+      endpointPath === "/v1/integrations/forwarding/inbox" ||
+      endpointPath === "/v1/extended/newsletters/inbox"
+    ) {
+      if (request.method !== "GET") {
+        return Response.json(
+          { ok: false, code: "METHOD_NOT_ALLOWED", message: "Only GET is supported for forwarding inbox." },
+          { status: 405, headers: { "Cache-Control": "private, no-store", Allow: "GET", Vary: "Authorization" } }
+        );
+      }
+      const limited = checkEdgeRateLimit(request, env, "integrations");
+      if (limited) return limited;
+      const correlationId = activeRequestIdStore.getStore() || resolveSafeRequestId(request);
+      return handleForwardingInbox(request, env, {
+        verifiedApiUserId,
+        verifiedApiTokenScopes,
+        fetchBackend:
+          env.DJANGO_BACKEND || containerFetchOverride
+            ? (backendReq) => {
+                const headers = new Headers(backendReq.headers);
+                headers.set("X-Request-Id", correlationId);
+                return fetchDjangoContainer(env, new Request(backendReq, { headers }));
+              }
+            : undefined,
+      });
     }
 
     if (RETIRED_EXPORT.test(endpointPath) ||
@@ -4933,7 +4967,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId,
+            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )
@@ -5233,7 +5267,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    await handleInboundForwardedEmail(message, env, ctx);
+    await handleInboundForwardedEmail(message, env, ctx, {
+      fetchBackend:
+        env.DJANGO_BACKEND || containerFetchOverride
+          ? (backendReq) => fetchDjangoContainer(env, backendReq)
+          : undefined,
+    });
   },
 });
 

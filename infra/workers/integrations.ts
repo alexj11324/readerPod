@@ -28,6 +28,8 @@ export type { NewsletterContentBlock };
 export interface IntegrationsEnv {
   CONTENT_BUCKET?: R2Bucket;
   EDGE_REQUIRE_AUTH?: string;
+  EMAIL_WORKER_SECRET?: string;
+  READERPOD_NEWSLETTER_DOMAIN?: string;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
   CLERK_ISSUER?: string;
@@ -39,12 +41,22 @@ export interface IntegrationsEnv {
   READWISE_API_BASE_URL?: string;
 }
 
+export type ForwardingBackendFetcher = (request: Request) => Promise<Response>;
+
+export interface ForwardingInboxOptions {
+  fetchBackend?: ForwardingBackendFetcher;
+  verifiedApiUserId?: string;
+  verifiedApiTokenScopes?: string[];
+}
+
+export interface InboundEmailOptions {
+  fetchBackend?: ForwardingBackendFetcher;
+}
+
 interface R2ObjectLike {
   text?: () => Promise<string>;
   json?: <T = unknown>() => Promise<T>;
 }
-
-type R2BucketWithList = R2Bucket;
 
 export interface InboundEmailMessage {
   readonly from: string;
@@ -81,8 +93,6 @@ const GMAIL_SENDERS_BATCH_SIZE = 20;
 const GMAIL_SYNC_DEFAULT_MAX_RESULTS = 20;
 const GMAIL_SYNC_MAX_RESULTS = 30;
 const GMAIL_SYNC_BATCH_SIZE = 10;
-const FORWARDING_DOMAIN = "mail.getreaderpod.app";
-const FORWARDING_R2_PREFIX = "forwarding/inbox";
 const MAX_INBOUND_EMAIL_BYTES = 8 * 1024 * 1024;
 const DEFAULT_READWISE_API_BASE = "https://readwise.io";
 const MAX_ACTIVE_TOKENS_PER_USER = 25;
@@ -1255,34 +1265,48 @@ export async function handleGmailSync(request: Request, env: IntegrationsEnv): P
 // ============================================================================
 
 const FORWARDING_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
+const AUTHORITATIVE_ALIAS_LOCAL_PART_RE = /^rp-[a-z0-9][a-z0-9_-]{1,60}$/;
+const PRIVATE_INBOX_HEADERS: Record<string, string> = {
+  "Cache-Control": "private, no-store",
+  Vary: "Authorization",
+};
 
 export function extractForwardingTokenFromRecipientAddress(rawTo: string): string | null {
   const trimmed = rawTo.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 254) return null;
   const angleMatch = /<([^>]+)>/.exec(trimmed);
   const address = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
   const atIndex = address.indexOf("@");
-  if (atIndex <= 0) return null;
-  const localPart = address.slice(0, atIndex).split("+")[0];
-  if (!localPart.startsWith("reader-")) return null;
-  const token = localPart.slice("reader-".length);
-  return FORWARDING_TOKEN_RE.test(token) ? token : null;
+  if (atIndex <= 0 || address.indexOf("@", atIndex + 1) !== -1) return null;
+  const domain = address.slice(atIndex + 1).trim();
+  if (!domain || /[\s/\\]/.test(domain)) return null;
+  const localPart = address.slice(0, atIndex).split("+")[0].trim();
+  return AUTHORITATIVE_ALIAS_LOCAL_PART_RE.test(localPart) ? localPart : null;
 }
 
 export function normalizeForwardingInboxToken(rawInput: string): string | null {
   const trimmed = rawInput.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 254) return null;
   const angleMatch = /<([^>]+)>/.exec(trimmed);
-  let candidate = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
+  const candidate = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
   const atIndex = candidate.indexOf("@");
-  if (atIndex > 0) {
-    candidate = candidate.slice(0, atIndex);
+  let localRaw = candidate;
+  if (atIndex !== -1) {
+    if (atIndex === 0 || candidate.indexOf("@", atIndex + 1) !== -1) return null;
+    const domain = candidate.slice(atIndex + 1).trim();
+    if (!domain || /[\s/\\]/.test(domain)) return null;
+    localRaw = candidate.slice(0, atIndex);
   }
-  candidate = candidate.split("+")[0];
-  if (candidate.startsWith("reader-")) {
-    candidate = candidate.slice("reader-".length);
-  }
-  return FORWARDING_TOKEN_RE.test(candidate) ? candidate : null;
+  const localPart = localRaw.split("+")[0].trim();
+  return FORWARDING_TOKEN_RE.test(localPart) ? localPart : null;
+}
+
+function parseInboundEmailAuthResults(rawHeader: string): { spfPass: boolean; dkimPass: boolean } {
+  const lowered = rawHeader.toLowerCase();
+  return {
+    spfPass: /\bspf=pass\b/.test(lowered),
+    dkimPass: /\bdkim=pass\b/.test(lowered),
+  };
 }
 
 async function readInboundRawBytes(
@@ -1338,23 +1362,26 @@ function cleanForwardedSubject(rawSubject: string): string {
 export async function handleInboundForwardedEmail(
   message: InboundEmailMessage,
   env: IntegrationsEnv,
-  _ctx?: ExecutionContext
+  _ctx?: ExecutionContext,
+  options?: InboundEmailOptions
 ): Promise<{
   stored: boolean;
-  key?: string;
+  duplicate?: boolean;
+  jobId?: string | null;
   token?: string;
   item?: GmailNewsletterItem;
   rejectedReason?: string;
 }> {
-  const token = extractForwardingTokenFromRecipientAddress(message.to || "");
-  if (!token) {
+  const localPart = extractForwardingTokenFromRecipientAddress(message.to || "");
+  if (!localPart) {
     message.setReject("Unknown ReaderPod forwarding address.");
     return { stored: false, rejectedReason: "INVALID_RECIPIENT" };
   }
 
-  if (!env.CONTENT_BUCKET) {
-    message.setReject("ReaderPod forwarding inbox storage is temporarily unavailable.");
-    return { stored: false, rejectedReason: "STORAGE_UNCONFIGURED" };
+  const emailWorkerSecret = (env.EMAIL_WORKER_SECRET || "").trim();
+  if (!emailWorkerSecret || !options?.fetchBackend) {
+    message.setReject("ReaderPod forwarding inbox is temporarily unavailable.");
+    return { stored: false, token: localPart, rejectedReason: "BACKEND_UNCONFIGURED" };
   }
 
   const rawBytes = await readInboundRawBytes(message.raw, NEWSLETTER_MAX_INBOUND_BYTES);
@@ -1366,6 +1393,7 @@ export async function handleInboundForwardedEmail(
     return parsedMime.headers.get(name.toLowerCase()) || "";
   };
 
+  const authResults = parseInboundEmailAuthResults(getHeader("authentication-results"));
   const fromHeader = getHeader("from") || message.from || "";
   const fallbackParsedFrom = parseFromHeader(fromHeader);
   const senderEmail =
@@ -1394,10 +1422,60 @@ export async function handleInboundForwardedEmail(
     mimeFallbackReason: parsedMime.fallbackReason,
   });
 
-  const key = `${FORWARDING_R2_PREFIX}/${token}/${String(ts.ms).padStart(13, "0")}-${id}.json`;
-  await env.CONTENT_BUCKET.put(key, JSON.stringify(item));
+  const inboundPayload = {
+    recipient_local_part: localPart,
+    sender_email: senderEmail,
+    sender_name: senderName,
+    message_id: messageId || id,
+    subject: title,
+    html_body: parsedMime.html || null,
+    text_body: parsedMime.plain || null,
+    spf_pass: authResults.spfPass,
+    dkim_pass: authResults.dkimPass,
+    received_at: ts.iso,
+    list_id: listId,
+    snippet: item.snippet,
+    hero_image_url: item.hero_image_url,
+    markdown_body: item.markdown_body,
+    blocks: item.blocks,
+  };
 
-  return { stored: true, key, token, item };
+  try {
+    const backendResp = await options.fetchBackend(
+      new Request("https://internal.readerpod.local/v1/extended/internal/newsletters/inbound", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${emailWorkerSecret}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(inboundPayload),
+      })
+    );
+
+    if (!backendResp.ok) {
+      message.setReject("ReaderPod forwarding inbox could not accept this message.");
+      return { stored: false, token: localPart, rejectedReason: "BACKEND_REJECTED" };
+    }
+
+    const body = (await backendResp.json()) as { status?: string; job_id?: string | null };
+    if (body?.status === "queued") {
+      return { stored: true, jobId: body.job_id ?? null, token: localPart, item };
+    }
+    if (body?.status === "ignored_duplicate") {
+      return { stored: false, duplicate: true, jobId: null, token: localPart };
+    }
+
+    message.setReject("ReaderPod forwarding address is unavailable or sender is blocked.");
+    return {
+      stored: false,
+      token: localPart,
+      rejectedReason: body?.status || "REJECTED",
+    };
+  } catch {
+    message.setReject("ReaderPod forwarding inbox is temporarily unavailable.");
+    return { stored: false, token: localPart, rejectedReason: "BACKEND_ERROR" };
+  }
 }
 
 async function readR2Json<T>(bucket: R2Bucket, key: string): Promise<T | null> {
@@ -1416,57 +1494,212 @@ async function readR2Json<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   }
 }
 
-export async function handleForwardingInbox(request: Request, env: IntegrationsEnv): Promise<Response> {
-  if (!env.CONTENT_BUCKET) {
-    return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
+export async function handleForwardingInbox(
+  request: Request,
+  env: IntegrationsEnv,
+  options?: ForwardingInboxOptions
+): Promise<Response> {
+  // ALWAYS fail closed on end-user identity regardless of EDGE_REQUIRE_AUTH,
+  // and never accept bare service secrets or untrusted X-ReaderPod-User-Id hints.
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  const bearerMatch = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
+  if (!bearerMatch) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "UNAUTHORIZED",
+        message: "A verified Clerk JWT or personal API token is required.",
+      },
+      401,
+      { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": "Bearer" }
+    );
+  }
+
+  const bearerToken = bearerMatch[1].trim();
+  let authMode: "clerk_jwt" | "personal_api_token";
+  let verifiedApiUserId: string | undefined;
+
+  if (isPersonalApiTokenValue(bearerToken)) {
+    let scopes = options?.verifiedApiTokenScopes;
+    verifiedApiUserId = options?.verifiedApiUserId;
+    if (!verifiedApiUserId || !scopes) {
+      const verified = await verifyPersonalApiToken(request, env);
+      if (!verified.ok || !verified.userId) {
+        return jsonResponse(
+          { ok: false, code: "UNAUTHORIZED", message: "Personal API token is invalid or revoked." },
+          401,
+          { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
+        );
+      }
+      verifiedApiUserId = verified.userId;
+      scopes = verified.scopes || [];
+    }
+    if (!scopes.includes("inbox") && !scopes.includes("read")) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: "INSUFFICIENT_SCOPE",
+          message: "Personal API token requires read or inbox scope.",
+        },
+        403,
+        PRIVATE_INBOX_HEADERS
+      );
+    }
+    authMode = "personal_api_token";
+  } else {
+    const verifiedJwt = await verifyClerkJWT(bearerToken, env);
+    if (!verifiedJwt.ok || !verifiedJwt.sub) {
+      const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+      const message =
+        verifiedJwt.reason === "token_expired"
+          ? "Authorization token has expired."
+          : "Invalid or unverified Clerk JWT.";
+      return jsonResponse(
+        { ok: false, code, message },
+        401,
+        { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
+      );
+    }
+    authMode = "clerk_jwt";
   }
 
   const reqUrl = new URL(request.url);
-  const rawToken = reqUrl.searchParams.get("token") || reqUrl.searchParams.get("address") || "";
-  const token = normalizeForwardingInboxToken(rawToken);
-  if (!token) {
+  const rawToken = (reqUrl.searchParams.get("token") || "").trim();
+  const rawAddress = (reqUrl.searchParams.get("address") || "").trim();
+  if (rawToken && !normalizeForwardingInboxToken(rawToken)) {
     return jsonResponse(
       { ok: false, code: "INVALID_FORWARDING_TOKEN", message: "A valid ReaderPod forwarding token is required." },
-      400
+      400,
+      PRIVATE_INBOX_HEADERS
+    );
+  }
+  if (!rawToken && rawAddress && !normalizeForwardingInboxToken(rawAddress)) {
+    return jsonResponse(
+      { ok: false, code: "INVALID_FORWARDING_TOKEN", message: "A valid ReaderPod forwarding token is required." },
+      400,
+      PRIVATE_INBOX_HEADERS
+    );
+  }
+
+  if (!options?.fetchBackend) {
+    return jsonResponse(
+      { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+      503,
+      PRIVATE_INBOX_HEADERS
     );
   }
 
   const limit = Math.min(Math.max(Math.floor(Number(reqUrl.searchParams.get("limit")) || 25), 1), 50);
-  const prefix = `${FORWARDING_R2_PREFIX}/${token}/`;
-  const bucketWithList = env.CONTENT_BUCKET as R2BucketWithList;
-
-  const allKeys: string[] = [];
-  if (typeof bucketWithList.list === "function") {
-    let cursor: string | undefined;
-    for (let page = 0; page < 3; page += 1) {
-      const listed = await bucketWithList.list({ prefix, limit: 1000, cursor });
-      for (const obj of listed.objects || []) {
-        if (obj?.key && obj.key.endsWith(".json")) {
-          allKeys.push(obj.key);
-        }
-      }
-      if (!listed.truncated || !listed.cursor) break;
-      cursor = listed.cursor;
-    }
+  const backendUrl = new URL("/v1/extended/newsletters/inbox", reqUrl.origin);
+  backendUrl.searchParams.set("limit", String(limit));
+  if (rawToken) {
+    backendUrl.searchParams.set("token", rawToken);
+  } else if (rawAddress) {
+    backendUrl.searchParams.set("address", rawAddress);
   }
 
-  // Keys are `<13-digit-timestamp>-<id>.json`, so reverse lexicographical order is newest-first
-  const targetKeys = allKeys.sort((a, b) => b.localeCompare(a)).slice(0, limit);
-  const loaded = await Promise.all(
-    targetKeys.map((key) => readR2Json<GmailNewsletterItem>(env.CONTENT_BUCKET!, key))
-  );
+  const backendHeaders = new Headers({ Accept: "application/json" });
+  const requestId = (request.headers.get("X-Request-Id") || "").trim();
+  if (requestId) {
+    backendHeaders.set("X-Request-Id", requestId);
+  }
 
-  const items = loaded
-    .filter((item): item is GmailNewsletterItem => Boolean(item && typeof item === "object" && typeof item.id === "string"))
-    .sort((a, b) => Date.parse(b.received_at || "") - Date.parse(a.received_at || ""));
+  if (authMode === "personal_api_token") {
+    const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+    if (!workerSecret || !verifiedApiUserId) {
+      return jsonResponse(
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+        503,
+        PRIVATE_INBOX_HEADERS
+      );
+    }
+    backendHeaders.set("X-Worker-Secret", workerSecret);
+    backendHeaders.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
+  } else {
+    backendHeaders.set("Authorization", authHeader);
+  }
 
-  return jsonResponse({
-    ok: true,
-    token,
-    forwarding_address: `reader-${token}@${FORWARDING_DOMAIN}`,
-    count: items.length,
-    items,
-  });
+  try {
+    const backendResp = await options.fetchBackend(
+      new Request(backendUrl.toString(), {
+        method: "GET",
+        headers: backendHeaders,
+      })
+    );
+
+    if (backendResp.status === 401) {
+      return jsonResponse(
+        { ok: false, code: "UNAUTHORIZED", message: "Signed-in account verification failed." },
+        401,
+        { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": "Bearer" }
+      );
+    }
+
+    if (backendResp.status === 400 || backendResp.status === 403) {
+      let errPayload: { code?: string; error_code?: string; message?: string } | null = null;
+      try {
+        errPayload = (await backendResp.json()) as { code?: string; error_code?: string; message?: string };
+      } catch {
+        errPayload = null;
+      }
+      const code =
+        errPayload?.code ||
+        errPayload?.error_code ||
+        (backendResp.status === 400 ? "INVALID_FORWARDING_TOKEN" : "FORWARDING_ALIAS_FORBIDDEN");
+      const message =
+        errPayload?.message ||
+        (backendResp.status === 400
+          ? "A valid ReaderPod forwarding token is required."
+          : "This forwarding inbox is not available for the signed-in account.");
+      return jsonResponse({ ok: false, code, message }, backendResp.status, PRIVATE_INBOX_HEADERS);
+    }
+
+    if (backendResp.status !== 200) {
+      return jsonResponse(
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+        503,
+        PRIVATE_INBOX_HEADERS
+      );
+    }
+
+    const payload = (await backendResp.json()) as {
+      ok?: unknown;
+      token?: unknown;
+      forwarding_address?: unknown;
+      count?: unknown;
+      items?: unknown;
+    };
+    if (
+      payload?.ok !== true ||
+      typeof payload.token !== "string" ||
+      typeof payload.forwarding_address !== "string" ||
+      !Array.isArray(payload.items)
+    ) {
+      return jsonResponse(
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority returned an invalid payload." },
+        503,
+        PRIVATE_INBOX_HEADERS
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        token: payload.token,
+        forwarding_address: payload.forwarding_address,
+        count: payload.items.length,
+        items: payload.items,
+      },
+      200,
+      PRIVATE_INBOX_HEADERS
+    );
+  } catch {
+    return jsonResponse(
+      { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+      503,
+      PRIVATE_INBOX_HEADERS
+    );
+  }
 }
 
 // ============================================================================
@@ -2294,9 +2527,18 @@ export async function handleRevokeApiToken(
 // Route Dispatcher for /v1/integrations/*
 // ============================================================================
 
-export async function handleIntegrationsRoute(request: Request, env: IntegrationsEnv): Promise<Response | null> {
+export async function handleIntegrationsRoute(
+  request: Request,
+  env: IntegrationsEnv,
+  forwardingOptions?: ForwardingInboxOptions
+): Promise<Response | null> {
   const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, "");
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  } catch {
+    return jsonResponse({ ok: false, code: "INVALID_PATH", message: "Invalid request path." }, 400);
+  }
 
   if (request.method === "POST" && path === "/v1/integrations/kindle/send") {
     return retiredIntegration();
@@ -2314,7 +2556,7 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleGmailSync(request, env);
   }
   if (request.method === "GET" && path === "/v1/integrations/forwarding/inbox") {
-    return handleForwardingInbox(request, env);
+    return handleForwardingInbox(request, env, forwardingOptions);
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/notion") {
     return retiredIntegration();
@@ -2332,7 +2574,7 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleCreateApiToken(request, env);
   }
   if (request.method === "DELETE" && path.startsWith("/v1/integrations/tokens/")) {
-    const tokenId = decodeURIComponent(path.slice("/v1/integrations/tokens/".length));
+    const tokenId = path.slice("/v1/integrations/tokens/".length);
     return handleRevokeApiToken(request, env, tokenId);
   }
 

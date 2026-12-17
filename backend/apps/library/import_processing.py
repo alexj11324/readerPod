@@ -319,6 +319,22 @@ def mark_import_job_extracted(
     article.fallback_reason = extracted.fallback_reason
     article.save(update_fields=ARTICLE_EXTRACTION_UPDATE_FIELDS)
 
+    extracted_transcript = getattr(extracted, "transcript", None)
+    if extracted_transcript is not None and extracted_transcript.segments:
+        from apps.audio.transcript_store import persist_completed_transcript
+
+        persist_completed_transcript(
+            article=article,
+            requesting_user_id=article.owner_user_id or item.user_id,
+            segments=[seg.to_dict() for seg in extracted_transcript.segments],
+            source_kind=extracted_transcript.source_kind,
+            audio_language=extracted_transcript.audio_language,
+            transcript_language=extracted_transcript.transcript_language,
+            is_translated_track=extracted_transcript.is_translated_track,
+            provider=extracted_transcript.provider_name or extracted_transcript.source_kind,
+            audio_version_hash=extracted_transcript.audio_version_hash,
+        )
+
     if extracted.access_state in {
         CanonicalArticle.AccessState.FETCH_FAILED,
         CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,

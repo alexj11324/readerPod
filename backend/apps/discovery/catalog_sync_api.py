@@ -14,6 +14,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.db.models.functions import Lower
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
@@ -608,15 +609,35 @@ def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False)
 )
 def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquisition"] | None = None):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
-    authors_by_domain_feed: dict[str, dict[str, AuthorProfile | None]] = {}
+    grouped_sources: dict[str, list[DiscoverySource]] = {}
+    source_domains: set[str] = set()
+    for row in _polling_sources(acquisition=purpose == "acquisition"):
+        grouped_sources.setdefault(row.feed_url, []).append(row)
+        norm_domain = normalize_domain(row.site_domain)
+        if norm_domain:
+            source_domains.add(norm_domain)
 
-    def remember_author_feed(author: AuthorProfile, feed_url: str) -> None:
-        domain = normalize_domain(author.primary_domain)
+    if not grouped_sources:
+        return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=[], purpose=purpose)
+
+    source_hosts = source_domains | {f"www.{domain}" for domain in source_domains}
+    substack_identity_filter = Q(platform="substack") & (
+        Q(_domain_lower__in=source_hosts)
+        | (
+            Q(feed_url__icontains="/feed")
+            & ~Q(feed_url__icontains=".substack.com/")
+            & ~Q(feed_url__icontains="//substack.com/")
+        )
+    )
+
+    authors_by_domain_feed: dict[str, dict[str, tuple[UUID, str] | None]] = {}
+
+    def remember_author_feed(author_id: UUID, display_name: str, domain: str, feed_url: str) -> None:
         feed_key = directory_feed_key(feed_url)
         if domain and feed_key:
             claims = authors_by_domain_feed.setdefault(domain, {})
-            prior = claims.setdefault(feed_key, author)
-            if prior and prior.pk != author.pk:
+            prior = claims.setdefault(feed_key, (author_id, display_name))
+            if prior and prior[0] != author_id:
                 # A colliding exact claim is not a verified default byline.
                 claims[feed_key] = None
 
@@ -625,30 +646,43 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
         # admission. Retain the positive platform veto, without rebuilding all
         # author identities, exact byline claims and source-topic payloads.
         feed_only = substack_identity_domains(
-            AuthorIdentity.objects.filter(platform="substack").values_list("domain", "feed_url")
+            AuthorIdentity.objects.annotate(_domain_lower=Lower("domain"))
+            .filter(substack_identity_filter)
+            .values_list("domain", "feed_url")
         )
     else:
-        # Index once, avoiding both a catalog-sized IN clause and a scan per alias.
-        authors = AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url")
-        authors_by_id = authors.in_bulk()
-        for author in authors_by_id.values():
-            remember_author_feed(author, author.feed_url)
-        aliases = AuthorIdentity.objects.filter(
-            ~Q(feed_url="") | Q(platform="substack")
-        ).values_list("author_id", "feed_url", "platform", "domain")
-        feed_only = set()
+        # Bound author/identity hydration to actual polling source domains instead of
+        # loading every AuthorProfile and AuthorIdentity row in PostgreSQL.
+        authors_by_id: dict[UUID, tuple[str, str]] = {}
+        for author_id, display_name, primary_domain, feed_url in (
+            AuthorProfile.objects.annotate(_primary_domain_lower=Lower("primary_domain"))
+            .filter(_primary_domain_lower__in=source_hosts)
+            .values_list("id", "display_name", "primary_domain", "feed_url")
+        ):
+            domain = normalize_domain(primary_domain)
+            if domain:
+                authors_by_id[author_id] = (display_name, domain)
+                if feed_url:
+                    remember_author_feed(author_id, display_name, domain, feed_url)
+        alias_filter = substack_identity_filter
+        if authors_by_id:
+            alias_filter = alias_filter | (Q(author_id__in=authors_by_id.keys()) & ~Q(feed_url=""))
+        aliases = (
+            AuthorIdentity.objects.annotate(_domain_lower=Lower("domain"))
+            .filter(alias_filter)
+            .values_list("author_id", "feed_url", "platform", "domain")
+        )
+        substack_rows: list[tuple[str, str]] = []
         for author_id, feed_url, platform, alias_domain in aliases:
             if platform == "substack":
-                feed_only.update(substack_identity_domains([(alias_domain, feed_url)]))
-            author = authors_by_id.get(author_id)
-            if author:
-                remember_author_feed(author, feed_url)
+                substack_rows.append((alias_domain, feed_url))
+            matched_author = authors_by_id.get(author_id)
+            if matched_author and feed_url:
+                remember_author_feed(author_id, matched_author[0], matched_author[1], feed_url)
+        feed_only = substack_identity_domains(substack_rows)
 
     entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
     used_slugs: set[str] = set()
-    grouped_sources: dict[str, list[DiscoverySource]] = {}
-    for row in _polling_sources(acquisition=purpose == "acquisition"):
-        grouped_sources.setdefault(row.feed_url, []).append(row)
 
     for duplicates in grouped_sources.values():
         edge_projection = next(
@@ -665,7 +699,7 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
             or is_substack_host(row.feed_url) for row in duplicates
         ):
             category = DiscoverySource.SourceCategory.SUBSTACK
-        author = authors_by_domain_feed.get(domain, {}).get(directory_feed_key(source.feed_url))
+        author_claim = authors_by_domain_feed.get(domain, {}).get(directory_feed_key(source.feed_url))
         base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
         slug = base_slug
         if slug in used_slugs:
@@ -676,12 +710,12 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
             kind = "curator"
         elif source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
             kind = "podcast"
-        elif author:
+        elif author_claim:
             kind = "newsletter" if category == DiscoverySource.SourceCategory.SUBSTACK else "author"
         else:
             kind = "publisher"
         entries.append(
-            DiscoverCatalogSourceDirectoryEntrySchema(
+            DiscoverCatalogSourceDirectoryEntrySchema.model_construct(
                 slug=slug,
                 name=source.name,
                 domain=domain,
@@ -689,7 +723,7 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 adapter=_adapter_for_source(source),
                 source_category=category,
                 topics=[] if purpose == "acquisition" else list(source.default_topics or []),
-                default_author=author.display_name if author else None,
+                default_author=author_claim[1] if author_claim else None,
                 kind=kind,
                 quality_weight=0.85,
                 typical_read_minutes=10,
@@ -698,7 +732,9 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 is_withdrawn=lifecycle_is_withdrawn,
             )
         )
-    return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=entries, purpose=purpose)
+    return DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
+        ok=True, sources=entries, purpose=purpose
+    )
 
 
 @router.get(

@@ -161,11 +161,19 @@ def normalize_author_name(name: str) -> str:
     return _WHITESPACE_RE.sub(" ", normalized)
 
 
+_PLAIN_ASCII_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
 def normalize_domain(domain_or_url: str | None) -> str:
     """Extract and normalize a lowercase host without scheme, port, path, or leading www."""
     raw = (domain_or_url or "").strip()
     if not raw:
         return ""
+    if _PLAIN_ASCII_HOST_RE.fullmatch(raw):
+        host = raw.lower().rstrip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        return host
     candidate = raw if "://" in raw else f"https://{raw}"
     try:
         parsed = urlsplit(candidate)
@@ -177,9 +185,8 @@ def normalize_domain(domain_or_url: str | None) -> str:
     return host
 
 
-def is_valid_publisher_domain(domain: str | None) -> bool:
-    """Validate that a publisher domain normalizes to a syntactically valid public hostname."""
-    norm = normalize_domain(domain)
+def is_valid_normalized_publisher_domain(norm: str) -> bool:
+    """Validate an already-normalized lowercase bare hostname."""
     if not norm or len(norm) > 253 or "." not in norm:
         return False
     labels = norm.split(".")
@@ -188,6 +195,11 @@ def is_valid_publisher_domain(domain: str | None) -> bool:
     if not all(_DOMAIN_LABEL_RE.match(label) for label in labels):
         return False
     return bool(_DOMAIN_TLD_RE.match(labels[-1]))
+
+
+def is_valid_publisher_domain(domain: str | None) -> bool:
+    """Validate that a publisher domain normalizes to a syntactically valid public hostname."""
+    return is_valid_normalized_publisher_domain(normalize_domain(domain))
 
 
 def normalize_brand_color_hex(value: str | None) -> str:
@@ -1604,12 +1616,20 @@ def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
 
 def substack_identity_domains(identities: Iterable[tuple[str, str]]) -> set[str]:
     """Source and native feed hosts can differ for custom publications."""
-    domains = set()
+    domains: set[str] = set()
     for domain, feed in identities:
-        domains.add(normalize_domain(domain))
-        if normalize_domain(feed) and urlsplit(feed).path.rstrip("/") == "/feed":
-            domains.add(normalize_domain(feed))
-    domains.discard("")
+        norm = normalize_domain(domain)
+        if norm:
+            domains.add(norm)
+        if feed and "/feed" in feed:
+            try:
+                parsed = urlsplit(feed)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.path.rstrip("/") == "/feed":
+                feed_domain = normalize_domain(feed)
+                if feed_domain:
+                    domains.add(feed_domain)
     return domains
 
 

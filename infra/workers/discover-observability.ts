@@ -210,6 +210,7 @@ export class DiscoverResponseObservation {
     this.#lists = this.#count(this.#lists + 1);
     this.#proof = "available";
   }
+  proofAvailable() { this.#proof = "available"; }
   listed(n: number) { this.#rows = this.#count(this.#rows + n); }
   proofFailed(error?: unknown) { this.#proof = timedOut(error) ? "timeout" : "unavailable"; }
   authorized(n: number) { this.#authorized = this.#count(n); }

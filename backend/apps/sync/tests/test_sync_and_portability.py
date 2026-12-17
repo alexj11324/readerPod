@@ -88,7 +88,7 @@ def _seed_library_item(
 
 def _push_read(client, item, shape, at, fields, *, mutation_id=None, device="phone-one"):
     response = client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": device,
             "platform": "ios",
@@ -164,17 +164,61 @@ def test_verified_recent_read_restart_on_changed_visible_prefix(sync_client, syn
     last = read(restart["next_page_token"]).json()
     assert last["items"][0]["article_id"] == str(saved[2].article_id)
     assert last["next_page_token"] is None
-    # A genuine update to this owner's stream invalidates the same old
-    # generation through either registered route, even with an intact boundary.
+    # A genuine update to this owner's stream invalidates the old generation.
     result = _push_read(sync_client, saved[1], "reading_progress", now, {"progress_ratio": 0.4})
     assert result["status"] == "applied"
-    old = restart["next_page_token"]
-    for path in ("/sync/snapshot", "/sync/sync/snapshot"):
-        query = urlencode({"entity_type": "recent_read", "page_token": old, "limit": "1"})
-        invalid = client.get(path + "?" + query, headers=alice)
-        assert invalid.status_code == 409
-        assert invalid.json() == {"detail": "refresh_recent_history"}
-        assert "no-store" in invalid.headers["Cache-Control"]
+    invalid = read(restart["next_page_token"])
+    assert invalid.status_code == 409
+    assert invalid.json() == {"detail": "refresh_recent_history"}
+    assert "no-store" in invalid.headers["Cache-Control"]
+
+
+@pytest.mark.django_db
+def test_unpublished_double_prefixed_sync_paths_are_not_registered(client, sync_client, sync_users):
+    headers = _auth("tok-alice")
+    owner = sync_users["alice"]
+    _, item = _seed_library_item(owner)
+    device = "offline-device-test"
+    before = (
+        SyncCursor.objects.filter(user=owner).count(),
+        SyncChangeLog.objects.filter(user=owner).count(),
+    )
+    payload = {
+        "device_id": device,
+        "platform": "ios",
+        "app_version": "test",
+        "mutations": [{
+            "mutation_id": str(uuid4()),
+            "entity_type": "reading_progress",
+            "operation": "upsert",
+            "entity_id": str(item.id),
+            "client_ts": timezone.now().isoformat(),
+            "payload": {"progress_ratio": 0.4},
+        }],
+    }
+    pull_query = {"cursor": 0, "device_id": device}
+    snapshot_query = {"entity_type": "library_item"}
+
+    def push(path):
+        return client.post(path, payload, content_type="application/json", headers=headers)
+
+    legacy = {
+        "push": push("/v1/sync/sync/push").status_code,
+        "pull": client.get("/v1/sync/sync/pull", pull_query, headers=headers).status_code,
+        "snapshot": client.get("/v1/sync/sync/snapshot", snapshot_query, headers=headers).status_code,
+    }
+    assert legacy == {"push": 404, "pull": 404, "snapshot": 404}
+    assert (
+        SyncCursor.objects.filter(user=owner).count(),
+        SyncChangeLog.objects.filter(user=owner).count(),
+    ) == before
+
+    pushed = push("/v1/sync/push")
+    assert pushed.status_code == 200
+    assert pushed.json()["results"][0]["status"] == "applied"
+    assert client.get("/v1/sync/pull", pull_query, headers=headers).status_code == 200
+    assert client.get("/v1/sync/snapshot", snapshot_query, headers=headers).status_code == 200
+    assert client.get("/v1/sync/snapshot", snapshot_query).status_code == 401
 
 
 @pytest.mark.django_db
@@ -226,7 +270,6 @@ def test_verified_reading_session_saved_revisit_replay_and_legacy(sync_client, s
     assert rows["items"][0]["canonical_url"] is None
     assert rows["items"][0]["occurred_at"] == later.isoformat()
     assert sync_client.get(route, headers=bob).json()["items"] == []
-    assert sync_client.get("/sync/snapshot?entity_type=recent_read", headers=alice).json() == rows
     delta = sync_client.get("/pull?device_id=fixture-tablet&cursor=0", headers=alice).json()
     assert [r["entity_id"] for r in delta["changes"]] == [str(first), str(second)]
     assert delta["next_cursor"] == rows["snapshot_cursor"]
@@ -369,13 +412,13 @@ def test_direct_progress_matches_tablet_delta_snapshot_and_owner(sync_client, sy
 
     def pull(cursor, owner="tok-alice"):
         result = sync_client.get(
-            f"/sync/pull?cursor={cursor}&device_id=tablet-two", headers=_auth(owner),
+            f"/pull?cursor={cursor}&device_id=tablet-two", headers=_auth(owner),
         )
         assert result.status_code == 200 and not result.json()["resync_required"]
         return result.json()
 
     def snapshot():
-        response = sync_client.get("/sync/snapshot?entity_type=library_item", headers=headers)
+        response = sync_client.get("/snapshot?entity_type=library_item", headers=headers)
         assert response.status_code == 200
         return response.json()
 
@@ -434,7 +477,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
 
     # iPhone pushes a highlight and a note
     push1 = sync_client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": "iphone-device-0001",
             "platform": "ios",
@@ -481,7 +524,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
 
     # Replay same mutation_id -> duplicate_ignored, idempotent
     replay = sync_client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": "iphone-device-0001",
             "platform": "ios",
@@ -512,7 +555,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
 
     # iPhone edits note to v2
     sync_client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": "iphone-device-0001",
             "platform": "ios",
@@ -539,7 +582,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
     # iPad concurrently edits same note from stale base_version=1 AND creates overlapping highlight
     hl2_id = uuid4()
     ipad_push = sync_client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": "ipad-device-0002",
             "platform": "ipados",
@@ -594,7 +637,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
 
     # iPad pulls full monotonic delta from cursor=0
     pull = sync_client.get(
-        "/sync/pull",
+        "/pull",
         query_params={"cursor": 0, "device_id": "ipad-device-0002", "limit": 100},
         headers=_auth("tok-alice"),
     )
@@ -607,7 +650,7 @@ def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_an
 
     # Snapshot hydration works
     snap = sync_client.get(
-        "/sync/snapshot",
+        "/snapshot",
         query_params={"entity_type": "highlight"},
         headers=_auth("tok-alice"),
     )
@@ -623,7 +666,7 @@ def test_sync_stale_cursor_triggers_resync_and_progress_tag_union(sync_client, s
 
     # Push tag union + listening progress + reading history
     push = sync_client.post(
-        "/sync/push",
+        "/push",
         json={
             "device_id": "iphone-device-0001",
             "platform": "ios",
@@ -691,7 +734,7 @@ def test_sync_stale_cursor_triggers_resync_and_progress_tag_union(sync_client, s
     )
 
     stale_pull = sync_client.get(
-        "/sync/pull",
+        "/pull",
         query_params={"cursor": first_log.seq, "device_id": "ipad-old-0001"},
         headers=_auth("tok-alice"),
     )

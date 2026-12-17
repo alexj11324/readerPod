@@ -14,15 +14,17 @@ limiting, and zero raw vendor secrets in the application container.
 from __future__ import annotations
 
 import base64
+import io
 import os
 import random
 import re
 import time
+import wave
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -30,10 +32,12 @@ from apps.core.provider_governance import (
     FISH_SHARED_CONCURRENCY_POOL,
     PROVIDER_POLICIES,
     SKU_REGISTRY,
+    PaidFallbackNotApprovedError,
     SharedConcurrencyPool,
     assert_billing_allowed,
     microusd_to_usd_decimal,
 )
+from apps.extraction.security import UnsafeURLError, assert_safe_public_url
 
 
 def _estimate_sku_cost_usd(sku_id: str, units: int) -> float:
@@ -784,7 +788,11 @@ class UnifiedTTSService:
         return b"".join(self.stream_edge_tts(text=text, voice_id=voice_id))
 
 
-MAX_STT_AUDIO_BYTES = 60 * 1024 * 1024  # 60 MiB cap (~60 min 128 kbps MP3)
+MAX_STT_AUDIO_BYTES = 60 * 1024 * 1024  # 60 MiB default single-file cap (~60 min 128 kbps MP3)
+MAX_LONG_STT_AUDIO_BYTES = 200 * 1024 * 1024  # 200 MiB download cap for chunked 1-3h podcasts
+MAX_STT_CHUNK_BYTES = 12 * 1024 * 1024  # 12 MiB per upstream STT request (~16 MiB base64 JSON)
+MAX_STT_CHUNK_DURATION_SECONDS = 1200.0  # 20 min per chunk (safely below Fish 60 min limit)
+MAX_STT_REDIRECT_HOPS = 5
 STT_DOWNLOAD_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 STT_UPSTREAM_TIMEOUT = httpx.Timeout(600.0, connect=15.0)
 _STT_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -796,7 +804,7 @@ _SENTENCE_END_RE = re.compile(r"[.!?。！？…][\"'”’)\]]*$")
 _LEADING_PUNCT_RE = re.compile(r"^(?:[.,!?;:)\]}\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3001]|(?:'(?:s|t|re|ve|ll|d|m)\b)|(?:n't\b))", re.IGNORECASE)
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
 
-_REQUEST_LANGUAGE_HINT_MAP: dict[str, str] = {
+_LANGUAGE_NAME_TO_CODE: dict[str, str] = {
     "english": "en",
     "chinese": "zh",
     "mandarin": "zh",
@@ -822,30 +830,12 @@ _REQUEST_LANGUAGE_HINT_MAP: dict[str, str] = {
     "polish": "pl",
 }
 
-_RESPONSE_LANGUAGE_NAME_MAP: dict[str, str] = {
-    "english": "en",
+_RESPONSE_LANGUAGE_SCRIPT_OVERRIDES: dict[str, str] = {
     "chinese": "zh-Hans",
     "mandarin": "zh-Hans",
     "simplified chinese": "zh-Hans",
     "traditional chinese": "zh-Hant",
     "cantonese": "zh-Hant",
-    "japanese": "ja",
-    "korean": "ko",
-    "french": "fr",
-    "german": "de",
-    "spanish": "es",
-    "italian": "it",
-    "portuguese": "pt",
-    "russian": "ru",
-    "arabic": "ar",
-    "hindi": "hi",
-    "dutch": "nl",
-    "swedish": "sv",
-    "turkish": "tr",
-    "vietnamese": "vi",
-    "thai": "th",
-    "indonesian": "id",
-    "polish": "pl",
 }
 
 _AUDIO_CONTENT_TYPE_EXT: dict[str, str] = {
@@ -860,6 +850,21 @@ _AUDIO_CONTENT_TYPE_EXT: dict[str, str] = {
     "audio/opus": ".opus",
     "audio/flac": ".flac",
     "audio/webm": ".webm",
+}
+
+# ISO 11172-3 / 13818-3 MPEG audio frame header lookup tables (bitrate in kbps, sample rate in Hz).
+_MPEG_BITRATES_KBPS: dict[tuple[int, int], tuple[int, ...]] = {
+    (3, 3): (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0),  # V1 L1
+    (3, 2): (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0),     # V1 L2
+    (3, 1): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),      # V1 L3
+    (2, 3): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0),     # V2/2.5 L1
+    (2, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),          # V2/2.5 L2
+    (2, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),          # V2/2.5 L3
+}
+_MPEG_SAMPLE_RATES: dict[int, tuple[int, int, int, int]] = {
+    3: (44100, 48000, 32000, 0),  # MPEG 1
+    2: (22050, 24000, 16000, 0),  # MPEG 2
+    0: (11025, 12000, 8000, 0),   # MPEG 2.5
 }
 
 
@@ -881,6 +886,412 @@ class TranscribedSegment:
     speaker: str | None = None
 
 
+@dataclass(frozen=True)
+class AudioChunk:
+    """Self-contained playable audio slice with exact timeline offset for long-podcast STT."""
+
+    index: int
+    total: int
+    audio_bytes: bytes
+    offset_ms: int
+    duration_ms: int
+    filename: str
+    content_type: str
+
+
+def _parse_mpeg_frame_header(data: bytes, pos: int) -> tuple[int, float] | None:
+    """Parse a 4-byte MPEG audio frame header at `pos`, returning `(frame_bytes, duration_sec)`."""
+    if pos + 4 > len(data):
+        return None
+    b0, b1, b2 = data[pos], data[pos + 1], data[pos + 2]
+    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+        return None
+    version_bits = (b1 >> 3) & 0x03
+    layer_bits = (b1 >> 1) & 0x03
+    bitrate_idx = (b2 >> 4) & 0x0F
+    sr_idx = (b2 >> 2) & 0x03
+    padding = (b2 >> 1) & 0x01
+    if version_bits == 1 or layer_bits == 0 or bitrate_idx in {0, 15} or sr_idx == 3:
+        return None
+
+    sample_rate = _MPEG_SAMPLE_RATES[version_bits][sr_idx]
+    bitrate_group = 3 if version_bits == 3 else 2
+    bitrate_kbps = _MPEG_BITRATES_KBPS[(bitrate_group, layer_bits)][bitrate_idx]
+    if sample_rate <= 0 or bitrate_kbps <= 0:
+        return None
+    bitrate_bps = bitrate_kbps * 1000
+
+    if layer_bits == 3:  # Layer I
+        samples = 384
+        frame_len = (12 * bitrate_bps // sample_rate + padding) * 4
+    elif layer_bits == 2:  # Layer II
+        samples = 1152
+        frame_len = 144 * bitrate_bps // sample_rate + padding
+    else:  # Layer III (MP3)
+        samples = 1152 if version_bits == 3 else 576
+        coeff = 144 if version_bits == 3 else 72
+        frame_len = coeff * bitrate_bps // sample_rate + padding
+
+    if frame_len < 4 or pos + frame_len > len(data):
+        return None
+    return frame_len, samples / float(sample_rate)
+
+
+def _strip_id3_bounds(data: bytes) -> tuple[int, int]:
+    """Return `(start, end)` byte offsets excluding leading ID3v2 and trailing ID3v1 tags."""
+    start = 0
+    end = len(data)
+    if end >= 10 and data[:3] == b"ID3":
+        flags = data[5]
+        tag_size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        footer = 10 if (flags & 0x10) else 0
+        start = min(end, 10 + tag_size + footer)
+    if end - start >= 128 and data[end - 128 : end - 125] == b"TAG":
+        end -= 128
+    return start, end
+
+
+def split_mp3_frames(
+    data: bytes,
+    *,
+    max_chunk_bytes: int = MAX_STT_CHUNK_BYTES,
+    max_chunk_duration_seconds: float = MAX_STT_CHUNK_DURATION_SECONDS,
+    filename: str = "episode.mp3",
+    content_type: str = "audio/mpeg",
+) -> list[AudioChunk] | None:
+    """Split a valid MP3 bitstream on exact MPEG frame boundaries with exact millisecond offsets.
+
+    Returns `None` if `data` is not a valid MPEG audio stream.
+    """
+    start, end = _strip_id3_bounds(data)
+    audio_slice = data[start:end]
+    if len(audio_slice) < 8:
+        return None
+
+    # Locate the first synchronized frame (verifying the next frame header when available).
+    pos = 0
+    limit = min(len(audio_slice) - 4, 4096)
+    first_pos: int | None = None
+    while pos <= limit:
+        parsed = _parse_mpeg_frame_header(audio_slice, pos)
+        if parsed is not None:
+            frame_len, _ = parsed
+            nxt = pos + frame_len
+            if nxt == len(audio_slice) or _parse_mpeg_frame_header(audio_slice, nxt) is not None:
+                first_pos = pos
+                break
+        pos += 1
+    if first_pos is None:
+        return None
+
+    frames: list[tuple[int, int, float]] = []
+    cursor = first_pos
+    while cursor + 4 <= len(audio_slice):
+        parsed = _parse_mpeg_frame_header(audio_slice, cursor)
+        if parsed is None:
+            break
+        frame_len, dur_sec = parsed
+        frame_end = cursor + frame_len
+        # Skip VBR Xing/Info/VBRI metadata-only leading frame so timeline starts at real audio.
+        if not frames and (
+            b"Xing" in audio_slice[cursor:frame_end][:64]
+            or b"Info" in audio_slice[cursor:frame_end][:64]
+            or b"VBRI" in audio_slice[cursor:frame_end][:64]
+        ):
+            cursor = frame_end
+            continue
+        frames.append((cursor, frame_end, dur_sec))
+        cursor = frame_end
+
+    if not frames:
+        return None
+
+    total_duration = sum(f[2] for f in frames)
+    if len(data) <= max_chunk_bytes and total_duration <= max_chunk_duration_seconds:
+        return [
+            AudioChunk(
+                index=0,
+                total=1,
+                audio_bytes=data,
+                offset_ms=0,
+                duration_ms=max(0, int(round(total_duration * 1000))),
+                filename=filename,
+                content_type=content_type,
+            )
+        ]
+
+    raw_chunks: list[tuple[bytes, float, float]] = []
+    chunk_start = frames[0][0]
+    chunk_end = frames[0][0]
+    chunk_dur = 0.0
+    chunk_offset_sec = 0.0
+    elapsed_sec = 0.0
+
+    for f_start, f_end, f_dur in frames:
+        next_bytes = f_end - chunk_start
+        next_dur = chunk_dur + f_dur
+        if chunk_end > chunk_start and (
+            next_bytes > max_chunk_bytes or next_dur > max_chunk_duration_seconds
+        ):
+            raw_chunks.append((audio_slice[chunk_start:chunk_end], chunk_offset_sec, chunk_dur))
+            chunk_start = f_start
+            chunk_offset_sec = elapsed_sec
+            chunk_dur = 0.0
+        chunk_end = f_end
+        chunk_dur += f_dur
+        elapsed_sec += f_dur
+
+    if chunk_end > chunk_start:
+        raw_chunks.append((audio_slice[chunk_start:chunk_end], chunk_offset_sec, chunk_dur))
+
+    base, ext = os.path.splitext(filename)
+    ext = ext or ".mp3"
+    total = len(raw_chunks)
+    return [
+        AudioChunk(
+            index=idx,
+            total=total,
+            audio_bytes=chunk_bytes,
+            offset_ms=max(0, int(round(offset_sec * 1000))),
+            duration_ms=max(0, int(round(dur_sec * 1000))),
+            filename=f"{base}_part{idx + 1}{ext}" if total > 1 else filename,
+            content_type=content_type,
+        )
+        for idx, (chunk_bytes, offset_sec, dur_sec) in enumerate(raw_chunks)
+    ]
+
+
+def split_wav_pcm(
+    data: bytes,
+    *,
+    max_chunk_bytes: int = MAX_STT_CHUNK_BYTES,
+    max_chunk_duration_seconds: float = MAX_STT_CHUNK_DURATION_SECONDS,
+    filename: str = "episode.wav",
+    content_type: str = "audio/wav",
+) -> list[AudioChunk] | None:
+    """Split a PCM WAV payload on exact sample-frame boundaries with exact millisecond offsets."""
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    try:
+        with wave.open(io.BytesIO(data), "rb") as reader:
+            params = reader.getparams()
+            framerate = params.framerate
+            frame_width = max(1, params.nchannels * params.sampwidth)
+            total_frames = params.nframes
+            if framerate <= 0 or total_frames <= 0:
+                return None
+            total_duration = total_frames / float(framerate)
+            if len(data) <= max_chunk_bytes and total_duration <= max_chunk_duration_seconds:
+                return [
+                    AudioChunk(
+                        index=0,
+                        total=1,
+                        audio_bytes=data,
+                        offset_ms=0,
+                        duration_ms=max(0, int(round(total_duration * 1000))),
+                        filename=filename,
+                        content_type=content_type,
+                    )
+                ]
+
+            max_frames_by_bytes = max(1, (max_chunk_bytes - 44) // frame_width)
+            max_frames_by_dur = max(1, int(max_chunk_duration_seconds * framerate))
+            frames_per_chunk = min(max_frames_by_bytes, max_frames_by_dur)
+
+            raw_chunks: list[tuple[bytes, int, int]] = []
+            offset_frames = 0
+            while offset_frames < total_frames:
+                take = min(frames_per_chunk, total_frames - offset_frames)
+                pcm = reader.readframes(take)
+                if not pcm:
+                    break
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as writer:
+                    writer.setnchannels(params.nchannels)
+                    writer.setsampwidth(params.sampwidth)
+                    writer.setframerate(framerate)
+                    writer.writeframes(pcm)
+                offset_ms = max(0, int(round((offset_frames / float(framerate)) * 1000)))
+                dur_ms = max(0, int(round((take / float(framerate)) * 1000)))
+                raw_chunks.append((buf.getvalue(), offset_ms, dur_ms))
+                offset_frames += take
+    except (wave.Error, EOFError, ValueError):
+        return None
+
+    if not raw_chunks:
+        return None
+    base, ext = os.path.splitext(filename)
+    ext = ext or ".wav"
+    total = len(raw_chunks)
+    return [
+        AudioChunk(
+            index=idx,
+            total=total,
+            audio_bytes=chunk_bytes,
+            offset_ms=offset_ms,
+            duration_ms=dur_ms,
+            filename=f"{base}_part{idx + 1}{ext}" if total > 1 else filename,
+            content_type=content_type,
+        )
+        for idx, (chunk_bytes, offset_ms, dur_ms) in enumerate(raw_chunks)
+    ]
+
+
+def plan_audio_chunks(
+    data: bytes,
+    *,
+    filename: str = "episode.mp3",
+    content_type: str = "audio/mpeg",
+    max_single_file_bytes: int = MAX_STT_AUDIO_BYTES,
+    max_chunk_bytes: int = MAX_STT_CHUNK_BYTES,
+    max_chunk_duration_seconds: float = MAX_STT_CHUNK_DURATION_SECONDS,
+) -> list[AudioChunk]:
+    """Plan single or frame-accurate multi-chunk STT payloads for short and 1-3h long podcasts."""
+    ct_lower = (content_type or "").split(";", 1)[0].strip().lower()
+    ext_lower = os.path.splitext(filename)[1].lower()
+
+    if ct_lower in {"audio/mpeg", "audio/mp3"} or ext_lower == ".mp3" or data[:3] == b"ID3":
+        mp3_chunks = split_mp3_frames(
+            data,
+            max_chunk_bytes=max_chunk_bytes,
+            max_chunk_duration_seconds=max_chunk_duration_seconds,
+            filename=filename,
+            content_type=content_type,
+        )
+        if mp3_chunks is not None:
+            return mp3_chunks
+
+    if ct_lower in {"audio/wav", "audio/x-wav"} or ext_lower == ".wav" or data[:4] == b"RIFF":
+        wav_chunks = split_wav_pcm(
+            data,
+            max_chunk_bytes=max_chunk_bytes,
+            max_chunk_duration_seconds=max_chunk_duration_seconds,
+            filename=filename,
+            content_type=content_type,
+        )
+        if wav_chunks is not None:
+            return wav_chunks
+
+    if len(data) > max_single_file_bytes:
+        raise FishSTTError(
+            status_code=413,
+            error_code="request_too_large",
+            message=f"Audio exceeds the {max_single_file_bytes // (1024 * 1024)} MiB single-file limit.",
+        )
+
+    return [
+        AudioChunk(
+            index=0,
+            total=1,
+            audio_bytes=data,
+            offset_ms=0,
+            duration_ms=0,
+            filename=filename,
+            content_type=content_type,
+        )
+    ]
+
+
+def stitch_chunk_results(
+    chunks: Sequence[AudioChunk],
+    results: Sequence[dict],
+) -> dict:
+    """Stitch multi-chunk STT results into one continuous, monotonic timeline with speakers."""
+    if len(chunks) == 1 and len(results) == 1:
+        return results[0]
+
+    stitched_segments: list[dict] = []
+    text_parts: list[str] = []
+    language: str | None = None
+    provider = "vercel_ai_gateway"
+    model = FishAudioSTTService.VERCEL_MODEL_ID
+    routed_via = "cloudflare_ai_gateway"
+    fallback_offset_ms = 0
+    prev_start_ms = 0
+    total_duration_seconds = 0.0
+
+    for chunk, res in zip(chunks, results, strict=True):
+        if not language and res.get("language"):
+            language = res["language"]
+        if res.get("provider"):
+            provider = str(res["provider"])
+        if res.get("model"):
+            model = str(res["model"])
+        if res.get("routed_via"):
+            routed_via = str(res["routed_via"])
+
+        offset_ms = chunk.offset_ms if (chunk.offset_ms > 0 or chunk.index == 0) else fallback_offset_ms
+        raw_chunk_dur = res.get("duration_seconds")
+        chunk_dur_ms = (
+            chunk.duration_ms
+            if chunk.duration_ms > 0
+            else (int(round(float(raw_chunk_dur) * 1000)) if isinstance(raw_chunk_dur, (int, float)) else 0)
+        )
+
+        chunk_segments = res.get("segments") or []
+        if chunk_segments:
+            for seg in chunk_segments:
+                seg_text = str(seg.get("text", "")).strip()
+                if not seg_text:
+                    continue
+                shifted_start = max(prev_start_ms, offset_ms + max(0, int(seg.get("start_ms", 0))))
+                raw_end = offset_ms + max(0, int(seg.get("end_ms", seg.get("start_ms", 0))))
+                shifted_end = max(shifted_start, raw_end)
+                stitched_segments.append(
+                    {
+                        "start_ms": shifted_start,
+                        "end_ms": shifted_end,
+                        "text": seg_text,
+                        "speaker": seg.get("speaker"),
+                    }
+                )
+                prev_start_ms = shifted_start
+        else:
+            chunk_text = str(res.get("text", "")).strip()
+            if chunk_text:
+                shifted_start = max(prev_start_ms, offset_ms)
+                shifted_end = max(shifted_start, offset_ms + chunk_dur_ms)
+                stitched_segments.append(
+                    {
+                        "start_ms": shifted_start,
+                        "end_ms": shifted_end,
+                        "text": chunk_text,
+                        "speaker": None,
+                    }
+                )
+                prev_start_ms = shifted_start
+
+        chunk_full_text = str(res.get("text", "")).strip()
+        if chunk_full_text:
+            text_parts.append(chunk_full_text)
+
+        fallback_offset_ms = max(fallback_offset_ms, offset_ms + chunk_dur_ms)
+        total_duration_seconds = max(total_duration_seconds, (offset_ms + chunk_dur_ms) / 1000.0)
+
+    if stitched_segments:
+        total_duration_seconds = max(total_duration_seconds, stitched_segments[-1]["end_ms"] / 1000.0)
+
+    combined_text = " ".join(text_parts).strip()
+    if not combined_text and stitched_segments:
+        combined_text = " ".join(seg["text"] for seg in stitched_segments).strip()
+
+    return {
+        "provider": provider,
+        "model": model,
+        "routed_via": routed_via,
+        "text": combined_text,
+        "language": language,
+        "duration_seconds": round(total_duration_seconds, 3) if total_duration_seconds > 0 else None,
+        "chunk_count": len(chunks),
+        "segments": stitched_segments,
+    }
+
+
 class FishAudioSTTService:
     """Speech-to-Text (ASR) fallback using Fish Audio `transcribe-2-pro` routed through
     Cloudflare AI Gateway:
@@ -890,21 +1301,25 @@ class FishAudioSTTService:
     - Explicit opt-in paid fallback: direct `custom-fish-audio/v1/asr` (`fish_audio:transcribe-2-pro`)
       when `use_direct_fish_fallback=True` or `allow_paid_fallback=True` on Vercel route failure.
 
-    Used automatically when a Podcast or YouTube episode has no existing text transcript.
+    Supports frame-accurate chunking & timeline stitching for long (1-3 hour) podcasts.
     """
 
     MODEL_ID = "transcribe-2-pro"
     VERCEL_MODEL_ID = "fish-audio/transcribe-2-pro"
     MAX_AUDIO_BYTES = MAX_STT_AUDIO_BYTES
+    MAX_LONG_AUDIO_BYTES = MAX_LONG_STT_AUDIO_BYTES
+    MAX_CHUNK_BYTES = MAX_STT_CHUNK_BYTES
+    MAX_CHUNK_DURATION_SECONDS = MAX_STT_CHUNK_DURATION_SECONDS
     HEARTBEAT_INTERVAL_SECONDS = 5.0
 
-    def __init__(self) -> None:
+    def __init__(self, *, resolve_dns: bool = False) -> None:
         self.cf_account_id = os.getenv("CF_ACCOUNT_ID", "").strip()
         self.cf_aig_gateway_id = os.getenv("CF_AIG_GATEWAY_ID", "").strip()
         self.cf_aig_token = os.getenv("CF_AIG_TOKEN", "").strip()
         self.cf_aig_byok_alias = os.getenv("CF_AIG_BYOK_ALIAS", "default").strip()
         self.vercel_provider_slug = os.getenv("CF_AIG_VERCEL_PROVIDER", "custom-vercel-ai-gateway").strip()
         self.fish_provider_slug = os.getenv("CF_AIG_FISH_PROVIDER", "custom-fish-audio").strip()
+        self.resolve_dns = resolve_dns
 
     @property
     def is_configured(self) -> bool:
@@ -949,8 +1364,8 @@ class FishAudioSTTService:
         cleaned = language.strip().lower()
         if not cleaned or cleaned in {"auto", "und", "unknown"}:
             return None
-        if cleaned in _REQUEST_LANGUAGE_HINT_MAP:
-            return _REQUEST_LANGUAGE_HINT_MAP[cleaned]
+        if cleaned in _LANGUAGE_NAME_TO_CODE:
+            return _LANGUAGE_NAME_TO_CODE[cleaned]
         base = cleaned.replace("_", "-").split("-")[0].strip()
         if len(base) == 2 and base.isalpha():
             return base
@@ -964,10 +1379,9 @@ class FishAudioSTTService:
         raw_lang = payload.get("language")
         if isinstance(raw_lang, str) and raw_lang.strip():
             trimmed = raw_lang.strip()
-            mapped = _RESPONSE_LANGUAGE_NAME_MAP.get(trimmed.lower())
-            if mapped:
-                return mapped
-            return trimmed
+            key = trimmed.lower()
+            mapped = _RESPONSE_LANGUAGE_SCRIPT_OVERRIDES.get(key) or _LANGUAGE_NAME_TO_CODE.get(key)
+            return mapped or trimmed
         return None
 
     @staticmethod
@@ -1423,36 +1837,19 @@ class FishAudioSTTService:
             model=self.MODEL_ID,
         )
 
-    def transcribe_bytes(
+    def _transcribe_single_chunk_bytes(
         self,
         audio_bytes: bytes,
         *,
-        filename: str = "episode.mp3",
-        content_type: str = "audio/mpeg",
-        language: str | None = None,
-        verbatim: bool = False,
-        keyterms: Sequence[str] | None = None,
-        allow_paid_fallback: bool = False,
-        budget_cap_usd: float | None = None,
-        use_direct_fish_fallback: bool = False,
+        filename: str,
+        content_type: str,
+        language: str | None,
+        verbatim: bool,
+        keyterms: Sequence[str] | None,
+        allow_paid_fallback: bool,
+        budget_cap_usd: float | None,
+        use_direct_fish_fallback: bool,
     ) -> dict:
-        if not self.is_configured:
-            raise RuntimeError(
-                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
-            )
-        if len(audio_bytes) > self.MAX_AUDIO_BYTES:
-            raise FishSTTError(
-                status_code=413,
-                error_code="request_too_large",
-                message=f"Audio exceeds the {self.MAX_AUDIO_BYTES // (1024 * 1024)} MiB single-file limit.",
-            )
-        if not audio_bytes:
-            raise FishSTTError(
-                status_code=400,
-                error_code="audio_too_short",
-                message="Audio payload is empty.",
-            )
-
         if use_direct_fish_fallback:
             return self._transcribe_via_direct_fish(
                 audio_bytes,
@@ -1476,21 +1873,13 @@ class FishAudioSTTService:
                 allow_paid_fallback=allow_paid_fallback,
                 budget_cap_usd=budget_cap_usd,
             )
-        except FishSTTError as exc:
-            if exc.status_code in {400, 413, 415} or not allow_paid_fallback:
-                raise
-            return self._transcribe_via_direct_fish(
-                audio_bytes,
-                filename=filename,
-                content_type=content_type,
-                language=language,
-                verbatim=verbatim,
-                keyterms=keyterms,
-                allow_paid_fallback=True,
-                budget_cap_usd=budget_cap_usd,
-            )
-        except Exception:
-            if not allow_paid_fallback:
+        except PaidFallbackNotApprovedError:
+            raise
+        except Exception as exc:
+            if (
+                not allow_paid_fallback
+                or (isinstance(exc, FishSTTError) and exc.status_code in {400, 413, 415})
+            ):
                 raise
             return self._transcribe_via_direct_fish(
                 audio_bytes,
@@ -1503,72 +1892,205 @@ class FishAudioSTTService:
                 budget_cap_usd=budget_cap_usd,
             )
 
-    def download_audio_url(self, audio_url: str) -> tuple[bytes, str, str]:
-        """Stream-download a public audio URL enforcing `MAX_AUDIO_BYTES` to avoid OOM."""
+    def plan_chunks(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "episode.mp3",
+        content_type: str = "audio/mpeg",
+    ) -> list[AudioChunk]:
+        """Validate non-empty audio and split long podcasts into frame-accurate chunks."""
+        if not audio_bytes:
+            raise FishSTTError(
+                status_code=400,
+                error_code="audio_too_short",
+                message="Audio payload is empty.",
+            )
+        return plan_audio_chunks(
+            audio_bytes,
+            filename=filename,
+            content_type=content_type,
+            max_single_file_bytes=self.MAX_AUDIO_BYTES,
+            max_chunk_bytes=self.MAX_CHUNK_BYTES,
+            max_chunk_duration_seconds=self.MAX_CHUNK_DURATION_SECONDS,
+        )
+
+    def transcribe_chunk(
+        self,
+        chunk: AudioChunk,
+        *,
+        language: str | None = None,
+        verbatim: bool = False,
+        keyterms: Sequence[str] | None = None,
+        allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
+        use_direct_fish_fallback: bool = False,
+    ) -> dict:
+        """Transcribe one planned audio chunk through the approved commercial route."""
+        if not self.is_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
+            )
+        return self._transcribe_single_chunk_bytes(
+            chunk.audio_bytes,
+            filename=chunk.filename,
+            content_type=chunk.content_type,
+            language=language,
+            verbatim=verbatim,
+            keyterms=keyterms,
+            allow_paid_fallback=allow_paid_fallback,
+            budget_cap_usd=budget_cap_usd,
+            use_direct_fish_fallback=use_direct_fish_fallback,
+        )
+
+    def transcribe_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "episode.mp3",
+        content_type: str = "audio/mpeg",
+        language: str | None = None,
+        verbatim: bool = False,
+        keyterms: Sequence[str] | None = None,
+        allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
+        use_direct_fish_fallback: bool = False,
+    ) -> dict:
+        if not self.is_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
+            )
+        chunks = self.plan_chunks(audio_bytes, filename=filename, content_type=content_type)
+        chunk_results = [
+            self.transcribe_chunk(
+                chunk,
+                language=language,
+                verbatim=verbatim,
+                keyterms=keyterms,
+                allow_paid_fallback=allow_paid_fallback,
+                budget_cap_usd=budget_cap_usd,
+                use_direct_fish_fallback=use_direct_fish_fallback,
+            )
+            for chunk in chunks
+        ]
+        return stitch_chunk_results(chunks, chunk_results)
+
+    def download_audio_url(
+        self,
+        audio_url: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, str, str]:
+        """SSRF-guarded stream download enforcing byte cap and validating every redirect hop."""
+        override_cap = getattr(self, "_download_cap_override", None)
+        if max_bytes is not None:
+            effective_max = max_bytes
+        elif override_cap is not None and self.MAX_AUDIO_BYTES == MAX_STT_AUDIO_BYTES:
+            effective_max = override_cap
+        else:
+            effective_max = self.MAX_AUDIO_BYTES
+        limit_mib = max(1, effective_max // (1024 * 1024))
         try:
-            with httpx.stream(
-                "GET",
-                audio_url,
-                follow_redirects=True,
-                timeout=STT_DOWNLOAD_TIMEOUT,
-            ) as resp:
-                status_code = getattr(resp, "status_code", 200)
-                if status_code >= 400:
-                    if status_code == 413:
-                        raise FishSTTError(
-                            status_code=413,
-                            error_code="request_too_large",
-                            message="Remote audio file exceeds the 60 MiB single-file limit.",
-                        )
-                    error_code = "invalid_audio" if status_code in {400, 404, 410, 415} else "upstream_error"
-                    raise FishSTTError(
-                        status_code=400 if error_code == "invalid_audio" else 502,
-                        error_code=error_code,
-                        message=f"Could not download episode audio (HTTP {status_code}).",
-                    )
+            current_url = assert_safe_public_url(audio_url, resolve_dns=self.resolve_dns)
+        except UnsafeURLError as exc:
+            raise FishSTTError(
+                status_code=400,
+                error_code="unsafe_audio_url",
+                message=f"Blocked unsafe audio URL: {exc}",
+            ) from exc
 
-                content_length_raw = resp.headers.get("content-length")
-                if content_length_raw:
-                    try:
-                        if int(content_length_raw.strip()) > self.MAX_AUDIO_BYTES:
+        try:
+            for hop in range(MAX_STT_REDIRECT_HOPS + 1):
+                with httpx.stream(
+                    "GET",
+                    current_url,
+                    follow_redirects=False,
+                    timeout=STT_DOWNLOAD_TIMEOUT,
+                ) as resp:
+                    status_code = getattr(resp, "status_code", 200)
+                    headers = getattr(resp, "headers", None) or {}
+                    location = headers.get("location") if hasattr(headers, "get") else None
+                    if status_code in {301, 302, 303, 307, 308} and location:
+                        if hop >= MAX_STT_REDIRECT_HOPS:
+                            raise FishSTTError(
+                                status_code=400,
+                                error_code="invalid_audio",
+                                message="Too many redirects while downloading episode audio.",
+                            )
+                        try:
+                            current_url = assert_safe_public_url(
+                                urljoin(current_url, str(location)),
+                                resolve_dns=self.resolve_dns,
+                            )
+                        except UnsafeURLError as exc:
+                            raise FishSTTError(
+                                status_code=400,
+                                error_code="unsafe_audio_url",
+                                message=f"Blocked unsafe audio redirect target: {exc}",
+                            ) from exc
+                        continue
+
+                    if status_code >= 400:
+                        if status_code == 413:
                             raise FishSTTError(
                                 status_code=413,
                                 error_code="request_too_large",
-                                message=f"Episode audio exceeds the {self.MAX_AUDIO_BYTES // (1024 * 1024)} MiB single-file limit.",
+                                message=f"Remote audio file exceeds the {limit_mib} MiB limit.",
                             )
-                    except ValueError:
-                        pass
-
-                buf = bytearray()
-                for chunk in resp.iter_bytes():
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > self.MAX_AUDIO_BYTES:
+                        error_code = "invalid_audio" if status_code in {400, 404, 410, 415} else "upstream_error"
                         raise FishSTTError(
-                            status_code=413,
-                            error_code="request_too_large",
-                            message=f"Episode audio exceeds the {self.MAX_AUDIO_BYTES // (1024 * 1024)} MiB single-file limit.",
+                            status_code=400 if error_code == "invalid_audio" else 502,
+                            error_code=error_code,
+                            message=f"Could not download episode audio (HTTP {status_code}).",
                         )
 
-                if not buf:
-                    raise FishSTTError(
-                        status_code=400,
-                        error_code="audio_too_short",
-                        message="Downloaded audio stream was empty.",
-                    )
+                    content_length_raw = headers.get("content-length") if hasattr(headers, "get") else None
+                    if content_length_raw:
+                        try:
+                            if int(str(content_length_raw).strip()) > effective_max:
+                                raise FishSTTError(
+                                    status_code=413,
+                                    error_code="request_too_large",
+                                    message=f"Episode audio exceeds the {limit_mib} MiB single-file limit.",
+                                )
+                        except ValueError:
+                            pass
 
-                raw_ct = resp.headers.get("content-type", "audio/mpeg").split(";")[0].strip().lower()
-                content_type = raw_ct or "audio/mpeg"
-                parsed_path = urlparse(audio_url).path
-                basename = os.path.basename(parsed_path)
-                if basename and "." in basename and len(basename) <= 120:
-                    filename = basename
-                else:
-                    ext = _AUDIO_CONTENT_TYPE_EXT.get(content_type, ".mp3")
-                    filename = f"audio_source{ext}"
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > effective_max:
+                            raise FishSTTError(
+                                status_code=413,
+                                error_code="request_too_large",
+                                message=f"Episode audio exceeds the {limit_mib} MiB single-file limit.",
+                            )
 
-                return bytes(buf), content_type, filename
+                    if not buf:
+                        raise FishSTTError(
+                            status_code=400,
+                            error_code="audio_too_short",
+                            message="Downloaded audio stream was empty.",
+                        )
+
+                    raw_ct = str(headers.get("content-type", "audio/mpeg")).split(";")[0].strip().lower()
+                    content_type = raw_ct or "audio/mpeg"
+                    parsed_path = urlparse(current_url).path
+                    basename = os.path.basename(parsed_path)
+                    if basename and "." in basename and len(basename) <= 120:
+                        filename = basename
+                    else:
+                        ext = _AUDIO_CONTENT_TYPE_EXT.get(content_type, ".mp3")
+                        filename = f"audio_source{ext}"
+
+                    return bytes(buf), content_type, filename
+            raise FishSTTError(
+                status_code=400,
+                error_code="invalid_audio",
+                message="Too many redirects while downloading episode audio.",
+            )
         except FishSTTError:
             raise
         except httpx.TimeoutException as exc:
@@ -1595,8 +2117,13 @@ class FishAudioSTTService:
         budget_cap_usd: float | None = None,
         use_direct_fish_fallback: bool = False,
     ) -> dict:
-        """Download lawful public audio URL and transcribe via Fish Audio `transcribe-2-pro`."""
-        audio_bytes, content_type, filename = self.download_audio_url(audio_url)
+        """Download lawful public audio URL (up to 200 MiB for chunked long podcasts) and transcribe."""
+        prev_override = getattr(self, "_download_cap_override", None)
+        self._download_cap_override = self.MAX_LONG_AUDIO_BYTES
+        try:
+            audio_bytes, content_type, filename = self.download_audio_url(audio_url)
+        finally:
+            self._download_cap_override = prev_override
         return self.transcribe_bytes(
             audio_bytes,
             filename=filename,
