@@ -1,12 +1,16 @@
+import base64
 import hashlib
+import hmac
 import io
 import json
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -1446,3 +1450,448 @@ def test_saved_read_replay_is_bound_to_observation_instant(sync_client, sync_use
     assert snapshot["snapshot_cursor"] == initial["server_seq"]
     assert len(snapshot["items"]) == 1
     assert snapshot["items"][0]["occurred_at"] == original
+
+
+@pytest.mark.django_db
+def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and_fences_resurrection(
+    sync_users, settings, monkeypatch
+):
+    alice = sync_users["alice"]
+    bob = sync_users["bob"]
+    settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
+    settings.CLERK_ISSUER = "https://fixture.invalid"
+    settings.CLERK_AUDIENCE = "readerpod-fixture"
+    monkeypatch.setattr("readerpod.api.mounted_artifact_id", lambda: None)
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
+
+    def sign(subject: str) -> str:
+        return jwt.encode(
+            {
+                "iss": settings.CLERK_ISSUER,
+                "aud": settings.CLERK_AUDIENCE,
+                "sub": subject,
+                "sid": f"sess_{subject}",
+                "exp": int(timezone.now().timestamp()) + 300,
+            },
+            key,
+            algorithm="RS256",
+        )
+
+    alice_article, alice_item = _seed_library_item(
+        alice, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE
+    )
+    alice_tr, alice_tr_keys = _seed_translation_bundle(
+        article=alice_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=alice,
+        translated_text="Alice 私有译文",
+    )
+    bob_article, bob_item = _seed_library_item(
+        bob, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE
+    )
+    bob_tr, bob_tr_keys = _seed_translation_bundle(
+        article=bob_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=bob,
+        translated_text="Bob 私有译文",
+    )
+    zone_a_article = CanonicalArticle.objects.create(
+        canonical_url="https://example.com/public-erasure-preserved",
+        url_hash=hashlib.sha256(b"https://example.com/public-erasure-preserved").hexdigest(),
+        title="Public Zone A Article",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_type="web",
+    )
+    zone_a_tr, zone_a_keys = _seed_translation_bundle(
+        article=zone_a_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner=None,
+        translated_text="Zone A 公共译文",
+    )
+
+    clerk_calls: list[tuple[str, str]] = []
+
+    def fake_clerk_delete(url: str, *, headers: dict[str, str], timeout: float):
+        clerk_calls.append((url, headers.get("Authorization", "")))
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        )
+
+    monkeypatch.setattr("apps.sync.service.httpx.delete", fake_clerk_delete)
+
+    app = Client()
+    alice_jwt = sign(alice.clerk_user_id)
+    resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    )
+    assert resp.status_code == 200
+    assert resp["Cache-Control"] == "private, no-store"
+    assert resp["Vary"] == "Authorization"
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["clerk_deleted"] is True
+    assert body["r2_verified_empty"] is True
+    assert body["apple_token_revoked"] is False
+    assert body["apple_manual_revocation_required"] is True
+    assert len(clerk_calls) == 1
+    assert clerk_calls[0][0].endswith(f"/users/{alice.clerk_user_id}")
+    assert clerk_calls[0][1] == "Bearer clerk_synthetic_erasure_key"
+
+    # Alice's profile, library, private translations, and R2 blobs are 100% purged
+    assert not UserProfile.objects.filter(id=alice.id).exists()
+    assert not LibraryItem.objects.filter(id=alice_item.id).exists()
+    assert not TranslationArtifact.objects.filter(id=alice_tr.id).exists()
+    assert all(content_store.get_text(k) is None for k in alice_tr_keys)
+
+    # Bob and Zone A remain 100% intact
+    assert UserProfile.objects.filter(id=bob.id).exists()
+    assert LibraryItem.objects.filter(id=bob_item.id, user=bob).exists()
+    assert TranslationArtifact.objects.filter(id=bob_tr.id, owner_user=bob).exists()
+    assert all(content_store.get_text(k) is not None for k in bob_tr_keys)
+    assert TranslationArtifact.objects.filter(id=zone_a_tr.id).exists()
+    assert all(content_store.get_text(k) is not None for k in zone_a_keys)
+
+    # Non-PII audit receipt and exact anti-resurrection fence recorded
+    receipt = ErasureAuditReceipt.objects.get(receipt_id=body["receipt_id"])
+    assert receipt.clerk_deleted is True
+    assert receipt.r2_verified_empty is True
+
+    # Anti-resurrection: Alice's cached RS256 JWT CANNOT resurrect a UserProfile on any endpoint
+    assert app.get(
+        "/v1/sync/entitlements/me",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 401
+    assert app.post(
+        "/v1/users/session/initialize",
+        data="{}",
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 401
+    assert not UserProfile.objects.filter(clerk_user_id=alice.clerk_user_id).exists()
+
+    # Brand-new owner Charlie can still initialize cleanly (zero false ambiguity lock!)
+    charlie_init = app.post(
+        "/v1/users/session/initialize",
+        data="{}",
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {sign('clerk_charlie_new_owner')}"},
+    )
+    assert charlie_init.status_code == 200
+    assert UserProfile.objects.filter(clerk_user_id="clerk_charlie_new_owner").exists()
+
+
+@pytest.mark.django_db
+def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without_mutating_data(
+    sync_users, settings, monkeypatch
+):
+    alice = sync_users["alice"]
+    bob = sync_users["bob"]
+    settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
+    settings.CLERK_ISSUER = "https://fixture.invalid"
+    settings.CLERK_AUDIENCE = "readerpod-fixture"
+    monkeypatch.setattr("readerpod.api.mounted_artifact_id", lambda: None)
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
+
+    def sign(subject: str) -> str:
+        return jwt.encode(
+            {
+                "iss": settings.CLERK_ISSUER,
+                "aud": settings.CLERK_AUDIENCE,
+                "sub": subject,
+                "sid": f"sess_{subject}",
+                "exp": int(timezone.now().timestamp()) + 300,
+            },
+            key,
+            algorithm="RS256",
+        )
+
+    _, alice_item = _seed_library_item(alice, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    _, bob_item = _seed_library_item(bob, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+
+    app = Client()
+    alice_jwt = sign(alice.clerk_user_id)
+
+    # 1. Definite pre-commit Clerk rejection (HTTP 403) -> 502, zero data mutated, fence released so owner can retry.
+    monkeypatch.setattr(
+        "apps.sync.service.httpx.delete",
+        lambda *args, **kwargs: SimpleNamespace(status_code=403),
+    )
+    resp_403 = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    )
+    assert resp_403.status_code == 502
+    assert resp_403.json()["error_code"] == "clerk_erasure_failed"
+    assert UserProfile.objects.filter(id=alice.id).exists()
+    assert LibraryItem.objects.filter(id=alice_item.id, user=alice).exists()
+    assert not ErasureRequest.objects.filter(clerk_user_id=alice.clerk_user_id).exists()
+    assert not ErasureAuditReceipt.objects.exists()
+    # Owner can still authenticate cleanly after a definite pre-commit rejection
+    assert app.get(
+        "/v1/sync/entitlements/me",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 200
+
+    # 2. Ambiguous Clerk 500 -> 502, zero local data mutated, durable FAILED fence preserved & blocks cached JWT.
+    monkeypatch.setattr(
+        "apps.sync.service.httpx.delete",
+        lambda *args, **kwargs: SimpleNamespace(status_code=500),
+    )
+    resp_500 = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    )
+    assert resp_500.status_code == 502
+    assert resp_500.json()["error_code"] == "clerk_erasure_failed"
+    assert UserProfile.objects.filter(id=alice.id).exists()
+    assert LibraryItem.objects.filter(id=alice_item.id, user=alice).exists()
+    alice_fence = ErasureRequest.objects.get(clerk_user_id=alice.clerk_user_id)
+    assert alice_fence.status == ErasureRequest.Status.FAILED
+    assert not ErasureAuditReceipt.objects.exists()
+    assert app.get(
+        "/v1/sync/entitlements/me",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 401
+    assert app.post(
+        "/v1/users/session/initialize",
+        data="{}",
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 401
+
+    # 3. Ambiguous Clerk transport ReadTimeout -> 502, zero local data mutated, durable FAILED fence preserved.
+    def raise_timeout(*args, **kwargs):
+        raise httpx.ReadTimeout("clerk timed out")
+
+    monkeypatch.setattr("apps.sync.service.httpx.delete", raise_timeout)
+    bob_jwt = sign(bob.clerk_user_id)
+    resp_timeout = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {bob_jwt}"},
+    )
+    assert resp_timeout.status_code == 502
+    assert resp_timeout.json()["error_code"] == "clerk_erasure_failed"
+    assert UserProfile.objects.filter(id=bob.id).exists()
+    assert LibraryItem.objects.filter(id=bob_item.id, user=bob).exists()
+    bob_fence = ErasureRequest.objects.get(clerk_user_id=bob.clerk_user_id)
+    assert bob_fence.status == ErasureRequest.Status.FAILED
+    assert not ErasureAuditReceipt.objects.exists()
+    assert app.get(
+        "/v1/sync/entitlements/me",
+        headers={"Authorization": f"Bearer {bob_jwt}"},
+    ).status_code == 401
+
+
+@pytest.mark.django_db
+def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recovers(
+    sync_users, settings, monkeypatch
+):
+    from apps.sync import service as sync_service
+
+    alice = sync_users["alice"]
+    bob = sync_users["bob"]
+    raw_secret = b"readerpod-synthetic-svix-r2-recovery-32b"
+    settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    settings.CLERK_WEBHOOK_SIGNING_SECRET = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
+    settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
+    settings.CLERK_ISSUER = "https://fixture.invalid"
+    settings.CLERK_AUDIENCE = "readerpod-fixture"
+    monkeypatch.setattr("readerpod.api.mounted_artifact_id", lambda: None)
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setattr("apps.accounts.auth._get_jwks_client", lambda _: verifier)
+
+    alice_jwt = jwt.encode(
+        {
+            "iss": settings.CLERK_ISSUER,
+            "aud": settings.CLERK_AUDIENCE,
+            "sub": alice.clerk_user_id,
+            "sid": f"sess_{alice.clerk_user_id}",
+            "exp": int(timezone.now().timestamp()) + 300,
+        },
+        key,
+        algorithm="RS256",
+    )
+
+    alice_article, alice_item = _seed_library_item(
+        alice, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE
+    )
+    alice_tr, alice_tr_keys = _seed_translation_bundle(
+        article=alice_article,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner=alice,
+        translated_text="Alice R2 失败回滚译文",
+    )
+    _, bob_item = _seed_library_item(bob, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+
+    monkeypatch.setattr(
+        "apps.sync.service.httpx.delete",
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        ),
+    )
+
+    real_purge_r2 = sync_service._purge_r2_prefixes_for_user
+    r2_broken = {"enabled": True}
+
+    def flaky_purge_r2(user_id):
+        if r2_broken["enabled"]:
+            return ([f"private/{user_id}/", f"exports/{user_id}/"], 0, False)
+        return real_purge_r2(user_id)
+
+    monkeypatch.setattr(sync_service, "_purge_r2_prefixes_for_user", flaky_purge_r2)
+
+    app = Client()
+    # 1. Clerk confirms deletion, but R2 verification fails -> 502, PG rolled back, 0 receipts, FAILED fence kept.
+    fail_resp = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        content_type="application/json",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    )
+    assert fail_resp.status_code == 502
+    assert fail_resp.json()["error_code"] == "owner_storage_erasure_failed"
+    assert UserProfile.objects.filter(id=alice.id).exists()
+    assert LibraryItem.objects.filter(id=alice_item.id, user=alice).exists()
+    assert TranslationArtifact.objects.filter(id=alice_tr.id, owner_user=alice).exists()
+    assert not ErasureAuditReceipt.objects.exists()
+    fence = ErasureRequest.objects.get(clerk_user_id=alice.clerk_user_id)
+    assert fence.status == ErasureRequest.Status.FAILED
+
+    # Alice's cached JWT is fenced immediately despite PG rollback
+    assert app.get(
+        "/v1/sync/entitlements/me",
+        headers={"Authorization": f"Bearer {alice_jwt}"},
+    ).status_code == 401
+
+    # 2. Signed Clerk user.deleted webhook while R2 is still unhealthy -> 502 so Svix retries, 0 receipts.
+    event_body = json.dumps(
+        {"type": "user.deleted", "data": {"id": alice.clerk_user_id, "deleted": True}}
+    ).encode("utf-8")
+
+    def svix_headers(msg_id: str) -> dict[str, str]:
+        ts = str(int(time.time()))
+        signed = f"{msg_id}.{ts}.{event_body.decode('utf-8')}".encode("utf-8")
+        sig = base64.b64encode(hmac.new(raw_secret, signed, hashlib.sha256).digest()).decode("ascii")
+        return {"svix-id": msg_id, "svix-timestamp": ts, "svix-signature": f"v1,{sig}"}
+
+    retry_fail = app.post(
+        "/v1/sync/webhooks/clerk",
+        data=event_body,
+        content_type="application/json",
+        headers=svix_headers("msg_r2_still_broken"),
+    )
+    assert retry_fail.status_code == 502
+    assert retry_fail.json()["error_code"] == "owner_storage_erasure_failed"
+    assert not ErasureAuditReceipt.objects.exists()
+    fence.refresh_from_db()
+    assert fence.status == ErasureRequest.Status.FAILED
+    assert UserProfile.objects.filter(id=alice.id).exists()
+
+    # 3. Once R2 recovers, Svix webhook retry purges PG + R2 completely and emits verified receipt.
+    r2_broken["enabled"] = False
+    retry_ok = app.post(
+        "/v1/sync/webhooks/clerk",
+        data=event_body,
+        content_type="application/json",
+        headers=svix_headers("msg_r2_recovered"),
+    )
+    assert retry_ok.status_code == 200
+    body = retry_ok.json()
+    assert body["status"] == "erased"
+    assert body["receipt_id"]
+    assert not UserProfile.objects.filter(id=alice.id).exists()
+    assert not LibraryItem.objects.filter(id=alice_item.id).exists()
+    assert not TranslationArtifact.objects.filter(id=alice_tr.id).exists()
+    assert all(content_store.get_text(k) is None for k in alice_tr_keys)
+    fence.refresh_from_db()
+    assert fence.status == ErasureRequest.Status.COMPLETED
+    receipt = ErasureAuditReceipt.objects.get(receipt_id=body["receipt_id"])
+    assert receipt.clerk_deleted is True
+    assert receipt.r2_verified_empty is True
+
+    # Bob remains untouched
+    assert UserProfile.objects.filter(id=bob.id).exists()
+    assert LibraryItem.objects.filter(id=bob_item.id, user=bob).exists()
+
+
+@pytest.mark.django_db
+def test_clerk_user_deleted_svix_webhook_verifies_signature_purges_idempotently_and_fences(
+    sync_users, settings
+):
+    alice = sync_users["alice"]
+    raw_secret = b"readerpod-synthetic-svix-signing-key-32b"
+    settings.CLERK_WEBHOOK_SIGNING_SECRET = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
+    _, item = _seed_library_item(alice, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+
+    app = Client()
+    event_body = json.dumps(
+        {"type": "user.deleted", "data": {"id": alice.clerk_user_id, "deleted": True}}
+    ).encode("utf-8")
+
+    # Unsigned or forged signature -> 401 with zero deletion
+    bad_resp = app.post(
+        "/v1/sync/webhooks/clerk",
+        data=event_body,
+        content_type="application/json",
+        headers={
+            "svix-id": "msg_forged",
+            "svix-timestamp": str(int(time.time())),
+            "svix-signature": "v1,invalidSignature==",
+        },
+    )
+    assert bad_resp.status_code == 401
+    assert UserProfile.objects.filter(id=alice.id).exists()
+
+    # Valid Svix HMAC-SHA256 signature -> purges Alice and records tombstone
+    svix_id = "msg_valid_delete_1"
+    svix_ts = str(int(time.time()))
+    signed_content = f"{svix_id}.{svix_ts}.{event_body.decode('utf-8')}".encode("utf-8")
+    sig_b64 = base64.b64encode(hmac.new(raw_secret, signed_content, hashlib.sha256).digest()).decode(
+        "ascii"
+    )
+    good_headers = {
+        "svix-id": svix_id,
+        "svix-timestamp": svix_ts,
+        "svix-signature": f"v1,{sig_b64}",
+    }
+
+    ok_resp = app.post(
+        "/v1/sync/webhooks/clerk",
+        data=event_body,
+        content_type="application/json",
+        headers=good_headers,
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == "erased"
+    assert not UserProfile.objects.filter(id=alice.id).exists()
+    assert not LibraryItem.objects.filter(id=item.id).exists()
+    assert ErasureAuditReceipt.objects.filter(clerk_deleted=True).count() == 1
+
+    # Duplicate webhook retry -> idempotent 200 already_erased
+    dup_resp = app.post(
+        "/v1/sync/webhooks/clerk",
+        data=event_body,
+        content_type="application/json",
+        headers=good_headers,
+    )
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["status"] == "already_erased"

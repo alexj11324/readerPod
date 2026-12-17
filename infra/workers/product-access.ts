@@ -1,7 +1,8 @@
 // Product routes are signed by default; these APIs already own a different trust boundary.
 const PRIVATE_SERVICE_PREFIXES = ["/v1/internal/", "/v1/discover/catalog/"];
 const SERVICE_WRITES = new Set([
-  "/v1/sync/billing/webhooks/revenuecat", "/v1/extended/internal/newsletters/inbound",
+  // Clerk webhooks own their independent Svix verification in Django.
+  "/v1/sync/webhooks/clerk", "/v1/sync/billing/webhooks/revenuecat", "/v1/extended/internal/newsletters/inbound",
   "/v1/extended/extensions/imports", "/v1/email/send-template", "/v1/authors/cold-start/run",
   "/v1/authors/upsert", "/v1/publishers/upsert",
 ]);

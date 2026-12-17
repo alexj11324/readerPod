@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
@@ -150,4 +151,62 @@ test("an existing owner can hear a cold official voice preview through authorize
   assert.equal(response.headers.get("Cache-Control"),"private, no-store");
   assert.equal(forwarded.length,1);
   assert.equal(forwarded[0].voice_id,"en-US-AriaNeural");
+});
+
+test("exact Clerk recovery POST reaches the independent signed Django boundary", async t => {
+  const path = "/v1/sync/webhooks/clerk";
+  const id = "msg_synthetic_erasure";
+  const stamp = "1800000000";
+  const secret = "synthetic-only-clerk-test-secret";
+  const raw = JSON.stringify({type:"user.deleted", data:{id:"synthetic-owner"}});
+  const signature = "v1," + createHmac("sha256", secret).update(id + "." + stamp + "." + raw).digest("base64");
+  const captured = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => assert.fail("No provider egress in this fixture");
+  setClerkJwtVerifierForTests(async () => assert.fail("No Clerk user JWT is required for a service callback"));
+  setContainerFetchForTests(async request => {
+    const pathname = new URL(request.url).pathname;
+    assert.equal(pathname, path);
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("Authorization"), null);
+    assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"), null);
+    assert.equal(request.headers.get("X-Worker-Secret"), null);
+    const body = await request.text();
+    captured.push(body);
+    // Synthetic downstream witness only. Django's existing test separately runs its real verifier.
+    const proof = "v1," + createHmac("sha256", secret).update(
+      `${request.headers.get("svix-id")}.${request.headers.get("svix-timestamp")}.${body}`
+    ).digest("base64");
+    const valid = request.headers.get("svix-signature") === proof;
+    return Response.json(valid ? {status:"accepted"} : {error_code:"invalid_webhook_auth"},
+      {status:valid ? 200 : 401, headers:{"Cache-Control":"private, no-store"}});
+  });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  });
+  const env = {EDGE_REQUIRE_AUTH:"false", INTERNAL_WORKER_SECRET:"synthetic-edge-test-secret"};
+  const send = (method, target, headers = {}, body = raw) =>
+    worker.fetch(new Request("https://readerpod.invalid" + target, {
+      method, headers, ...(method === "POST" ? {body} : {}),
+    }), env, {waitUntil(){}});
+  const headers = {
+    "Content-Type":"application/json", "svix-id":id, "svix-timestamp":stamp, "svix-signature":signature,
+    "X-ReaderPod-Api-User-Id":"spoofed", "X-Worker-Secret":"spoofed",
+  };
+  assert.equal((await send("GET", path, headers)).status, 401);
+  assert.equal((await send("POST", path + "/other", headers)).status, 401);
+  assert.equal((await send("POST", "/v1/sync/account/erasure-requests", headers)).status, 401);
+  assert.deepEqual(captured, []);
+
+  const accepted = await send("POST", path, headers);
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.headers.get("Cache-Control"), "private, no-store");
+  const unsigned = await send("POST", path);
+  assert.equal(unsigned.status, 401);
+  assert.equal((await unsigned.json()).error_code, "invalid_webhook_auth");
+  const tampered = raw.replace("synthetic-owner", "different-owner");
+  assert.equal((await send("POST", path, headers, tampered)).status, 401);
+  assert.deepEqual(captured, [raw, raw, tampered]);
 });

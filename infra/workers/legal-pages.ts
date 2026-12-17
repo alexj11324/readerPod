@@ -92,7 +92,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>3. Translation &amp; Data Retention</h2>
        <p>When you request cloud translation, the article text needed for translation is sent through Cloudflare AI Gateway to the configured translation provider, such as Google Vertex AI. Permission to translate is not permission to publish the article or a promise that third-party providers retain nothing. Saved private translations can remain with your private library so you can reopen them until deleted.</p>
        <h2>4. Account Deletion &amp; Data Export</h2>
-       <p>You can export your highlights and library in the app. The app reports honestly when it cannot confirm end-to-end account deletion. If you need help with a privacy request, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>`
+       <p>You can export your highlights and library or permanently delete your ReaderPod account directly in the app (Settings &rarr; Account &rarr; Delete Account). Confirming permanent deletion removes your ReaderPod authentication account in Clerk, deletes your private library, saved private translations, highlights, notes, and uploaded files from our servers and device caches, and reports honestly if deletion could not be completed. If you signed in with Apple, you can also disconnect ReaderPod in iOS Settings &rarr; Apple Account &rarr; Sign in with Apple &rarr; ReaderPod &rarr; Stop Using Apple ID. Deleting your account does not cancel an active App Store subscription. For privacy inquiries, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>`
     );
   }
 
