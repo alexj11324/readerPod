@@ -462,6 +462,90 @@ private func findBannedVendorStringLiterals(in source: String) throws -> [String
     }
 }
 
+private func findRevenueCatVendorStringLiterals(in source: String) throws -> [String] {
+    let pattern = #"(?i)\brevenue\s*cat\b"#
+    let regex = try Regex(pattern)
+    return extractSwiftStringLiterals(from: source).filter { literal in
+        literal.firstMatch(of: regex) != nil
+    }
+}
+
+/// Extracts the brace-balanced body of `func <name>(` from Swift source text.
+private func extractSwiftFunctionBody(named functionName: String, in source: String) -> String? {
+    guard let signatureRange = source.range(of: "func \(functionName)(") else {
+        return nil
+    }
+    var index = signatureRange.upperBound
+    while index < source.endIndex && source[index] != "{" {
+        index = source.index(after: index)
+    }
+    guard index < source.endIndex else { return nil }
+
+    var depth = 0
+    var cursor = index
+    var inString = false
+    var inLineComment = false
+    var blockCommentDepth = 0
+
+    while cursor < source.endIndex {
+        let ch = source[cursor]
+        let nextIndex = source.index(after: cursor)
+        let nextChar: Character? = nextIndex < source.endIndex ? source[nextIndex] : nil
+
+        if inLineComment {
+            if ch == "\n" { inLineComment = false }
+            cursor = nextIndex
+            continue
+        }
+        if blockCommentDepth > 0 {
+            if ch == "/" && nextChar == "*" {
+                blockCommentDepth += 1
+                cursor = source.index(after: nextIndex)
+            } else if ch == "*" && nextChar == "/" {
+                blockCommentDepth -= 1
+                cursor = source.index(after: nextIndex)
+            } else {
+                cursor = nextIndex
+            }
+            continue
+        }
+        if inString {
+            if ch == "\\" && nextIndex < source.endIndex {
+                cursor = source.index(after: nextIndex)
+                continue
+            }
+            if ch == "\"" { inString = false }
+            cursor = nextIndex
+            continue
+        }
+        if ch == "/" && nextChar == "/" {
+            inLineComment = true
+            cursor = source.index(after: nextIndex)
+            continue
+        }
+        if ch == "/" && nextChar == "*" {
+            blockCommentDepth = 1
+            cursor = source.index(after: nextIndex)
+            continue
+        }
+        if ch == "\"" {
+            inString = true
+            cursor = nextIndex
+            continue
+        }
+        if ch == "{" {
+            depth += 1
+        } else if ch == "}" {
+            depth -= 1
+            if depth == 0 {
+                return String(source[index...cursor])
+            }
+        }
+        cursor = nextIndex
+    }
+    return nil
+}
+
 // MARK: - Gate D StoreKit Pricing & Entitlement Contract Tests
 
 struct StoreKitPricingContractTests {
@@ -1017,5 +1101,88 @@ struct StoreKitPricingContractTests {
         )
         #expect(ipad.status == .active)
         #expect(ipad.isProEntitled == true)
+    }
+
+    @Test func purchaseAndRestoreFlowsRouteThroughLiveServicesManagerWithVendorFreeDiagnostics() throws {
+        let iosDir = iosDirectoryURL()
+        let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+
+        let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+
+        // 1. Both paywall & promotional popup MUST route purchases through LiveServicesManager.purchasePackage(
+        //    and classify purchase/restore errors through LiveServicesManager.classifyPurchaseError(
+        //    with ZERO direct Purchases.shared.purchase( bypasses.
+        for (name, src) in [("ProPaywallView.swift", paywallSrc), ("PromotionalOfferPopupView.swift", promoSrc)] {
+            #expect(src.contains("LiveServicesManager.purchasePackage("), "\(name) must route purchases through LiveServicesManager.purchasePackage(")
+            #expect(src.contains("LiveServicesManager.classifyPurchaseError("), "\(name) must classify errors through LiveServicesManager.classifyPurchaseError(")
+            #expect(!src.contains("Purchases.shared.purchase("), "\(name) must not call Purchases.shared.purchase( directly")
+            #expect(src.contains(".shouldShowAlert"), "\(name) must suppress alerts when shouldShowAlert == false")
+            #expect(src.contains(".isRetryable"), "\(name) must clear pendingRetryAction when isRetryable == false")
+        }
+
+        // 2. LiveServicesManager must expose single-source-of-truth purchase outcome & error classification APIs,
+        //    sync Clerk -> RevenueCat identity before checkout, recover already-purchased entitlements,
+        //    and emit structured os.Logger + PostHog diagnostics.
+        #expect(liveServicesSrc.contains("public enum PurchaseFlowOutcome: Sendable, Equatable"))
+        #expect(liveServicesSrc.contains("public struct PurchaseErrorPresentation: Sendable, Equatable"))
+        #expect(liveServicesSrc.contains("public static func purchasePackage("))
+        #expect(liveServicesSrc.contains("public nonisolated static func classifyPurchaseError("))
+        #expect(liveServicesSrc.contains("syncRevenueCatIdentity(userID:"))
+        #expect(liveServicesSrc.contains("Purchases.shared.appUserID"))
+        #expect(liveServicesSrc.contains(#"Logger(subsystem: "app.readerpod.ios", category: "Purchases")"#))
+        #expect(liveServicesSrc.contains(#"track("purchase_failed""#))
+        #expect(liveServicesSrc.contains(#""rc_error_code""#))
+        #expect(liveServicesSrc.contains(#""error_domain""#))
+        #expect(liveServicesSrc.contains(#""error_code""#))
+        #expect(liveServicesSrc.contains(#""product_id""#))
+
+        // 3. Required error codes MUST be explicitly classified and handled
+        let requiredErrorCases = [
+            ".purchaseCancelledError",
+            ".userCancelled",
+            ".paymentCancelled",
+            ".paymentPendingError",
+            ".productAlreadyPurchasedError",
+            ".purchaseNotAllowedError",
+            ".receiptAlreadyInUseError",
+            ".invalidCredentialsError",
+            ".configurationError",
+            ".invalidReceiptError",
+            ".missingReceiptFileError",
+            ".storeProblemError",
+            ".productNotAvailableForPurchaseError",
+            ".networkError",
+            ".offlineConnectionError"
+        ]
+        for token in requiredErrorCases {
+            #expect(
+                liveServicesSrc.contains(token),
+                "LiveServicesManager.swift missing handling for \(token)"
+            )
+        }
+
+        // 4. User-facing alert copy inside classifyPurchaseError MUST contain ZERO "RevenueCat" vendor references
+        let classifyBody = try #require(
+            extractSwiftFunctionBody(named: "classifyPurchaseError", in: liveServicesSrc),
+            "Could not locate classifyPurchaseError body in LiveServicesManager.swift"
+        )
+        let rcVendorViolations = try findRevenueCatVendorStringLiterals(in: classifyBody)
+        #expect(
+            rcVendorViolations.isEmpty,
+            "classifyPurchaseError must never expose 'RevenueCat' in user-facing alert strings: \(rcVendorViolations)"
+        )
+        let aiVendorViolations = try findBannedVendorStringLiterals(in: classifyBody)
+        #expect(
+            aiVendorViolations.isEmpty,
+            "classifyPurchaseError must not contain third-party vendor names: \(aiVendorViolations)"
+        )
+
+        // Prove the vendor-name guard genuinely fires on an injected violation sample
+        let injectedSample = #"let title = "RevenueCat Verification Failed""#
+        #expect(try findRevenueCatVendorStringLiterals(in: injectedSample) == ["RevenueCat Verification Failed"])
     }
 }

@@ -874,7 +874,12 @@ public struct ProPaywallView: View {
                 offeringState = .loaded(plansByTier)
             }
         } catch {
-            offeringState = .unavailable("Check your connection and try again.")
+            let presentation = LiveServicesManager.classifyPurchaseError(error, isRestore: false)
+            offeringState = .unavailable(
+                presentation.shouldShowAlert
+                    ? presentation.message
+                    : "Check your connection and try again."
+            )
         }
     }
 
@@ -963,24 +968,28 @@ public struct ProPaywallView: View {
         defer { purchasingPlan = nil }
 
         do {
-            let result = try await Purchases.shared.purchase(package: plan.package)
-            if result.userCancelled {
-                return
-            }
-            let resolvedTier = LiveServicesManager.resolvePaidSubscriptionTier(from: result.customerInfo)
-            if resolvedTier.isPaid {
+            let outcome = try await LiveServicesManager.purchasePackage(plan.package)
+            switch outcome {
+            case .activated(let resolvedTier):
                 pendingRetryAction = nil
                 onActivateTier(resolvedTier)
-            } else {
+            case .pendingApproval:
                 pendingRetryAction = nil
                 feedbackAlertTitle = "Purchase Pending"
                 feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
                 isPresentingFeedbackAlert = true
+            case .cancelled:
+                pendingRetryAction = nil
             }
         } catch {
-            pendingRetryAction = .purchase(plan)
-            feedbackAlertTitle = "Purchase Failed"
-            feedbackAlertMessage = "Couldn’t complete your purchase. Check your connection and try again."
+            let presentation = LiveServicesManager.classifyPurchaseError(error, isRestore: false)
+            guard presentation.shouldShowAlert else {
+                pendingRetryAction = nil
+                return
+            }
+            pendingRetryAction = presentation.isRetryable ? .purchase(plan) : nil
+            feedbackAlertTitle = presentation.title
+            feedbackAlertMessage = presentation.message
             isPresentingFeedbackAlert = true
         }
     }
@@ -1001,9 +1010,14 @@ public struct ProPaywallView: View {
                 isPresentingFeedbackAlert = true
             }
         } catch {
-            pendingRetryAction = .restore
-            feedbackAlertTitle = "Restore Failed"
-            feedbackAlertMessage = "Couldn’t restore your purchases. Check your connection and try again."
+            let presentation = LiveServicesManager.classifyPurchaseError(error, isRestore: true)
+            guard presentation.shouldShowAlert else {
+                pendingRetryAction = nil
+                return
+            }
+            pendingRetryAction = presentation.isRetryable ? .restore : nil
+            feedbackAlertTitle = presentation.title
+            feedbackAlertMessage = presentation.message
             isPresentingFeedbackAlert = true
         }
     }

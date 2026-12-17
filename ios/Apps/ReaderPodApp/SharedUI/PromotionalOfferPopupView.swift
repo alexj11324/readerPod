@@ -591,13 +591,22 @@ public struct PromotionalOfferPopupView: View {
         )
 
         do {
-            let unlocked = try await LiveServicesManager.purchaseResolvedPromoOffer(offer)
-            pendingRetryAction = nil
-            if unlocked {
-                let resolvedTier = await LiveServicesManager.refreshSubscriptionTier()
+            guard let package = offer.package else {
+                throw LiveServicesManager.PurchaseConfigurationError.packageUnavailable
+            }
+            let outcome = try await LiveServicesManager.purchasePackage(package, strategy: offer.strategy)
+            switch outcome {
+            case .activated(let resolvedTier):
+                pendingRetryAction = nil
                 let fallbackTier = ReaderPodSubscriptionCatalog.tier(forProductID: presentation.productID)
                 onActivateTier(resolvedTier.isPaid ? resolvedTier : (fallbackTier.isPaid ? fallbackTier : .pro))
-            } else {
+            case .pendingApproval:
+                pendingRetryAction = nil
+                feedbackAlertTitle = "Purchase Pending"
+                feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
+                isPresentingFeedbackAlert = true
+            case .cancelled:
+                pendingRetryAction = nil
                 // User cancelled StoreKit confirmation sheet — return silently without nagging error alert.
                 let refreshedTier = await LiveServicesManager.refreshSubscriptionTier()
                 if refreshedTier.isPaid {
@@ -605,9 +614,14 @@ public struct PromotionalOfferPopupView: View {
                 }
             }
         } catch {
-            pendingRetryAction = .purchase
-            feedbackAlertTitle = "Purchase Failed"
-            feedbackAlertMessage = "Couldn’t complete your purchase. Check your connection and try again."
+            let errorPresentation = LiveServicesManager.classifyPurchaseError(error, isRestore: false)
+            guard errorPresentation.shouldShowAlert else {
+                pendingRetryAction = nil
+                return
+            }
+            pendingRetryAction = errorPresentation.isRetryable ? .purchase : nil
+            feedbackAlertTitle = errorPresentation.title
+            feedbackAlertMessage = errorPresentation.message
             isPresentingFeedbackAlert = true
         }
     }
@@ -635,9 +649,14 @@ public struct PromotionalOfferPopupView: View {
                 isPresentingFeedbackAlert = true
             }
         } catch {
-            pendingRetryAction = .restore
-            feedbackAlertTitle = "Restore Failed"
-            feedbackAlertMessage = "Couldn’t restore your purchases. Check your connection and try again."
+            let errorPresentation = LiveServicesManager.classifyPurchaseError(error, isRestore: true)
+            guard errorPresentation.shouldShowAlert else {
+                pendingRetryAction = nil
+                return
+            }
+            pendingRetryAction = errorPresentation.isRetryable ? .restore : nil
+            feedbackAlertTitle = errorPresentation.title
+            feedbackAlertMessage = errorPresentation.message
             isPresentingFeedbackAlert = true
         }
     }

@@ -49,6 +49,7 @@ private enum PostHogBackgroundCallbackBridge {
 @MainActor
 public enum LiveServicesManager {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveServicesManager")
+    private static let purchasesLogger = Logger(subsystem: "app.readerpod.ios", category: "Purchases")
     private static var isConfigured = false
     private static var isClerkConfigured = false
     private static var isPostHogConfigured = false
@@ -103,7 +104,21 @@ public enum LiveServicesManager {
         }
     }
 
-    public enum ProPurchaseError: LocalizedError {
+    public enum PurchaseConfigurationError: LocalizedError, Equatable, Sendable {
+        case notConfigured
+        case packageUnavailable
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "Subscriptions are not configured in this build yet."
+            case .packageUnavailable:
+                return "The selected subscription plan is not currently available."
+            }
+        }
+    }
+
+    public enum ProPurchaseError: LocalizedError, Equatable, Sendable {
         case notConfigured
         case noOfferingAvailable
         case packageUnavailable
@@ -678,9 +693,7 @@ public enum LiveServicesManager {
             }
         }
         await ensureProductSessionInitialized()
-        if Purchases.isConfigured {
-            _ = try? await Purchases.shared.logIn(userID)
-        }
+        await syncRevenueCatIdentity(userID: userID)
     }
 
     private static func displayLabel(for field: SignUp.Field) -> String {
@@ -1264,6 +1277,565 @@ public enum LiveServicesManager {
 
     // MARK: - RevenueCat Plus & Pro Entitlements
 
+    /// Ensures RevenueCat is identified with the active Clerk user ID before purchasing or restoring,
+    /// preventing anonymous-ID purchases when a user signed in immediately before opening the paywall.
+    public static func syncRevenueCatIdentity(userID: String) async {
+        let trimmed = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, Purchases.isConfigured else { return }
+        guard Purchases.shared.appUserID != trimmed else { return }
+        do {
+            _ = try await Purchases.shared.logIn(trimmed)
+        } catch {
+            let nsError = error as NSError
+            purchasesLogger.warning(
+                "RevenueCat identity sync failed before purchase (domain=\(nsError.domain, privacy: .public), code=\(nsError.code))"
+            )
+        }
+    }
+
+    /// Canonical single-source-of-truth purchase entrypoint for all paywall and promotional offer surfaces.
+    /// Ensures Clerk -> RevenueCat identity parity before checkout, handles user cancellation and pending
+    /// approvals cleanly, transparently recovers already-purchased subscriptions, and emits structured diagnostics.
+    public static func purchasePackage(
+        _ package: Package,
+        strategy: StoreKitPromoPurchaseStrategy = .packageOnly
+    ) async throws -> PurchaseFlowOutcome {
+        configureIfNeeded()
+        guard Purchases.isConfigured else {
+            throw PurchaseConfigurationError.notConfigured
+        }
+
+        if let userID = currentUserID,
+           !userID.isEmpty,
+           Purchases.shared.appUserID != userID
+        {
+            await syncRevenueCatIdentity(userID: userID)
+        }
+
+        let productID = package.storeProduct.productIdentifier
+        do {
+            let result: PurchaseResultData
+            switch strategy {
+            case .winBack(let winBackOffer):
+                let params = PurchaseParams.Builder(package: package)
+                    .with(winBackOffer: winBackOffer)
+                    .build()
+                result = try await Purchases.shared.purchase(params)
+            case .promotional(let promoOffer):
+                result = try await Purchases.shared.purchase(package: package, promotionalOffer: promoOffer)
+            case .packageOnly:
+                result = try await Purchases.shared.purchase(package: package)
+            }
+
+            if result.userCancelled {
+                return .cancelled
+            }
+
+            let resolvedTier = resolvePaidSubscriptionTier(from: result.customerInfo)
+            if resolvedTier.isPaid {
+                return .activated(resolvedTier)
+            }
+
+            // Handle rare TestFlight / StoreKit 2 sync lag before reporting pending approval.
+            let repairedTier = await refreshSubscriptionTierWithReinstallRepair()
+            if repairedTier.isPaid {
+                return .activated(repairedTier)
+            }
+
+            return .pendingApproval
+        } catch {
+            if isPurchaseCancelledError(error) {
+                return .cancelled
+            }
+            if isPaymentPendingError(error) {
+                return .pendingApproval
+            }
+            if isProductAlreadyPurchasedError(error) {
+                let repairedTier = await refreshSubscriptionTierWithReinstallRepair()
+                if repairedTier.isPaid {
+                    return .activated(repairedTier)
+                }
+            }
+
+            recordPurchaseFailureDiagnostics(error, productID: productID, isRestore: false)
+            throw error
+        }
+    }
+
+    private nonisolated static func errorChain(from error: Error) -> [Error] {
+        var chain: [Error] = []
+        var current: Error? = error
+        var depth = 0
+        while let err = current, depth < 5 {
+            chain.append(err)
+            let nsError = err as NSError
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+            depth += 1
+        }
+        return chain
+    }
+
+    private nonisolated static func directRevenueCatErrorCode(from error: Error) -> RevenueCat.ErrorCode? {
+        if let rcError = error as? RevenueCat.ErrorCode {
+            return rcError
+        }
+        let nsError = error as NSError
+        if let bridged = nsError.asErrorCode {
+            return bridged
+        }
+        if nsError.domain == RevenueCat.ErrorCode.errorDomain
+            || nsError.domain == "RCPurchasesErrorCodeDomain"
+            || nsError.domain == "RevenueCat.ErrorCode"
+        {
+            return RevenueCat.ErrorCode(rawValue: nsError.code)
+        }
+        return nil
+    }
+
+    private nonisolated static func revenueCatErrorCode(from error: Error) -> RevenueCat.ErrorCode? {
+        for err in errorChain(from: error) {
+            if let code = directRevenueCatErrorCode(from: err) {
+                return code
+            }
+        }
+        return nil
+    }
+
+    public nonisolated static func isPurchaseCancelledError(_ error: Error) -> Bool {
+        for err in errorChain(from: error) {
+            if err is CancellationError {
+                return true
+            }
+            if let rcCode = directRevenueCatErrorCode(from: err), rcCode == .purchaseCancelledError {
+                return true
+            }
+            if let storeKitError = err as? StoreKitError, case .userCancelled = storeKitError {
+                return true
+            }
+            if let skError = err as? SKError, skError.code == .paymentCancelled {
+                return true
+            }
+            let nsError = err as NSError
+            if nsError.domain == SKErrorDomain, nsError.code == SKError.paymentCancelled.rawValue {
+                return true
+            }
+        }
+        return false
+    }
+
+    public nonisolated static func isPaymentPendingError(_ error: Error) -> Bool {
+        revenueCatErrorCode(from: error) == .paymentPendingError
+    }
+
+    public nonisolated static func isProductAlreadyPurchasedError(_ error: Error) -> Bool {
+        revenueCatErrorCode(from: error) == .productAlreadyPurchasedError
+    }
+
+    /// Maps StoreKit 2, SKError, URLError, and subscription SDK errors into accurate, vendor-free
+    /// alert copy with compact diagnostic codes for real-device support and TestFlight triage.
+    public nonisolated static func classifyPurchaseError(
+        _ error: Error,
+        isRestore: Bool = false
+    ) -> PurchaseErrorPresentation {
+        if isPurchaseCancelledError(error) {
+            return PurchaseErrorPresentation(
+                shouldShowAlert: false,
+                isRetryable: false,
+                title: "",
+                message: "",
+                diagnosticCode: "RC-1"
+            )
+        }
+
+        if let configError = error as? PurchaseConfigurationError {
+            switch configError {
+            case .notConfigured:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscriptions Unavailable",
+                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    diagnosticCode: "CFG-1"
+                )
+            case .packageUnavailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Plan Unavailable",
+                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    diagnosticCode: "CFG-3"
+                )
+            }
+        }
+
+        if let proError = error as? ProPurchaseError {
+            switch proError {
+            case .notConfigured:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscriptions Unavailable",
+                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    diagnosticCode: "CFG-1"
+                )
+            case .noOfferingAvailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Store Unavailable",
+                    message: "Subscription plans aren’t available from the App Store right now. Please try again in a moment. (Code: CFG-2)",
+                    diagnosticCode: "CFG-2"
+                )
+            case .packageUnavailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Plan Unavailable",
+                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    diagnosticCode: "CFG-3"
+                )
+            }
+        }
+
+        if let rcCode = revenueCatErrorCode(from: error) {
+            let diagnosticCode = "RC-\(rcCode.rawValue)"
+            switch rcCode {
+            case .purchaseCancelledError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: false,
+                    isRetryable: false,
+                    title: "",
+                    message: "",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .paymentPendingError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchase Pending",
+                    message: "Your App Store purchase is awaiting approval or confirmation.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .purchaseNotAllowedError, .insufficientPermissionsError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchases Unavailable",
+                    message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .receiptAlreadyInUseError, .receiptInUseByOtherSubscriberError, .purchaseBelongsToOtherUser:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Already Linked to Another Account",
+                    message: "This App Store subscription is already linked to another ReaderPod account. Sign in to that account or tap Restore Purchases.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .productAlreadyPurchasedError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Already Subscribed",
+                    message: "This App Store subscription is already active on your Apple Account. Tap Restore Purchases to sync it to this device. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .networkError, .offlineConnectionError, .productRequestTimedOut:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Connection Problem",
+                    message: isRestore
+                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .invalidCredentialsError,
+                 .configurationError,
+                 .invalidReceiptError,
+                 .missingReceiptFileError,
+                 .invalidAppleSubscriptionKeyError,
+                 .unexpectedBackendResponseError,
+                 .unknownBackendError,
+                 .signatureVerificationFailed,
+                 .apiEndpointBlockedError,
+                 .customerInfoError,
+                 .systemInfoError,
+                 .invalidAppUserIdError,
+                 .unsupportedError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "App Store Verification Failed",
+                    message: isRestore
+                        ? "App Store purchase verification failed while restoring your subscription. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
+                        : "App Store purchase verification failed. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .storeProblemError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Store Unavailable",
+                    message: isRestore
+                        ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
+                        : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .productNotAvailableForPurchaseError, .purchaseInvalidError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Store Unavailable",
+                    message: "This subscription plan isn’t currently available in your App Store storefront. Please try again later or contact support. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .operationAlreadyInProgressForProductError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchase In Progress",
+                    message: "An App Store purchase for this plan is already in progress. Wait a moment and check your subscription status. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .ineligibleError, .invalidPromotionalOfferError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Offer Unavailable",
+                    message: "This App Store offer isn’t currently eligible for your account. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            default:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+                    message: isRestore
+                        ? "Couldn’t verify your App Store purchases right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
+                        : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+            }
+        }
+
+        for err in errorChain(from: error) {
+            if let storeKitError = err as? StoreKitError {
+                switch storeKitError {
+                case .userCancelled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: false,
+                        isRetryable: false,
+                        title: "",
+                        message: "",
+                        diagnosticCode: "SK2-CANCEL"
+                    )
+                case .networkError(let urlError):
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Connection Problem",
+                        message: isRestore
+                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        diagnosticCode: "URL-\(urlError.errorCode)"
+                    )
+                case .notAvailableInStorefront:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-STOREFRONT)",
+                        diagnosticCode: "SK2-STOREFRONT"
+                    )
+                case .notEntitled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "App Store Verification Failed",
+                        message: "App Store purchase verification couldn’t confirm an active subscription for this account. (Code: SK2-ENTITLEMENT)",
+                        diagnosticCode: "SK2-ENTITLEMENT"
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: isRestore
+                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: SK2-STORE)"
+                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-STORE)",
+                        diagnosticCode: "SK2-STORE"
+                    )
+                }
+            }
+
+            if let purchaseError = err as? Product.PurchaseError {
+                switch purchaseError {
+                case .purchaseNotAllowed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Purchases Unavailable",
+                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        diagnosticCode: "SK2-NOT-ALLOWED"
+                    )
+                case .productUnavailable:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-UNAVAILABLE)",
+                        diagnosticCode: "SK2-UNAVAILABLE"
+                    )
+                case .ineligibleForOffer,
+                     .invalidOfferIdentifier,
+                     .invalidOfferPrice,
+                     .invalidOfferSignature,
+                     .missingOfferParameters:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Offer Unavailable",
+                        message: "This App Store offer couldn’t be verified right now. (Code: SK2-OFFER)",
+                        diagnosticCode: "SK2-OFFER"
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-PURCHASE)",
+                        diagnosticCode: "SK2-PURCHASE"
+                    )
+                }
+            }
+
+            if let skError = err as? SKError {
+                let diagnosticCode = "SK-\(skError.code.rawValue)"
+                switch skError.code {
+                case .paymentCancelled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: false,
+                        isRetryable: false,
+                        title: "",
+                        message: "",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .clientInvalid, .paymentNotAllowed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Purchases Unavailable",
+                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .storeProductNotAvailable:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: \(diagnosticCode))",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .cloudServiceNetworkConnectionFailed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Connection Problem",
+                        message: isRestore
+                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        diagnosticCode: diagnosticCode
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: isRestore
+                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
+                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                        diagnosticCode: diagnosticCode
+                    )
+                }
+            }
+
+            if let urlError = err as? URLError {
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Connection Problem",
+                    message: isRestore
+                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                    diagnosticCode: "URL-\(urlError.errorCode)"
+                )
+            }
+        }
+
+        let nsError = error as NSError
+        let fallbackCode = "ERR-\(nsError.code)"
+        return PurchaseErrorPresentation(
+            shouldShowAlert: true,
+            isRetryable: true,
+            title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+            message: isRestore
+                ? "Couldn’t restore your App Store purchases right now. Please try again or contact support if this continues. (Code: \(fallbackCode))"
+                : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(fallbackCode))",
+            diagnosticCode: fallbackCode
+        )
+    }
+
+    private static func recordPurchaseFailureDiagnostics(
+        _ error: Error,
+        productID: String,
+        isRestore: Bool
+    ) {
+        let nsError = error as NSError
+        let rcCode = revenueCatErrorCode(from: error)
+        let presentation = classifyPurchaseError(error, isRestore: isRestore)
+        let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        let rcCodeValue = rcCode.map { "RC-\($0.rawValue)" } ?? "none"
+        let readableCode = (nsError.userInfo["readable_error_code"] as? String)
+            ?? (nsError.userInfo["rc_code_name"] as? String)
+            ?? "none"
+
+        purchasesLogger.error(
+            """
+            Purchase flow failed (isRestore=\(isRestore, privacy: .public), productID=\(productID, privacy: .public), \
+            diagnosticCode=\(presentation.diagnosticCode, privacy: .public), rcErrorCode=\(rcCodeValue, privacy: .public), \
+            readableCode=\(readableCode, privacy: .public), domain=\(nsError.domain, privacy: .public), \
+            code=\(nsError.code, privacy: .public), underlyingDomain=\(underlying?.domain ?? "none", privacy: .public), \
+            underlyingCode=\(underlying?.code ?? -1, privacy: .public), description=\(nsError.localizedDescription, privacy: .public))
+            """
+        )
+
+        var properties: [String: Any] = [
+            "rc_error_code": rcCodeValue,
+            "error_domain": nsError.domain,
+            "error_code": nsError.code,
+            "diagnostic_code": presentation.diagnosticCode,
+            "product_id": productID,
+            "is_restore": isRestore
+        ]
+        if let underlying {
+            properties["underlying_domain"] = underlying.domain
+            properties["underlying_code"] = underlying.code
+        }
+        track("purchase_failed", properties: properties)
+    }
+
     public static func observeSubscriptionTierUpdates(
         _ onUpdate: @escaping @MainActor (SubscriptionTier) -> Void
     ) async {
@@ -1299,11 +1871,29 @@ public enum LiveServicesManager {
     }
 
     public static func restoreSubscriptionTier() async throws -> SubscriptionTier {
+        configureIfNeeded()
         guard Purchases.isConfigured else {
-            throw ProPurchaseError.notConfigured
+            throw PurchaseConfigurationError.notConfigured
         }
-        let info = try await Purchases.shared.restorePurchases()
-        return resolvePaidSubscriptionTier(from: info)
+        if let userID = currentUserID,
+           !userID.isEmpty,
+           Purchases.shared.appUserID != userID
+        {
+            await syncRevenueCatIdentity(userID: userID)
+        }
+        do {
+            let info = try await Purchases.shared.restorePurchases()
+            let tier = resolvePaidSubscriptionTier(from: info)
+            if tier.isPaid {
+                return tier
+            }
+            return await refreshSubscriptionTierWithReinstallRepair()
+        } catch {
+            if !isPurchaseCancelledError(error) {
+                recordPurchaseFailureDiagnostics(error, productID: "restore", isRestore: true)
+            }
+            throw error
+        }
     }
 
     public static func restoreProPurchases() async throws -> Bool {
@@ -1323,6 +1913,34 @@ public enum LiveServicesManager {
             "user not found"
         ]
         return notFoundIndicators.contains { combined.contains($0) }
+    }
+}
+
+public enum PurchaseFlowOutcome: Sendable, Equatable {
+    case activated(SubscriptionTier)
+    case pendingApproval
+    case cancelled
+}
+
+public struct PurchaseErrorPresentation: Sendable, Equatable {
+    public let shouldShowAlert: Bool
+    public let isRetryable: Bool
+    public let title: String
+    public let message: String
+    public let diagnosticCode: String
+
+    public init(
+        shouldShowAlert: Bool,
+        isRetryable: Bool,
+        title: String,
+        message: String,
+        diagnosticCode: String
+    ) {
+        self.shouldShowAlert = shouldShowAlert
+        self.isRetryable = isRetryable
+        self.title = title
+        self.message = message
+        self.diagnosticCode = diagnosticCode
     }
 }
 
