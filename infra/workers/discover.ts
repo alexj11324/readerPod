@@ -7999,9 +7999,13 @@ export async function captureManualDiscoverSource(env: DiscoverEnv, reference: s
     .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
   const partialIndex = (result.indexEvidence?.partial ?? 0) > 0;
   const parsedIndex = (result.indexEvidence?.parsed ?? 0) > 0;
+  // The fixed adapter keeps transport errors retryable in pending, but terminal
+  // ineligible destinations can exhaust a prior page without emitting cards.
+  const resumedIndexSettled = indexed && result.captureContinued === true &&
+    !result.indexContinuation?.pending.length && !result.indexEvidence && result.failure === "no_eligible_items";
   return { outcome: partialIndex ? "partial_index"
       : result.failure === "partial_feed" || result.failure === "feed_continuation_unavailable" ? result.failure
-      : result.ok || parsedIndex || !!result.indexContinuation?.pending.length ||
+      : result.ok || parsedIndex || resumedIndexSettled || !!result.indexContinuation?.pending.length ||
         result.settlement === "verified_empty_feed" || result.settlement === "parsed" ? "captured"
       : result.failure || "source_unavailable", items,
     verifiedEmpty: result.settlement === "verified_empty_feed",
