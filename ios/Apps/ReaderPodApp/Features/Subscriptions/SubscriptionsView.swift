@@ -288,9 +288,19 @@ public struct SubscriptionsView: View {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
                     }
+                    let unfollowTask = Task {
+                        await store.syncUnfollowFeedToCloud(
+                            subscriptionID: sub.id,
+                            feedURL: sub.feedURL
+                        )
+                    }
                     showToast("Unfollowed \(sub.title)") {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             store.restoreSubscription(sub)
+                        }
+                        Task {
+                            await unfollowTask.value
+                            await store.syncFollowFeedToCloud(feedURL: sub.feedURL)
                         }
                     }
                 }
@@ -350,6 +360,13 @@ public struct SubscriptionsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
             gmailHealth = IntegrationsService.gmailConnectionHealth
+        }
+        .task(id: store.isAuthenticated) {
+            if store.isAuthenticated && LiveServicesManager.isSignedIn {
+                await store.hydrateCloudFeedSubscriptionsIfNeeded()
+            } else {
+                store.resetCloudSubscriptionHydrationState()
+            }
         }
         .task(id: writerHydrationTaskID) {
             let writerItems = cleanSubscriptions
@@ -551,6 +568,9 @@ public struct SubscriptionsView: View {
         if store.isRefreshingFeeds {
             showToast("Already refreshing feeds…")
             return
+        }
+        if store.isAuthenticated && LiveServicesManager.isSignedIn {
+            await store.hydrateCloudFeedSubscriptions(force: true)
         }
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let added = await store.refreshAllRSSFeeds()
