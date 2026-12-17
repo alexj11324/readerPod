@@ -81,4 +81,54 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         }
 
     }
+
+    func testReaderHeaderActionLabelsAndSummaryAtLarge() throws {
+        try verifyHeaderActions(accessibilitySize: false)
+    }
+
+    func testReaderHeaderActionLabelsAndSummaryAtAX5() throws {
+        try verifyHeaderActions(accessibilitySize: true)
+    }
+
+    private func verifyHeaderActions(accessibilitySize: Bool) throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--acceptance-screen", "reader_native_highlights",
+            "-UIPreferredContentSizeCategoryName",
+            accessibilitySize ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL",
+        ]
+        app.launch()
+        let summary = app.buttons["reader.header.summary"]
+        let translation = app.buttons["reader.header.translate"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 10))
+        XCTAssertTrue(translation.waitForExistence(timeout: 10))
+        for _ in 0..<5 {
+            if summary.isHittable && translation.isHittable { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(summary.isHittable && translation.isHittable)
+        XCTAssertEqual(summary.label, "Show article summary")
+        XCTAssertEqual(translation.label, "Translate article")
+        XCTAssertGreaterThanOrEqual(summary.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(translation.frame.height, 44)
+        XCTAssertGreaterThan(summary.frame.width, summary.frame.height)
+        XCTAssertGreaterThan(translation.frame.width, translation.frame.height)
+        if accessibilitySize {
+            XCTAssertGreaterThanOrEqual(translation.frame.minY, summary.frame.maxY)
+        } else {
+            XCTAssertGreaterThanOrEqual(translation.frame.minX, summary.frame.maxX)
+            XCTAssertEqual(summary.frame.midY, translation.frame.midY, accuracy: 2)
+        }
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = accessibilitySize ? "490 Reader header AX5" : "490 Reader header Large"
+        image.lifetime = .keepAlways
+        add(image)
+        summary.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "reader.header.summary", "Hide article summary"
+        )).firstMatch.waitForExistence(timeout: 5))
+        // Translation activation is deliberately not triggered by this fixture:
+        // it has not parked a verified synthetic translation transport.
+    }
+
 }
