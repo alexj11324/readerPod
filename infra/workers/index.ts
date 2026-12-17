@@ -97,6 +97,15 @@ import { isPrivateVisibilityZone, normalizeCacheText, scheduleR2Write, sha256Hex
 import { readBoundedBytes } from "./bounded-body";
 import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
 import {
+  DISCOVER_OPERATING_POLICY_R2_KEY,
+  OPERATING_POLICY_DIGEST_HEADER,
+  OPERATING_POLICY_REVISION_HEADER,
+  cacheDiscoverOperatingPolicy,
+  canonicalPolicyJson,
+  invalidateDiscoverOperatingPolicyCache,
+  parseDiscoverOperatingPolicy,
+} from "./discover-operating-policy";
+import {
   publishedReadingEventKey,
   handleDiscoverFeed,
   handleDiscoverRelated,
@@ -622,7 +631,12 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
     const normalized = key.replaceAll("_", "-");
-    if (normalized === READING_VERIFY_TRACE || normalized === "x-readerpod-import-replay") {
+    if (
+      normalized === READING_VERIFY_TRACE ||
+      normalized === "x-readerpod-import-replay" ||
+      normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
+      normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
+    ) {
       headers.delete(key);
     }
   }
@@ -4873,7 +4887,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
               const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
               if (recommendationKeys && Array.isArray(payload.cards)) {
-                payload.cards = finalDiscoverRecommendations(payload.cards as ExposureCard[], recommendationKeys);
+                payload.cards = finalDiscoverRecommendations(
+                  payload.cards as ExposureCard[],
+                  recommendationKeys,
+                  selection.operatingPolicy,
+                );
                 payload.items = payload.cards;
               }
               // A backend continuation promises another candidate window, not
@@ -4976,6 +4994,57 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
+    }
+    if (
+      url.pathname === "/v1/discover/catalog/operating-policy" ||
+      url.pathname.startsWith("/v1/discover/catalog/operating-policy/")
+    ) {
+      const hasUserContext =
+        Boolean(verifiedApiUserId) ||
+        Boolean((request.headers.get("Authorization") || "").trim()) ||
+        Boolean((request.headers.get("X-ReaderPod-Api-User-Id") || "").trim());
+      if (!hasValidWorkerSecret(request, env) || hasUserContext) {
+        if (request.method === "POST" && (env.DJANGO_BACKEND || containerFetchOverride)) {
+          return fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(request, {
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          );
+        }
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Service authentication required for operating policy." },
+          { status: 401, headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
+      const upstream = await fetchDjangoContainer(
+        env,
+        buildContainerForwardRequest(request, {
+          attachWorkerSecret: true,
+          workerSecret: getConfiguredWorkerSecret(env),
+        })
+      );
+      if (request.method === "POST" && upstream.status === 200) {
+        invalidateDiscoverOperatingPolicyCache(env.CONTENT_BUCKET);
+        try {
+          const parsed = (await upstream.clone().json()) as { policy?: unknown };
+          if (parsed && typeof parsed === "object" && parsed.policy) {
+            const validated = parseDiscoverOperatingPolicy(parsed.policy);
+            if (env.CONTENT_BUCKET) {
+              await env.CONTENT_BUCKET.put(
+                DISCOVER_OPERATING_POLICY_R2_KEY,
+                canonicalPolicyJson(validated),
+                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+              );
+              cacheDiscoverOperatingPolicy(env.CONTENT_BUCKET, validated);
+            }
+          }
+        } catch {
+          // PostgreSQL commit remains authoritative; next fresh read will reconcile.
+        }
+      }
+      return upstream;
     }
     // Only in-process Library import can call this authenticated backend read.
     if (url.pathname === "/v1/library/imports/existing-readable" ||
