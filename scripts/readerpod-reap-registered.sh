@@ -23,4 +23,8 @@ for rel in "$wrapper" "$helper"; do
   [[ "$actual" == "$pinned" ]] || refuse
 done
 # Keep the existing wrapper as the exclusive cleanup authority.
-exec /bin/bash "$root/$wrapper" --reap-completed
+# The committed blobs, not mutable worktree pathnames, are what execute.
+wrapper_code="$(git -C "$root" cat-file blob "${expected}:$wrapper")" || refuse
+helper_code="$(git -C "$root" cat-file blob "${expected}:$helper")" || refuse
+[[ -n "$wrapper_code" && -n "$helper_code" ]] || refuse
+exec /bin/bash -c "$wrapper_code" "$root/$wrapper" --reap-completed "$helper_code"
