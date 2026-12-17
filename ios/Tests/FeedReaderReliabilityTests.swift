@@ -130,12 +130,18 @@ final class FeedReaderReliabilityTests: XCTestCase {
         store.items = [original, other]
         store.reconcileLibraryReads(for: first.lease, with: .init(items: [], nextCursor: "more"))
         XCTAssertEqual(store.items[0].bodyContext, first)
+        XCTAssertEqual(store.items[0].bodyCompleteness, .full)
         store.reconcileLibraryReads(for: first.lease, with: .init(items: []))
         XCTAssertNil(store.items[0].bodyContext)
+        XCTAssertEqual(store.items[0].bodyCompleteness, .empty)
         XCTAssertEqual(store.items[0].blocks, original.blocks, "Do not delete local content")
         XCTAssertEqual(store.items[1].bodyContext, second)
         store.reconcileLibraryReads(for: second.lease, with: nil)
         XCTAssertNil(store.items[1].bodyContext)
+        XCTAssertEqual(store.items[1].bodyCompleteness, .empty)
+        store.reloadFromDatabase()
+        XCTAssertEqual(store.item(for: original.id)?.bodyCompleteness, .empty)
+        XCTAssertEqual(store.item(for: original.id)?.blocks, [])
     }
 
     func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
