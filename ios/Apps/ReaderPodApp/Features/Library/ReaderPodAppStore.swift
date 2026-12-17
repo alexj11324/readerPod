@@ -592,7 +592,7 @@ public final class ReaderPodAppStore {
         clearConfirmedDiscoverRowsAfterSessionChange()
         let key = Self.normalizedCanonicalURLKey(card.canonicalURL)
         guard let item = items.first(where: {
-            $0.state == .queue && ($0.articleID == card.articleID
+            $0.state == .queue && ((!card.articleID.isEmpty && $0.articleID == card.articleID)
                 || (!key.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == key))
         }) else { return false }
         deleteItem(item.id)
@@ -657,7 +657,10 @@ public final class ReaderPodAppStore {
 
         clearConfirmedDiscoverRowsAfterSessionChange()
         confirmedDiscoverQueueLease = lease
-        let item = makeViewModel(from: committed, blocks: body.blocks)
+        var item = makeViewModel(from: committed, blocks: body.blocks)
+        item.bodyCompleteness = .full
+        item.contentVersion = body.contentVersion
+        item.savedVia = committed.savedVia
         confirmedDiscoverQueueItemIDs.insert(item.id)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
