@@ -51,7 +51,6 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         let model = Fixture()
         let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
         store.discoverLeaseSource = { model.lease }
-        store.discoverHomeTransport = { _, _, lease in await model.fetch(for: lease.subject) }
         store.discoverRenderedCard = { model.cards.append($0) }
         store.discoverRenderedLoadError = { model.errors.append($0) }
 
@@ -61,10 +60,17 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         try JSONEncoder().encode(response("warm-completed-a")).write(to: fixtureFile)
         defer { try? FileManager.default.removeItem(at: fixtureFile) }
         let warm = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: Data(contentsOf: fixtureFile))
-        let mapped = LiveDiscoverService.mapSections(from: warm)
-        store.liveDiscoverSections = mapped.liveSections
-        store.discoverCatalog = mapped.catalogSections
-        XCTAssertEqual(store.liveDiscoverSections.first?.items.first?.title, "warm-completed-a")
+        // Complete a normal same-lease Store request before mounting the view.
+        // This establishes current A admission; a lease mismatch must not be
+        // what hides the warmed card in the first-frame assertion below.
+        store.discoverHomeTransport = { _, _, lease in
+            XCTAssertEqual(lease, model.lease)
+            return warm
+        }
+        await store.fetchDiscoverFromCloud()
+        XCTAssertTrue(store.hasCurrentDiscoverFeedLease)
+        XCTAssertEqual(store.visibleLiveDiscoverSections.first?.items.first?.title, "warm-completed-a")
+        store.discoverHomeTransport = { _, _, lease in await model.fetch(for: lease.subject) }
 
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         window.rootViewController = UIHostingController(rootView: DiscoverView(store: store))
