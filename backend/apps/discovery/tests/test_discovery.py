@@ -1365,3 +1365,150 @@ def test_viewport_history_is_bound_to_the_mounted_release_before_any_write(users
     assert accepted.status_code == 200 and accepted["X-ReaderPod-Django-Artifact"] == artifact
     assert accepted.json()["seen"] == [work]
     assert DiscoverViewportFact.objects.filter(work_key=work).count() == 1
+
+
+@pytest.mark.django_db
+def test_for_you_bounded_complete_traversal_and_same_cursor_recovery_issue_294(discover_client, users, monkeypatch):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.discovery.service import SQL_BOUNDED_RECALL_LIMIT
+
+    base_now = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    clock = {"now": base_now}
+    monkeypatch.setattr("apps.discovery.service.timezone.now", lambda: clock["now"])
+
+    source = DiscoverySource.objects.create(
+        name="Issue 294 Journal",
+        site_domain="journal-294.example.org",
+        feed_url="https://journal-294.example.org/rss",
+    )
+    total = SQL_BOUNDED_RECALL_LIMIT + 70  # Exceeds Phase 1 recall cap cleanly (220 rows)
+    articles = []
+    items = []
+    for idx in range(total):
+        domain = f"pub-{idx % 40}.example.org"
+        url = f"https://{domain}/essays/work-{idx}"
+        url_hash = hashlib.sha256(url.encode()).hexdigest()
+        published_at = (
+            base_now - timedelta(days=400 + idx)
+            if idx % 4 == 0
+            else base_now - timedelta(hours=idx % 36, minutes=idx % 60)
+        )
+        discovered_at = base_now - timedelta(minutes=idx)
+        article = CanonicalArticle(
+            url_hash=url_hash,
+            canonical_url=url,
+            source_domain=domain,
+            title=f"Technical study on distributed systems {idx}",
+            access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        )
+        articles.append(article)
+        items.append(
+            CatalogItem(
+                source=source,
+                article=article,
+                url_hash=url_hash,
+                canonical_url=url,
+                title=article.title,
+                summary=f"Detailed essay exploring systems architecture {idx}.",
+                authors=[{"name": f"Author {idx % 30}", "slug": f"author-{idx % 30}"}],
+                source_name=domain,
+                source_domain=domain,
+                topics=["ai"] if idx % 3 == 0 else ["science"],
+                quality_score=0.88 if idx % 3 == 0 else 0.78,
+                triage_action=CatalogItem.TriageAction.PASS,
+                published_at=published_at,
+                discovered_at=discovered_at,
+                ranking_features={
+                    "timeliness_type": "breaking_news" if idx % 2 == 0 else "evergreen_deep",
+                    "source_prior": 0.6,
+                },
+            )
+        )
+    CanonicalArticle.objects.bulk_create(articles)
+    CatalogItem.objects.bulk_create(items)
+
+    alice_headers = {"Authorization": "Bearer tok-alice"}
+    bob_headers = {"Authorization": "Bearer tok-bob"}
+
+    # Complete one item for Alice only; must be excluded for Alice and remain visible for Bob.
+    completed_item = items[5]
+    LibraryItem.objects.create(user=users["alice"], article=completed_item.article, progress_ratio=1.0)
+
+    seen_urls: set[str] = set()
+    cursor: str | None = None
+    pages = 0
+    saved_retry_cursor: str | None = None
+    saved_retry_urls: list[str] | None = None
+
+    while True:
+        path = "/discover/sections/for_you?limit=25&topics=ai" + (f"&cursor={cursor}" if cursor else "")
+        with CaptureQueriesContext(connection) as queries:
+            resp = discover_client.get(path, headers=alice_headers)
+        assert resp.status_code == 200, (pages, resp.content)
+        # Every page stays strictly bounded in SQL queries (no per-card N+1).
+        assert len(queries) <= 20, len(queries)
+        data = resp.json()
+        page_urls = [c["canonical_url"] for c in data["cards"]]
+        if pages == 3:
+            saved_retry_cursor = cursor
+            saved_retry_urls = page_urls
+        for url in page_urls:
+            assert url not in seen_urls, f"duplicate url {url}"
+            assert url != completed_item.canonical_url, "completed item leaked for Alice"
+            seen_urls.add(url)
+        pages += 1
+        assert pages <= 20
+        next_cursor = data["next_cursor"]
+        if next_cursor is None:
+            break
+        assert next_cursor != cursor
+        cursor = next_cursor
+
+    # All non-completed items (including historical tail past SQL_BOUNDED_RECALL_LIMIT) must be reached.
+    assert len(seen_urls) == total - 1
+
+    # Same-cursor retry remains stable even after wall-clock advances by 15 minutes.
+    assert saved_retry_cursor and saved_retry_urls
+    clock["now"] = base_now + timedelta(minutes=15)
+    retried = discover_client.get(
+        f"/discover/sections/for_you?limit=25&topics=ai&cursor={saved_retry_cursor}",
+        headers=alice_headers,
+    )
+    assert retried.status_code == 200
+    assert [c["canonical_url"] for c in retried.json()["cards"]] == saved_retry_urls
+
+    # Account isolation: Alice's cursor is rejected for Bob and guest, and Bob still sees Alice's completed item.
+    assert (
+        discover_client.get(
+            f"/discover/sections/for_you?limit=25&topics=ai&cursor={saved_retry_cursor}",
+            headers=bob_headers,
+        ).status_code
+        == 400
+    )
+    assert (
+        discover_client.get(
+            f"/discover/sections/for_you?limit=25&topics=ai&cursor={saved_retry_cursor}",
+        ).status_code
+        == 400
+    )
+    bob_seen: set[str] = set()
+    bob_cursor: str | None = None
+    while True:
+        bob_resp = discover_client.get(
+            "/discover/sections/for_you?limit=50&topics=ai" + (f"&cursor={bob_cursor}" if bob_cursor else ""),
+            headers=bob_headers,
+        )
+        assert bob_resp.status_code == 200
+        bob_data = bob_resp.json()
+        bob_seen.update(c["canonical_url"] for c in bob_data["cards"])
+        bob_cursor = bob_data["next_cursor"]
+        if bob_cursor is None:
+            break
+    assert completed_item.canonical_url in bob_seen
+    assert len(bob_seen) == total
