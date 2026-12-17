@@ -89,7 +89,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ]
     }
 
-    func testQueueProfileAvatarUsesOnlyTheActiveAccountsActualImage() throws {
+    func testQueueProfileAvatarUsesOnlyTheActiveAccountsActualImage() async throws {
         let raw = "https://avatar.example.invalid/portrait"
         let first = try XCTUnwrap(QueueProfilePortrait(subject: "a", userID: "a", hasImage: true, imageURL: raw))
         let second = try XCTUnwrap(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: raw))
@@ -99,13 +99,76 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: false, imageURL: raw))
         XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: ""))
 
-        let portrait = makeDeterministicHeroImage(size: CGSize(width: 40, height: 40))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let marker = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+        }
         for trait in multiTraitMatrix {
-            let photo = try renderSwiftUIView(QueueProfileLabel(portrait: first, load: { _ in portrait }).labelStyle(.iconOnly), minHeight: 44, trait: trait)
-            let fallback = try renderSwiftUIView(QueueProfileLabel(portrait: nil).labelStyle(.iconOnly), minHeight: 44, trait: trait)
-            let failed = try renderSwiftUIView(QueueProfileLabel(portrait: second, load: { _ in nil }).labelStyle(.iconOnly), minHeight: 44, trait: trait)
-            XCTAssertNotEqual(try XCTUnwrap(photo.pngData()), try XCTUnwrap(fallback.pngData()), trait.suffix)
-            XCTAssertEqual(try XCTUnwrap(failed.pngData()), try XCTUnwrap(fallback.pngData()), trait.suffix)
+            let rect = CGRect(x: 0, y: 0, width: trait.size.width, height: 64)
+            func label(_ value: QueueProfilePortrait?) -> some View {
+                QueueProfileLabel(portrait: value, load: { candidate in candidate == first ? marker : nil })
+                    .labelStyle(.iconOnly)
+                    .frame(width: rect.width, height: rect.height)
+                    .environment(\.colorScheme, trait.colorScheme)
+                    .environment(\.dynamicTypeSize, trait.dynamicTypeSize)
+                    .environment(\.horizontalSizeClass, trait.horizontalSizeClass)
+            }
+            let hosting = UIHostingController(rootView: label(nil))
+            hosting.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
+            hosting.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
+            hosting.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+            hosting.view.backgroundColor = .systemBackground
+            let previous = scene.keyWindow
+            let window = UIWindow(windowScene: scene)
+            window.frame = rect
+            window.rootViewController = hosting
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKey()
+            }
+
+            // Sample the actual visible icon. Do not block the main actor while
+            // SwiftUI schedules its .task, or take single-shot placeholder PNGs.
+            func showsRedPortrait() -> Bool {
+                let view = hosting.view!
+                view.layoutIfNeeded()
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let bitmap = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format).image { ctx in
+                    ctx.cgContext.translateBy(x: -view.bounds.midX, y: -view.bounds.midY)
+                    view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+                }
+                var rgba = [UInt8](repeating: 0, count: 4)
+                guard let pixel = bitmap.cgImage else { return false }
+                rgba.withUnsafeMutableBytes { ptr in
+                    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+                    let ctx = CGContext(data: ptr.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                                        bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo)
+                    ctx?.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                }
+                return rgba[0] > 180 && rgba[1] < 70 && rgba[2] < 70
+            }
+            func expectPortrait(_ expected: Bool) async throws {
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: .seconds(3))
+                while showsRedPortrait() != expected, clock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                XCTAssertEqual(showsRedPortrait(), expected, trait.suffix)
+            }
+
+            try await expectPortrait(false)
+            hosting.rootView = label(first)
+            try await expectPortrait(true)
+            hosting.rootView = label(second) // same URL, different owner; image request fails
+            try await expectPortrait(false)
+            hosting.rootView = label(first)
+            try await expectPortrait(true)
+            hosting.rootView = label(nil) // sign-out from a visible, successfully loaded image
+            try await expectPortrait(false)
         }
     }
 
