@@ -1,3 +1,4 @@
+import ReaderPodCore
 import ReaderPodShaders
 import SwiftUI
 
@@ -105,7 +106,7 @@ public struct OnboardingView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.top, 28)
 
-                            Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
+                            Text(welcomeSubtitle)
                                 .font(.system(size: 15, weight: .regular))
                                 .foregroundStyle(Color.white.opacity(0.82))
                                 .multilineTextAlignment(.center)
@@ -154,19 +155,34 @@ public struct OnboardingView: View {
 
     // MARK: - Queue Any Format Enrichment Orbit (Native SwiftUI Port of affectUI EnrichmentOrbit)
 
+    private var isFileImportEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled)
+    }
+
+    private var welcomeSubtitle: String {
+        if isFileImportEnabled {
+            return "Save links & articles from Safari and any app, or import PDFs & EPUBs from Files inside ReaderPod"
+        }
+        return "Save articles, newsletters, and X Posts\nfrom Safari & any app to read offline"
+    }
+
+    private var welcomeOrbitAssets: [String] {
+        [
+            "BrandAtlantic",
+            "BrandSubstack",
+            "BrandX",
+            isFileImportEnabled ? "BrandPDF" : "BrandEconomist",
+            "BrandYouTube",
+            "BrandNYT",
+            "BrandPodcasts",
+            "BrandWordPress"
+        ]
+    }
+
     private var queueAnyFormatHero: some View {
         EnrichmentOrbitHeroView(
             centerAsset: "BrandAppIcon",
-            orbitAssets: [
-                "BrandAtlantic",
-                "BrandSubstack",
-                "BrandX",
-                "BrandPDF",
-                "BrandYouTube",
-                "BrandNYT",
-                "BrandPodcasts",
-                "BrandWordPress"
-            ],
+            orbitAssets: welcomeOrbitAssets,
             reduceMotion: reduceMotion
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
