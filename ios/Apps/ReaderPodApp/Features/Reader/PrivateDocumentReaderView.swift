@@ -5,12 +5,25 @@ extension ArticleReaderView {
     @ViewBuilder
     public var body: some View {
         let current = liveItem
-        if !store.admitsOrdinaryReaderItem(item.id) {
-            ContentUnavailableView("Article Unavailable", systemImage: "lock.doc")
-        } else if current.savedVia == .fileImport || current.sourceType == .pdf || current.sourceType == .epub {
-            PrivateDocumentReaderView(item: current, store: store) { readerBody }
+        OrdinaryReaderSessionGate(isAdmitted: store.admitsOrdinaryReaderItem(item.id)) {
+            if current.savedVia == .fileImport || current.sourceType == .pdf || current.sourceType == .epub {
+                PrivateDocumentReaderView(item: current, store: store) { readerBody }
+            } else {
+                readerBody
+            }
+        }
+    }
+}
+
+struct OrdinaryReaderSessionGate<Content: View>: View {
+    let isAdmitted: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if isAdmitted {
+            content()
         } else {
-            readerBody
+            ContentUnavailableView("Article Unavailable", systemImage: "lock.doc")
         }
     }
 }
