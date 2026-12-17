@@ -38,6 +38,8 @@ public final class ReaderPodAppStore {
     private var isHydratingPersistedState: Bool = true
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
+    private var confirmedDiscoverQueueLease: LiveServicesManager.ProductReadLease?
+    private var confirmedDiscoverQueueItemIDs: Set<String> = []
     public var hasCompletedOnboarding: Bool {
         didSet {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
@@ -383,6 +385,7 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
+        clearConfirmedDiscoverRowsAfterSessionChange()
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -576,6 +579,92 @@ public final class ReaderPodAppStore {
             return item.savedAt
         }
         return nil
+    }
+
+    private func clearConfirmedDiscoverRowsAfterSessionChange() {
+        guard confirmedDiscoverQueueLease != LiveServicesManager.productReadLease else { return }
+        items.removeAll { confirmedDiscoverQueueItemIDs.contains($0.id) }
+        confirmedDiscoverQueueItemIDs.removeAll()
+        confirmedDiscoverQueueLease = nil
+    }
+
+    func removeQueuedDiscoverCard(_ card: DiscoverCardItem) -> Bool {
+        clearConfirmedDiscoverRowsAfterSessionChange()
+        let key = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        guard let item = items.first(where: {
+            $0.state == .queue && ($0.articleID == card.articleID
+                || (!key.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == key))
+        }) else { return false }
+        deleteItem(item.id)
+        return true
+    }
+
+    /// Discover menu Save confirms the authenticated server Queue before changing the visible row.
+    func confirmDiscoverCardSave(_ card: DiscoverCardItem, section: String?,
+                                 expectedLease: LiveServicesManager.ProductReadLease) async throws {
+        let lease = try await LiveServicesManager.requireProductAdmission()
+        guard lease == expectedLease else { throw CancellationError() }
+        let canonical = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        guard !canonical.isEmpty else { throw URLError(.badURL) }
+        let api = LiveServicesManager.apiBaseURL.appendingPathComponent("library")
+        let decoder = ReaderPodAPIClient.makeDecoder()
+        let encoder = ReaderPodAPIClient.makeEncoder()
+
+        func response(_ request: URLRequest, statuses: Set<Int>) async throws -> Data {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .discoverQueue, expectedLease: lease
+            )
+            guard let http = response as? HTTPURLResponse, statuses.contains(http.statusCode)
+            else { throw URLError(.badServerResponse) }
+            return data
+        }
+
+        var save = URLRequest(url: api.appendingPathComponent("imports"))
+        save.httpMethod = "POST"
+        save.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        save.setValue("ios-discover-\(UUID().uuidString)", forHTTPHeaderField: "Idempotency-Key")
+        save.httpBody = try encoder.encode(ImportContentRequest(
+            url: card.canonicalURL, savedVia: .manual, tags: card.topics
+        ))
+        let data = try await response(save, statuses: [200, 201])
+        let imported = try decoder.decode(ImportResponseDTO.self, from: data).libraryItem
+        guard DiscoverQueueSaveReceipt.matchesArticle(imported,
+                  canonicalMatches: Self.normalizedCanonicalURLKey(imported.article.canonicalURL) == canonical),
+              UUID(uuidString: imported.id) != nil else { throw URLError(.cannotDecodeContentData) }
+        let itemURL = api.appendingPathComponent("items").appendingPathComponent(imported.id)
+        let bodyData = try await response(URLRequest(url: itemURL.appendingPathComponent("content")), statuses: [200])
+        let body = try decoder.decode(ArticleContentPayload.self, from: bodyData)
+        guard DiscoverQueueSaveReceipt.matchesReadableBody(imported, content: body)
+        else { throw URLError(.cannotDecodeContentData) }
+
+        let committed: LibraryItemDTO
+        if imported.state == .queue {
+            committed = imported
+        } else {
+            var requeue = URLRequest(url: itemURL)
+            requeue.httpMethod = "PATCH"
+            requeue.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            requeue.httpBody = try encoder.encode(UpdateLibraryItemPatch(state: .queue))
+            let movedData = try await response(requeue, statuses: [200])
+            committed = try decoder.decode(LibraryItemDTO.self, from: movedData)
+        }
+        guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
+        guard committed.id == imported.id, committed.state == .queue,
+              DiscoverQueueSaveReceipt.matchesArticle(committed,
+                  canonicalMatches: Self.normalizedCanonicalURLKey(committed.article.canonicalURL) == canonical),
+              DiscoverQueueSaveReceipt.matchesReadableBody(committed, content: body)
+        else { throw URLError(.cannotDecodeContentData) }
+
+        clearConfirmedDiscoverRowsAfterSessionChange()
+        confirmedDiscoverQueueLease = lease
+        let item = makeViewModel(from: committed, blocks: body.blocks)
+        confirmedDiscoverQueueItemIDs.insert(item.id)
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items[index] = item
+        } else {
+            items.insert(item, at: 0)
+        }
+        sendDiscoverSignal(itemURL: card.canonicalURL, signal: "save", section: section)
     }
 
     private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {

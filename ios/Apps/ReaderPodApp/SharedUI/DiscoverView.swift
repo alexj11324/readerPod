@@ -30,6 +30,7 @@ public struct DiscoverView: View {
 
     @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var failedCoverCardIDs: Set<String> = []
+    @State private var savingDiscoverCardIDs: Set<String> = []
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
     @State private var feedbackToastMessage: String? = nil
@@ -356,8 +357,26 @@ public struct DiscoverView: View {
             targetLanguage: store.languagePreferences.preferredReadLanguage,
             onOpen: { openCard(card, section: sectionSlug) },
             onSave: {
-                let saved = store.toggleDiscoverCardInQueue(card, section: sectionSlug, suppressBanner: true)
-                showFeedbackToast(saved ? "Saved to Queue" : "Removed from Queue")
+                guard let lease = LiveServicesManager.productReadLease,
+                      !savingDiscoverCardIDs.contains(card.id) else { return }
+                if store.removeQueuedDiscoverCard(card) {
+                    showFeedbackToast("Removed from Queue")
+                    return
+                }
+                savingDiscoverCardIDs.insert(card.id)
+                Task {
+                    defer { savingDiscoverCardIDs.remove(card.id) }
+                    do {
+                        try await store.confirmDiscoverCardSave(card, section: sectionSlug, expectedLease: lease)
+                        guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
+                        showFeedbackToast("Saved to Queue")
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard LiveServicesManager.productReadLease == lease, !Task.isCancelled else { return }
+                        showFeedbackToast("Couldn’t confirm the Queue save. Please try again.")
+                    }
+                }
             },
             onToggleOriginal: { toggleOriginalReveal(for: card.id) },
             onLike: { recordPositiveFeedback(for: card, section: sectionSlug) },
