@@ -48,6 +48,10 @@ public enum ReaderPodLocalStorage: Equatable, Sendable {
         self == .development ? nil : "app.readerpod.ios.clerk.production"
     }
 
+    public var spotlightIndexName: String? {
+        self == .development ? nil : "ReaderPod Production"
+    }
+
     public var integrationCredentialServiceName: String {
         self == .development ? "app.readerpod.integrations" : "app.readerpod.integrations.production"
     }

@@ -23,6 +23,8 @@ struct LocalStorageEnvironmentTests {
         #expect(development.directoryName == "ReaderPod")
         #expect(development.integrationCredentialServiceName == "app.readerpod.integrations")
         #expect(production.integrationCredentialServiceName != development.integrationCredentialServiceName)
+        #expect(development.spotlightIndexName == nil)
+        #expect(production.spotlightIndexName == "ReaderPod Production")
         #expect(development.clerkKeychainServiceName == nil)
         #expect(production.clerkKeychainServiceName == "app.readerpod.ios.clerk.production")
         #expect(production.gmailSessionExpiredDefaultsKey != development.gmailSessionExpiredDefaultsKey)
