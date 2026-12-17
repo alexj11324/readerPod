@@ -1008,14 +1008,15 @@ public final class ReaderPodAppStore {
     // A signed product flush never selects unowned legacy ordinary intents.
     private func flushOwnedOrdinaryImports() async -> OfflineFlushReport {
         guard let database, let session = OrdinaryImportSession(database: database),
-              ordinaryFlushLease == nil else { return OfflineFlushReport() }
+              ordinaryFlushLease != session.lease else { return OfflineFlushReport() }
         ordinaryFlushLease = session.lease
-        defer { ordinaryFlushLease = nil }
+        defer { if ordinaryFlushLease == session.lease { ordinaryFlushLease = nil } }
         var received: [ImportResponseDTO] = []
         var deferred: [String] = []
-        let pending = (try? session.pending()) ?? []
-        for row in pending {
-            guard session.isCurrent else { break }
+        var attemptedKeys: Set<String> = []
+        while session.isCurrent,
+              let row = (try? session.pending())?.first(where: { !attemptedKeys.contains($0.idempotencyKey) }) {
+            attemptedKeys.insert(row.idempotencyKey)
             do {
                 let response = try await session.submit(row)
                 guard try session.recordReceipt(response, for: row) else { break }
@@ -1290,7 +1291,7 @@ public final class ReaderPodAppStore {
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
             accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
             fallbackReason: nil,
-            importStatus: "queued",
+            importStatus: usesOwnedOrdinaryImport ? "pending_account_sync" : "queued",
             estimatedMinutes: isPaywallHandoffHost ? 1 : 5,
             publishedAt: nil,
             savedAt: Date(),
