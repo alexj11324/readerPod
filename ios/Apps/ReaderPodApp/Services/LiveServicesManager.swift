@@ -92,6 +92,7 @@ public enum LiveServicesManager {
     public enum AccountActionError: LocalizedError {
         case notConfigured
         case notSignedIn
+        case signInIncomplete
 
         public var errorDescription: String? {
             switch self {
@@ -99,6 +100,8 @@ public enum LiveServicesManager {
                 return "Authentication is not configured in this build yet."
             case .notSignedIn:
                 return "You must be signed in to manage this account."
+            case .signInIncomplete:
+                return "Sign-in wasn’t completed. Please try again."
             }
         }
     }
@@ -555,78 +558,57 @@ public enum LiveServicesManager {
         await syncAuthenticatedIdentity()
     }
 
-    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
+    /// Returns false on cancellation. A completed Clerk session is required for success.
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
-        configureIfNeeded()
-        if reauthenticate {
-            if isClerkConfigured && Clerk.shared.user != nil {
-                try? await Clerk.shared.auth.signOut()
-            }
-        } else if Clerk.shared.user != nil {
-            await syncAuthenticatedIdentity()
-            return true
-        }
-        do {
-            _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-            await syncAuthenticatedIdentity()
-            return true
-        } catch {
-            if isUserCancelledAuthError(error) {
-                return false
-            }
-            if isAlreadySignedInError(error) {
-                if reauthenticate {
-                    try? await Clerk.shared.auth.signOut()
-                    do {
-                        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-                        await syncAuthenticatedIdentity()
-                        return true
-                    } catch {
-                        if isUserCancelledAuthError(error) { return false }
-                        throw error
-                    }
-                }
-                await syncAuthenticatedIdentity()
-                return true
-            }
-            throw error
+        try await signInWithProvider(reauthenticate: reauthenticate) {
+            try await Clerk.shared.auth.signInWithOAuth(provider: .google)
         }
     }
 
-    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithApple(reauthenticate: Bool = false) async throws -> Bool {
-        configureIfNeeded()
-        if reauthenticate {
-            if isClerkConfigured && Clerk.shared.user != nil {
-                try? await Clerk.shared.auth.signOut()
-            }
-        } else if Clerk.shared.user != nil {
-            await syncAuthenticatedIdentity()
-            return true
+        try await signInWithProvider(reauthenticate: reauthenticate) {
+            try await Clerk.shared.auth.signInWithApple()
         }
+    }
+
+    private static func signInWithProvider(
+        reauthenticate: Bool,
+        authenticate: @MainActor () async throws -> TransferFlowResult
+    ) async throws -> Bool {
+        configureIfNeeded()
+        guard isClerkConfigured else { throw AccountActionError.notConfigured }
         do {
-            _ = try await Clerk.shared.auth.signInWithApple()
+            try Task.checkCancellation()
+            let lease: ProductReadLease
+            if !reauthenticate, let existing = productReadLease {
+                lease = existing
+            } else {
+                if reauthenticate, Clerk.shared.session != nil {
+                    try await Clerk.shared.auth.signOut()
+                    try Task.checkCancellation()
+                }
+                let result = try await authenticate()
+                try Task.checkCancellation()
+                let createdSessionID: String?
+                switch result {
+                case .signIn(let signIn):
+                    createdSessionID = signIn.status == .complete ? signIn.createdSessionId : nil
+                case .signUp(let signUp):
+                    createdSessionID = signUp.status == .complete ? signUp.createdSessionId : nil
+                @unknown default:
+                    createdSessionID = nil
+                }
+                guard let active = productReadLease, active.session == createdSessionID else {
+                    throw AccountActionError.signInIncomplete
+                }
+                lease = active
+            }
             await syncAuthenticatedIdentity()
+            try Task.checkCancellation()
+            guard productReadLease == lease else { throw AccountActionError.signInIncomplete }
             return true
         } catch {
-            if isUserCancelledAuthError(error) {
-                return false
-            }
-            if isAlreadySignedInError(error) {
-                if reauthenticate {
-                    try? await Clerk.shared.auth.signOut()
-                    do {
-                        _ = try await Clerk.shared.auth.signInWithApple()
-                        await syncAuthenticatedIdentity()
-                        return true
-                    } catch {
-                        if isUserCancelledAuthError(error) { return false }
-                        throw error
-                    }
-                }
-                await syncAuthenticatedIdentity()
-                return true
-            }
+            if isUserCancelledAuthError(error) { return false }
             throw error
         }
     }
