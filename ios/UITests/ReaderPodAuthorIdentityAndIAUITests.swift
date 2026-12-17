@@ -1,4 +1,7 @@
 import XCTest
+#if targetEnvironment(simulator)
+import Darwin
+#endif
 
 /// Deterministic E2E UI verification for Issues #12 (Author Identity & 4-Class Avatars)
 /// and #48 (Inbox / Following / Add Sources IA Convergence).
@@ -24,6 +27,10 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     @MainActor
     func testInboxDirectOneTapAddSources_AndTabSeparation_AndCleanDismiss() throws {
         app.launchArguments = ["--acceptance-screen", "inbox"]
+        #if targetEnvironment(simulator)
+        let witness = AddSourcesRunnerWitness(app: app, route: "inbox-direct")
+        defer { witness.stop() }
+        #endif
         app.launch()
 
         let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
@@ -33,10 +40,16 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
         // 1-tap + directly enters unified Add Sources without forcing detour through Following
         addBtn.tap()
+        #if targetEnvironment(simulator)
+        captureBeforeStrictPicker(witness)
+        #endif
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
         XCTAssertTrue(tabPicker.waitForExistence(timeout: 6), "Unified Add Sources sheet must open directly from Inbox +")
+        #if targetEnvironment(simulator)
+        witness.mark("strict-picker-returned")
+        #endif
         XCTAssertTrue(doneBtn.waitForExistence(timeout: 4), "Unified Add Sources sheet must provide a clear Done button")
 
         // Switch to Newsletters tab and confirm Gmail Connection + Email Forwarding are present in-sheet
@@ -60,6 +73,10 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     @MainActor
     func testInboxToFollowingPush_AndSharedAddSourcesSheet() throws {
         app.launchArguments = ["--acceptance-screen", "inbox"]
+        #if targetEnvironment(simulator)
+        let witness = AddSourcesRunnerWitness(app: app, route: "inbox-following")
+        defer { witness.stop() }
+        #endif
         app.launch()
 
         let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
@@ -71,9 +88,15 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
         // Following + opens the EXACT SAME unified Add Sources sheet
         followingAddBtn.tap()
+        #if targetEnvironment(simulator)
+        captureBeforeStrictPicker(witness)
+        #endif
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
         XCTAssertTrue(tabPicker.waitForExistence(timeout: 6), "Following + must open the unified Add Sources sheet")
+        #if targetEnvironment(simulator)
+        witness.mark("strict-picker-returned")
+        #endif
 
         doneBtn.tap()
         XCTAssertTrue(followingAddBtn.waitForExistence(timeout: 5), "Dismissing Add Sources from Following must return cleanly to Following")
@@ -82,10 +105,20 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     @MainActor
     func testAddSourcesWriterSelectionOpensAuthorDetail_AndPassesAccessibilityAudit() throws {
         app.launchArguments = ["--acceptance-screen", "add_sources"]
+        #if targetEnvironment(simulator)
+        let witness = AddSourcesRunnerWitness(app: app, route: "writers-direct")
+        defer { witness.stop() }
+        #endif
         app.launch()
+        #if targetEnvironment(simulator)
+        captureBeforeStrictPicker(witness)
+        #endif
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         XCTAssertTrue(tabPicker.waitForExistence(timeout: 8))
+        #if targetEnvironment(simulator)
+        witness.mark("strict-picker-returned")
+        #endif
 
         // Tap an Atlantic writer card (Annie Lowrey -> canonical author_id) and confirm AuthorDetailView opens
         let annieCard = app.buttons["addSources.writerCard.8df202c2-0637-5d5e-b30d-9c378744d786"].firstMatch
@@ -99,4 +132,65 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
+
+    #if targetEnvironment(simulator)
+    @MainActor
+    private func captureBeforeStrictPicker(_ witness: AddSourcesRunnerWitness) {
+        witness.mark("screen-capture-begin")
+        // The screen, not an accessibility-element screenshot or debug hierarchy.
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = "Add Sources before strict picker query"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        witness.mark("strict-picker-begin")
+    }
+    #endif
+
 }
+
+
+#if targetEnvironment(simulator)
+/// Observe the app on a runner queue independent from the blocked XCTest query.
+private final class AddSourcesRunnerWitness {
+    private let route: String
+    private var tokens: [Int32] = []
+
+    @MainActor
+    init(app: XCUIApplication, route: String) {
+        self.route = route
+        let nonce = UUID().uuidString
+        let prefix = "app.readerpod.test.addsources." + nonce.lowercased()
+        let queue = DispatchQueue(label: "app.readerpod.tests.addsources.witness")
+        for event in ["runner-probe", "root-appeared", "surface-appeared", "hydrate-begin", "hydrate-finished", "main-beat"] {
+            var token: Int32 = 0
+            let status = (prefix + "." + event).withCString { name in
+                notify_register_dispatch(name, &token, queue) { _ in
+                    Self.write(route: route, event: event)
+                }
+            }
+            if status == 0 { tokens.append(token) }
+            else { Self.write(route: route, event: "registration-failed:" + event) }
+        }
+        mark("runner-registered")
+        _ = (prefix + ".runner-probe").withCString { notify_post($0) }
+        app.launchEnvironment["READERPOD_TEST_ADD_SOURCES_HEARTBEAT"] = nonce
+    }
+
+    func mark(_ event: String) {
+        Self.write(route: route, event: event)
+    }
+
+    func stop() {
+        mark("runner-finished")
+        for token in tokens { _ = notify_cancel(token) }
+        tokens.removeAll()
+    }
+
+    nonisolated private static func write(route: String, event: String) {
+        // Fixed event labels and monotonic time only; no user data, request, or nonce.
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let line = "READERPOD_ADD_SOURCES_WITNESS route=\(route) event=\(event) uptime=\(uptime)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
+}
+#endif
