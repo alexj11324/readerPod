@@ -437,6 +437,7 @@ public final class ReaderPodAppStore {
         audioPlayer.stop()
         dismissUndo()
         await LiveServicesManager.signOut()
+        if let current = LiveServicesManager.productReadLease, current.subject != previousAccountID { return }
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
@@ -449,11 +450,16 @@ public final class ReaderPodAppStore {
                 isSpotlightIndexingEnabled: false,
                 includePrivateNewslettersAndDocs: false
             ),
-            activeAccountID: nil,
+            activeAccountID: previousAccountID,
             isAuthorized: false,
             currentCandidates: []
-        )
-        _ = await spotlightIndexService.handleSignOut(previousAccountID: previousAccountID)
+        ) { LiveServicesManager.productReadLease == nil }
+        if let previousDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: previousAccountID) {
+            _ = await spotlightIndexService.clearIndexedDomain(previousDomain) {
+                LiveServicesManager.productReadLease?.subject != previousAccountID
+            }
+        }
+        if LiveServicesManager.productReadLease != nil { return }
         try? database?.wipeAllTables()
         items = []
         subscriptions = []

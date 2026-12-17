@@ -45,7 +45,9 @@ public extension ReaderPodAppStore {
         let service = spotlightIndexService
         return Task { [weak self] in
             guard self?.currentSpotlightLease == lease else { return }
-            await service.enqueueArticleBatch(candidates, accountID: lease.subject, isAuthorized: true)
+            _ = await service.indexVerifiedLibrary(candidates, accountID: lease.subject) { [weak self] in
+                self?.currentSpotlightLease == lease
+            }
         }
     }
 
@@ -80,14 +82,17 @@ public extension ReaderPodAppStore {
             isSpotlightIndexingEnabled: enabled,
             includePrivateNewslettersAndDocs: resolvedIncludePrivate
         )
+        let lease = currentSpotlightLease
+        let accountID = activeSpotlightAccountID
         let candidates = currentSpotlightItems.map(CoreSpotlightIndexService.makeCandidate(from:))
         let report = await spotlightIndexService.updateSettings(
-            newSettings,
-            activeAccountID: activeSpotlightAccountID,
-            isAuthorized: isAuthorizedForSpotlight,
-            currentCandidates: candidates
-        )
+            newSettings, activeAccountID: accountID, isAuthorized: lease != nil, currentCandidates: candidates
+        ) { [weak self] in
+            guard let self else { return false }
+            return self.currentSpotlightLease == lease && self.activeSpotlightAccountID == accountID
+        }
 
+        guard currentSpotlightLease == lease, activeSpotlightAccountID == accountID else { return report }
         if !enabled {
             spotlightStatusMessage = report.isAvailable
                 ? "Spotlight index cleared."
@@ -116,11 +121,12 @@ public extension ReaderPodAppStore {
             isUpdatingSpotlightIndex = activeSpotlightOperationCount > 0
         }
 
-        let report = await spotlightIndexService.handleCacheCleared(
-            activeAccountID: activeSpotlightAccountID,
-            isAuthorized: isAuthorizedForSpotlight,
-            rebuildCandidates: []
-        )
+        guard let lease = currentSpotlightLease,
+              let domain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: lease.subject) else { return .empty }
+        let report = await spotlightIndexService.clearIndexedDomain(domain) { [weak self] in
+            self?.currentSpotlightLease == lease
+        }
+        guard currentSpotlightLease == lease else { return report }
         spotlightStatusMessage = report.isAvailable
             ? "Spotlight index cleared. In-app search is unchanged."
             : "Spotlight indexing is unavailable on this device."
@@ -150,59 +156,39 @@ public extension ReaderPodAppStore {
         let cleaned = canonicalIDs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty, let lease = currentSpotlightLease,
+              let domain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: lease.subject) else { return }
         let service = spotlightIndexService
-        Task {
-            _ = await service.deleteArticles(canonicalIDs: cleaned)
+        Task { [weak self] in
+            await service.deleteVerifiedArticles(cleaned, domain: domain) { [weak self] in
+                self?.currentSpotlightLease == lease
+            }
         }
     }
 
     internal func scheduleSpotlightCacheClear() {
-        let accountID = activeSpotlightAccountID
-        let authorized = isAuthorizedForSpotlight
+        guard let lease = currentSpotlightLease,
+              let domain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: lease.subject) else { return }
         let service = spotlightIndexService
-        Task {
-            _ = await service.handleCacheCleared(
-                activeAccountID: accountID,
-                isAuthorized: authorized,
-                rebuildCandidates: []
-            )
+        Task { [weak self] in
+            _ = await service.clearIndexedDomain(domain) { [weak self] in self?.currentSpotlightLease == lease }
         }
     }
 
     internal func scheduleSpotlightAccountDeletion(previousAccountID: String?) {
-        lastReconciledSpotlightAccountID = nil
-        spotlightPreferenceMutationVersion &+= 1
-        isSpotlightIndexingEnabled = false
-        includePrivateSpotlightContent = false
-        spotlightStatusMessage = nil
+        guard let domain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: previousAccountID) else { return }
         let service = spotlightIndexService
-        Task {
-            _ = await service.updateSettings(
-                SpotlightPrivacySettings(
-                    isSpotlightIndexingEnabled: false,
-                    includePrivateNewslettersAndDocs: false
-                ),
-                activeAccountID: nil,
-                isAuthorized: false,
-                currentCandidates: []
-            )
-            _ = await service.handleAccountDeletion(previousAccountID: previousAccountID)
-        }
+        Task { _ = await service.clearIndexedDomain(domain) }
     }
 
     internal func scheduleSpotlightEntitlementRevoked(
         affectedCanonicalIDs: [String],
         clearEntireAccountDomain: Bool = false
     ) {
-        let accountID = activeSpotlightAccountID
-        let service = spotlightIndexService
-        Task {
-            _ = await service.handleEntitlementRevoked(
-                affectedCanonicalIDs: affectedCanonicalIDs,
-                clearEntireAccountDomain: clearEntireAccountDomain,
-                accountID: accountID
-            )
+        if clearEntireAccountDomain {
+            scheduleSpotlightCacheClear()
+        } else {
+            scheduleSpotlightDelete(canonicalIDs: affectedCanonicalIDs)
         }
     }
 
@@ -221,22 +207,24 @@ public extension ReaderPodAppStore {
 
         guard isAuthorized, let currentAccountID else {
             return Task {
-                if previousAccountID != nil {
-                    _ = await service.handleSignOut(previousAccountID: previousAccountID)
-                } else if await service.currentIndexedDomainIdentifier() != nil {
-                    _ = await service.handleSignOut(previousAccountID: nil)
+                if let priorDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: previousAccountID) {
+                    _ = await service.clearIndexedDomain(priorDomain)
+                } else if let persistedDomain = await service.currentIndexedDomainIdentifier(),
+                          activeSpotlightAccountID == nil {
+                    _ = await service.clearIndexedDomain(persistedDomain) { [weak self] in
+                        self?.activeSpotlightAccountID == nil
+                    }
                 }
             }
         }
 
         if let previousAccountID, previousAccountID != currentAccountID {
             return Task {
-                _ = await service.handleAccountSwitch(
-                    previousAccountID: previousAccountID,
-                    newAccountID: currentAccountID,
-                    isAuthorized: true,
-                    newCandidates: []
-                )
+                if let previousDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: previousAccountID) {
+                    _ = await service.clearIndexedDomain(previousDomain) { [weak self] in
+                        self?.activeSpotlightAccountID != previousAccountID
+                    }
+                }
             }
         }
 
@@ -245,12 +233,9 @@ public extension ReaderPodAppStore {
             let persistedDomain = await service.currentIndexedDomainIdentifier()
             let expectedDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: currentAccountID)
             if let persistedDomain, persistedDomain != expectedDomain {
-                _ = await service.handleAccountSwitch(
-                    previousAccountID: nil,
-                    newAccountID: currentAccountID,
-                    isAuthorized: true,
-                    newCandidates: []
-                )
+                _ = await service.clearIndexedDomain(persistedDomain) { [weak self] in
+                    self?.activeSpotlightAccountID == currentAccountID
+                }
             }
             // Keep an existing matching index, but never build from a scope-less startup cache.
         }
@@ -274,16 +259,23 @@ public extension ReaderPodAppStore {
                 .deny(.articleNotAuthorizedOrMissing), fallbackStaleIdentifier: nil
             )
         }
+        let scoped = SpotlightSystemItemKey.decode(identifier)
+        if isAuthorizedForSpotlight {
+            guard let scoped,
+                  scoped.domain == CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: activeSpotlightAccountID) else {
+                return .denied(reason: .accountMismatch, staleSpotlightIdentifier: nil)
+            }
+        }
         let authorizedIDs = SpotlightActivityRouter.authorizedArticleIdentifiers(from: currentSpotlightItems)
-
         let decision = policy.evaluateOpenRequest(
-            identifier: identifier,
+            identifier: scoped?.articleIdentifier ?? identifier,
             currentAccountID: activeSpotlightAccountID,
             isAuthorized: isAuthorizedForSpotlight,
             indexedDomainIdentifier: indexedDomain,
             authorizedArticleIDs: authorizedIDs
         )
-        return await applySpotlightOpenDecision(decision, fallbackStaleIdentifier: identifier)
+        // Only an exact scoped browser result may trigger physical cleanup.
+        return await applySpotlightOpenDecision(decision, fallbackStaleIdentifier: scoped == nil ? nil : identifier)
     }
 
     /// Routes an incoming `readerpod://article/<id>` URL using the exact same fail-closed authorization gate.
@@ -309,10 +301,12 @@ public extension ReaderPodAppStore {
         case .openArticle(let articleID, let deepLinkURL):
             return await applySpotlightOpenDecision(
                 .allow(articleID: articleID, deepLinkURL: deepLinkURL),
-                fallbackStaleIdentifier: CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID)
+                fallbackStaleIdentifier: nil
             )
         case .denied(let reason, let staleID):
-            return await applySpotlightOpenDecision(.deny(reason), fallbackStaleIdentifier: staleID)
+            // A URL has no Spotlight provenance; it must not remove an index entry.
+            _ = await applySpotlightOpenDecision(.deny(reason), fallbackStaleIdentifier: nil)
+            return .denied(reason: reason, staleSpotlightIdentifier: staleID)
         case .notHandled:
             return .notHandled
         }
@@ -328,7 +322,7 @@ public extension ReaderPodAppStore {
             guard let matchedItemID = SpotlightActivityRouter.resolveLibraryItemID(for: articleID, in: owned),
                   let confirmed = owned.first(where: { $0.id == matchedItemID }),
                   items.contains(where: { $0.id == matchedItemID && $0.articleID == confirmed.articleID }) else {
-                if let stale = fallbackStaleIdentifier ?? CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID) {
+                if let stale = fallbackStaleIdentifier {
                     await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
                 }
                 bannerMessage = "This article is no longer available in your library."

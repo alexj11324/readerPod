@@ -315,7 +315,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         }
 
         let searchableItem = SystemSpotlightIndexClient.makeSearchableItem(from: doc)
-        XCTAssertEqual(searchableItem.uniqueIdentifier, "article:art-42")
+        XCTAssertEqual(searchableItem.uniqueIdentifier,
+                       SpotlightSystemItemKey.encode("article:art-42", domain: doc.domainIdentifier))
         XCTAssertTrue(searchableItem.domainIdentifier?.hasPrefix("app.readerpod.spotlight.") == true)
         XCTAssertFalse(searchableItem.domainIdentifier?.localizedCaseInsensitiveContains("alice") == true)
         XCTAssertEqual(searchableItem.attributeSet.title, "Understanding Apple Core Spotlight")
@@ -624,7 +625,10 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         )
 
         // 4. Authorized Spotlight continuation & readerpod://article/<id> route into store.selectedArticleID.
-        let openResult = await store.handleSpotlightIdentifier("article:art-fts-1")
+        let alphaDomain = try XCTUnwrap(CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: alpha.subject))
+        let betaDomain = try XCTUnwrap(CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: beta.subject))
+        let alphaResultID = SpotlightSystemItemKey.encode("article:art-fts-1", domain: alphaDomain)
+        let openResult = await store.handleSpotlightIdentifier(alphaResultID)
         XCTAssertEqual(
             openResult,
             .openArticle(
@@ -644,7 +648,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             .denied(reason: .accountMismatch, staleSpotlightIdentifier: "article:art-fts-1")
         )
         XCTAssertNil(store.selectedArticleID)
-        XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
+        // An ordinary URL must not prune an index result with no Spotlight provenance.
+        XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
 
         // Real reconciliation of warm A data on a direct switch and when the
         // first active B launch sees the old persisted A Spotlight domain.
@@ -655,15 +660,12 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
                 isAuthorized: true
             )
             XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
-            let deletesBefore = client.snapshot().deleteAllCallCount
             let replacement = try XCTUnwrap(store.scheduleSpotlightAccountReconciliation(
                 previousAccountID: previous, currentAccountID: "acct-beta", isAuthorized: true
             ))
             await replacement.value
             let replacementReport = await service.lastReport()
-            XCTAssertGreaterThan(client.snapshot().deleteAllCallCount, deletesBefore,
-                                 "The real replacement transition must run")
-            XCTAssertTrue(replacementReport.didDeleteAll)
+            XCTAssertEqual(replacementReport.deletedDomainsCount, 1)
             XCTAssertEqual(replacementReport.indexedItemsCount, 0,
                            "A local row is not proof that the newly active account owns it")
             XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
@@ -700,6 +702,10 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             id: "lib-beta", articleID: "art-beta", canonicalURL: "https://example.org/beta",
             sourceDomain: "example.org", title: "Beta Article", accessState: "public_full", importStatus: "ready"
         ))
+        try betaDB.upsert(LocalLibraryRecord(
+            id: "lib-beta-shared", articleID: "art-fts-1", canonicalURL: "https://example.org/sqlite-fts5-architecture",
+            sourceDomain: "example.org", title: "Beta's saved copy", accessState: "public_full", importStatus: "ready"
+        ))
         let betaStore = ReaderPodAppStore(
             database: betaDB, seedItems: [], apiBaseURL: nil, overrideOnboardingCompleted: true,
             spotlightIndexService: service, spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
@@ -717,13 +723,24 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         await matching.value
         XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-beta"])
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
-        let betaOpen = await betaStore.handleSpotlightIdentifier("article:art-beta")
+        let betaResultID = SpotlightSystemItemKey.encode("article:art-beta", domain: betaDomain)
+        let betaOpen = await betaStore.handleSpotlightIdentifier(betaResultID)
         XCTAssertEqual(betaOpen, .openArticle(
             articleID: "lib-beta", deepLinkURL: try XCTUnwrap(URL(string: "readerpod://article/art-beta"))
         ))
 
+        betaStore.selectedArticleID = nil
+        let oldAResult = await betaStore.handleSpotlightIdentifier(alphaResultID)
+        XCTAssertEqual(oldAResult, .denied(reason: .accountMismatch, staleSpotlightIdentifier: nil))
+        XCTAssertNil(betaStore.selectedArticleID)
+        let sharedBResult = SpotlightSystemItemKey.encode("article:art-fts-1", domain: betaDomain)
+        let sharedOpen = await betaStore.handleSpotlightIdentifier(sharedBResult)
+        XCTAssertEqual(sharedOpen, .openArticle(articleID: "lib-beta-shared",
+            deepLinkURL: try XCTUnwrap(URL(string: "readerpod://article/art-fts-1"))))
+
         // Restore acct-alpha & re-index for delete / clear / signOut checks.
         activeAccount.withLock { $0 = "acct-alpha" }
+        store.acceptSpotlightOwnedItems(store.items, for: alpha)
         _ = await service.reindexLibrary(
             candidates: store.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
             accountID: "acct-alpha",
@@ -743,7 +760,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         // 7. Clear Spotlight Index wipes Spotlight while GRDB FTS5 search remains 100% intact!
         let clearReport = await store.clearSpotlightIndex()
-        XCTAssertTrue(clearReport.didDeleteAll)
+        XCTAssertEqual(clearReport.deletedDomainsCount, 1)
         XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
         XCTAssertEqual(store.searchResults(for: "FTS5").map(\.id), ["lib-fts-1"])
 
@@ -758,7 +775,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         let signedOutTap = await store.handleSpotlightIdentifier("article:art-fts-1")
         XCTAssertEqual(
             signedOutTap,
-            .denied(reason: .unauthenticated, staleSpotlightIdentifier: "article:art-fts-1")
+            .denied(reason: .unauthenticated, staleSpotlightIdentifier: nil)
         )
         XCTAssertNil(store.selectedArticleID)
     }
@@ -776,6 +793,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             }
 
             private let state = Mutex(State())
+            private let scoped: Bool
+            init(scoped: Bool = false) { self.scoped = scoped }
             var isIndexingAvailable: Bool { true }
 
             func waitUntilFirstBatchSuspended() async {
@@ -823,7 +842,10 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
                 }
                 state.withLock { s in
                     for doc in documents {
-                        s.activeDocumentsByID[doc.uniqueIdentifier] = doc
+                        let key = scoped
+                            ? SpotlightSystemItemKey.encode(doc.uniqueIdentifier, domain: doc.domainIdentifier)
+                            : doc.uniqueIdentifier
+                        s.activeDocumentsByID[key] = doc
                     }
                 }
             }
@@ -834,6 +856,14 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
                         s.activeDocumentsByID.removeValue(forKey: id)
                     }
                 }
+            }
+
+            func deleteDocuments(_ documents: [SpotlightIndexDocument]) async throws {
+                let keys = documents.map { doc in
+                    scoped ? SpotlightSystemItemKey.encode(doc.uniqueIdentifier, domain: doc.domainIdentifier)
+                        : doc.uniqueIdentifier
+                }
+                try await deleteItems(withIdentifiers: keys)
             }
 
             func deleteItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
@@ -902,13 +932,48 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         // ONLY pub-keep may remain; neither deleted item nor private newsletter may resurrect!
         XCTAssertEqual(client.activeIDs(), ["article:pub-keep"])
+
+        // A and B both save the same article. Finish B's queued index operation before
+        // releasing the suspended A operation; A cleanup must not erase B.
+        let scoped = SuspendingSpotlightClient(scoped: true)
+        let scopedService = CoreSpotlightIndexService(client: scoped, settingsStore: InMemorySpotlightSettingsStore(
+            settings: SpotlightPrivacySettings(isSpotlightIndexingEnabled: true, includePrivateNewslettersAndDocs: false)
+        ))
+        let active = OSAllocatedUnfairLock(initialState: "acct-A")
+        let shared = [makeCandidate(id: "shared", articleID: "shared", title: "Shared Article")]
+        let aWrite = Task {
+            await scopedService.indexVerifiedLibrary(shared, accountID: "acct-A") {
+                active.withLock { $0 == "acct-A" }
+            }
+        }
+        await scoped.waitUntilFirstBatchSuspended()
+        active.withLock { $0 = "acct-B" }
+        if let oldDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: "acct-A") {
+            _ = await scopedService.clearIndexedDomain(oldDomain)
+        }
+        let staleQueued = await scopedService.indexVerifiedLibrary(shared, accountID: "acct-A") {
+            active.withLock { $0 == "acct-A" }
+        }
+        XCTAssertEqual(staleQueued.indexedItemsCount, 0)
+        let bWrite = await scopedService.indexVerifiedLibrary(shared, accountID: "acct-B") {
+            active.withLock { $0 == "acct-B" }
+        }
+        XCTAssertEqual(bWrite.indexedItemsCount, 1)
+        scoped.releaseFirstBatch()
+        let completedA = await aWrite.value
+        XCTAssertEqual(completedA.indexedItemsCount, 0)
+        let betaDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: "acct-B") ?? ""
+        XCTAssertEqual(scoped.activeIDs(), [SpotlightSystemItemKey.encode("article:shared", domain: betaDomain)])
     }
 
     func testBoundedSpotlightXPCTimeoutPreventsIndefiniteStallAndDoubleResume() async throws {
         // 1. Hung XPC callback times out cleanly and late callback firing afterwards is safely ignored.
         let lateCallback = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
+        let lateCleanupCount = OSAllocatedUnfairLock(initialState: 0)
         do {
-            try await SystemSpotlightIndexClient.runWithBoundedTimeout(.milliseconds(25)) { finish in
+            try await SystemSpotlightIndexClient.runWithBoundedTimeout(.milliseconds(25), onLateSuccess: {
+                lateCleanupCount.withLock { $0 += 1 }
+            }) { finish in
                 lateCallback.withLock { $0 = finish }
             }
             XCTFail("Expected hung Spotlight XPC operation to throw SpotlightClientError.timedOut")
@@ -918,6 +983,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         // Invoking the late callback after timeout must be a safe no-op (no double-resume crash).
         let finishAfterTimeout = lateCallback.withLock { $0 }
         finishAfterTimeout?(nil)
+        finishAfterTimeout?(nil)
+        XCTAssertEqual(lateCleanupCount.withLock { $0 }, 1)
 
         // 2. Normal fast XPC completion succeeds without throwing.
         try await SystemSpotlightIndexClient.runWithBoundedTimeout(.seconds(2)) { finish in

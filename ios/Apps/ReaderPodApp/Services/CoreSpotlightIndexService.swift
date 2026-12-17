@@ -20,6 +20,37 @@ public protocol SpotlightIndexClient: Sendable {
     func deleteItems(withIdentifiers identifiers: [String]) async throws
     func deleteItems(withDomainIdentifiers domainIdentifiers: [String]) async throws
     func deleteAllItems() async throws
+    func deleteDocuments(_ documents: [SpotlightIndexDocument]) async throws
+    func deleteScopedItems(_ identifiers: [String], domain: String) async throws
+}
+
+public extension SpotlightIndexClient {
+    func deleteDocuments(_ documents: [SpotlightIndexDocument]) async throws {
+        try await deleteItems(withIdentifiers: documents.map(\.uniqueIdentifier))
+    }
+
+    func deleteScopedItems(_ identifiers: [String], domain: String) async throws {
+        try await deleteItems(withIdentifiers: identifiers)
+    }
+}
+
+/// The system key is distinct from the stable article identifier and does not contain a raw account ID.
+enum SpotlightSystemItemKey {
+    static let prefix = "readerpod-spotlight-v2:"
+
+    static func encode(_ articleIdentifier: String, domain: String) -> String {
+        prefix + domain + ":" + articleIdentifier
+    }
+
+    static func decode(_ key: String) -> (domain: String, articleIdentifier: String)? {
+        guard key.hasPrefix(prefix) else { return nil }
+        let parts = key.dropFirst(prefix.count).split(separator: ":", maxSplits: 1)
+        guard parts.count == 2,
+              CoreSpotlightIndexingPolicy.canonicalArticleID(fromSpotlightIdentifier: String(parts[1])) != nil else {
+            return nil
+        }
+        return (String(parts[0]), String(parts[1]))
+    }
 }
 
 /// Error surfaced when an on-device Core Spotlight XPC call stalls past its bounded budget.
@@ -49,7 +80,12 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public func indexDocuments(_ documents: [SpotlightIndexDocument]) async throws {
         #if canImport(CoreSpotlight) && canImport(UniformTypeIdentifiers)
         guard isIndexingAvailable, !documents.isEmpty else { return }
-        try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
+        let submittedKeys = documents.map {
+            SpotlightSystemItemKey.encode($0.uniqueIdentifier, domain: $0.domainIdentifier)
+        }
+        try await Self.runWithBoundedTimeout(xpcTimeout, onLateSuccess: {
+            CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: submittedKeys) { _ in }
+        }) { finish in
             let searchableItems = documents.map(Self.makeSearchableItem(from:))
             CSSearchableIndex.default().indexSearchableItems(searchableItems) { error in
                 finish(error)
@@ -67,6 +103,19 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
             }
         }
         #endif
+    }
+
+    public func deleteDocuments(_ documents: [SpotlightIndexDocument]) async throws {
+        try await deleteItems(withIdentifiers: documents.map {
+            SpotlightSystemItemKey.encode($0.uniqueIdentifier, domain: $0.domainIdentifier)
+        })
+    }
+
+    public func deleteScopedItems(_ identifiers: [String], domain: String) async throws {
+        // Include the legacy keys only for normal cleanup; v2 B cannot share those keys with v2 A.
+        try await deleteItems(withIdentifiers: identifiers + identifiers.map {
+            SpotlightSystemItemKey.encode($0, domain: domain)
+        })
     }
 
     public func deleteItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
@@ -95,17 +144,19 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     /// and a bounded timeout so hung daemon callbacks never stall indefinitely or double-resume.
     internal static func runWithBoundedTimeout(
         _ timeout: Duration,
+        onLateSuccess: (@Sendable () -> Void)? = nil,
         operation: (@escaping @Sendable ((any Error)?) -> Void) -> Void
     ) async throws {
-        let resumed = OSAllocatedUnfairLock(initialState: false)
+        enum CompletionState: Equatable, Sendable { case pending, timedOut, finished }
+        let completion = OSAllocatedUnfairLock(initialState: CompletionState.pending)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             let timeoutTask = Task {
                 if timeout > .zero {
                     try? await Task.sleep(for: timeout)
                 }
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    if alreadyResumed { return false }
-                    alreadyResumed = true
+                let shouldResume = completion.withLock { state -> Bool in
+                    guard state == .pending else { return false }
+                    state = .timedOut
                     return true
                 }
                 if shouldResume {
@@ -114,12 +165,13 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
             }
             operation { error in
                 timeoutTask.cancel()
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    if alreadyResumed { return false }
-                    alreadyResumed = true
-                    return true
+                let previous = completion.withLock { state -> CompletionState in
+                    let previous = state
+                    state = .finished
+                    return previous
                 }
-                guard shouldResume else { return }
+                if previous == .timedOut, error == nil { onLateSuccess?() }
+                guard previous == .pending else { return }
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
@@ -156,7 +208,7 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         attributeSet.contentModificationDate = document.updatedAt
 
         let item = CSSearchableItem(
-            uniqueIdentifier: document.uniqueIdentifier,
+            uniqueIdentifier: SpotlightSystemItemKey.encode(document.uniqueIdentifier, domain: document.domainIdentifier),
             domainIdentifier: document.domainIdentifier,
             attributeSet: attributeSet
         )
@@ -377,19 +429,30 @@ public actor CoreSpotlightIndexService {
         _ newSettings: SpotlightPrivacySettings,
         activeAccountID: String?,
         isAuthorized: Bool,
-        currentCandidates: [SpotlightArticleCandidate]
+        currentCandidates: [SpotlightArticleCandidate],
+        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
     ) async -> SpotlightExecutionReport {
+        if let isCurrent, !(await isCurrent()) { return .empty }
+        let scope = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: activeAccountID)
         let previousSettings = policy.settings
         policy.settings = newSettings
         settingsStore.saveSettings(newSettings)
 
         // Turning Spotlight OFF -> immediate complete wipe
         if !newSettings.isSpotlightIndexingEnabled {
+            if isCurrent != nil {
+                guard let scope else { return .empty }
+                return await clearIndexedDomain(scope, isCurrent: isCurrent)
+            }
             return await executePlan(policy.plan(for: .optOutToggled))
         }
 
         // Turning Spotlight ON from OFF -> full bounded re-index of eligible items
         if !previousSettings.isSpotlightIndexingEnabled {
+            if let scope, let activeAccountID, let isCurrent {
+                _ = await clearIndexedDomain(scope, isCurrent: isCurrent)
+                return await indexVerifiedLibrary(currentCandidates, accountID: activeAccountID, isCurrent: isCurrent)
+            }
             return await executePlan(
                 policy.plan(
                     for: .fullLibraryReindex(
@@ -397,7 +460,7 @@ public actor CoreSpotlightIndexService {
                         accountID: activeAccountID,
                         isAuthorized: isAuthorized
                     )
-                )
+                ), isCurrent: isCurrent
             )
         }
 
@@ -418,6 +481,10 @@ public actor CoreSpotlightIndexService {
             let privateIDs = currentCandidates
                 .filter { CoreSpotlightIndexingPolicy.classifyZone(for: $0).requiresPrivateContentOptIn }
                 .map(\.canonicalItemID)
+            if let scope, let activeAccountID, let isCurrent {
+                _ = await clearIndexedDomain(scope, isCurrent: isCurrent)
+                return await indexVerifiedLibrary(currentCandidates, accountID: activeAccountID, isCurrent: isCurrent)
+            }
             return await executePlan(policy.plan(for: .privateContentOptOut(privateItemIDs: privateIDs)))
         }
 
@@ -438,7 +505,7 @@ public actor CoreSpotlightIndexService {
             }
             let batches = policy.chunkIntoBatches(docs)
             return await executePlan(
-                SpotlightSyncPlan(upsertBatches: batches, excludedCount: excluded)
+                SpotlightSyncPlan(upsertBatches: batches, excludedCount: excluded), isCurrent: isCurrent
             )
         }
 
@@ -615,6 +682,54 @@ public actor CoreSpotlightIndexService {
         )
     }
 
+    /// User-scoped mutations do not clear a different account's index.
+    @discardableResult
+    func clearIndexedDomain(
+        _ domain: String,
+        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> SpotlightExecutionReport {
+        if let isCurrent, !(await isCurrent()) { return .empty }
+        // Known-scope teardown never resets the account-independent settings or B's work.
+        let identifiers = Set(pendingUpserts.values.filter { $0.domainIdentifier == domain }.map(\.uniqueIdentifier))
+        for id in identifiers { pendingUpserts.removeValue(forKey: id) }
+        pendingUpsertOrder.removeAll { identifiers.contains($0) }
+        guard client.isIndexingAvailable else { return .empty }
+        do {
+            try await client.deleteItems(withDomainIdentifiers: [domain])
+        } catch {
+            logger.error("Core Spotlight scoped domain cleanup failed")
+            return .empty
+        }
+        if indexedDomainIdentifier == domain {
+            indexedDomainIdentifier = nil
+            settingsStore.saveIndexedDomainIdentifier(nil)
+        }
+        let report = SpotlightExecutionReport(isAvailable: true, didDeleteAll: false, deletedDomainsCount: 1,
+            deletedItemsCount: 0, indexedBatchesCount: 0, indexedItemsCount: 0, excludedItemsCount: 0,
+            hadClientError: false)
+        if indexedDomainIdentifier == nil { lastExecutionReport = report }
+        return report
+    }
+
+    @discardableResult
+    func indexVerifiedLibrary(
+        _ candidates: [SpotlightArticleCandidate], accountID: String,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async -> SpotlightExecutionReport {
+        let plan = policy.plan(for: .fullLibraryReindex(
+            candidates: candidates, accountID: accountID, isAuthorized: true
+        ))
+        return await executePlan(SpotlightSyncPlan(upsertBatches: plan.upsertBatches,
+            excludedCount: plan.excludedCount, exclusionCounts: plan.exclusionCounts), isCurrent: isCurrent)
+    }
+
+    func deleteVerifiedArticles(
+        _ ids: [String], domain: String, isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async {
+        _ = await executePlan(policy.plan(for: .articlesBulkDeleted(canonicalIDs: ids)),
+                              deleteScope: domain, isCurrent: isCurrent)
+    }
+
     /// Removes a stale or unauthorized Spotlight item identifier discovered on incoming `NSUserActivity`.
     public func pruneStaleSpotlightItem(identifier: String) async {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -625,7 +740,12 @@ public actor CoreSpotlightIndexService {
     // MARK: - Plan Execution Engine
 
     @discardableResult
-    public func executePlan(_ plan: SpotlightSyncPlan) async -> SpotlightExecutionReport {
+    public func executePlan(
+        _ plan: SpotlightSyncPlan,
+        deleteScope: String? = nil,
+        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> SpotlightExecutionReport {
+        if let isCurrent, !(await isCurrent()) { return .empty }
         if plan.shouldDeleteAll {
             generation &+= 1
             mutationSequence &+= 1
@@ -650,10 +770,13 @@ public actor CoreSpotlightIndexService {
                 deleteSequenceByID.removeAll(keepingCapacity: true)
             }
             for id in deleteSet {
-                deleteSequenceByID[id] = deleteSeq
-                pendingUpserts.removeValue(forKey: id)
+                let scopedID = deleteScope.map { SpotlightSystemItemKey.encode(id, domain: $0) } ?? id
+                deleteSequenceByID[scopedID] = deleteSeq
+                if deleteScope == nil || pendingUpserts[id]?.domainIdentifier == deleteScope {
+                    pendingUpserts.removeValue(forKey: id)
+                }
             }
-            pendingUpsertOrder.removeAll { deleteSet.contains($0) }
+            pendingUpsertOrder.removeAll { deleteSet.contains($0) && pendingUpserts[$0] == nil }
         }
 
         let opGeneration = generation
@@ -723,7 +846,11 @@ public actor CoreSpotlightIndexService {
                 for chunk in deleteChunks {
                     if Task.isCancelled { break }
                     do {
-                        try await client.deleteItems(withIdentifiers: chunk)
+                        if let deleteScope {
+                            try await client.deleteScopedItems(chunk, domain: deleteScope)
+                        } else {
+                            try await client.deleteItems(withIdentifiers: chunk)
+                        }
                         deletedItemsCount += chunk.count
                     } catch {
                         hadClientError = true
@@ -736,6 +863,7 @@ public actor CoreSpotlightIndexService {
         for batch in plan.upsertBatches {
             // Re-verify monotonic generation, opt-in state, and per-item deletion/private-opt-out sequence
             // before every batch write (actor reentrancy guard).
+            if let isCurrent, !(await isCurrent()) { break }
             guard opGeneration == generation,
                   !Task.isCancelled,
                   policy.settings.isSpotlightIndexingEnabled else {
@@ -747,22 +875,18 @@ public actor CoreSpotlightIndexService {
             guard !allowedBatch.isEmpty else { continue }
             do {
                 try await client.indexDocuments(allowedBatch)
-                if opGeneration != generation || !policy.settings.isSpotlightIndexingEnabled {
-                    // A concurrent revocation/sign-out/opt-out landed while this batch was in flight:
-                    // defensively scrub these identifiers so no stale item survives in Core Spotlight.
-                    let racingIDs = allowedBatch.map(\.uniqueIdentifier)
-                    try? await client.deleteItems(withIdentifiers: racingIDs)
+                let stillCurrent = if let isCurrent { await isCurrent() } else { true }
+                if !stillCurrent || opGeneration != generation || !policy.settings.isSpotlightIndexingEnabled {
+                    try? await client.deleteDocuments(allowedBatch)
                     break
                 }
-                let racingRevokedIDs = allowedBatch
-                    .filter { isDocumentRevokedOrOptedOutLocked($0, planStartSequence: planStartSequence) }
-                    .map(\.uniqueIdentifier)
-                if !racingRevokedIDs.isEmpty {
-                    // A concurrent single/bulk delete or private-content opt-out landed mid-batch:
-                    // scrub those exact identifiers immediately so they cannot resurrect.
-                    try? await client.deleteItems(withIdentifiers: racingRevokedIDs)
+                let racingRevoked = allowedBatch.filter {
+                    isDocumentRevokedOrOptedOutLocked($0, planStartSequence: planStartSequence)
                 }
-                let survivingCount = allowedBatch.count - racingRevokedIDs.count
+                if !racingRevoked.isEmpty {
+                    try? await client.deleteDocuments(racingRevoked)
+                }
+                let survivingCount = allowedBatch.count - racingRevoked.count
                 if survivingCount > 0 {
                     indexedBatchesCount += 1
                     indexedItemsCount += survivingCount
@@ -798,7 +922,8 @@ public actor CoreSpotlightIndexService {
         _ document: SpotlightIndexDocument,
         planStartSequence: UInt64
     ) -> Bool {
-        if let deletedAt = deleteSequenceByID[document.uniqueIdentifier], deletedAt > planStartSequence {
+        let scopedID = SpotlightSystemItemKey.encode(document.uniqueIdentifier, domain: document.domainIdentifier)
+        if max(deleteSequenceByID[scopedID] ?? 0, deleteSequenceByID[document.uniqueIdentifier] ?? 0) > planStartSequence {
             return true
         }
         if document.zone.requiresPrivateContentOptIn {
