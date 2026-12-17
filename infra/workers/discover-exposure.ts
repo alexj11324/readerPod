@@ -13,25 +13,56 @@ export type DiscoverRecommendations = {
 const ALIASES: Readonly<Record<string, string>> = {
   "bbc.co.uk": "bbc.com",
   "news.bbc.co.uk": "bbc.com",
+  "bbci.co.uk": "bbc.com",
   "edition.cnn.com": "cnn.com",
-  "amp.cnn.com": "cnn.com",
-  "uk.reuters.com": "reuters.com",
-  "ca.reuters.com": "reuters.com",
+  "m.medium.com": "medium.com",
+  "twitter.com": "x.com",
 };
-const hostKey = (host: string) => host.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
-const publisherHost = (host: string) => ALIASES[host] ??
-  (host.endsWith(".reuters.com") ? "reuters.com" : host);
+const SHARED_HOSTING_ROOTS = new Set([
+  "substack.com", "medium.com", "github.io", "wordpress.com", "blogspot.com",
+  "ghost.io", "beehiiv.com", "notion.site", "pages.dev", "vercel.app",
+  "netlify.app", "feedburner.com",
+]);
+const SECOND_LEVEL_TLDS = new Set(["co", "com", "org", "net", "gov", "edu", "ac", "ne", "or"]);
+const PLATFORM_NON_WRITER_SEGMENTS = new Set([
+  "i", "p", "tag", "publication", "home", "inbox", "explore", "search", "notes", "about",
+]);
+const isBarePublicSuffix = (host: string) => {
+  const labels = host.split(".");
+  return labels.length < 2 || (labels.length === 2 && labels[1].length === 2 && SECOND_LEVEL_TLDS.has(labels[0]));
+};
+function hostKey(rawHost: string): string {
+  let host = rawHost.trim().toLowerCase().replace(/\.$/, "");
+  while (true) {
+    if (ALIASES[host]) {
+      host = ALIASES[host];
+      continue;
+    }
+    const match = /^(www|m|mobile|amp|feeds)\.(.+)$/.exec(host);
+    if (!match) break;
+    const [, prefix, rest] = match;
+    if (isBarePublicSuffix(rest)) break;
+    if (prefix !== "www" && SHARED_HOSTING_ROOTS.has(rest)) break;
+    host = rest;
+  }
+  return ALIASES[host] ?? host;
+}
+const publisherHost = (host: string) => {
+  const normalized = hostKey(host);
+  return normalized.endsWith(".reuters.com") ? "reuters.com" : normalized;
+};
 
 export function discoverExposureKey(card: ExposureCard): string | null {
-  const raw = card.canonical_url ?? card.url;
+  const raw = typeof card.canonical_url === "string" && card.canonical_url.trim()
+    ? card.canonical_url
+    : card.url;
   if (typeof raw !== "string") return null;
   const canonical = canonicalizeUrl(raw);
   if (!canonical) return null;
   const url = new URL(canonical);
   if (!url.hostname.includes(".") || url.username || url.password) return null;
   // Known equivalent article hosts (not a guessed roll-up of shared hosting).
-  const host = hostKey(url.hostname);
-  url.hostname = ALIASES[host] ?? host;
+  url.hostname = publisherHost(url.hostname);
   return url.href;
 }
 
@@ -42,10 +73,24 @@ function chooseIdentity<T extends ExposureCard>(card: T, ordinaryPublishers: Rea
   const host = publisherHost(url.hostname);
   let publisher = host;
   const first = url.pathname.split("/")[1]?.toLowerCase();
-  if ((host === "medium.com" || host === "substack.com" || host === "x.com") && first) {
+  if (host.endsWith(".medium.com")) {
+    const sub = host.slice(0, -".medium.com".length);
+    if (/^[a-z0-9][a-z0-9-]{0,62}$/.test(sub) && !["cdn", "miro", "help", "policy"].includes(sub)) {
+      publisher = "medium.com/@" + sub;
+    }
+  } else if (host === "substack.com" && first) {
+    const handle = first.startsWith("@") ? first.slice(1) : "";
+    if (/^[a-z0-9][a-z0-9-]{0,62}$/.test(handle)) {
+      publisher = handle + ".substack.com";
+    } else if (/^@[a-z0-9_][a-z0-9_.-]{1,64}$/.test(first)) {
+      publisher = host + "/" + first;
+    }
+  } else if ((host === "medium.com" || host === "x.com") && first) {
     // A hosting platform or curation transport is not the editorial entity.
     const writer = /^[a-z0-9_][a-z0-9_-]{1,64}$/.test(first) || /^@[a-z0-9_][a-z0-9_.-]{1,64}$/.test(first);
-    if (writer && !["i", "p", "tag", "publication"].includes(first)) publisher = host + "/" + first;
+    if (writer && !PLATFORM_NON_WRITER_SEGMENTS.has(first)) {
+      publisher = host + "/" + (host === "x.com" ? first.replace(/^@/, "") : first);
+    }
   }
   if (card.content_kind === "podcast_episode" && host === "podcasts.apple.com") {
     const show = url.pathname.match(/\/id(\d+)(?:\/|$)/)?.[1];
@@ -56,6 +101,11 @@ function chooseIdentity<T extends ExposureCard>(card: T, ordinaryPublishers: Rea
     card, key, publisher, ceiling,
     independent: ceiling !== 10 && card.content_kind !== "podcast_episode" && !ordinaryPublishers.has(publisher),
   };
+}
+
+export function discoverExposurePublisher(card: ExposureCard): { publisher: string; ceiling: 5 | 10 } | null {
+  const choice = chooseIdentity(card, new Set());
+  return choice ? { publisher: choice.publisher, ceiling: choice.ceiling } : null;
 }
 
 export function ordinaryRecommendationPublishers(
@@ -113,8 +163,11 @@ function issuance(prior: DiscoverRecommendations | undefined, day: string) {
   const out = new Map<string, Set<string>>();
   for (const [publisher, ids] of Object.entries(prior.independent)) {
     if (!Array.isArray(ids) || ids.length > 2 || new Set(ids).size !== ids.length ||
-        ids.some(id => typeof id !== "string" ||
-          chooseIdentity({canonical_url: id}, new Set())?.publisher !== publisher)) {
+        ids.some(id => {
+          if (typeof id !== "string") return true;
+          const choice = chooseIdentity({ canonical_url: id }, new Set());
+          return !choice || choice.key !== id || choice.publisher !== publisher;
+        })) {
       throw new Error("invalid_discover_recommendations");
     }
     out.set(publisher, new Set(ids));

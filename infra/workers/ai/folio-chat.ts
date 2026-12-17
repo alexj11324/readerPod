@@ -268,6 +268,11 @@ export function handleAIFolioChatUIMessageStream(params: FolioChatGenerationPara
     onError: () => "Folio AI provider request failed",
     onEnd: ({ isCancelled }) => {
       if (isCancelled) upstreamAbort.abort();
+      admission.guard.reconcile(admission.reservation.reservationId, {
+        succeeded: false,
+        cancelled: true,
+        reason: isCancelled ? "folio_ui_stream_cancelled" : "folio_ui_stream_closed_before_upstream",
+      });
     },
   });
 
@@ -354,12 +359,22 @@ export function handleAIFolioChatLegacySseStream(params: FolioChatGenerationPara
           );
         }
       } finally {
+        admission.guard.reconcile(admission.reservation.reservationId, {
+          succeeded: false,
+          cancelled: true,
+          reason: "folio_sse_stream_closed_before_upstream",
+        });
         safeClose();
       }
     },
     cancel() {
       closed = true;
       upstreamAbort.abort();
+      admission.guard.reconcile(admission.reservation.reservationId, {
+        succeeded: false,
+        cancelled: true,
+        reason: "folio_sse_stream_cancelled",
+      });
     },
   });
 

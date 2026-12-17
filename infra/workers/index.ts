@@ -57,6 +57,7 @@ import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
   extractPersonalApiToken,
+  handleForwardingInbox,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
   retiredIntegration,
@@ -140,12 +141,15 @@ import type { AiBindingLike } from "./jev";
 import {
   EDGE_SKU_REGISTRY,
   EdgeBudgetAdmissionError,
+  admitEdgeFishTtsCall,
   effectiveEdgeTier,
   estimateEdgeCostMicroUsd,
   isCloudflareGatewayEndpoint,
   isEdgeCostKillSwitchActive,
+  reconcileEdgeAdmission,
   resolveEdgeSafetyLimits,
   type CostGuardEnv,
+  type EdgeLiveAdmissionHandle,
   type EdgeSkuPricingSpec,
 } from "./cost-budget-guard";
 import {
@@ -3105,8 +3109,30 @@ async function openFishAudioNativeStream(
     return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
   }
 
+  let admission: EdgeLiveAdmissionHandle;
+  try {
+    admission = admitEdgeFishTtsCall(env, {
+      skuId: "fish_audio:s3-pro-free",
+      text,
+      endpoint,
+    });
+  } catch (err) {
+    const status = err instanceof EdgeBudgetAdmissionError ? err.httpStatus : 403;
+    return {
+      ok: false,
+      status,
+      retryAfterSeconds: status === 429 ? 1 : null,
+      aborted: false,
+    };
+  }
+
   const releaseSlot = tryAcquireFishNativeSlot();
   if (!releaseSlot) {
+    reconcileEdgeAdmission(admission, {
+      succeeded: false,
+      cancelled: true,
+      reason: "fish_native_concurrency_limit",
+    });
     return { ok: false, status: 429, retryAfterSeconds: 1, aborted: false };
   }
 
@@ -3138,17 +3164,36 @@ async function openFishAudioNativeStream(
     payload.language = language;
   }
 
-  return openAudioStreamWithFirstByteTimeout(
-    endpoint,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
-    FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
-    externalSignal,
-    releaseSlot
-  );
+  let openedOk = false;
+  try {
+    const attempt = await openAudioStreamWithFirstByteTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
+      externalSignal,
+      releaseSlot
+    );
+    openedOk = attempt.ok;
+    return attempt;
+  } finally {
+    if (openedOk) {
+      reconcileEdgeAdmission(admission, {
+        actualUnits: text.length,
+        succeeded: true,
+        reason: "fish_native_tts_opened",
+      });
+    } else {
+      reconcileEdgeAdmission(admission, {
+        succeeded: false,
+        cancelled: true,
+        reason: "fish_native_tts_failed",
+      });
+    }
+  }
 }
 
 /**
@@ -3168,6 +3213,23 @@ async function synthesizeViaVercelFishS3Pro(
   const token = (env.CF_AIG_TOKEN || "").trim();
   if (!token) {
     return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
+  }
+
+  let admission: EdgeLiveAdmissionHandle;
+  try {
+    admission = admitEdgeFishTtsCall(env, {
+      skuId: "vercel_ai_gateway:fish-audio/s3-pro",
+      text,
+      endpoint,
+    });
+  } catch (err) {
+    const status = err instanceof EdgeBudgetAdmissionError ? err.httpStatus : 403;
+    return {
+      ok: false,
+      status,
+      retryAfterSeconds: status === 429 ? 1 : null,
+      aborted: false,
+    };
   }
 
   const headers: Record<string, string> = {
@@ -3203,26 +3265,78 @@ async function synthesizeViaVercelFishS3Pro(
 
   let lastStatus = 503;
   let lastRetryAfter: number | null = null;
+  let synthesized = false;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (externalSignal?.aborted) {
-      return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
-    }
-    try {
-      const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
-      const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: serializedPayload,
-        signal,
-      });
-      if (!resp.ok) {
-        lastStatus = resp.status;
-        lastRetryAfter = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
-        resp.body?.cancel().catch(() => {});
-        if (isRetryableTtsStatus(resp.status) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
-          const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, lastRetryAfter), externalSignal);
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (externalSignal?.aborted) {
+        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+      }
+      try {
+        const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
+        const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: serializedPayload,
+          signal,
+        });
+        if (!resp.ok) {
+          lastStatus = resp.status;
+          lastRetryAfter = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
+          if (isRetryableTtsStatus(resp.status) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
+            const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, lastRetryAfter), externalSignal);
+            if (!slept) {
+              return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+            }
+            continue;
+          }
+          return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
+        }
+
+        const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+        if (rawContentType.includes("application/json")) {
+          const decoded = extractBase64AudioPayload(await resp.json());
+          if (!decoded) {
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          }
+          synthesized = true;
+          return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
+        }
+
+        const rawBytes = await resp.arrayBuffer();
+        if (rawBytes.byteLength === 0) {
+          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+        }
+
+        // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
+        const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
+        if (firstByte === 0x7b) {
+          try {
+            const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
+            const decoded = extractBase64AudioPayload(parsed);
+            if (decoded) {
+              synthesized = true;
+              return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
+            }
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          } catch {
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          }
+        }
+
+        const contentType = rawContentType.startsWith("audio/")
+          ? rawContentType.split(";")[0].trim()
+          : "audio/mpeg";
+        synthesized = true;
+        return { ok: true, bytes: rawBytes, contentType };
+      } catch {
+        if (externalSignal?.aborted) {
+          return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+        }
+        lastStatus = 503;
+        if (attempt + 1 < maxAttempts) {
+          const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, null), externalSignal);
           if (!slept) {
             return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
           }
@@ -3230,56 +3344,23 @@ async function synthesizeViaVercelFishS3Pro(
         }
         return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
       }
-
-      const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
-      if (rawContentType.includes("application/json")) {
-        const decoded = extractBase64AudioPayload(await resp.json());
-        if (!decoded) {
-          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
-        }
-        return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
-      }
-
-      const rawBytes = await resp.arrayBuffer();
-      if (rawBytes.byteLength === 0) {
-        return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
-      }
-
-      // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
-      const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
-      if (firstByte === 0x7b) {
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
-          const decoded = extractBase64AudioPayload(parsed);
-          if (decoded) {
-            return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
-          }
-          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
-        } catch {
-          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
-        }
-      }
-
-      const contentType = rawContentType.startsWith("audio/")
-        ? rawContentType.split(";")[0].trim()
-        : "audio/mpeg";
-      return { ok: true, bytes: rawBytes, contentType };
-    } catch {
-      if (externalSignal?.aborted) {
-        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
-      }
-      lastStatus = 503;
-      if (attempt + 1 < maxAttempts) {
-        const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, null), externalSignal);
-        if (!slept) {
-          return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
-        }
-        continue;
-      }
-      return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
+    }
+    return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
+  } finally {
+    if (synthesized) {
+      reconcileEdgeAdmission(admission, {
+        actualUnits: text.length,
+        succeeded: true,
+        reason: "vercel_fish_tts_ok",
+      });
+    } else {
+      reconcileEdgeAdmission(admission, {
+        succeeded: false,
+        cancelled: true,
+        reason: "vercel_fish_tts_failed",
+      });
     }
   }
-  return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
 }
 
 type HedgedFishTtsResult =
@@ -4209,6 +4290,10 @@ export class DjangoBackendContainer extends Container<Env> {
             INTERNAL_WORKER_SECRET: workerSharedSecret,
           }
         : {}),
+      ...(env.EMAIL_WORKER_SECRET ? { EMAIL_WORKER_SECRET: env.EMAIL_WORKER_SECRET } : {}),
+      ...(env.READERPOD_NEWSLETTER_DOMAIN
+        ? { READERPOD_NEWSLETTER_DOMAIN: env.READERPOD_NEWSLETTER_DOMAIN }
+        : {}),
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
       ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
       ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
@@ -4338,6 +4423,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     let verifiedApiUserId: string | undefined;
+    let verifiedApiTokenScopes: string[] | undefined;
     if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
       if (!verified.ok || !verified.userId) {
@@ -4353,6 +4439,34 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       verifiedApiUserId = verified.userId;
+      verifiedApiTokenScopes = verified.scopes;
+    }
+
+    if (
+      endpointPath === "/v1/integrations/forwarding/inbox" ||
+      endpointPath === "/v1/extended/newsletters/inbox"
+    ) {
+      if (request.method !== "GET") {
+        return Response.json(
+          { ok: false, code: "METHOD_NOT_ALLOWED", message: "Only GET is supported for forwarding inbox." },
+          { status: 405, headers: { "Cache-Control": "private, no-store", Allow: "GET", Vary: "Authorization" } }
+        );
+      }
+      const limited = checkEdgeRateLimit(request, env, "integrations");
+      if (limited) return limited;
+      const correlationId = activeRequestIdStore.getStore() || resolveSafeRequestId(request);
+      return handleForwardingInbox(request, env, {
+        verifiedApiUserId,
+        verifiedApiTokenScopes,
+        fetchBackend:
+          env.DJANGO_BACKEND || containerFetchOverride
+            ? (backendReq) => {
+                const headers = new Headers(backendReq.headers);
+                headers.set("X-Request-Id", correlationId);
+                return fetchDjangoContainer(env, new Request(backendReq, { headers }));
+              }
+            : undefined,
+      });
     }
 
     let productSubject: string | undefined;
@@ -4904,7 +5018,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId,
+            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )
@@ -5204,7 +5318,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    await handleInboundForwardedEmail(message, env, ctx);
+    await handleInboundForwardedEmail(message, env, ctx, {
+      fetchBackend:
+        env.DJANGO_BACKEND || containerFetchOverride
+          ? (backendReq) => fetchDjangoContainer(env, backendReq)
+          : undefined,
+    });
   },
 });
 
