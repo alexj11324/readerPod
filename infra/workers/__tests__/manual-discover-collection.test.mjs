@@ -177,8 +177,10 @@ test("a sealed operator run retains only its original scope after the assertion 
     if(jwks) { assert.equal(withdrawn,false,"no new identity check after admission");return jwks; }
     if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source,
       {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second",is_withdrawn:withdrawn},
+      {...source,slug:"failed-source",name:"Failed fixture journal",feed_url:feed+"?edition=failed"},
     ]});
     fetched.push(url);
+    if(url===feed+"?edition=failed") return new Response(null,{status:503});
     assert.equal(url,feed,"withdrawn source cannot be fetched");
     return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
   });
@@ -186,15 +188,21 @@ test("a sealed operator run retains only its original scope after the assertion 
   assert.deepEqual(await (await bucket.get(prefix+"request.json")).json(),job);
   assert.deepEqual(await (await bucket.get(root+"active.json")).json(),job);
   assert.ok(queued.every(x=>!x.proof));
-  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,2);
+  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,3);
   const firstOutcome=await (await bucket.get(prefix+"position.json")).json();
   t.mock.timers.setTime(now+16*60_000);
   withdrawn=true;
   assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
   assert.equal(await runManualDiscoverCollection(env,job),"complete");
-  assert.deepEqual(fetched,[feed]);
+  assert.deepEqual(fetched,[feed,feed+"?edition=failed"]);
   const complete=await (await bucket.get(prefix+"complete.json")).json();
-  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+1);
+  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+2);
+  assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
+    [["zero","capture"],["not_attempted","admission"],["failed","capture"]]);
+  const { inspectManualReceipt } = await import("../../../scripts/readerpod-manual-verify-receipt.mjs");
+  const proof=await inspectManualReceipt({day:job.day, run:job.run_id, read:async key=>(await bucket.get(key))?.json()});
+  assert.deepEqual(proof.settlements,complete.settlements);
   assert.equal(complete.paid_dispatches,0);
   assert.equal(complete.published_by_this_run,false);
 });
@@ -336,7 +344,10 @@ for (const crossing of [false,true]) test(
   assert.equal(starterAck,1);
   assert.equal(starterRetries,0);
   assert.equal((await (await bucket.get(prefix+"capture-0.json")).json()).items.length,51);
-  assert.equal(await bucket.get(prefix+"position.json"),null);
+  const waiting = await (await bucket.get(prefix+"position.json")).json();
+  assert.deepEqual([waiting.cursor,waiting.offset,waiting.observed,waiting.acknowledged],[0,0,0,0]);
+  assert.equal(waiting.pendingSettlement.stage,"catalog");
+  assert.deepEqual(waiting.settlements,[]);
   assert.equal(inserted.size,0);
   if (crossing) {
     t.mock.timers.setTime(Date.parse(fixtureTime)+65_000);
@@ -364,6 +375,7 @@ for (const crossing of [false,true]) test(
   const receipt=await (await bucket.get(prefix+"complete.json")).json();
   assert.equal(receipt.observed,51);
   assert.equal(receipt.acknowledged,51);
+  assert.deepEqual(receipt.settlements.map(({outcome,stage})=>[outcome,stage]),[["observed","catalog"]]);
   assert.equal(receipt.published_by_this_run,false);
   assert.equal(receipt.paid_dispatches,0);
   assert.equal(origins,1);assert.equal(sent.size,3);assert.equal(posts,7);assert.equal(delivered,51);
