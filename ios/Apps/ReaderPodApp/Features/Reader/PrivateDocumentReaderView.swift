@@ -2,6 +2,7 @@ import ReaderPodCore
 import SwiftUI
 
 extension ArticleReaderView {
+    @ViewBuilder
     public var body: some View {
         let current = liveItem
         if current.savedVia == .fileImport || current.sourceType == .pdf || current.sourceType == .epub {
