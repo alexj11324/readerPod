@@ -69,7 +69,8 @@ extension ReaderPodAppStore {
             }
             // No v1 payload is imported, exposed, posted, or deleted. There
             // was no owner provenance in the shared preferences key.
-            if scope == .device, let data = UserDefaults.standard.data(forKey: Self.subscriptionsDefaultsKey) {
+            if scope == .device, ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults,
+               let data = UserDefaults.standard.data(forKey: Self.subscriptionsDefaultsKey) {
                 workspace.hasLegacy = !data.isEmpty && data != Data("[]".utf8)
             }
             feedWorkspace = workspace

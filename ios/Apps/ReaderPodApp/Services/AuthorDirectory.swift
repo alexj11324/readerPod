@@ -283,7 +283,7 @@ public enum AuthorDirectory {
     private nonisolated static let cacheStore = AuthorRegistryCacheStore(
         cacheDirectory: cacheDirectoryURL,
         curatedSeeds: curatedSeeds,
-        migrateLegacyDefaults: true
+        migrateLegacyDefaults: ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults
     )
 
     private nonisolated static let batchHydrationCoordinator = AuthorBatchHydrationCoordinator(

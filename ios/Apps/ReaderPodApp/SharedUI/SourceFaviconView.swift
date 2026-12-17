@@ -79,7 +79,7 @@ public final class AuthorAvatarRegistryObserver {
 /// TTL caching and zero cross-author collisions across shared-hosting or multi-author publications.
 public enum AuthorAvatarCache {
     public static let sharedStore = AuthorAvatarCacheStore(
-        storageKey: AuthorAvatarCacheStore.defaultStorageKey,
+        storageKey: ReaderPodLocalStorage.current.authorAvatarDefaultsKey,
         maxEntries: 300
     )
 

@@ -94,7 +94,12 @@ import Testing
         #expect(production.databaseFilename != development.databaseFilename)
         #expect(production.directoryName != development.directoryName)
         #expect(production.readingActivityDefaultsKey != development.readingActivityDefaultsKey)
-        #expect(!production.usesHistoricalAnnotationDefaults)
+        #expect(development.canReadLegacyDevelopmentDefaults)
+        #expect(!production.canReadLegacyDevelopmentDefaults)
+        #expect(development.authorAvatarDefaultsKey == AuthorAvatarCacheStore.defaultStorageKey)
+        #expect(production.authorAvatarDefaultsKey != development.authorAvatarDefaultsKey)
+        #expect(development.integrationCredentialServiceName == "app.readerpod.integrations")
+        #expect(production.integrationCredentialServiceName != development.integrationCredentialServiceName)
         func open(_ storage: ReaderPodLocalStorage) throws -> ReaderPodDatabase {
             try ReaderPodDatabase.appGroup(identifier: "group.synthetic.readerpod",
                                           filename: storage.databaseFilename, containerURLProvider: { _ in root })

@@ -520,7 +520,7 @@ public enum IntegrationCredentialKey: String, Sendable {
 }
 
 public enum IntegrationCredentialStore {
-    private static let serviceName = "app.readerpod.integrations"
+    private static let serviceName = ReaderPodLocalStorage.current.integrationCredentialServiceName
 
     public static func load(_ key: IntegrationCredentialKey) -> String? {
         let query: [String: Any] = [

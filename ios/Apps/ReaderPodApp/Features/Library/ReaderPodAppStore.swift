@@ -4254,7 +4254,7 @@ public final class ReaderPodAppStore {
                 if let data = try database.scopedAnnotations(scope) {
                     annotations = try JSONDecoder().decode([PersistedAnnotationDTO].self, from: data)
                         .map { $0.toModel() }
-                } else if case .account = scope, ReaderPodLocalStorage.current.usesHistoricalAnnotationDefaults {
+                } else if case .account = scope, ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults {
                     let owners = try database.legacyAnnotationOwners(scope)
                     let legacy = Self.loadPersistedAnnotations()
                     let proven = legacy.filter { owners[$0.itemID] == $0.articleID }

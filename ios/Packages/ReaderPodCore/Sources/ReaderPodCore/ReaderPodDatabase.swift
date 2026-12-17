@@ -26,7 +26,15 @@ public enum ReaderPodLocalStorage: Equatable, Sendable {
         self == .development ? "readerpod.readingActivity.lastReadAt.v1" : "readerpod.production.readingActivity.lastReadAt.v1"
     }
 
-    public var usesHistoricalAnnotationDefaults: Bool { self == .development }
+    public var canReadLegacyDevelopmentDefaults: Bool { self == .development }
+
+    public var integrationCredentialServiceName: String {
+        self == .development ? "app.readerpod.integrations" : "app.readerpod.integrations.production"
+    }
+
+    public var authorAvatarDefaultsKey: String {
+        self == .development ? AuthorAvatarCacheStore.defaultStorageKey : "readerpod.production.author_avatar_cache.v2"
+    }
 }
 
 public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
