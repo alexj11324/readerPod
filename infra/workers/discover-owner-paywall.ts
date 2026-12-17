@@ -16,6 +16,8 @@ export function validateOwnerPaywallProjection(value: unknown): ReadonlySet<stri
   return new Set(domains as string[]);
 }
 
+export type WithOwnerPaywall = <T>(operation: () => Promise<T>) => Promise<T>;
+
 export type OwnerPaywallSnapshot = {
   revision: number;
   domains: ReadonlySet<string>;

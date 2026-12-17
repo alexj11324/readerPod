@@ -3,7 +3,7 @@
 import { canonicalizeUrl, isNonEssayDiscoverCandidate } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { isBlocklistedDomain } from "./extract";
-import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
+import { discoverOwnerPaywallHeld, type WithOwnerPaywall } from "./discover-owner-paywall";
 import { observeFeed, parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
 import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
@@ -73,12 +73,12 @@ async function currentAuthorDirectory(env: DailyEnv) {
   return { entries, directory_count: data.feeds.length };
 }
 
-async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> {
+async function planFeeds(env: DailyEnv, day: string, withPolicy: WithOwnerPaywall): Promise<Plan | undefined> {
   const key = prefix(day) + "author-feeds.json";
   const existing = await read<Plan>(env, key);
   if (existing) return existing;
   if (!await claim(env, day, "author-directory", 10 * 60)) return;
-  const { entries, directory_count } = await currentAuthorDirectory(env);
+  const { entries, directory_count } = await withPolicy(() => currentAuthorDirectory(env));
   const plan = { entries, directory_count, started_at: stamp() };
   if (await env.CONTENT_BUCKET.put(key, JSON.stringify(plan), createOnce)) return plan;
 }
@@ -106,10 +106,10 @@ function planDispatch(day: string, feeds: Feed[]) {
   return { batch, leaseSeconds: Math.max(44 * 60, last + 180) };
 }
 
-export async function scheduleAuthorFeeds(env: DailyEnv, day: string) {
+export async function scheduleAuthorFeeds(env: DailyEnv, day: string, withPolicy: WithOwnerPaywall) {
   const bucket = env.CONTENT_BUCKET;
   if (await bucket.get(summaryKey(day))) return;
-  const plan = await planFeeds(env, day);
+  const plan = await planFeeds(env, day, withPolicy);
   if (!plan) return;
   const receipts = await objects(bucket, receiptPrefix(day));
   const pending = plan.entries.filter(f => !receipts.has(digestOf(f)));

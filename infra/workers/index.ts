@@ -421,7 +421,7 @@ function loadOwnerPaywallForOperation(env: Env) {
 // Reading receipts are checked against Django's active catalog, not a second
 // policy fetch at the edge. Only routes that present or import content need it.
 function needsOwnerPaywall(method: string, path: string, url: URL): boolean {
-  if (method === "POST") return path === "/v1/extract" || path === "/v1/library/imports";
+  if (method === "POST") return path === "/v1/extract";
   return method === "GET" && !isRetiredCatalogRefresh(path, url) &&
     (path === "/v1/discover/feed" || path.startsWith("/v1/discover/sections/") || path === "/v1/discover/related");
 }
@@ -936,10 +936,21 @@ export async function handleLibraryImportWithEdgeSSOT(
     }
   }
 
+  const forward = () => fetchDjangoContainer(
+    env,
+    buildContainerForwardRequest(request, {
+      verifiedApiUserId,
+      workerSecret,
+      attachWorkerSecret,
+      bodyOverride: JSON.stringify(parsedBody),
+    })
+  );
+
   // ADR-0019 SSOT: Pre-extract public imports in-process with Edge Defuddle/Readability/FxTwitter
   // so Django persists canonical cover/image/prose blocks directly without a conflicting BS4 scrape.
   // Zone C private captures (`authorized_web`) bypass Edge pre-extraction completely.
-  if (isPublicHttpUrl && savedVia !== "authorized_web" && !alreadyHasPreextracted) {
+  if (!isPublicHttpUrl || savedVia === "authorized_web" || alreadyHasPreextracted) return forward();
+  return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env), async () => {
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
@@ -1090,17 +1101,8 @@ export async function handleLibraryImportWithEdgeSSOT(
         clearTimeout(timeoutHandle);
       }
     }
-  }
-
-  return fetchDjangoContainer(
-    env,
-    buildContainerForwardRequest(request, {
-      verifiedApiUserId,
-      workerSecret,
-      attachWorkerSecret,
-      bodyOverride: JSON.stringify(parsedBody),
-    })
-  );
+    return forward();
+  });
 }
 
 export function checkEdgeRateLimit(
@@ -5227,7 +5229,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       // Keep inbox polling independent from acquisition failures.
       let phase: DailyReadingPhase = "start";
       try {
-        await withPolicy(() => scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; }));
+        await scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; }, withPolicy);
       } catch (error) {
         console.error("discover_cycle_failed", phase, dailyReadingFailureCode(error));
       }

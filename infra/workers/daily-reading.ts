@@ -2,6 +2,7 @@ import {
   ROOT, prefix, stamp, today, objectOptions, createOnce, claim, read, objects, dispatch, lookup,
   indexSelection, requestProjection, consumeProjectionWake, withJobLease, type DailyEnv,
 } from "./reading-store";
+import type { WithOwnerPaywall } from "./discover-owner-paywall";
 import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-author-feeds";
 // The scheduler owns intake. Queue messages carry only day, stage and digest.
 // A completed day requires per-article receipts and an approved serving projection.
@@ -167,11 +168,12 @@ export function dailyReadingFailureCode(error: unknown) {
 // collection, a successful charge, or a finished day's publication.
 export async function scheduleDailyReading(
   env: RecoveryEnv, at: Date, ctx?: ExecutionContext, phase?: (stage: DailyReadingPhase) => void,
+  withPolicy: WithOwnerPaywall = operation => operation(),
 ) {
   const day = at.toISOString().slice(0, 10);
   if (!enabled(env) || day !== today()) return;
   if (at.getUTCHours() >= 4 && env.DISCOVER_DAILY_AUTHOR_RSS === "true") {
-    await scheduleAuthorFeeds(env, day).catch(() => console.warn("discover_author_intake_unavailable", day));
+    await scheduleAuthorFeeds(env, day, withPolicy).catch(() => console.warn("discover_author_intake_unavailable", day));
   }
   phase?.("completion");
   if (at.getUTCHours() < 5 || await publicationFinished(env, day)) {
@@ -196,7 +198,7 @@ export async function scheduleDailyReading(
     phase?.("lease");
     if (!await claim(env, day, "collection", 14 * 60)) return;
     phase?.("collection");
-    const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
+    const catalog = await withPolicy(() => refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day }));
     if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
       phase?.("retraction");
       if (at.getUTCMinutes() === 0) await retractInactive(env);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import worker, { handleLibraryImportWithEdgeSSOT, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import { OWNER_PAYWALL_INTERNAL_PATH, readOwnerPaywallSnapshot } from "../discover-owner-paywall.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
@@ -40,6 +40,11 @@ test("one current approval changes Reader behavior without redeploy; unknown and
     }
     const proof = existingOwnerReceipt(req, headers.Authorization);
     if (proof) return proof;
+    if (path === "/v1/library/imports") {
+      const body = await req.json();
+      const revision = req.headers.get("X-ReaderPod-Owner-Paywall-Revision");
+      return Response.json({ revision, reason: body.preextracted_content?.fallback_reason }, { status: 201 });
+    }
     throw new Error("Unexpected internal route: " + path);
   });
   t.after(() => {
@@ -65,6 +70,39 @@ test("one current approval changes Reader behavior without redeploy; unknown and
   assert.deepEqual(sent, ["poll_due_feeds"]);
   await worker.queue({ queue: "unrelated", messages: [] }, env, ctx);
   assert.equal(ownerReads, 0, "telemetry, inbox and empty queues do not fetch paywall policy");
+
+  const day = new Date().toISOString().slice(0, 10);
+  const markers = [];
+  await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: Date.parse(day + "T05:15:00Z") }, {
+    ...env, DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true", DISCOVER_DAILY_AUTHOR_RSS: "true",
+    IMPORT_QUEUE: { send: async msg => sent.push(msg.kind) }, RSS_QUEUE: { send: async msg => sent.push(msg.kind) },
+    CONTENT_BUCKET: { get: async key => {
+      if (!key.endsWith("/complete.json") && !key.endsWith("/author-summary.json")) return null;
+      markers.push(key.split("/").pop());
+      return { customMetadata: {} };
+    } },
+  }, ctx);
+  assert.deepEqual(markers, ["author-summary.json", "complete.json"]);
+  assert.deepEqual(sent, ["poll_due_feeds", "poll_due_feeds"]);
+  assert.equal(ownerReads, 0, "completed watchdog does not load policy");
+
+  const save = async fields => {
+    const response = await worker.fetch(new Request("https://reader.fixture.example/v1/library/imports", {
+      method: "POST", headers, body: JSON.stringify({ url, ...fields }),
+    }), env, ctx);
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  assert.deepEqual(await save({ saved_via: "authorized_web" }), { revision: null });
+  const trusted = await handleLibraryImportWithEdgeSSOT(new Request("https://reader.fixture.example/v1/library/imports", {
+    method: "POST", headers: { ...headers, "X-Worker-Secret": secret },
+    body: JSON.stringify({ url, preextracted_content: {} }),
+  }), env, ctx);
+  assert.deepEqual(await trusted.json(), { revision: null });
+  assert.equal(ownerReads, 0, "private and trusted pre-extracted imports only forward");
+  assert.deepEqual(await save({ preextracted_content: {} }), { revision: "1", reason: "owner_paywall_policy" });
+  assert.equal(ownerReads, 1, "public import applies owner policy after stripping untrusted data");
+  ownerReads = 0;
 
   const hold = await (await request()).json();
   assert.equal(hold.fallback_reason, "owner_paywall_policy");
