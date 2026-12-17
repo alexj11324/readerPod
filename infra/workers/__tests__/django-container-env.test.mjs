@@ -123,6 +123,20 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     assert.equal(container.envVars.READERPOD_NEWSLETTER_DOMAIN, "mail.getreaderpod.app");
   });
 
+  it("DjangoBackendContainer forwards Clerk erasure and Apple revocation secrets when configured", () => {
+    const container = new DjangoBackendContainer(
+      {},
+      {
+        CLERK_SECRET_KEY: "synthetic-clerk-backend-key",
+        CLERK_WEBHOOK_SIGNING_SECRET: "whsec_synthetic_test",
+        APPLE_CLIENT_ID: "app.readerpod.ios",
+      }
+    );
+    assert.equal(container.envVars.CLERK_SECRET_KEY, "synthetic-clerk-backend-key");
+    assert.equal(container.envVars.CLERK_WEBHOOK_SIGNING_SECRET, "whsec_synthetic_test");
+    assert.equal(container.envVars.APPLE_CLIENT_ID, "app.readerpod.ios");
+  });
+
   it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
     const container = new DjangoBackendContainer(
       {},
