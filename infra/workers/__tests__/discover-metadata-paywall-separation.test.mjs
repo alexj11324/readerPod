@@ -133,3 +133,44 @@ test("one projection owns canonical and subdomain matching; malformed projection
     assert.throws(()=>validateOwnerPaywallProjection(value),/invalid_discover_owner_paywall/);
   }
 });
+
+test("activeReadingSources enforces paywall overlay on enrolled feedUrl and restores only active sources on removal", async () => {
+  const blockedDomain = "feed-host-overlay.example";
+  const openDomain = "display-host-open.example";
+  const activeFeedHosted = {
+    slug: "active-feed-hosted", name: "Feed Hosted", domain: openDomain,
+    feed_url: `https://feeds.${blockedDomain}/rss.xml`, is_active: true, is_withdrawn: false,
+  };
+  const pausedFeedHosted = {
+    slug: "paused-feed-hosted", name: "Paused Hosted", domain: openDomain,
+    feed_url: `https://feeds.${blockedDomain}/paused.xml`, is_active: false, is_withdrawn: false,
+  };
+  const withdrawnFeedHosted = {
+    slug: "withdrawn-feed-hosted", name: "Withdrawn Hosted", domain: openDomain,
+    feed_url: `https://feeds.${blockedDomain}/withdrawn.xml`, is_active: false, is_withdrawn: true,
+  };
+  const directory = [activeFeedHosted, pausedFeedHosted, withdrawnFeedHosted];
+  const merged = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, directory);
+  const orig = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ sources: directory });
+  try {
+    const env = { WORKER_SHARED_SECRET: "local-only", BACKEND_ORIGIN: "https://offline-backend.invalid" };
+    const heldPolicy = validateOwnerPaywallProjection({ version: 1, domains: [blockedDomain] });
+    const removedPolicy = validateOwnerPaywallProjection({ version: 1, domains: [] });
+    const itemFor = (feedUrl) => {
+      const row = merged.find((s) => s.feedUrl === feedUrl);
+      return { ...sample(row.domain), source_slug: row.slug, daily_feed_key: sourceStateDigest(row) };
+    };
+    const whileHeld = await activeReadingSources(env, "active", new Set(), undefined, heldPolicy);
+    assert.equal(whileHeld(itemFor(activeFeedHosted.feed_url), true), false);
+    assert.equal(whileHeld(itemFor(pausedFeedHosted.feed_url), true), false);
+    assert.equal(whileHeld(itemFor(withdrawnFeedHosted.feed_url), true), false);
+
+    const afterRemoval = await activeReadingSources(env, "active", new Set(), undefined, removedPolicy);
+    assert.equal(afterRemoval(itemFor(activeFeedHosted.feed_url), true), true);
+    assert.equal(afterRemoval(itemFor(pausedFeedHosted.feed_url), true), false);
+    assert.equal(afterRemoval(itemFor(withdrawnFeedHosted.feed_url), true), false);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});

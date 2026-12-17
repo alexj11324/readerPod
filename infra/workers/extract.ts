@@ -48,7 +48,7 @@ import {
   seedOrEnqueuePublisherBrandFromExtract,
 } from "./publisher-brand";
 import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
-import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   originRestrictionStatusFromReason,
   isOriginRestrictionStatus,
@@ -4493,8 +4493,11 @@ export async function handleWebExtract(
       html?: string;
       force_refresh?: boolean;
       context?: "discover" | "reader" | "import";
+      visibility_zone?: string;
+      privacy_zone?: string;
     };
     const isDiscoverContext = body.context === "discover";
+    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
     const rawUrl = (body.url || "").trim();
     if (!rawUrl) {
       return Response.json({ code: "INVALID_REQUEST", message: "url is required" }, { status: 400 });
@@ -4531,7 +4534,7 @@ export async function handleWebExtract(
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
-    if (env?.DISCOVER_PUBLIC_READING === "true") {
+    if (env?.DISCOVER_PUBLIC_READING === "true" && !isPrivate) {
       const automatic = env.DISCOVER_AUTOMATIC_READING === "true";
       if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
           (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
@@ -4685,10 +4688,10 @@ export async function handleWebExtract(
       }
     }
 
-    // Zone A Shared R2 Extraction Cache v6 (markdown_v1 single envelope; bypassed on force_refresh or supplied html)
+    // Zone A Shared R2 Extraction Cache v6 (markdown_v1 single envelope; bypassed on force_refresh, supplied html, or Zone B/C private)
     const bucket = env?.CONTENT_BUCKET;
     let extractCacheKey: string | null = null;
-    if (bucket && !suppliedHtml.trim()) {
+    if (bucket && !suppliedHtml.trim() && !isPrivate) {
       const normalizedKeyUrl = canonicalizeUrlForExtractCache(effectiveUrl);
       const urlHash = await sha256Hex(normalizedKeyUrl);
       extractCacheKey = `cache/extract/v6/${urlHash}.json`;
@@ -5182,8 +5185,8 @@ export async function handleWebExtract(
     return Response.json(finalPayload, {
       status: 200,
       headers: {
-        "Cache-Control": "no-store",
-        "X-ReaderPod-Cache": "MISS",
+        "Cache-Control": isPrivate ? "private, no-store" : "no-store",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
       },
     });
   } catch (err) {

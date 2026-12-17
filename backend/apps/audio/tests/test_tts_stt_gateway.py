@@ -424,3 +424,194 @@ def test_transcribe_endpoint_sse_streaming_and_json_errors(
     ]
     assert err_events[-1]["type"] == "error"
     assert err_events[-1]["code"] == "audio_too_long"
+
+
+def test_stream_fish_audio_retries_429_before_first_byte_releases_slot_during_sleep_and_never_retries_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.core.provider_governance import FISH_SHARED_CONCURRENCY_POOL
+
+    _configure_gateway_env(monkeypatch)
+    sleep_calls: list[float] = []
+    slot_active_during_sleep: list[int] = []
+
+    def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+        slot_active_during_sleep.append(FISH_SHARED_CONCURRENCY_POOL._active_total)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    attempts = 0
+
+    class StubResp:
+        def __init__(self, status_code: int, headers: dict[str, str] | None = None, chunks: list[bytes] | None = None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._chunks = chunks or []
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "https://gateway.ai.cloudflare.com/v1/acc/gw/custom-fish-audio/v1/tts")
+                resp = httpx.Response(self.status_code, headers=self.headers, request=req)
+                raise httpx.HTTPStatusError("upstream error", request=req, response=resp)
+
+        def iter_bytes(self):
+            yield from self._chunks
+
+    @contextmanager
+    def fake_stream(method: str, url: str, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            yield StubResp(429, headers={"Retry-After": "1"})
+        elif attempts == 2:
+            yield StubResp(503)
+        else:
+            yield StubResp(200, chunks=[b"chunk-a", b"chunk-b"])
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    tts = UnifiedTTSService()
+    out = list(tts.stream_fish_audio("Retry 429 test", reference_id="ref_1"))
+    assert out == [b"chunk-a", b"chunk-b"]
+    assert attempts == 3
+    assert len(sleep_calls) == 2
+    assert slot_active_during_sleep == [0, 0], "Must release Fish concurrency slot during retry backoff sleep"
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+
+    # Non-retryable 400 must fail immediately on attempt 1 (zero retries)
+    attempts = 0
+
+    @contextmanager
+    def fake_stream_400(method: str, url: str, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        yield StubResp(400)
+
+    monkeypatch.setattr(httpx, "stream", fake_stream_400)
+    with pytest.raises(httpx.HTTPStatusError):
+        list(tts.stream_fish_audio("Bad input", reference_id="ref_bad"))
+    assert attempts == 1
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+
+    # synthesize_fish_audio (_post_with_bounded_backoff) also never retries non-retryable 400
+    post_attempts = 0
+
+    def fake_post_400(url: str, **kwargs):
+        nonlocal post_attempts
+        post_attempts += 1
+        return StubResp(400)
+
+    monkeypatch.setattr(httpx, "post", fake_post_400)
+    with pytest.raises(httpx.HTTPStatusError):
+        tts.synthesize_fish_audio("Bad post input", reference_id="ref_bad")
+    assert post_attempts == 1
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+
+
+def test_stream_fish_audio_and_edge_tts_cancel_cleanly_without_leaking_slots_or_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+
+    from apps.core.provider_governance import FISH_SHARED_CONCURRENCY_POOL
+
+    _configure_gateway_env(monkeypatch)
+    stream_exited = False
+
+    class InfiniteResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self):
+            for i in range(100):
+                yield f"chunk-{i}".encode()
+
+    @contextmanager
+    def fake_stream(method: str, url: str, **kwargs):
+        nonlocal stream_exited
+        try:
+            yield InfiniteResp()
+        finally:
+            stream_exited = True
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    tts = UnifiedTTSService()
+    gen = tts.stream_fish_audio("Long stream cancelled early", reference_id="ref_cancel")
+    assert next(gen) == b"chunk-0"
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 1
+    gen.close()
+    assert stream_exited is True
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+
+    # Edge TTS early close must stop producer thread cleanly even with >100 chunks (>queue maxsize=32)
+    producer_exited = threading.Event()
+
+    class HugeEdgeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            self.text = text
+            self.voice = voice
+
+        async def stream(self):
+            try:
+                for i in range(200):
+                    yield {"type": "audio", "data": f"edge-{i}".encode()}
+            finally:
+                producer_exited.set()
+
+    monkeypatch.setitem(sys.modules, "edge_tts", SimpleNamespace(Communicate=HugeEdgeCommunicate))
+    edge_gen = tts.stream_edge_tts("Long edge paragraph", voice_id="en-US-AriaNeural")
+    assert next(edge_gen) == b"edge-0"
+    edge_gen.close()
+    assert producer_exited.wait(timeout=1.5), "Edge TTS producer thread must exit promptly on cancel"
+
+
+def test_synthesize_speech_clip_maps_billing_concurrency_and_429_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.core.provider_governance import ConcurrencyLimitExceededError
+    from readerpod.api import SynthesizeSpeechRequest, synthesize_speech_clip
+
+    _configure_gateway_env(monkeypatch)
+    rf = RequestFactory()
+    req = rf.post("/v1/reader-audio/audio/synthesize")
+
+    # 1. Unapproved MiMo -> HTTP 403 TTS_BILLING_NOT_APPROVED (not 502)
+    resp_403 = synthesize_speech_clip(
+        req,
+        SynthesizeSpeechRequest(text="Hello", provider="xiaomi_mimo", voice_id="Chloe"),
+    )
+    assert resp_403.status_code == 403
+    assert json.loads(resp_403.content)["code"] == "TTS_BILLING_NOT_APPROVED"
+
+    # 2. Shared concurrency pool exhausted -> HTTP 429 + Retry-After
+    def raise_pool_exhausted(self, *args, **kwargs):
+        raise ConcurrencyLimitExceededError("Pool exhausted")
+
+    monkeypatch.setattr(UnifiedTTSService, "stream_fish_audio", raise_pool_exhausted)
+    resp_pool = synthesize_speech_clip(
+        req,
+        SynthesizeSpeechRequest(text="Hello", provider="fish_audio", voice_id="fish_en_aria", language="en"),
+    )
+    assert resp_pool.status_code == 429
+    assert resp_pool["Retry-After"] == "2"
+    assert json.loads(resp_pool.content)["code"] == "TTS_CONCURRENCY_LIMITED"
+
+    # 3. Upstream 429 -> HTTP 429 preserving Retry-After
+    def raise_upstream_429(self, *args, **kwargs):
+        http_req = httpx.Request("POST", "https://gateway.ai.cloudflare.com/v1/acc/gw/custom-fish-audio/v1/tts")
+        http_resp = httpx.Response(429, headers={"Retry-After": "4"}, request=http_req)
+        raise httpx.HTTPStatusError("rate limited", request=http_req, response=http_resp)
+
+    monkeypatch.setattr(UnifiedTTSService, "stream_fish_audio", raise_upstream_429)
+    resp_429 = synthesize_speech_clip(
+        req,
+        SynthesizeSpeechRequest(text="Hello", provider="fish_audio", voice_id="fish_en_aria"),
+    )
+    assert resp_429.status_code == 429
+    assert resp_429["Retry-After"] == "4"
+    assert json.loads(resp_429.content)["code"] == "TTS_RATE_LIMITED"
+

@@ -33,6 +33,17 @@ def need(ok, message):
     if not ok:
         raise RuntimeError(message)
 
+def require_incumbent_clerk_pair(actor_vars):
+    # Custody and render checks bind the same incumbent configuration; this
+    # check validates its shape, not a different issuer or a transition.
+    issuer = actor_vars.get("CLERK_ISSUER")
+    jwks = actor_vars.get("CLERK_JWKS_URL")
+    need(isinstance(issuer, str)
+         and re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+", issuer)
+         and jwks == issuer + "/.well-known/jwks.json",
+         "release must preserve one canonical incumbent Clerk issuer and its JWKS")
+
+
 class Reason(StrEnum):
     FAILED = "operation_failed"
     TIMEOUT = "timeout"
@@ -497,7 +508,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
              and custody.unique_json((w1_infra / "wrangler.jsonc").read_bytes()) == cut_config,
              "release workspace does not match the authorized runtime trees")
         base = base_config["vars"]
-        need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
+        require_incumbent_clerk_pair(base)
         stage = Stage.INCUMBENT
         custody.check_live(gate, baseline, current_capability)
         incumbent_bindings = current_capability.binding_inventory(gate, old)
@@ -613,7 +624,7 @@ def run(plan, change, w0_infra, w1_infra, migrate):
     need(gate.gate.VERSION.fullmatch(old) and gate.gate.DIGEST.fullmatch(old_digest) and
          gate.gate.DIGEST.fullmatch(plan["to_digest"]) and plan["to_digest"] != old_digest, "invalid old/new manifest")
     base = json.loads((w0_infra / "wrangler.jsonc").read_text())["vars"]
-    need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing development issuer")
+    require_incumbent_clerk_pair(base)
     check_position(gate, plan, old, old_digest)
     with ReleaseSigner(gate.OPERATOR_HOST, plan["source"], plan["artifact_id"]) as signer:
         w0 = upload(w0_infra, rendered(w0_infra, base, "W0-D", signer, old_digest, gate), gate)

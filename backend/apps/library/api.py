@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
@@ -57,10 +57,12 @@ READING_WPM = 225
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
 
-SourceTypeLiteral = Literal["web", "x_post", "x_article", "wechat", "youtube", "podcast"]
+SourceTypeLiteral = Literal[
+    "web", "x_post", "x_article", "wechat", "youtube", "podcast", "pdf", "epub"
+]
 LibraryStateLiteral = Literal["inbox", "queue", "archive"]
 SavedViaRequestLiteral = Literal["manual", "share_extension", "authorized_web"]
-SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss"]
+SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss", "file_import"]
 ImportStatusLiteral = Literal["queued", "processing", "ready", "fallback", "failed"]
 ImportJobStatusLiteral = Literal["queued", "fetching", "parsing", "completed", "fallback", "failed"]
 AccessStateLiteral = Literal[
@@ -941,7 +943,11 @@ def list_library_items(
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
 
-    qs = LibraryItem.objects.select_related("article").filter(user=user)
+    qs = LibraryItem.objects.select_related("article").filter(
+        Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        | Q(article__owner_user=user),
+        user=user,
+    )
     if state is not None:
         qs = qs.filter(state=state)
     if source_type is not None:
@@ -1047,6 +1053,27 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
     return Status(200, BulkLibraryActionResponseSchema(updated_count=updated_count))
 
 
+@router.get(
+    "/items/{item_id}",
+    response={200: LibraryItemSchema, 404: ErrorResponseSchema},
+    operation_id="getLibraryItem",
+)
+def get_library_item(request: Any, item_id: UUID):
+    user = _get_current_user(request)
+    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    if item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    try:
+        assert_can_read_article(
+            visibility_zone=item.article.visibility_zone,
+            owner_user_id=item.article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    return Status(200, _serialize_library_item(item))
+
+
 @router.patch(
     "/items/{item_id}",
     response={200: LibraryItemSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema},
@@ -1063,6 +1090,14 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
         .select_related("article").filter(id=item_id, user=user).first()
     )
     if item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    try:
+        assert_can_read_article(
+            visibility_zone=item.article.visibility_zone,
+            owner_user_id=item.article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
     before = reading_projection(item)

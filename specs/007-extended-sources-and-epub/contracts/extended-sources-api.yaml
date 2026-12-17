@@ -335,6 +335,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /documents/{document_id}/download:
+    get:
+      operationId: downloadDocumentAsset
+      summary: Download original DRM-free PDF or EPUB binary scoped strictly to owner_user_id
+      parameters:
+        - name: document_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Intact owner-scoped PDF or EPUB bytes (`Cache-Control: private, no-store`)
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            application/epub+zip:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: Document or binary not found for user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /exports/integrations:
     get:
       operationId: listExportIntegrations

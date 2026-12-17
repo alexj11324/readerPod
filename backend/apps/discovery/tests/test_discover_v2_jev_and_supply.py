@@ -1141,3 +1141,176 @@ def test_non_essay_open_thread_filtered_in_backend_layer1_and_jev_layer2() -> No
     triage = evaluate_article_triage(open_thread_answers, evidence_level="excerpt")
     assert triage.triage_action == "suppress_from_discover"
     assert any(r.startswith("non_standalone_format:") for r in triage.reasons)
+
+
+@pytest.mark.django_db
+def test_paywall_overlay_removal_restores_active_supply_and_recall_without_waking_inactive_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #341: Django supply pipeline + SQL recall obey the reversible paywall overlay without mutating lifecycle."""
+    from apps.discovery import metadata_policy
+    from apps.discovery.service import _active_discover_base_qs
+
+    blocked_domain = "django-overlay.fixture.example"
+    open_display_domain = "open-display.fixture.example"
+
+    active_matched = DiscoverySource.objects.create(
+        name="Overlay Matched Active",
+        site_domain=blocked_domain,
+        feed_url=f"https://feeds.{blocked_domain}/rss.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    active_by_feed = DiscoverySource.objects.create(
+        name="Overlay Feed-Hosted Active",
+        site_domain=open_display_domain,
+        feed_url=f"https://syndication.{blocked_domain}/feed.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    manual_paused = DiscoverySource.objects.create(
+        name="Overlay Manual Pause",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/manual-paused.xml",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    historical_0016 = DiscoverySource.objects.create(
+        name="Overlay Historical 0016",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/historical-0016.xml",
+        discovery_method="curated_directory",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    withdrawn = DiscoverySource.objects.create(
+        name="Overlay Withdrawn",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/withdrawn.xml",
+        is_active=False,
+        is_withdrawn=True,
+    )
+    conflict_active = DiscoverySource.objects.create(
+        name="Overlay Conflict Active",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/conflict.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    conflict_paused_alias = DiscoverySource.objects.create(
+        name="Overlay Conflict Paused Alias",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/conflict.xml/",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    all_rows = [
+        active_matched,
+        active_by_feed,
+        manual_paused,
+        historical_0016,
+        withdrawn,
+        conflict_active,
+        conflict_paused_alias,
+    ]
+    inactive_snapshot = {
+        s.pk: (s.is_active, s.is_withdrawn, s.updated_at, s.last_polled_at)
+        for s in (manual_paused, historical_0016, withdrawn, conflict_paused_alias)
+    }
+
+    fetched: list[str] = []
+
+    def fake_fetch(url: str, _etag: str | None, _lm: str | None, _timeout: float) -> HttpConditionalResponse:
+        fetched.append(url)
+        item_host = open_display_domain if url == active_by_feed.feed_url else blocked_domain
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Fixture</title>
+          <item>
+            <title>Deep Systems Analysis from {item_host}</title>
+            <link>https://{item_host}/essays/restored-piece</link>
+            <description>Independent long-form analysis on distributed consensus.</description>
+          </item>
+        </channel></rss>"""
+        return HttpConditionalResponse(status_code=200, text=xml)
+
+    # Pre-existing active item from the feed-hosted source to prove SQL recall also checks source__feed_url.
+    preexisting_url = f"https://{open_display_domain}/essays/preexisting"
+    preexisting_article = CanonicalArticle.objects.create(
+        url_hash="h_preexisting_feed_host",
+        canonical_url=preexisting_url,
+        source_domain=open_display_domain,
+        title="Preexisting Feed-Hosted Essay",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    preexisting_item = CatalogItem.objects.create(
+        article=preexisting_article,
+        source=active_by_feed,
+        url_hash="h_preexisting_feed_host",
+        canonical_url=preexisting_url,
+        title="Preexisting Feed-Hosted Essay",
+        source_name=active_by_feed.name,
+        source_domain=open_display_domain,
+        triage_action=CatalogItem.TriageAction.PASS,
+    )
+
+    # Day 1: synthetic domain IN overlay -> zero origin fetches, policy_hold recorded, durable is_active untouched.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({blocked_domain}))
+    ledger_held = run_daily_discover_pipeline(
+        run_date="2026-12-14",
+        sources=all_rows,
+        fetcher=fake_fetch,
+        jev_client=JevDecisionClient(api_key=""),
+        run_dedup=False,
+    )
+    assert fetched == []
+    assert ledger_held.sources_eligible == 0
+    assert ledger_held.items_created == 0
+    assert ledger_held.per_source_metrics[active_matched.name] == {
+        "status": "policy_hold",
+        "disposition": "policy_hold",
+    }
+    assert ledger_held.per_source_metrics[active_by_feed.name] == {
+        "status": "policy_hold",
+        "disposition": "policy_hold",
+    }
+    assert ledger_held.per_source_metrics[manual_paused.name]["disposition"] == "paused"
+    assert ledger_held.per_source_metrics[historical_0016.name]["disposition"] == "paused"
+    assert ledger_held.per_source_metrics[withdrawn.name]["disposition"] == "withdrawn"
+    assert ledger_held.per_source_metrics[conflict_active.name]["disposition"] == "paused"
+    assert not _active_discover_base_qs().filter(pk=preexisting_item.pk).exists()
+    for src in (active_matched, active_by_feed):
+        src.refresh_from_db()
+        assert src.is_active is True
+        assert src.last_polled_at is None
+
+    # Day 2: synthetic domain REMOVED from overlay, ZERO lifecycle edits -> both active sources restore automatically.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset())
+    ledger_restored = run_daily_discover_pipeline(
+        run_date="2026-12-15",
+        sources=all_rows,
+        fetcher=fake_fetch,
+        jev_client=JevDecisionClient(api_key=""),
+        run_dedup=False,
+    )
+    assert fetched == [active_matched.feed_url, active_by_feed.feed_url]
+    assert ledger_restored.sources_eligible == 2
+    assert ledger_restored.sources_synced == 2
+    assert ledger_restored.items_created == 2
+    assert _active_discover_base_qs().filter(pk=preexisting_item.pk).exists()
+    assert set(
+        _active_discover_base_qs()
+        .filter(source__in=[active_matched, active_by_feed])
+        .values_list("canonical_url", flat=True)
+    ) == {
+        preexisting_url,
+        f"https://{blocked_domain}/essays/restored-piece",
+        f"https://{open_display_domain}/essays/restored-piece",
+    }
+    for pk, before in inactive_snapshot.items():
+        row = DiscoverySource.objects.get(pk=pk)
+        assert (row.is_active, row.is_withdrawn, row.updated_at, row.last_polled_at) == before
+    assert ledger_restored.per_source_metrics[manual_paused.name]["disposition"] == "paused"
+    assert ledger_restored.per_source_metrics[historical_0016.name]["disposition"] == "paused"
+    assert ledger_restored.per_source_metrics[withdrawn.name]["disposition"] == "withdrawn"
+    assert ledger_restored.per_source_metrics[conflict_active.name]["disposition"] == "paused"

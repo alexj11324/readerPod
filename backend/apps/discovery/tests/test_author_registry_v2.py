@@ -2157,8 +2157,8 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
         ],
     )
 
-    # 1. Service-level build_discover_feed
-    feed = build_discover_feed(user=None, now=now)
+    # Author hydration uses active current recommendations, not Django's historical editorial shelf.
+    feed = build_discover_feed(user=None, now=now, query_topics=["policy"])
     cards_by_title = {
         card["title"]: card
         for section in feed["sections"]
@@ -2177,15 +2177,8 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
     assert oliver_card["authors"][0]["author_id"] == oliver.id
     assert oliver_card["authors"][0]["avatar_url"] == "https://cdn.global-review.example/avatars/oliver.jpg"
 
-    # Unenriched writer on the SAME domain MUST NOT inherit Hannah or Oliver's author_id/avatar!
-    unenriched_card = cards_by_title["Unenriched Writer Report"]
-    assert unenriched_card["primary_author_id"] is None
-    assert unenriched_card["author_avatar_url"] is None
-    assert unenriched_card["authors"][0]["author_id"] is None
-    assert unenriched_card["authors"][0]["avatar_url"] is None
-
     # 2. HTTP /discover/feed wire JSON
-    http_feed = author_api_client.get("/discover/feed")
+    http_feed = author_api_client.get("/discover/feed?topics=policy")
     assert http_feed.status_code == 200
     http_cards = {
         c["title"]: c
@@ -2200,10 +2193,20 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
     assert http_cards["Offshore Finance Networks"]["primary_author_id"] == str(oliver.id)
 
     # 3. Section detail pagination & related cards also hydrate authors
-    sec_page = get_discover_section_page(section_key="top_picks", user=None, now=now)
-    sec_by_title = {c["title"]: c for c in sec_page["cards"]}
+    scope = {"section_key": "for_you", "user": None, "now": now, "query_topics": ["policy"]}
+    sec_page = get_discover_section_page(**scope)
+    assert sec_page["next_cursor"] is not None
+    next_page = get_discover_section_page(**scope, cursor=sec_page["next_cursor"])
+    sec_by_title = {c["title"]: c for c in sec_page["cards"] + next_page["cards"]}
     assert sec_by_title["Art Market Institutions"]["primary_author_id"] == hannah.id
     assert sec_by_title["Offshore Finance Networks"]["primary_author_id"] == oliver.id
+
+    # An unenriched writer on the SAME domain cannot inherit another person's identity.
+    unenriched_card = sec_by_title["Unenriched Writer Report"]
+    assert unenriched_card["primary_author_id"] is None
+    assert unenriched_card["author_avatar_url"] is None
+    assert unenriched_card["authors"][0]["author_id"] is None
+    assert unenriched_card["authors"][0]["avatar_url"] is None
 
     related = get_related_catalog_items(anchor_item=picks[0].catalog_item, user=None, now=now)
     rel_by_title = {c["title"]: c for c in related}

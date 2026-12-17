@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db.models import Case, CharField, F, Q, QuerySet, When, Window
@@ -144,7 +145,16 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
         return None
     if is_substack_host(row["source__feed_url"]) or is_substack_host(domain):
         return None
-    if any(domain == d or domain.endswith("." + d) for d in excluded):
+    try:
+        feed_host = (urlsplit(row["source__feed_url"] or "").hostname or "").lower().removesuffix(".")
+    except ValueError:
+        feed_host = ""
+    if any(
+        host == d or host.endswith("." + d)
+        for host in (domain, feed_host)
+        if host
+        for d in excluded
+    ):
         return None
     title, summary = reading_text(row["title"], row["summary"])
     if not title:
