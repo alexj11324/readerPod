@@ -71,9 +71,6 @@ struct ReaderPodApp: App {
     }
 
     init() {
-        LiveServicesManager.configureIfNeeded()
-        MetricKitDiagnosticsMonitor.shared.start()
-        EditorialBrandMetadataCache.preloadFromDiskAsync()
         #if DEBUG
         var isolatedQueueStore: ReaderPodAppStore? = nil
         let launchArguments = ProcessInfo.processInfo.arguments
@@ -87,6 +84,11 @@ struct ReaderPodApp: App {
         let isolatedQueueStore: ReaderPodAppStore? = nil
         #endif
         usesIsolatedQueueAcceptanceStore = isolatedQueueStore != nil
+        if !usesIsolatedQueueAcceptanceStore {
+            LiveServicesManager.configureIfNeeded()
+            MetricKitDiagnosticsMonitor.shared.start()
+            EditorialBrandMetadataCache.preloadFromDiskAsync()
+        }
         let initialStore = isolatedQueueStore
             ?? ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
