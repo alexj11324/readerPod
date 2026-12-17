@@ -751,21 +751,27 @@ public final class ReaderPodAppStore {
         }
         let id = UUID()
         readerCopyReads[item.id] = id
-        readerCopyEvidenceByItem[item.id] = nil
         defer {
             if readerCopyReads[item.id] == id { readerCopyReads[item.id] = nil }
         }
         let client = ReaderPodAPIClient(baseURL: root, tokenProvider: ClosureAuthTokenProvider {
             await ReaderCodeCopyEvidence.token(for: lease)
         })
-        let content = try? await client.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown)
-        guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return nil }
-        if readerCopyReads[item.id] == id, let content {
+        do {
+            let content = try await client.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown)
+            guard !Task.isCancelled, readerCopyReads[item.id] == id,
+                  LiveServicesManager.hasProductAdmission(lease) else { return nil }
             readerCopyEvidenceByItem[item.id] = ReaderCodeCopyEvidence(
                 item: item, payload: content, preferMarkdown: preferMarkdown, lease: lease, readID: id
             )
+            return content
+        } catch {
+            if readerCopyReads[item.id] == id,
+               !FencedCodeCopy.keepsCurrentEvidenceWhenOffline(error) {
+                readerCopyEvidenceByItem[item.id] = nil
+            }
+            return nil
         }
-        return content
     }
 
     public func refreshFromCloud() async {
@@ -897,7 +903,9 @@ public final class ReaderPodAppStore {
             await refreshPrivateDocumentRows(lease: fileOwnerLease)
             await healIncompleteQueueItems()
         } catch {
-            readerCopyEvidenceByItem.removeAll()
+            if !FencedCodeCopy.keepsCurrentEvidenceWhenOffline(error) {
+                readerCopyEvidenceByItem.removeAll()
+            }
             // Stay gracefully on local cache when offline or unauthenticated
         }
     }

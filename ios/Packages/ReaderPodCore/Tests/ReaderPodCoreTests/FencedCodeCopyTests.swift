@@ -1,4 +1,5 @@
 import Foundation
+import Foundation
 import Testing
 @testable import ReaderPodCore
 
@@ -48,6 +49,15 @@ struct FencedCodeCopyTests {
         #expect(!receipt.matches("🙂", at: first.locatorID))
         #expect(FencedCodeCopy.Fingerprints(blocks: [first, first, first]).isEmpty)
         #expect(FencedCodeCopy.Fingerprints(blocks: [block("x", kind: "paragraph"), first]).isEmpty)
+    }
+
+    @Test func onlyExplicitOfflineTransportRetainsExistingEvidence() {
+        #expect(FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.notConnectedToInternet)))
+        #expect(FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.dataNotAllowed)))
+        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.userAuthenticationRequired)))
+        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.cancelled)))
+        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.timedOut)))
+        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(CocoaError(.fileReadCorruptFile)))
     }
 
     private func block(_ text: String, locator: String = "code", kind: String = "code") -> ContentBlock {

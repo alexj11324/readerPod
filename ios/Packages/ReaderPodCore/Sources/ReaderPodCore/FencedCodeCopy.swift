@@ -1,8 +1,15 @@
 import CryptoKit
+import Foundation
 
 /// Compares a rendered fenced block with the current, already authorized reader projection.
 /// This type does not resolve a reader, authorize content, or write to the clipboard.
 public enum FencedCodeCopy {
+    /// Offline does not mint or extend proof; the same current lease and exact body still have to match.
+    public static func keepsCurrentEvidenceWhenOffline(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        return urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed
+    }
+
     /// Digests for unambiguous fenced blocks in an already authorized projection.
     public struct Fingerprints: Sendable {
         private let values: [String: SHA256.Digest]
