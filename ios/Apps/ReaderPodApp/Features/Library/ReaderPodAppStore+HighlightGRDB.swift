@@ -19,7 +19,7 @@ public extension ReaderAnnotation {
             locatorID: locatorID,
             quote: quotedText,
             note: noteBody,
-            color: color,
+            color: ReaderPodCore.HighlightColor(rawValue: color.rawValue) ?? .yellow,
             createdAt: createdAt,
             updatedAt: updatedAt,
             utf16Start: resolvedEnd != nil ? utf16Start : nil,
@@ -56,7 +56,7 @@ public extension ReaderAnnotation {
             contentVersion: record.contentVersion,
             presentationStyle: record.highlightPresentationStyle,
             noteBody: record.note,
-            color: record.highlightColor,
+            color: HighlightColor(rawValue: record.highlightColor.rawValue) ?? .yellow,
             viewLanguage: record.viewLanguage,
             createdAt: record.createdAt,
             updatedAt: record.updatedAt
