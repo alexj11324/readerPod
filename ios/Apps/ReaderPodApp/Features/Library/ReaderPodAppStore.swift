@@ -658,6 +658,9 @@ public final class ReaderPodAppStore {
             sourceType: dto.article.sourceType, savedVia: dto.savedVia, access: dto.article.accessState) != nil
         else { throw URLError(.cannotDecodeContentData) }
         let item = try await makePrivateDocumentItem(dto, lease: lease)
+        if format == .epub, !item.blocks.contains(where: { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            throw FileImportError.emptyFile(url.lastPathComponent)
+        }
         guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
         reconcilePrivateDocuments(with: lease)
         items.removeAll { $0.id == item.id || $0.canonicalURL == item.canonicalURL }

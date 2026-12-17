@@ -7,7 +7,7 @@ import ReaderPodCore
 enum PrivateFileTransfer {
     private struct UploadSession: Decodable {
         let documentID: UUID
-        let uploadURL: URL
+        let uploadURL: URL?
         enum CodingKeys: String, CodingKey {
             case documentID = "document_id", uploadURL = "upload_url"
         }
@@ -19,15 +19,17 @@ enum PrivateFileTransfer {
         let assetKind: String
         let status: String
         let drmStatus: String
+        let errorCode: String?
 
         enum CodingKeys: String, CodingKey {
             case documentID = "document_id", articleID = "article_id", assetKind = "asset_kind"
-            case status, drmStatus = "drm_status"
+            case status, drmStatus = "drm_status", errorCode = "error_code"
         }
 
         func isReadable(id: UUID, format: LibraryFileDocument.Format) -> Bool {
             documentID == id && articleID != nil && assetKind == format.rawValue
-                && drmStatus == "drm_free" && ["ready", "fallback_original_only"].contains(status)
+                && drmStatus == "drm_free"
+                && (status == "ready" || (format == .pdf && status == "fallback_original_only"))
         }
     }
 
@@ -104,8 +106,8 @@ enum PrivateFileTransfer {
         if before.isReadable(id: session.documentID, format: format), let articleID = before.articleID {
             return SavedFile(documentID: session.documentID, articleID: articleID, newlySaved: false)
         }
-        let target = session.uploadURL
-        guard let parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
+        guard let target = session.uploadURL,
+              let parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
               parts.scheme == "https", parts.host?.hasSuffix(".r2.cloudflarestorage.com") == true,
               parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
               parts.queryItems?.contains(where: { $0.name == "X-Amz-Signature" && !($0.value ?? "").isEmpty }) == true
@@ -124,6 +126,9 @@ enum PrivateFileTransfer {
         if document.drmStatus == "drm_rejected" {
             if format == .epub { throw FileImportError.drmProtectedEPUB(filename) }
             throw FileImportError.lockedPDF(filename)
+        }
+        if format == .epub, document.errorCode == "epub_no_readable_text" {
+            throw FileImportError.emptyFile(filename)
         }
         guard document.isReadable(id: session.documentID, format: format), let articleID = document.articleID else { throw URLError(.cannotDecodeContentData) }
         return SavedFile(documentID: session.documentID, articleID: articleID, newlySaved: true)
