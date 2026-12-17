@@ -21,6 +21,7 @@ struct ReaderPodApp: App {
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
     @State private var saveLinkInput: String = ""
+    @State private var saveLinkDraftLease: LiveServicesManager.ProductReadLease?
     @State private var sharedLinkConfirmation: SharedLinkConfirmation?
 
     private struct SharedLinkConfirmation: Sendable {
@@ -51,14 +52,19 @@ struct ReaderPodApp: App {
         )
     }
 
+    private func isCurrentSaveLinkDraft(_ lease: LiveServicesManager.ProductReadLease?) -> Bool {
+        guard rootAdmission == .product, let lease else { return false }
+        return ReaderPodRootAdmission.ownsProductAction(lease, current: activeProductLease)
+    }
+
     private var saveLinkPresentation: Binding<Bool> {
-        Binding(get: { rootAdmission == .product && store.isPresentingSaveLinkSheet },
+        Binding(get: { isCurrentSaveLinkDraft(saveLinkDraftLease) && store.isPresentingSaveLinkSheet },
                 set: { store.isPresentingSaveLinkSheet = $0 && rootAdmission == .product })
     }
 
     private var isShowingInvalidLinkAlert: Binding<Bool> {
         Binding(
-            get: { rootAdmission == .product && invalidLinkErrorMessage != nil },
+            get: { isCurrentSaveLinkDraft(saveLinkDraftLease) && invalidLinkErrorMessage != nil },
             set: { if !$0 { invalidLinkErrorMessage = nil } }
         )
     }
@@ -153,6 +159,7 @@ struct ReaderPodApp: App {
                 .onChange(of: activeProductLease) { previous, current in
                     if ReaderPodRootAdmission.discardsProductPresentation(previous: previous, current: current) {
                         saveLinkInput = ""
+                        saveLinkDraftLease = nil
                         sharedLinkConfirmation = nil
                         store.selectedArticleID = nil
                         dismissTransientOverlaysForNavigation()
@@ -233,6 +240,7 @@ struct ReaderPodApp: App {
                     handleSpotlightUserActivity(userActivity)
                 }
                 .alert("Save a link to your Queue", isPresented: saveLinkPresentation) {
+                    let presentationLease = saveLinkDraftLease
                     TextField("Enter or paste a URL", text: $saveLinkInput)
                         .keyboardType(.URL)
                         .textContentType(.URL)
@@ -244,17 +252,19 @@ struct ReaderPodApp: App {
                         saveLinkInput = ""
                     }
                     Button("Save Link") {
-                        attemptSaveLink(saveLinkInput)
+                        attemptSaveLink(saveLinkInput, expectedLease: presentationLease)
                     }
                 }
                 .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
+                    let lease = saveLinkDraftLease
                     Button("Edit Link") {
+                        guard isCurrentSaveLinkDraft(lease) else { return }
                         isPendingInvalidLinkAlert = true
                         invalidLinkErrorMessage = nil
                         invalidLinkAlertTask?.cancel()
                         invalidLinkAlertTask = Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(500))
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled, isCurrentSaveLinkDraft(lease) else { return }
                             isPendingInvalidLinkAlert = false
                             store.isPresentingSaveLinkSheet = true
                         }
@@ -269,7 +279,9 @@ struct ReaderPodApp: App {
                     Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
                 }
                 .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
-                    if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
+                    if isPresented {
+                        saveLinkDraftLease = activeProductLease
+                    } else if invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
                         saveLinkInput = ""
                     }
                 }
@@ -888,8 +900,8 @@ struct ReaderPodApp: App {
         #endif
     }
 
-    private func attemptSaveLink(_ raw: String) {
-        guard rootAdmission == .product else { return }
+    private func attemptSaveLink(_ raw: String, expectedLease lease: LiveServicesManager.ProductReadLease?) {
+        guard isCurrentSaveLinkDraft(lease) else { return }
         var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else {
             saveLinkInput = ""
@@ -908,7 +920,7 @@ struct ReaderPodApp: App {
             invalidLinkAlertTask?.cancel()
             invalidLinkAlertTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(550))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, isCurrentSaveLinkDraft(lease) else { return }
                 invalidLinkErrorMessage = "Please enter a valid web address."
                 isPendingInvalidLinkAlert = false
             }
