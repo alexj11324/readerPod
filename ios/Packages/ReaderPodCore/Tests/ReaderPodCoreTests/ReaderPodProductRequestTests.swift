@@ -16,6 +16,8 @@ import Testing
         ("GET", "reader-audio/audio/voices?lang=en", .voices),
         ("POST", "reader-audio/audio/synthesize", .synthesis),
         ("POST", "feeds/fetch", .feed),
+        ("GET", "discover/feed?topics=ai", .discoverHome),
+        ("GET", "discover/feed?refresh=1", .discoverHome),
         ("POST", "extract", .extract)
     ]
     for (method, path, purpose) in examples {
@@ -127,5 +129,16 @@ private actor FeedFallbackWitness {
     ] {
         let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
         #expect(ReaderPodProductRequest.admissionUnavailable(response, data: Data(body.utf8)) == isAdmission)
+    }
+}
+
+@Test func discoverHomeCannotAuthorizeAnotherFirstPartyOperation() throws {
+    let base = try #require(URL(string: "https://readerpod.invalid/v1"))
+    let scope = ReaderPodProductRequest(baseURL: base)
+    for (method, suffix) in [("POST", "discover/feed"), ("GET", "discover/sections/trending"), ("POST", "discover/signals")] {
+        let url = base.appendingPathComponent(suffix)
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        #expect(!scope.permits(request, purpose: .discoverHome))
     }
 }

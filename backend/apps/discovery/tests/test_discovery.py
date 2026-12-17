@@ -205,12 +205,8 @@ def test_legacy_editorial_rows_stay_stored_but_no_longer_select_discover(anon_di
             assert anon_discover_client.get(path).status_code == 401
     assert body["personalization_state"] == "cold_start_anonymous"
     sections = body["sections"]
-    assert [section["section_key"] for section in sections] == ["trending"]
-    assert sections[0]["cards"]
-    for card in sections[0]["cards"]:
-        assert card["reason"]["reason_type"] == "external_trending"
-        assert card["reason"]["label"] == "External Trending · Hacker News"
-        assert card["reason"]["is_external_signal"] is True
+    # No verified signed cohort and no readers: never show a substitute.
+    assert sections == []
     assert not any("discovery_editorial_pick" in q["sql"].lower() for q in queries.captured_queries)
     assert EditorialPick.objects.filter(pk__in=[pick.pk for pick in picks], is_active=True).count() == 3
     assert CatalogItem.objects.get(pk=rss_items[0].pk).is_timeless_classic
@@ -495,7 +491,7 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
     assert sig_24h.unique_valid_reads == 4
     assert sig_24h.meets_min_threshold is False
 
-    # 5th unique user crosses threshold -> meets_min_threshold becomes True and appears as platform_trending
+    # 5th unique user crosses the existing engagement rollup threshold only.
     record_engagement_event(
         user=test_users[4],
         catalog_item_id=target_item.id,
@@ -509,10 +505,7 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
     assert sig_24h.decayed_score > 0.0
 
     feed = discover_client.get("/discover/feed", headers={"Authorization": "Bearer tok-alice"}).json()
-    trending_cards = {s["section_key"]: s for s in feed["sections"]}["trending"]["cards"]
-    assert trending_cards[0]["catalog_item_id"] == str(target_item.id)
-    assert trending_cards[0]["reason"]["reason_type"] == "platform_trending"
-    assert trending_cards[0]["reason"]["label"] == "Trending on ReaderPod"
+    assert "trending" not in {section["section_key"] for section in feed["sections"]}
 
     # Bot burst filter: user submitting >= BOT_BURST_MAX_EVENTS in 60s gets anomaly flagged
     bot_user = UserProfile.objects.create(clerk_user_id="bot_user", email="bot@example.com")
@@ -1125,13 +1118,21 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
     )
 
     def listed():
-        res = discover_client.get("/discover/sections/trending", headers={"Authorization": "Bearer tok-alice"})
+        res = discover_client.get("/discover/feed", headers={
+            "Authorization": "Bearer tok-alice",
+            "X-ReaderPod-Discover-Projection": "personalized",
+            "X-ReaderPod-Discover-Projection-Version": "3",
+            "X-ReaderPod-Discover-Window": item.url_hash,
+        })
         assert res.status_code == 200
-        return {c["catalog_item_id"] for c in res.json()["cards"]}
+        sections = res.json()["sections"]
+        return {c["catalog_item_id"] for sec in sections if sec["section_key"] == "trending" for c in sec["cards"]}
 
     key = str(item.pk)
     states = [key in listed()]
     UserSignal.objects.filter(catalog_item=item).update(dwell_seconds=25)
+    states.append(key in listed())
+    UserSignal.objects.filter(catalog_item=item).update(published_body_verified=True)
     states.append(key in listed())
     UserSignal.objects.filter(catalog_item=item, user=readers[0]).update(created_at=expired)
     states.append(key in listed())
@@ -1143,9 +1144,91 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
         signal.captured_at = expired
         signal.save(update_fields=["captured_at"])
     rows = listed()
-    assert (states, len(rows)) == ([False, True, False, False], 0)
+    assert (states, len(rows)) == ([False, False, True, False, False], 0)
     stale.refresh_from_db()
     assert stale.computed_at == expired
+
+
+@pytest.mark.django_db
+def test_verified_trending_projection_ranks_recent_distinct_readers_only(discover_client):
+    from django.utils import timezone
+
+    picks, _ = _seed_cold_start_catalog()
+    high, low, unproven = [pick.catalog_item for pick in picks[:3]]
+    now = timezone.now()
+    readers = [
+        UserProfile.objects.create(clerk_user_id=f"verified_trend_{n}", email=f"verified_trend_{n}@example.test")
+        for n in range(6)
+    ]
+    for item, count, confirmed in ((high, 6, True), (low, 5, True), (unproven, 6, False)):
+        for reader in readers[:count]:
+            UserSignal.objects.create(
+                user=reader,
+                catalog_item=item,
+                event_type=UserSignal.EventType.VALID_READ,
+                published_body_verified=confirmed,
+                dwell_seconds=30,
+                created_at=now - timedelta(minutes=5),
+            )
+    # An already counted reader plus an anomalous new reader do not grow quorum.
+    UserSignal.objects.create(
+        user=readers[0], catalog_item=low, event_type=UserSignal.EventType.COMPLETION,
+        published_body_verified=True, dwell_seconds=60, created_at=now - timedelta(minutes=1),
+    )
+    UserSignal.objects.create(
+        user=readers[-1], catalog_item=low, event_type=UserSignal.EventType.VALID_READ,
+        published_body_verified=True, dwell_seconds=60, is_anomaly_flagged=True,
+        created_at=now - timedelta(minutes=1),
+    )
+    headers = {"Authorization": "Bearer tok-alice"}
+    projection = {**headers, "X-ReaderPod-Discover-Projection": "personalized"}
+    binding = "X-ReaderPod-Discover-Trending"
+    old = discover_client.get("/discover/feed", headers=projection)
+    assert old.status_code == 200 and binding not in old.headers
+    assert "trending" not in {section["section_key"] for section in old.json()["sections"]}
+
+    new = discover_client.get("/discover/feed", headers={
+        **projection, "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": ",".join(item.url_hash for item in (high, low, unproven)),
+    })
+    assert new.status_code == 200 and new[binding] == "verified-reads-v1"
+    section = next(section for section in new.json()["sections"] if section["section_key"] == "trending")
+    assert [card["catalog_item_id"] for card in section["cards"]] == [str(high.pk), str(low.pk)]
+    assert all(card["reason"]["reason_type"] == "platform_trending" for card in section["cards"])
+    assert all("reader_count" not in card and "user_id" not in card for card in section["cards"])
+
+    # More hot generic-catalog rows than the existing ranked preview width
+    # cannot hide a witnessed work in the current recommendation cohort.
+    other = ingest_editorial_seed(high.source, [
+        {
+            "url": f"https://outside-{n}.example.test/editorial",
+            "title": f"Outside formal slate {n}",
+            "authors": ["Test Reader"],
+            "section_key": EditorialPick.SectionKey.TOP_PICKS,
+            "priority": n + 1,
+        }
+        for n in range(41)
+    ])
+    assert len(other) == 41
+    UserSignal.objects.bulk_create([
+        UserSignal(
+            user=reader, catalog_item=pick.catalog_item,
+            event_type=UserSignal.EventType.VALID_READ, published_body_verified=True,
+            dwell_seconds=45, created_at=now - timedelta(seconds=1),
+        )
+        for pick in other for reader in readers
+    ])
+    narrow = discover_client.get("/discover/feed", headers={
+        **projection, "X-ReaderPod-Discover-Projection-Version": "3",
+        "X-ReaderPod-Discover-Window": low.url_hash,
+    })
+    assert narrow.status_code == 200 and narrow[binding] == "verified-reads-v1"
+    narrow_cards = next(s["cards"] for s in narrow.json()["sections"] if s["section_key"] == "trending")
+    assert [card["catalog_item_id"] for card in narrow_cards] == [str(low.pk)]
+
+    section = discover_client.get("/discover/sections/trending", headers=headers)
+    assert section.status_code == 503 and binding not in section.headers
+    assert not section.content
 
 
 @pytest.mark.django_db

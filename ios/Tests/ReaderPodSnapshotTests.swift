@@ -14,6 +14,39 @@ import XCTest
 /// Run with `RECORD_SNAPSHOTS=1` to record or intentionally update reference snapshots.
 @MainActor
 final class ReaderPodSnapshotTests: XCTestCase {
+
+    func testDiscoverHomeKeepsTrendingOnlyInFreshVerifiedCurrentAccountResponse() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "fixture-card", articleID: "fixture-article",
+            canonicalURL: "https://example.invalid/item", title: "Synthetic reading signal",
+            summary: "One synthetic article.", sourceName: "Fixture", sourceDomain: "example.invalid",
+            reasonType: "platform_trending"
+        )
+        let top = LiveDiscoverSection(sectionKey: "top_picks", title: "Top Picks", cards: [card])
+        let quick = LiveDiscoverSection(sectionKey: "five_min_reads", title: "5-Min Reads", cards: [card])
+        let rising = LiveDiscoverSection(sectionKey: "rising", title: "Rising", cards: [card])
+        let trend = LiveDiscoverSection(sectionKey: "trending", title: "Trending", cards: [card])
+        let personA = LiveServicesManager.ProductReadLease(subject: "fixture-a", session: "session-a", generation: 1)
+        let personB = LiveServicesManager.ProductReadLease(subject: "fixture-b", session: "session-b", generation: 2)
+        let newSessionA = LiveServicesManager.ProductReadLease(subject: "fixture-a", session: "session-new", generation: 2)
+        let fresh = LiveDiscoverFeedResponse(sections: [top, quick, rising, trend], trendingPolicy: "verified-reads-v1")
+        let disk = LiveDiscoverService.provisionalFeed(fresh)
+        XCTAssertNil(disk.trendingPolicy)
+        XCTAssertEqual(LiveDiscoverService.mapSections(from: disk).liveSections.map(\.title), ["Worth Reading", "Quick Reads"])
+
+        let response = LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: personA)
+        XCTAssertEqual(response.map { LiveDiscoverService.mapSections(from: $0).liveSections.map(\.slug) },
+                       ["top_picks", "five_min_reads", "trending"])
+        XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: personB))
+        XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: newSessionA))
+        XCTAssertNil(LiveDiscoverService.feedForCurrentLease(fresh, expected: personA, current: nil))
+        for proof in [nil, "unverified", "verified-reads-v1"] as [String?] {
+            let supplied = proof == "verified-reads-v1" ? [top] : [top, trend]
+            let sparse = LiveDiscoverFeedResponse(sections: supplied, trendingPolicy: proof)
+            XCTAssertEqual(LiveDiscoverService.mapSections(from: sparse).liveSections.map(\.slug), ["top_picks"])
+        }
+    }
+
     private let iPhone16ProWidth: CGFloat = 393
     private let iPhone16ProHeight: CGFloat = 852
     private let iPadWidth: CGFloat = 820

@@ -28,6 +28,7 @@ public struct DiscoverView: View {
         return trimmedSummary
     }
 
+    @State private var needsFirstFeed = true
     @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var failedCoverCardIDs: Set<String> = []
     @State private var pushedArticle: LibraryItemViewModel? = nil
@@ -50,7 +51,10 @@ public struct DiscoverView: View {
         card.hasValidCoverImageURL && !failedCoverCardIDs.contains(card.id)
     }
 
-    private var visibleLiveSections: [LiveDiscoverSectionModel] { store.visibleLiveDiscoverSections }
+    private var visibleLiveSections: [LiveDiscoverSectionModel] {
+        guard store.hasCurrentDiscoverFeedLease else { return [] }
+        return store.visibleLiveDiscoverSections
+    }
 
     private var allVisibleCards: [DiscoverCardItem] {
         var seen: Set<String> = []
@@ -106,7 +110,7 @@ public struct DiscoverView: View {
 
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
-                    if store.isLoadingDiscover && allVisibleCards.isEmpty {
+                    if needsFirstFeed || (store.isLoadingDiscover && allVisibleCards.isEmpty) {
                         discoverLoadingSkeleton
                     } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
                         ContentUnavailableView {
@@ -144,16 +148,16 @@ public struct DiscoverView: View {
                         }
                         .padding(.top, 48)
                     } else {
-                        // 1. Top Picks (Lead wide feature + adaptive 2-up / wide mix)
+                        // 1. Worth Reading (Lead wide feature + adaptive 2-up / wide mix)
                         if !visibleTopPicks.isEmpty {
                             adaptiveSectionView(
-                                title: "Top Picks",
+                                title: "Worth Reading",
                                 sectionSlug: "top_picks",
                                 cards: visibleTopPicks
                             )
                         }
 
-                        // 2. Live Recommendation Sections (For You, Deep Reads, 5-Min Reads, Rising, Topics)
+                        // 2. Live Recommendation Sections (For You, Deep Reads, Quick Reads, Trending, Topics)
                         ForEach(visibleSecondarySections) { section in
                             adaptiveSectionView(
                                 title: section.title,
@@ -170,16 +174,17 @@ public struct DiscoverView: View {
                 .padding(.bottom, 112)
             }
             .task {
-                if store.liveDiscoverSections.isEmpty {
-                    await store.fetchDiscoverFromCloud(forceRefresh: false)
-                }
+                await store.fetchDiscoverFromCloud(forceRefresh: false)
+                if !Task.isCancelled { needsFirstFeed = false }
             }
+            .onDisappear { needsFirstFeed = true }
             .refreshable {
                 failedCoverCardIDs.removeAll()
                 let refreshTask = Task {
                     await store.fetchDiscoverFromCloud(forceRefresh: true)
                 }
                 await refreshTask.value
+                if !Task.isCancelled { needsFirstFeed = false }
                 if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }
@@ -243,7 +248,7 @@ public struct DiscoverView: View {
     private var discoverLoadingSkeleton: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Text("Top Picks")
+                Text("Worth Reading")
                     .font(.title2.weight(.bold))
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                     .fill(Color.primary.opacity(0.08))

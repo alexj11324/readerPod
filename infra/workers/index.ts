@@ -4849,6 +4849,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const rawCursor = url.searchParams.get("cursor");
       const continuation = sectionSlug && rawCursor !== "0" ? rawCursor : null;
       const edgeContinuation = isEdgeSectionCursor(continuation);
+      if (sectionSlug === "rising") {
+        return Response.json({ code: "section_not_found" }, {
+          status: 404, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
+      if (sectionSlug === "trending") {
+        return Response.json({
+          code: verifiedDiscoverUserId ? "discover_trending_detail_unavailable" : "discover_access_denied",
+        }, {
+          status: verifiedDiscoverUserId ? 503 : 401,
+          headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
       const backendOwnsSection = !edgeContinuation && (sectionSlug === "for_you" || sectionSlug === "because_you_read");
       if (continuation && (edgeContinuation
         ? sectionSlug === "because_you_read" || (sectionSlug === "for_you" && hasUserCredential)
