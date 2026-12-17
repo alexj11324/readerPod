@@ -728,7 +728,7 @@ struct SettingsActionRow: View {
 // MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
 
 struct AccountSettingsView: View {
-    private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount }
+    private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount(LiveServicesManager.ProductReadLease) }
     private enum AccountInfoAlert: Identifiable {
         case invalidEmail
         case actionError(AccountErrorPresentation, retryTarget: AccountRetryTarget)
@@ -760,12 +760,16 @@ struct AccountSettingsView: View {
         }
     }
 
-    private enum AccountConfirmation: String, Identifiable {
+    private enum AccountConfirmation: Identifiable {
         case signOut
-        case deleteAccount
+        case deleteAccount(LiveServicesManager.ProductReadLease)
 
-        var id: String { rawValue }
-        var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
+        var id: String {
+            switch self { case .signOut: "signOut"; case .deleteAccount: "deleteAccount" }
+        }
+        var title: String {
+            switch self { case .signOut: "Sign Out?"; case .deleteAccount: "Delete Account?" }
+        }
         var message: String {
             switch self {
             case .signOut:
@@ -910,7 +914,8 @@ struct AccountSettingsView: View {
 
                 Section {
                     Button(role: .destructive) {
-                        activeConfirmation = .deleteAccount
+                        guard let lease = LiveServicesManager.productReadLease else { return }
+                        activeConfirmation = .deleteAccount(lease)
                     } label: {
                         SettingsActionRow(
                             icon: "trash",
@@ -959,9 +964,9 @@ struct AccountSettingsView: View {
                         onAccountClosed()
                     }
                 }
-            case .deleteAccount:
+            case .deleteAccount(let lease):
                 Button("Delete Account", role: .destructive) {
-                    deleteAccount()
+                    deleteAccount(confirmedLease: lease)
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -1119,7 +1124,7 @@ struct AccountSettingsView: View {
                 try? await Task.sleep(for: .milliseconds(350))
                 if pendingEmailAddress != nil { isPresentingVerifyEmailAlert = true }
             }
-        case .deleteAccount: deleteAccount()
+        case .deleteAccount(let lease): deleteAccount(confirmedLease: lease)
         }
     }
 
@@ -1170,14 +1175,14 @@ struct AccountSettingsView: View {
         }
     }
 
-    private func deleteAccount() {
+    private func deleteAccount(confirmedLease: LiveServicesManager.ProductReadLease) {
                 guard !isDeletingAccount else { return }
                 isDeletingAccount = true
                 let startedAt = ContinuousClock.now
                 Task { @MainActor in
                     defer { isDeletingAccount = false }
                     do {
-                        let outcome = try await LiveServicesManager.deleteCurrentAccount()
+                        let outcome = try await LiveServicesManager.deleteCurrentAccount(confirmedLease: confirmedLease)
                         // The existing on-device wipe is not bound to this owner receipt.
                         // Never remove a different account's files.
                         if outcome.appleManualRevocationRequired {
@@ -1192,7 +1197,7 @@ struct AccountSettingsView: View {
                     } catch {
                         await waitForAlertTransitionIfNeeded(since: startedAt)
                         let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
-                        activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
+                        activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount(confirmedLease))
                     }
                 }
     }

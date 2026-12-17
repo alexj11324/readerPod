@@ -743,9 +743,8 @@ public enum LiveServicesManager {
     }
 
     @discardableResult
-    public static func deleteCurrentAccount() async throws -> AccountDeletionOutcome {
-        configureIfNeeded()
-        guard isClerkConfigured, let user = Clerk.shared.user else {
+    static func deleteCurrentAccount(confirmedLease: ProductReadLease) async throws -> AccountDeletionOutcome {
+        guard productReadLease == confirmedLease, let user = Clerk.shared.user, !Task.isCancelled else {
             throw AccountActionError.notSignedIn
         }
         let externalAccounts = user.verifiedExternalAccounts.isEmpty
@@ -762,7 +761,9 @@ public enum LiveServicesManager {
         guard !bearerToken.isEmpty else {
             throw AccountDeletionError.missingAuthToken
         }
-        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
+        guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
+        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken, confirmedLease: confirmedLease)
+        guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
         // Strict fail-closed receipt verification: throws unless status=="completed", receipt_id is
         // non-empty, clerk_deleted==true, and r2_verified_empty==true. Never falls back to client
         // user.delete() or reports success without verified server completion.
@@ -824,7 +825,7 @@ public enum LiveServicesManager {
         throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
     }
 
-    private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
+    private static func revokeEdgePersonalAPITokens(bearerToken: String, confirmedLease: ProductReadLease) async throws {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -858,6 +859,7 @@ public enum LiveServicesManager {
         guard !tokens.isEmpty else { return }
 
         for token in tokens {
+            guard productReadLease == confirmedLease, !Task.isCancelled else { throw AccountActionError.notSignedIn }
             let encodedID = token.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token.id
             let revokeEndpoint = listEndpoint.appendingPathComponent(encodedID)
             var revokeRequest = URLRequest(url: revokeEndpoint)
