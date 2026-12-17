@@ -3124,19 +3124,21 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     const objects = snapshot.items.map(row => ({
       key: readingKey(row.canonical_url), uploaded: new Date(Date.now() - 60_000),
     }));
-    bucket.list = async ({ cursor }) => {
-      if (mode === "ordinary-interrupted" && cursor) throw Error("PRIVATE-FIXTURE-proof");
-      if (mode === "ordinary-cycle") return { objects, truncated: true, cursor: "PRIVATE-FIXTURE-same" };
-      if (mode === "ordinary-missing") return { objects, truncated: true };
-      if (mode === "ordinary-expired") return {
-        objects: objects.map(item => ({ ...item, uploaded: new Date(0) })), truncated: false,
-      };
+    const byKey = new Map(objects.map(obj => [obj.key, obj]));
+    let headIdx = 0;
+    bucket.list = async () => {
+      throw Error("PRIVATE-FIXTURE-home-must-not-list");
+    };
+    bucket.head = async key => {
+      headIdx++;
+      if (mode === "ordinary-interrupted" && headIdx > 3) throw Error("PRIVATE-FIXTURE-proof");
+      if (mode === "ordinary-cycle") return { key: "PRIVATE-FIXTURE-wrong-key", uploaded: new Date(Date.now() - 60_000) };
+      if (mode === "ordinary-missing") return { key, uploaded: "invalid-date" };
+      if (mode === "ordinary-expired") return { key, uploaded: new Date(0) };
       if (mode === "failed-proof" || mode === "proof-timeout") {
         throw new DOMException("PRIVATE-FIXTURE-proof", mode === "proof-timeout" ? "TimeoutError" : "NetworkError");
       }
-      return !cursor && objects.length > 5
-        ? { objects: objects.slice(0, 5), truncated: true, cursor: "PRIVATE-FIXTURE-cursor" }
-        : { objects: objects.slice(5), truncated: false };
+      return byKey.get(key) ?? null;
     };
     const env = { CONTENT_BUCKET: bucket, DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
     Object.assign(env, grant.env);
@@ -3233,15 +3235,16 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     }
   };
 
-  it("counts the finished payload and physical proof pages; default deployments send no new event", async () => {
+  it("counts the finished payload with zero full-directory proof lists; default deployments send no new event", async () => {
     const signed = await call("legacy");
     assert.equal(signed.outcome, 200);
     assert.equal(signed.fields.authorized_count, 12);
     assert.equal(signed.fields.card_count, 11);
     assert.equal(signed.fields.projection, "merged");
     assert.equal(signed.fields.request_kind, "pull");
-    assert.equal(signed.fields.proof_list_attempts, 2);
-    assert.equal(signed.fields.proof_list_rows, 12);
+    assert.equal(signed.fields.public_proof, "available");
+    assert.equal(signed.fields.proof_list_attempts, 0);
+    assert.equal(signed.fields.proof_list_rows, 0);
     assert.equal(signed.fields.projection_calls, 1);
     assert.equal(signed.fields.candidate_window, 12);
     assert.equal(signed.fields.rerank_ms, undefined);
@@ -3609,12 +3612,13 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
         next_cursor:"pg.1.0123456789abcdef01234567.4"}, {headers:sealed}));
       for (const path of ["sections/top_picks", "sections/top_picks?cursor=edge.1.0123456789abcdef01234567.4",
         "sections/deep_reads", "sections/for_you", "related?topics=ai"]) {
+        headCalls.length = 0;
         resetDiscoverCacheForTests();
         const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/" + path, signed),
           {CONTENT_BUCKET:bucket, DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
         assert.equal(response.status, 503, path);
-        if (path.startsWith("related")) {
-          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)]);
+        if (path.startsWith("related") || path === "sections/for_you" || path.includes("cursor=")) {
+          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)], path);
         }
         assert.equal(response.headers.get("Cache-Control"), "private, no-store");
         assert.equal(response.headers.has(policy), false);
@@ -4218,7 +4222,7 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       return { objects: [{ key, uploaded: new Date() }], truncated: false };
     };
     const get = bucket.get.bind(bucket);
-    bucket.head = async () => { throw Error("HEAD is not full body proof"); };
+    bucket.head = async asked => (asked === key ? { key, uploaded: new Date() } : null);
     bucket.get = async asked => {
       if (asked !== key) return get(asked);
       ++receipts;
@@ -4259,8 +4263,10 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       globalThis.fetch = grant.verify;
       const shelf = await worker.fetch(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
       assert.equal(shelf.status, 200);
+      assert.equal(lists, 0, "sections/top_picks must use bounded HEAD, not R2 LIST");
       const card = (await shelf.json()).cards[0];
       assert.equal(card.canonical_url, article.canonical_url);
+      bucket.head = async () => { throw Error("HEAD is not full body proof"); };
       const listStart = lists;
       setClerkJwtVerifierForTests(async token => token === "validated-reader"
         ? {ok:true, sub:"bound-reader"} : {ok:false, reason:"invalid"});

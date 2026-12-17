@@ -1702,15 +1702,18 @@ test("D-A05 a missing public projection cannot leave a phantom episode count",as
   const {f,save}=await podcastEdition(t);
   const list=f.bucket.list;
   const fetchFeed=()=>handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
-  f.bucket.list=async()=>{throw Error("offline fixture");};
+  // Home must not perform full-directory R2 LIST on refresh.
+  f.bucket.list=async()=>{throw Error("Home must not LIST");};
+  f.unavailable=true;
   const missing=await fetchFeed();
   assert.equal(missing.status,503);
   assert.equal(missing.headers.get("Cache-Control"),"private, no-store");
   assert.deepEqual(await missing.json(),{code:"discover_selection_unavailable"});
-  f.bucket.list=list;
+  f.unavailable=false;
   const restored=await fetchFeed();
   assert.equal(restored.status,200);
   assert.equal((await restored.json()).podcast_item_count,1);
+  f.bucket.list=list;
   await save([]);
   const present=await fetchFeed();
   assert.equal(present.status,200);
