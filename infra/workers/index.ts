@@ -1590,6 +1590,35 @@ async function translateBlocksOnce(
   return result;
 }
 
+function shouldBypassSharedTranslationCache(
+  request: Request,
+  body: { visibility_zone?: string | null; privacy_zone?: string | null; cache_bypass?: boolean }
+): boolean {
+  const headerZone = request.headers.get("X-ReaderPod-Visibility-Zone");
+  if (headerZone !== null && headerZone.trim() !== "") {
+    if (headerZone.trim().toLowerCase() !== "public") return true;
+  }
+  if (body.visibility_zone !== undefined && body.visibility_zone !== null) {
+    if (String(body.visibility_zone).trim().toLowerCase() !== "public") return true;
+  }
+  if (isPrivateVisibilityZone(body.visibility_zone ?? undefined, body.privacy_zone ?? undefined)) {
+    return true;
+  }
+  return body.cache_bypass === true;
+}
+
+function createPrivateBypassTranslationPlan(blocks: TranslationBlockInput[]): TranslationCachePlan {
+  return {
+    blockWriteKeys: new Map<string, string>(),
+    verified: new Map<string, string>(),
+    r2HitLocators: [],
+    coalescedWaiters: [],
+    missBlocks: blocks,
+    ownedInFlight: new Map<string, DeferredTranslationEntry>(),
+    cacheLookupMs: 0,
+  };
+}
+
 export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
@@ -1600,8 +1629,9 @@ export async function handleLiveBlockTranslationStream(
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
-    visibility_zone?: string;
-    privacy_zone?: string;
+    visibility_zone?: string | null;
+    privacy_zone?: string | null;
+    cache_bypass?: boolean;
     blocks?: TranslationBlockInput[];
   };
   try {
@@ -1609,16 +1639,16 @@ export async function handleLiveBlockTranslationStream(
   } catch {
     return Response.json(
       { code: "INVALID_REQUEST", message: "Invalid JSON body" },
-      { status: 400 }
+      { status: 400, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 
+  const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
   const contentFormat: TranslationContentFormat =
     body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-  const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
   const blocks = (body.blocks || [])
     .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
     .filter((b) => b.locator_id && b.text?.trim());
@@ -1645,27 +1675,31 @@ export async function handleLiveBlockTranslationStream(
       status: 200,
       headers: {
         "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
+        "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
+        "X-ReaderPod-Cache": bypassSharedCache ? "BYPASS" : "HIT",
+        ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       },
     });
   }
 
-  const plan = await resolveTranslationCacheAndSingleFlight({
-    blocks,
-    env,
-    ctx,
-    targetLang,
-    articleTitle,
-    articleContext,
-    contentFormat,
-    bypassSharedCache: isPrivate,
-  });
+  // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+  // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+  const plan = bypassSharedCache
+    ? createPrivateBypassTranslationPlan(blocks)
+    : await resolveTranslationCacheAndSingleFlight({
+        blocks,
+        env,
+        ctx,
+        targetLang,
+        articleTitle,
+        articleContext,
+        contentFormat,
+      });
 
-  const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
+  const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
   const providerModel = translationModelId(env);
-  const initialCacheHeader = isPrivate
+  const initialCacheHeader = bypassSharedCache
     ? "BYPASS"
     : plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
       ? "HIT"
@@ -1911,9 +1945,10 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": isPrivate ? "private, no-store" : "no-cache, no-transform",
+      "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
       "X-Accel-Buffering": "no",
       "X-ReaderPod-Cache": initialCacheHeader,
+      ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
     },
   });
@@ -1931,17 +1966,18 @@ export async function handleLiveBlockTranslation(
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
-      visibility_zone?: string;
-      privacy_zone?: string;
+      visibility_zone?: string | null;
+      privacy_zone?: string | null;
+      cache_bypass?: boolean;
       blocks?: TranslationBlockInput[];
     };
+    const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
     const contentFormat: TranslationContentFormat =
       body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
-    const blocks = (body.blocks || [])
+      const blocks = (body.blocks || [])
       .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
       .filter((b) => b.locator_id && b.text?.trim());
     const providerModel = translationModelId(env);
@@ -1957,27 +1993,33 @@ export async function handleLiveBlockTranslation(
           cache_misses: 0,
           blocks: [],
         },
-        {
-          headers: {
-            "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "HIT",
-            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
-          },
-        }
+        bypassSharedCache
+          ? {
+              headers: {
+                "Cache-Control": "private, no-store",
+                Vary: "Authorization",
+                "X-ReaderPod-Cache": "BYPASS",
+              },
+            }
+          : undefined
       );
     }
 
-    const plan = await resolveTranslationCacheAndSingleFlight({
-      blocks,
-      env,
-      ctx,
-      targetLang,
-      articleTitle,
-      articleContext,
-      contentFormat,
-      bypassSharedCache: isPrivate,
-    });
+    // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+    // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+    const plan = bypassSharedCache
+      ? createPrivateBypassTranslationPlan(blocks)
+      : await resolveTranslationCacheAndSingleFlight({
+          blocks,
+          env,
+          ctx,
+          targetLang,
+          articleTitle,
+          articleContext,
+          contentFormat,
+        });
 
-    const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
+    const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
     const verified = plan.verified;
     let cacheHits = plan.r2HitLocators.length;
     const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
@@ -2140,15 +2182,15 @@ export async function handleLiveBlockTranslation(
         },
         {
           headers: {
-            "X-ReaderPod-Cache": isPrivate
+            "X-ReaderPod-Cache": bypassSharedCache
               ? "BYPASS"
               : cacheMisses === 0 && cacheHits > 0
                 ? "HIT"
                 : cacheHits > 0
                   ? "PARTIAL"
                   : "MISS",
+            ...(bypassSharedCache ? { "Cache-Control": "private, no-store", Vary: "Authorization" } : {}),
             "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
-            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
           },
         }
       );
@@ -2159,12 +2201,12 @@ export async function handleLiveBlockTranslation(
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
-        { status: err.httpStatus }
+        { status: err.httpStatus, headers: { "Cache-Control": "private, no-store" } }
       );
     }
     return Response.json(
       { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
+      { status: 502, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }
@@ -2221,8 +2263,7 @@ export async function handleLiveCoReaderAsk(
       blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
-    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
-    const question = (body.question || "").trim();
+      const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
 
     const locatorAliases = new Map<string, string>();
@@ -2290,6 +2331,7 @@ export async function handleLiveCoReaderAsk(
 
     // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
+      const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
       const bucket = env.CONTENT_BUCKET;
       const canUseSummaryCache = Boolean(bucket) && !isPrivate;
       const summaryLang = responseLanguage || "default";

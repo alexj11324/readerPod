@@ -103,6 +103,8 @@ As a reader translating a long-form article, I want translation to execute on de
 
 ## Requirements *(mandatory)*
 
+**Private translation boundary ([#336](https://github.com/alexj11324/readerPod/issues/336))**: Authorized public Zone A articles retain shared R2 block/article translation caching and isolate-level single-flight deduplication (`#8`). Requests marked `visibility_zone: "private"` (or non-`"public"`, `cache_bypass: true`, or `X-ReaderPod-Visibility-Zone: private`) MUST bypass shared Zone A R2 reads/writes and cross-request single-flight coalescing (`Cache-Control: private, no-store`, `X-ReaderPod-Cache: BYPASS`). Durable owner-linked private translations persist strictly under owner-scoped PostgreSQL (`owner_user_id`) and R2 (`private/<user_id>/translations/...`) storage. Full-text Worker and Django translation calls send `cf-aig-collect-log-payload: false` and `cf-aig-skip-cache: true` to Cloudflare AI Gateway; these headers do NOT certify downstream model-provider zero retention, historical log cleanup, or account-erasure completion.
+
 ### Functional Requirements
 
 - **FR-001 (Language-Agnostic Preferences & Auto-Detection)**: System MUST store `preferred_read_lang`, `preferred_audio_lang`, `default_reader_mode` (`original|full_translation|bilingual`), and `translate_discover_cards` using standard BCP-47 tags (`en` -> `zh-Hans` launch pair; no Chinese-only hardcoding) and auto-detect source language per article/transcript.
