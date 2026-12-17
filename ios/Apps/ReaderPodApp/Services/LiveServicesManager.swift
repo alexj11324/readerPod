@@ -25,7 +25,7 @@ public enum LiveServicesManager {
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static var cachedPostHogFeatureFlags: [String: FeatureFlagValue] = [:]
-    private static let accountEmailDefaultsKey = "readerpod.account.email"
+    private static let accountEmailDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.account.email")
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
     /// Thread-safe gate + serial `.default`-QoS queue so `PostHogSDK.shared.capture` NEVER runs
@@ -331,7 +331,11 @@ public enum LiveServicesManager {
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
            !clerkKey.isEmpty
         {
-            Clerk.configure(publishableKey: clerkKey)
+            if let service = ReaderPodLocalStorage.current.clerkKeychainServiceName {
+                Clerk.configure(publishableKey: clerkKey, options: .init(keychainConfig: .init(service: service)))
+            } else {
+                Clerk.configure(publishableKey: clerkKey)
+            }
             isClerkConfigured = true
         }
 

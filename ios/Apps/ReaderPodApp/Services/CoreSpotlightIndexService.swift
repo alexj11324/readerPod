@@ -27,7 +27,7 @@ public enum SpotlightClientError: Error, Equatable, Sendable {
     case timedOut
 }
 
-/// Production client backed by Apple's on-device `CSSearchableIndex.default()`.
+/// Client backed by Apple's on-device index selected for the current ReaderPod environment.
 /// Always guards every call with `CSSearchableIndex.isIndexingAvailable()` for graceful no-op
 /// when Spotlight indexing is restricted or unavailable, and enforces a bounded XPC timeout
 /// so a stalled `corespotlightd` daemon can never lock UI or actor tasks indefinitely.
@@ -46,12 +46,21 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         #endif
     }
 
+    #if canImport(CoreSpotlight)
+    private static func readerPodIndex() -> CSSearchableIndex {
+        if let name = ReaderPodLocalStorage.current.spotlightIndexName {
+            return CSSearchableIndex(name: name)
+        }
+        return CSSearchableIndex.default()
+    }
+    #endif
+
     public func indexDocuments(_ documents: [SpotlightIndexDocument]) async throws {
         #if canImport(CoreSpotlight) && canImport(UniformTypeIdentifiers)
         guard isIndexingAvailable, !documents.isEmpty else { return }
         try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
             let searchableItems = documents.map(Self.makeSearchableItem(from:))
-            CSSearchableIndex.default().indexSearchableItems(searchableItems) { error in
+            Self.readerPodIndex().indexSearchableItems(searchableItems) { error in
                 finish(error)
             }
         }
@@ -62,7 +71,7 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable, !identifiers.isEmpty else { return }
         try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
-            CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: identifiers) { error in
+            Self.readerPodIndex().deleteSearchableItems(withIdentifiers: identifiers) { error in
                 finish(error)
             }
         }
@@ -73,7 +82,7 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable, !domainIdentifiers.isEmpty else { return }
         try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
-            CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: domainIdentifiers) { error in
+            Self.readerPodIndex().deleteSearchableItems(withDomainIdentifiers: domainIdentifiers) { error in
                 finish(error)
             }
         }
@@ -84,7 +93,7 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable else { return }
         try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
-            CSSearchableIndex.default().deleteAllSearchableItems { error in
+            Self.readerPodIndex().deleteAllSearchableItems { error in
                 finish(error)
             }
         }
