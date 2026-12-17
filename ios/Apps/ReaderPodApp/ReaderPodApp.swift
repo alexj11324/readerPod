@@ -145,7 +145,7 @@ struct ReaderPodApp: App {
                     } catch { }
                 }
                 .onChange(of: activeProductLease) { previous, current in
-                    if previous != nil, previous != current {
+                    if ReaderPodRootAdmission.discardsProductPresentation(previous: previous, current: current) {
                         dismissTransientOverlaysForNavigation()
                     } else if current != nil, case .signIn = activeSheet {
                         activeSheet = nil
@@ -407,69 +407,67 @@ struct ReaderPodApp: App {
                     }
                 }
                 .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
-                    Group {
-                        if allowsSheet(sheet) {
-                            switch sheet {
-                            case .paywallNotice(let paywallItem):
-                                PaywallSavedNoticeSheet(
-                                    item: paywallItem,
-                                    onOpenInSafari: {
-                                        let targetURL = URL(string: paywallItem.canonicalURL)
-                                        store.pendingPaywallNoticeItem = nil
-                                        if let targetURL {
-                                            pendingSheetAfterDismiss = .paywallSafari(targetURL)
-                                        }
-                                        activeSheet = nil
-                                    },
-                                    onKeepInQueue: {
-                                        store.pendingPaywallNoticeItem = nil
-                                        activeSheet = nil
-                                    },
-                                    onOpenInAppleNews: { appleNewsURL in
-                                        store.pendingPaywallNoticeItem = nil
-                                        activeSheet = nil
-                                        #if canImport(UIKit)
-                                        UIApplication.shared.open(appleNewsURL)
-                                        #endif
+                    ReaderPodRootPresentationGate(isAdmitted: allowsSheet(sheet)) {
+                        switch sheet {
+                        case .paywallNotice(let paywallItem):
+                            PaywallSavedNoticeSheet(
+                                item: paywallItem,
+                                onOpenInSafari: {
+                                    let targetURL = URL(string: paywallItem.canonicalURL)
+                                    store.pendingPaywallNoticeItem = nil
+                                    if let targetURL {
+                                        pendingSheetAfterDismiss = .paywallSafari(targetURL)
                                     }
-                                )
-                            case .paywallSafari(let url):
-                                SafariFallbackView(url: url)
-                                    .ignoresSafeArea()
-                            case .proPaywall:
-                                ProPaywallView(
-                                    isProEntitled: store.isProEntitled,
-                                    onActivatePro: {
-                                        store.isProEntitled = true
-                                        store.isPresentingProPaywall = false
-                                        activeSheet = nil
-                                        if !store.hasCompletedOnboarding {
-                                            store.completeOnboarding()
-                                        }
-                                    },
-                                    onDismiss: {
-                                        store.isPresentingProPaywall = false
-                                        activeSheet = nil
-                                    }
-                                )
-                            case .subscriptions:
-                                NavigationStack {
-                                    SubscriptionsView(store: store)
-                                        .toolbar {
-                                            ToolbarItem(placement: .cancellationAction) {
-                                                Button("Done") {
-                                                    store.isPresentingSubscriptions = false
-                                                    activeSheet = nil
-                                                }
-                                            }
-                                        }
+                                    activeSheet = nil
+                                },
+                                onKeepInQueue: {
+                                    store.pendingPaywallNoticeItem = nil
+                                    activeSheet = nil
+                                },
+                                onOpenInAppleNews: { appleNewsURL in
+                                    store.pendingPaywallNoticeItem = nil
+                                    activeSheet = nil
+                                    #if canImport(UIKit)
+                                    UIApplication.shared.open(appleNewsURL)
+                                    #endif
                                 }
-                            case .addSources(let route):
-                                AddSourcesView(store: store, initialRoute: route)
-                            case .signIn(let reauthenticate):
-                                SignInSheet(store: store, reauthenticate: reauthenticate) {
+                            )
+                        case .paywallSafari(let url):
+                            SafariFallbackView(url: url)
+                                .ignoresSafeArea()
+                        case .proPaywall:
+                            ProPaywallView(
+                                isProEntitled: store.isProEntitled,
+                                onActivatePro: {
+                                    store.isProEntitled = true
+                                    store.isPresentingProPaywall = false
+                                    activeSheet = nil
+                                    if !store.hasCompletedOnboarding {
+                                        store.completeOnboarding()
+                                    }
+                                },
+                                onDismiss: {
+                                    store.isPresentingProPaywall = false
                                     activeSheet = nil
                                 }
+                            )
+                        case .subscriptions:
+                            NavigationStack {
+                                SubscriptionsView(store: store)
+                                    .toolbar {
+                                        ToolbarItem(placement: .cancellationAction) {
+                                            Button("Done") {
+                                                store.isPresentingSubscriptions = false
+                                                activeSheet = nil
+                                            }
+                                        }
+                                    }
+                            }
+                        case .addSources(let route):
+                            AddSourcesView(store: store, initialRoute: route)
+                        case .signIn(let reauthenticate):
+                            SignInSheet(store: store, reauthenticate: reauthenticate) {
+                                activeSheet = nil
                             }
                         }
                     }
@@ -479,7 +477,7 @@ struct ReaderPodApp: App {
                     }
                 }
                 .fullScreenCover(item: $activeFullScreenCover, onDismiss: handleCoverDismiss) { cover in
-                    if rootAdmission == .product {
+                    ReaderPodRootPresentationGate(isAdmitted: rootAdmission == .product) {
                         switch cover {
                         case .profile:
                             ProfileSheetView(store: store)
@@ -877,9 +875,24 @@ struct ReaderPodApp: App {
 enum ReaderPodRootAdmission {
     enum Surface: Equatable { case onboarding, signIn, product }
 
+    static func discardsProductPresentation<T: Equatable>(previous: T?, current: T?) -> Bool {
+        previous != nil && previous != current
+    }
+
     static func surface(hasCompletedOnboarding: Bool, hasActiveSession: Bool) -> Surface {
         guard hasCompletedOnboarding else { return .onboarding }
         return hasActiveSession ? .product : .signIn
+    }
+}
+
+struct ReaderPodRootPresentationGate<Content: View>: View {
+    let isAdmitted: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if isAdmitted {
+            content()
+        }
     }
 }
 
