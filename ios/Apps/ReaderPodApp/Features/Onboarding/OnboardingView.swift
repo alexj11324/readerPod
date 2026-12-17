@@ -328,6 +328,8 @@ enum OnboardingErrorMapper {
                     "Sign-in isn’t configured in this build yet. Please try again later.",
                     false
                 )
+            case .signInIncomplete:
+                return ("Sign-In Incomplete", "Sign-in wasn’t completed. Please try again.", false)
             case .notSignedIn:
                 return (
                     "Sign In Required",
