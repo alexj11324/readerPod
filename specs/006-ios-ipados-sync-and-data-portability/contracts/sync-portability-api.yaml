@@ -309,7 +309,7 @@ paths:
   /account/erasure-requests:
     post:
       operationId: requestPermanentAccountErasure
-      summary: Reject deletion safely with 503 until end-to-end IdP-backed account erasure is verified (#336)
+      summary: Execute permanent server-orchestrated Clerk + first-party PG/R2 account erasure (#336)
       requestBody:
         required: true
         content:
@@ -325,17 +325,13 @@ paths:
                   type: string
                   nullable: true
                   description: Optional legacy field retained for backward client payload compatibility
+                apple_authorization_code:
+                  type: string
+                  nullable: true
+                  description: Optional fresh Sign in with Apple authorization code for server-side /auth/revoke
       responses:
-        '400':
-          description: Invalid confirmation phrase
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '401':
-          description: Missing, invalid, or unprovisioned Clerk credential (never auto-provisions a profile)
-        '503':
-          description: Account deletion is held; no data is deleted and no receipt is emitted
+        '200':
+          description: Clerk account deleted and owner-scoped Zone B/C PG & R2 storage atomically purged
           headers:
             Cache-Control:
               schema:
@@ -345,6 +341,76 @@ paths:
               schema:
                 type: string
                 const: Authorization
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt_id, erasure_request_id, status, clerk_deleted, r2_verified_empty, apple_token_revoked, apple_manual_revocation_required, completed_at]
+                properties:
+                  receipt_id:
+                    type: string
+                    format: uuid
+                  erasure_request_id:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    const: completed
+                  clerk_deleted:
+                    type: boolean
+                  r2_verified_empty:
+                    type: boolean
+                  apple_token_revoked:
+                    type: boolean
+                  apple_manual_revocation_required:
+                    type: boolean
+                  completed_at:
+                    type: string
+                    format: date-time
+        '400':
+          description: Invalid confirmation phrase
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing, invalid, erased, or unprovisioned Clerk credential (never auto-provisions a profile)
+        '502':
+          description: Clerk Backend API failed to confirm identity deletion, or owner R2/PG storage could not be verified empty (no receipt emitted; durable FAILED fence preserved on ambiguous/post-Clerk errors for webhook recovery)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: CLERK_SECRET_KEY is not configured; no data is deleted and no receipt is emitted
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+            Vary:
+              schema:
+                type: string
+                const: Authorization
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /webhooks/clerk:
+    post:
+      operationId: ingestClerkWebhook
+      summary: Process Svix-signed Clerk webhooks (user.deleted) for idempotent erasure and anti-resurrection fencing
+      security: []
+      responses:
+        '200':
+          description: Verified Clerk webhook processed
+        '400':
+          description: Malformed JSON payload
+        '401':
+          description: Missing or invalid Svix webhook signature
+        '502':
+          description: Owner storage reconciliation could not verify empty; durable FAILED fence preserved and Svix retry requested
           content:
             application/json:
               schema:

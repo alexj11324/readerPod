@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import os
 from functools import lru_cache
@@ -9,6 +10,26 @@ from django.db.models import Exists, OuterRef, Q
 from ninja.security import HttpBearer
 
 from apps.accounts.models import UserProfile
+
+
+def hash_clerk_subject_id(clerk_user_id: str) -> str:
+    """Deterministic non-PII subject digest used for anti-resurrection fencing and audit receipts."""
+    return hashlib.sha256(f"clerk_subject:{clerk_user_id.strip()}".encode("utf-8")).hexdigest()
+
+
+def is_clerk_subject_erased(clerk_user_id: str) -> bool:
+    """True when a Clerk subject has an active/completed erasure fence or verified deletion receipt."""
+    from apps.sync.models import ErasureAuditReceipt, ErasureRequest
+
+    normalized = clerk_user_id.strip()
+    if not normalized:
+        return False
+    if ErasureRequest.objects.filter(clerk_user_id=normalized).exists():
+        return True
+    return ErasureAuditReceipt.objects.filter(
+        user_id_sha256=hash_clerk_subject_id(normalized),
+        clerk_deleted=True,
+    ).exists()
 
 
 @lru_cache(maxsize=4)
@@ -82,10 +103,22 @@ class ClerkEnrollmentIdentityAuth(HttpBearer):
 
 def active_product_profile(subject: str) -> UserProfile | None:
     """One existing-owner lookup; never provision a profile or read product data."""
-    from apps.sync.models import ErasureRequest
+    from apps.sync.models import ErasureAuditReceipt, ErasureRequest
 
-    held = ErasureRequest.objects.filter(Q(user_id=OuterRef("pk")) | Q(clerk_user_id=subject))
-    return UserProfile.objects.filter(clerk_user_id=subject).filter(~Exists(held)).first()
+    normalized = subject.strip()
+    if not normalized:
+        return None
+    held = ErasureRequest.objects.filter(Q(user_id=OuterRef("pk")) | Q(clerk_user_id=normalized))
+    erased_receipt = ErasureAuditReceipt.objects.filter(
+        user_id_sha256=hash_clerk_subject_id(normalized),
+        clerk_deleted=True,
+    )
+    return (
+        UserProfile.objects.filter(clerk_user_id=normalized)
+        .filter(~Exists(held))
+        .filter(~Exists(erased_receipt))
+        .first()
+    )
 
 
 class ClerkBearerAuth(HttpBearer):

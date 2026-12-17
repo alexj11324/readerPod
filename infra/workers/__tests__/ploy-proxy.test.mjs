@@ -105,7 +105,8 @@ test("handlePloySiteProxy serves versioned /privacy disclosure directly for GET 
     assert.match(body, /Cloudflare AI Gateway/);
     assert.match(body, /Google Vertex AI/);
     assert.match(body, /Saved private translations can remain/);
-    assert.match(body, /cannot confirm end-to-end account deletion/);
+    assert.match(body, /permanently delete your ReaderPod account directly in the app/);
+    assert.match(body, /Sign in with Apple/);
     assert.doesNotMatch(body, /stale marketing privacy copy/);
   }
 
