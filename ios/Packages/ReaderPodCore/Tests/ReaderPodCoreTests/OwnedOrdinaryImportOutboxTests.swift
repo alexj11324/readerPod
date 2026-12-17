@@ -23,3 +23,20 @@ import Testing
     #expect(try queue.pending(owner: ownerB) == [b])
     #expect(try db.fetchPendingImports() == [legacy])
 }
+
+@Test func ordinaryImportIdentityIsOwnerPlusKeyAndAnIntentCannotBeReplaced() throws {
+    let db = try ReaderPodDatabase.inMemory()
+    let queue = OwnedOrdinaryImportOutbox(database: db)
+    let a = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/a"))
+    let b = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/b"))
+    let key = "same-stable-key"
+    let original = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first A")
+    let other = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/a", note: "first B")
+    let attemptedReplacement = PendingImportRecord(idempotencyKey: key, submittedURL: "https://example.org/changed")
+    try queue.enqueue(original, owner: a)
+    try queue.enqueue(other, owner: b)
+    #expect(throws: (any Error).self) { try queue.enqueue(attemptedReplacement, owner: a) }
+    #expect(try queue.pending(owner: a) == [original])
+    #expect(try queue.acknowledge(key, owner: a))
+    #expect(try queue.pending(owner: b) == [other])
+}
