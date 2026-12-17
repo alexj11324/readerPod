@@ -100,6 +100,8 @@ import Testing
         #expect(production.authorAvatarDefaultsKey != development.authorAvatarDefaultsKey)
         #expect(development.integrationCredentialServiceName == "app.readerpod.integrations")
         #expect(production.integrationCredentialServiceName != development.integrationCredentialServiceName)
+        #expect(development.gmailSessionExpiredDefaultsKey == "readerpod.gmail.sessionExpired")
+        #expect(production.gmailSessionExpiredDefaultsKey != development.gmailSessionExpiredDefaultsKey)
         func open(_ storage: ReaderPodLocalStorage) throws -> ReaderPodDatabase {
             try ReaderPodDatabase.appGroup(identifier: "group.synthetic.readerpod",
                                           filename: storage.databaseFilename, containerURLProvider: { _ in root })

@@ -28,6 +28,10 @@ public enum ReaderPodLocalStorage: Equatable, Sendable {
 
     public var canReadLegacyDevelopmentDefaults: Bool { self == .development }
 
+    public var gmailSessionExpiredDefaultsKey: String {
+        self == .development ? "readerpod.gmail.sessionExpired" : "readerpod.production.gmail.sessionExpired"
+    }
+
     public var integrationCredentialServiceName: String {
         self == .development ? "app.readerpod.integrations" : "app.readerpod.integrations.production"
     }

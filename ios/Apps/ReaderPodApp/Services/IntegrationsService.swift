@@ -1151,7 +1151,7 @@ public actor IntegrationsService {
         return decoded.items ?? decoded.newsletters ?? []
     }
 
-    private static let gmailSessionExpiredKey = "readerpod.gmail.sessionExpired"
+    private static let gmailSessionExpiredKey = ReaderPodLocalStorage.current.gmailSessionExpiredDefaultsKey
     /// Returns `true` when either a Gmail access token or refresh token is stored in Keychain.
     public static func hasGmailCredentials() -> Bool {
         guard gmailProductAvailable else { return false }
