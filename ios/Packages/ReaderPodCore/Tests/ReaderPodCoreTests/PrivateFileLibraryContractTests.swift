@@ -42,3 +42,18 @@ func signedLibraryFileRowsPreserveServerTypeAndProvenance(type: String, provenan
         #expect(authority.permits(request, purpose: .document) == allowed)
     }
 }
+
+@Test func documentUploadNeverAcceptsTheFinalObject() throws {
+    let id = try #require(UUID(uuidString: "3c84af11-2b4b-4d4c-b95c-76ac666ba584"))
+    let object = id.uuidString.lowercased()
+    let base = "https://fixture.r2.cloudflarestorage.com/bucket/private/owner"
+    for (path, allowed) in [
+        ("document-uploads/\(object).pdf?X-Amz-Signature=fixture", true),
+        ("pdfs/\(object).pdf?X-Amz-Signature=fixture", false),
+        ("document-uploads/\(object).epub?X-Amz-Signature=fixture", false),
+        ("document-uploads/\(object).pdf", false)
+    ] {
+        let target = try #require(URL(string: "\(base)/\(path)"))
+        #expect(LibraryFileDocument.permitsUpload(to: target, id: id, format: .pdf) == allowed)
+    }
+}

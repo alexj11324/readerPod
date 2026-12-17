@@ -25,4 +25,16 @@ public struct LibraryFileDocument: Equatable, Sendable {
         self.format = format
         self.id = id
     }
+
+    /// Only the scoped intake object can be used for a client PUT. Originals remain server-written.
+    public static func permitsUpload(to target: URL, id: UUID, format: Format) -> Bool {
+        guard let location = URLComponents(url: target, resolvingAgainstBaseURL: false),
+              location.scheme == "https", location.host?.hasSuffix(".r2.cloudflarestorage.com") == true,
+              location.user == nil, location.password == nil, location.port == nil, location.fragment == nil
+        else { return false }
+        let stage = "/document-uploads/\(id.uuidString.lowercased()).\(format.rawValue)"
+        return location.percentEncodedPath.hasSuffix(stage)
+            && location.queryItems?.contains(where: { $0.name == "X-Amz-Signature" && !($0.value ?? "").isEmpty }) == true
+    }
+
 }

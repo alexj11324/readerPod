@@ -107,10 +107,7 @@ enum PrivateFileTransfer {
             return SavedFile(documentID: session.documentID, articleID: articleID, newlySaved: false)
         }
         guard let target = session.uploadURL,
-              let parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
-              parts.scheme == "https", parts.host?.hasSuffix(".r2.cloudflarestorage.com") == true,
-              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
-              parts.queryItems?.contains(where: { $0.name == "X-Amz-Signature" && !($0.value ?? "").isEmpty }) == true
+              LibraryFileDocument.permitsUpload(to: target, id: session.documentID, format: format)
         else { throw URLError(.badURL) }
         var put = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData)
         put.httpMethod = "PUT"
