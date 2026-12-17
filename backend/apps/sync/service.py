@@ -1820,6 +1820,18 @@ class AccountErasureUpstreamError(RuntimeError):
     """Raised when Clerk Backend API returns an unexpected failure before local purge (502)."""
 
 
+class ClerkDeletionDefiniteFailureError(AccountErasureUpstreamError):
+    """Raised when Clerk definitively rejected the delete request before committing (4xx != 404)."""
+
+
+class ClerkDeletionAmbiguousError(AccountErasureUpstreamError):
+    """Raised on Clerk timeout/network/5xx where Clerk may have committed deletion."""
+
+
+class OwnerStorageReconciliationError(RuntimeError):
+    """Raised when first-party PG/R2 purge could not be verified empty after Clerk deletion."""
+
+
 @dataclass(frozen=True)
 class AccountErasureOutcome:
     receipt_id: UUID
@@ -1874,12 +1886,18 @@ def delete_clerk_user_account(clerk_user_id: str) -> bool:
             timeout=15.0,
         )
     except httpx.HTTPError as exc:
-        raise AccountErasureUpstreamError(f"Clerk user deletion request failed: {type(exc).__name__}") from exc
+        raise ClerkDeletionAmbiguousError(
+            f"Clerk user deletion transport failed ambiguously: {type(exc).__name__}"
+        ) from exc
 
     if resp.status_code in (200, 204, 404):
         return True
-    raise AccountErasureUpstreamError(
-        f"Clerk user deletion returned HTTP {resp.status_code}."
+    if 400 <= resp.status_code < 500:
+        raise ClerkDeletionDefiniteFailureError(
+            f"Clerk user deletion rejected pre-commit with HTTP {resp.status_code}."
+        )
+    raise ClerkDeletionAmbiguousError(
+        f"Clerk user deletion returned ambiguous HTTP {resp.status_code}."
     )
 
 
@@ -1987,36 +2005,70 @@ def execute_permanent_account_erasure(
 
     try:
         clerk_deleted = delete_clerk_user_account(clerk_user_id)
-    except Exception:
-        # Clerk user was NOT confirmed deleted — release the DELETING_CLERK fence so the owner can retry cleanly.
+    except ClerkDeletionDefiniteFailureError:
+        # Clerk definitively rejected pre-commit (4xx != 404) — safe to release the fence so owner can retry.
         ErasureRequest.objects.filter(
             id=erasure_req.id,
             status=ErasureRequest.Status.DELETING_CLERK,
         ).delete()
         raise
-
-    with transaction.atomic():
-        purge = _purge_owner_application_storage(user=user)
+    except Exception:
+        # Transport timeout or 5xx is ambiguous — Clerk may have committed deletion.
+        # Preserve the clerk_user_id anti-resurrection fence in a durable FAILED state for webhook/reconciliation recovery.
         ErasureRequest.objects.filter(id=erasure_req.id).update(
             clerk_user_id=clerk_user_id,
-            status=ErasureRequest.Status.COMPLETED,
+            status=ErasureRequest.Status.FAILED,
             updated_at=timezone.now(),
         )
-        receipt = ErasureAuditReceipt.objects.create(
-            erasure_request_id=erasure_req.id,
-            user_id_sha256=hash_clerk_subject_id(clerk_user_id),
-            pg_rows_deleted_json=purge.pg_rows_deleted,
-            r2_deleted_prefixes_json=purge.deleted_r2_prefixes,
-            r2_objects_deleted=purge.r2_objects_deleted,
-            r2_verified_empty=purge.r2_verified_empty,
-            clerk_deleted=clerk_deleted,
+        raise
+
+    if not clerk_deleted:
+        ErasureRequest.objects.filter(id=erasure_req.id).update(
+            clerk_user_id=clerk_user_id,
+            status=ErasureRequest.Status.FAILED,
+            updated_at=timezone.now(),
         )
+        raise ClerkDeletionAmbiguousError("Clerk deletion did not confirm completion.")
+
+    try:
+        with transaction.atomic():
+            purge = _purge_owner_application_storage(user=user)
+            if not purge.r2_verified_empty:
+                raise OwnerStorageReconciliationError("Owner storage could not be verified empty.")
+            ErasureRequest.objects.filter(id=erasure_req.id).update(
+                clerk_user_id=clerk_user_id,
+                status=ErasureRequest.Status.COMPLETED,
+                updated_at=timezone.now(),
+            )
+            receipt = ErasureAuditReceipt.objects.create(
+                erasure_request_id=erasure_req.id,
+                user_id_sha256=hash_clerk_subject_id(clerk_user_id),
+                pg_rows_deleted_json=purge.pg_rows_deleted,
+                r2_deleted_prefixes_json=purge.deleted_r2_prefixes,
+                r2_objects_deleted=purge.r2_objects_deleted,
+                r2_verified_empty=True,
+                clerk_deleted=True,
+            )
+    except Exception as exc:
+        # Inner atomic block rolled back PG deletions and never emitted an ErasureAuditReceipt.
+        # Persist durable FAILED state with clerk_user_id intact so the owner remains fenced and
+        # Clerk's signed user.deleted webhook (with Svix retries) can resume and complete cleanup.
+        ErasureRequest.objects.filter(id=erasure_req.id).update(
+            clerk_user_id=clerk_user_id,
+            status=ErasureRequest.Status.FAILED,
+            updated_at=timezone.now(),
+        )
+        if isinstance(exc, OwnerStorageReconciliationError):
+            raise
+        raise OwnerStorageReconciliationError(
+            f"Owner storage purge failed after Clerk deletion: {type(exc).__name__}"
+        ) from exc
 
     return AccountErasureOutcome(
         receipt_id=receipt.receipt_id,
         erasure_request_id=erasure_req.id,
-        clerk_deleted=clerk_deleted,
-        r2_verified_empty=purge.r2_verified_empty,
+        clerk_deleted=True,
+        r2_verified_empty=True,
         apple_token_revoked=apple_revoked,
         apple_manual_revocation_required=not apple_revoked,
         completed_at=receipt.completed_at,
@@ -2080,48 +2132,155 @@ def process_clerk_user_deleted_webhook(payload: dict[str, Any]) -> dict[str, Any
     with transaction.atomic():
         user = UserProfile.objects.select_for_update().filter(clerk_user_id=clerk_user_id).first()
         if user is None:
-            if not is_clerk_subject_erased(clerk_user_id):
-                erasure_req = ErasureRequest.objects.create(
-                    user_id=uuid4(),
-                    clerk_user_id=clerk_user_id,
-                    status=ErasureRequest.Status.COMPLETED,
-                    receipt_token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
-                    workflow_instance_id="clerk-webhook-user-deleted-v1",
-                )
-                ErasureAuditReceipt.objects.create(
-                    erasure_request_id=erasure_req.id,
-                    user_id_sha256=subject_hash,
-                    pg_rows_deleted_json={},
-                    r2_deleted_prefixes_json=[],
-                    r2_objects_deleted=0,
-                    r2_verified_empty=True,
+            existing_req = (
+                ErasureRequest.objects.select_for_update()
+                .filter(clerk_user_id=clerk_user_id)
+                .first()
+            )
+            if existing_req is not None:
+                existing_receipt = ErasureAuditReceipt.objects.filter(
+                    erasure_request_id=existing_req.id,
                     clerk_deleted=True,
-                )
-            return {"status": "already_erased", "event_type": event_type}
+                    r2_verified_empty=True,
+                ).first()
+                if existing_req.status == ErasureRequest.Status.COMPLETED and existing_receipt is not None:
+                    return {
+                        "status": "already_erased",
+                        "event_type": event_type,
+                        "receipt_id": str(existing_receipt.receipt_id),
+                    }
+                resume_req_id = existing_req.id
+                resume_user_id = existing_req.user_id
+            else:
+                if not is_clerk_subject_erased(clerk_user_id):
+                    erasure_req = ErasureRequest.objects.create(
+                        user_id=uuid4(),
+                        clerk_user_id=clerk_user_id,
+                        status=ErasureRequest.Status.COMPLETED,
+                        receipt_token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
+                        workflow_instance_id="clerk-webhook-user-deleted-v1",
+                    )
+                    ErasureAuditReceipt.objects.create(
+                        erasure_request_id=erasure_req.id,
+                        user_id_sha256=subject_hash,
+                        pg_rows_deleted_json={},
+                        r2_deleted_prefixes_json=[],
+                        r2_objects_deleted=0,
+                        r2_verified_empty=True,
+                        clerk_deleted=True,
+                    )
+                return {"status": "already_erased", "event_type": event_type}
+        else:
+            # Durably commit the anti-resurrection fence before running PG/R2 purge so that even if
+            # R2 verification fails and rolls back PG, the owner remains fenced for Svix retry.
+            erasure_req, _ = ErasureRequest.objects.update_or_create(
+                user_id=user.id,
+                defaults={
+                    "clerk_user_id": clerk_user_id,
+                    "status": ErasureRequest.Status.DELETING_CLERK,
+                    "receipt_token_hash": hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
+                    "workflow_instance_id": "clerk-webhook-user-deleted-v1",
+                },
+            )
+            resume_req_id = None
+            resume_user_id = None
 
-        erasure_req, _ = ErasureRequest.objects.update_or_create(
-            user_id=user.id,
-            defaults={
-                "clerk_user_id": clerk_user_id,
-                "status": ErasureRequest.Status.COMPLETED,
-                "receipt_token_hash": hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
-                "workflow_instance_id": "clerk-webhook-user-deleted-v1",
-            },
-        )
-        purge = _purge_owner_application_storage(user=user)
-        receipt, _ = ErasureAuditReceipt.objects.get_or_create(
-            erasure_request_id=erasure_req.id,
-            defaults={
-                "user_id_sha256": subject_hash,
-                "pg_rows_deleted_json": purge.pg_rows_deleted,
-                "r2_deleted_prefixes_json": purge.deleted_r2_prefixes,
-                "r2_objects_deleted": purge.r2_objects_deleted,
-                "r2_verified_empty": purge.r2_verified_empty,
-                "clerk_deleted": True,
-            },
-        )
+    if user is None:
+        assert resume_req_id is not None and resume_user_id is not None
+        try:
+            deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
+                resume_user_id
+            )
+            if not r2_verified_empty:
+                raise OwnerStorageReconciliationError(
+                    "Owner storage could not be verified empty during webhook reconciliation."
+                )
+        except Exception as exc:
+            ErasureRequest.objects.filter(id=resume_req_id).update(
+                clerk_user_id=clerk_user_id,
+                status=ErasureRequest.Status.FAILED,
+                updated_at=timezone.now(),
+            )
+            if isinstance(exc, OwnerStorageReconciliationError):
+                raise
+            raise OwnerStorageReconciliationError(
+                f"Owner storage reconciliation failed during webhook retry: {type(exc).__name__}"
+            ) from exc
+
+        with transaction.atomic():
+            ErasureRequest.objects.filter(id=resume_req_id).update(
+                clerk_user_id=clerk_user_id,
+                status=ErasureRequest.Status.COMPLETED,
+                updated_at=timezone.now(),
+            )
+            receipt, _ = ErasureAuditReceipt.objects.get_or_create(
+                erasure_request_id=resume_req_id,
+                defaults={
+                    "user_id_sha256": subject_hash,
+                    "pg_rows_deleted_json": {},
+                    "r2_deleted_prefixes_json": deleted_prefixes,
+                    "r2_objects_deleted": r2_deleted_count,
+                    "r2_verified_empty": True,
+                    "clerk_deleted": True,
+                },
+            )
         return {
             "status": "erased",
             "event_type": event_type,
             "receipt_id": str(receipt.receipt_id),
         }
+
+    try:
+        with transaction.atomic():
+            locked_user = UserProfile.objects.select_for_update().filter(id=user.id).first()
+            if locked_user is None:
+                deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
+                    user.id
+                )
+                if not r2_verified_empty:
+                    raise OwnerStorageReconciliationError(
+                        "Owner storage could not be verified empty during webhook purge."
+                    )
+                pg_rows_deleted: dict[str, int] = {}
+            else:
+                purge = _purge_owner_application_storage(user=locked_user)
+                if not purge.r2_verified_empty:
+                    raise OwnerStorageReconciliationError(
+                        "Owner storage could not be verified empty during webhook purge."
+                    )
+                deleted_prefixes = purge.deleted_r2_prefixes
+                r2_deleted_count = purge.r2_objects_deleted
+                pg_rows_deleted = purge.pg_rows_deleted
+            ErasureRequest.objects.filter(id=erasure_req.id).update(
+                clerk_user_id=clerk_user_id,
+                status=ErasureRequest.Status.COMPLETED,
+                updated_at=timezone.now(),
+            )
+            receipt, _ = ErasureAuditReceipt.objects.get_or_create(
+                erasure_request_id=erasure_req.id,
+                defaults={
+                    "user_id_sha256": subject_hash,
+                    "pg_rows_deleted_json": pg_rows_deleted,
+                    "r2_deleted_prefixes_json": deleted_prefixes,
+                    "r2_objects_deleted": r2_deleted_count,
+                    "r2_verified_empty": True,
+                    "clerk_deleted": True,
+                },
+            )
+    except Exception as exc:
+        ErasureRequest.objects.filter(id=erasure_req.id).update(
+            clerk_user_id=clerk_user_id,
+            status=ErasureRequest.Status.FAILED,
+            updated_at=timezone.now(),
+        )
+        if isinstance(exc, OwnerStorageReconciliationError):
+            raise
+        raise OwnerStorageReconciliationError(
+            f"Owner storage purge failed during webhook processing: {type(exc).__name__}"
+        ) from exc
+
+    return {
+        "status": "erased",
+        "event_type": event_type,
+        "receipt_id": str(receipt.receipt_id),
+    }

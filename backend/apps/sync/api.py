@@ -16,6 +16,7 @@ from apps.sync.service import (
     REQUIRED_CONFIRMATION_PHRASE,
     AccountErasureUnavailableError,
     AccountErasureUpstreamError,
+    OwnerStorageReconciliationError,
     RecentHistoryChanged,
     create_and_build_export,
     execute_permanent_account_erasure,
@@ -452,7 +453,15 @@ def request_permanent_account_erasure(
             502,
             ErrorResponseSchema(
                 error_code="clerk_erasure_failed",
-                message="Could not confirm identity deletion with Clerk. Your account data was not deleted; please try again.",
+                message="Could not confirm identity deletion with Clerk. Please retry or check deletion status.",
+            ),
+        )
+    except OwnerStorageReconciliationError:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                error_code="owner_storage_erasure_failed",
+                message="Owner storage could not be verified empty; deletion completion was not recorded and reconciliation remains queued.",
             ),
         )
     return Status(
@@ -490,7 +499,12 @@ def get_account_erasure_status(
 @router.post(
     "/webhooks/clerk",
     auth=None,
-    response={200: ClerkWebhookResponseSchema, 400: ErrorResponseSchema, 401: ErrorResponseSchema},
+    response={
+        200: ClerkWebhookResponseSchema,
+        400: ErrorResponseSchema,
+        401: ErrorResponseSchema,
+        502: ErrorResponseSchema,
+    },
     operation_id="ingestClerkWebhook",
 )
 def ingest_clerk_webhook(request: Any, response: HttpResponse):
@@ -526,5 +540,14 @@ def ingest_clerk_webhook(request: Any, response: HttpResponse):
                 message="Webhook body must be a valid JSON object.",
             ),
         )
-    res = process_clerk_user_deleted_webhook(payload)
+    try:
+        res = process_clerk_user_deleted_webhook(payload)
+    except OwnerStorageReconciliationError:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                error_code="owner_storage_erasure_failed",
+                message="Owner storage reconciliation did not verify empty; retry scheduled.",
+            ),
+        )
     return Status(200, ClerkWebhookResponseSchema(**res))

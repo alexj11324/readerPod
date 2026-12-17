@@ -734,15 +734,6 @@ public enum LiveServicesManager {
         let recent_auth_token: String
     }
 
-    private struct AccountErasureReceiptDTO: Decodable, Sendable {
-        let receipt_id: String?
-        let status: String?
-        let clerk_deleted: Bool?
-        let r2_verified_empty: Bool?
-        let apple_token_revoked: Bool?
-        let apple_manual_revocation_required: Bool?
-    }
-
     private struct PersonalAPITokenSummary: Decodable, Sendable {
         let id: String
     }
@@ -772,15 +763,13 @@ public enum LiveServicesManager {
             throw AccountDeletionError.missingAuthToken
         }
         try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
+        // Strict fail-closed receipt verification: throws unless status=="completed", receipt_id is
+        // non-empty, clerk_deleted==true, and r2_verified_empty==true. Never falls back to client
+        // user.delete() or reports success without verified server completion.
         let receipt = try await requestBackendAccountErasure(bearerToken: bearerToken)
 
-        let clerkDeletedServerSide = receipt.clerk_deleted == true
-        if clerkDeletedServerSide {
-            // Backend already deleted the Clerk account via Clerk Backend API; clear local SDK session cleanly.
-            try? await Clerk.shared.auth.signOut()
-        } else {
-            _ = try await user.delete()
-        }
+        // Server verified Clerk deletion & owner storage purge; clear local SDK session cleanly.
+        try? await Clerk.shared.auth.signOut()
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
@@ -790,17 +779,16 @@ public enum LiveServicesManager {
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
 
-        let appleRevoked = receipt.apple_token_revoked == true
         return AccountDeletionOutcome(
-            receiptID: receipt.receipt_id,
-            clerkDeleted: true,
+            receiptID: receipt.receiptID,
+            clerkDeleted: receipt.clerkDeleted,
             signedInWithApple: signedInWithApple,
-            appleTokenRevoked: appleRevoked,
-            appleManualRevocationRequired: signedInWithApple && !appleRevoked
+            appleTokenRevoked: receipt.appleTokenRevoked,
+            appleManualRevocationRequired: signedInWithApple && !receipt.appleTokenRevoked
         )
     }
 
-    private static func requestBackendAccountErasure(bearerToken: String) async throws -> AccountErasureReceiptDTO {
+    private static func requestBackendAccountErasure(bearerToken: String) async throws -> VerifiedAccountErasureReceipt {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -827,17 +815,15 @@ public enum LiveServicesManager {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
         if (200...299).contains(http.statusCode) {
-            if let decoded = try? JSONDecoder().decode(AccountErasureReceiptDTO.self, from: data) {
-                return decoded
+            do {
+                return try VerifiedAccountErasureReceipt.decodeAndValidate(
+                    from: data,
+                    statusCode: http.statusCode
+                )
+            } catch {
+                logger.error("Account erasure response failed strict receipt validation: \(String(describing: error), privacy: .public)")
+                throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
             }
-            return AccountErasureReceiptDTO(
-                receipt_id: nil,
-                status: "completed",
-                clerk_deleted: false,
-                r2_verified_empty: true,
-                apple_token_revoked: false,
-                apple_manual_revocation_required: true
-            )
         }
         logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
         if http.statusCode == 401 || http.statusCode == 403 {

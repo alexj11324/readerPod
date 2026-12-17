@@ -376,7 +376,7 @@ paths:
         '401':
           description: Missing, invalid, erased, or unprovisioned Clerk credential (never auto-provisions a profile)
         '502':
-          description: Clerk Backend API failed to confirm identity deletion; no local data was deleted
+          description: Clerk Backend API failed to confirm identity deletion, or owner R2/PG storage could not be verified empty (no receipt emitted; durable FAILED fence preserved on ambiguous/post-Clerk errors for webhook recovery)
           content:
             application/json:
               schema:
@@ -409,6 +409,12 @@ paths:
           description: Malformed JSON payload
         '401':
           description: Missing or invalid Svix webhook signature
+        '502':
+          description: Owner storage reconciliation could not verify empty; durable FAILED fence preserved and Svix retry requested
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /account/erasure-requests/{job_id}:
     get:
