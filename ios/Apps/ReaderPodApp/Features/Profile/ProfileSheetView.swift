@@ -726,7 +726,6 @@ struct SettingsActionRow: View {
 }
 
 // MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
-
 struct AccountSettingsView: View {
     private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount(LiveServicesManager.ProductReadLease) }
     private enum AccountInfoAlert: Identifiable {
@@ -759,11 +758,9 @@ struct AccountSettingsView: View {
             }
         }
     }
-
     private enum AccountConfirmation: Identifiable {
         case signOut
         case deleteAccount(LiveServicesManager.ProductReadLease)
-
         var id: String {
             switch self { case .signOut: "signOut"; case .deleteAccount: "deleteAccount" }
         }
@@ -779,15 +776,12 @@ struct AccountSettingsView: View {
             }
         }
     }
-
     @Bindable var store: ReaderPodAppStore
     @Binding var userEmail: String
     let onAccountClosed: () -> Void
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.openURL) private var openURL
-
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
     @State private var isPresentingVerifyEmailAlert: Bool = false
@@ -801,7 +795,6 @@ struct AccountSettingsView: View {
     @State private var isPresentingExportSheet: Bool = false
     @State private var activeInfoAlert: AccountInfoAlert? = nil
     @State private var activeConfirmation: AccountConfirmation? = nil
-
     private var isPresentingInfoAlert: Binding<Bool> {
         Binding(get: { activeInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
     }
