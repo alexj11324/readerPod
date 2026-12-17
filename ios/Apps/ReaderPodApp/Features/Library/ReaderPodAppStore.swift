@@ -39,6 +39,8 @@ public final class ReaderPodAppStore {
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryPendingLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryPendingSnapshot: [PendingImportRecord] = []
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
@@ -387,6 +389,7 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        reloadOrdinaryPendingImports()
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -984,6 +987,21 @@ public final class ReaderPodAppStore {
     public func replayOnboarding() {
         isPresentingProfileSheet = false
         isPresentingOnboardingReplay = true
+    }
+
+    var ordinaryPendingImports: [PendingImportRecord] {
+        guard let lease = ordinaryPendingLease, LiveServicesManager.productReadLease == lease else { return [] }
+        return ordinaryPendingSnapshot
+    }
+
+    private func reloadOrdinaryPendingImports() {
+        guard let database, let session = OrdinaryImportSession(database: database) else {
+            ordinaryPendingLease = nil
+            ordinaryPendingSnapshot = []
+            return
+        }
+        ordinaryPendingSnapshot = (try? session.pending()) ?? []
+        ordinaryPendingLease = session.lease
     }
 
     public func flushPendingImports() async -> OfflineFlushReport {
