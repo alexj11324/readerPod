@@ -654,14 +654,10 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             )
             XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
             let deletesBefore = client.snapshot().deleteAllCallCount
-            store.scheduleSpotlightAccountReconciliation(
+            let replacement = try XCTUnwrap(store.scheduleSpotlightAccountReconciliation(
                 previousAccountID: previous, currentAccountID: "acct-beta", isAuthorized: true
-            )
-            for _ in 0..<100 {
-                if client.snapshot().deleteAllCallCount > deletesBefore,
-                   await service.lastReport().didDeleteAll { break }
-                try await Task.sleep(for: .milliseconds(20))
-            }
+            ))
+            await replacement.value
             let replacementReport = await service.lastReport()
             XCTAssertGreaterThan(client.snapshot().deleteAllCallCount, deletesBefore,
                                  "The real replacement transition must run")
@@ -674,6 +670,44 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             XCTAssertEqual(staleOpen, .denied(reason: .articleNotAuthorizedOrMissing, staleSpotlightIdentifier: nil))
             XCTAssertNil(store.selectedArticleID)
         }
+
+        // No index is not proof that the warm database belongs to B.
+        let absentDomain = await service.currentIndexedDomainIdentifier()
+        XCTAssertNil(absentDomain)
+        XCTAssertTrue(store.items.contains { $0.id == "lib-fts-2" })
+        let coldStart = try XCTUnwrap(store.scheduleSpotlightAccountReconciliation(
+            previousAccountID: nil, currentAccountID: "acct-beta", isAuthorized: true
+        ))
+        await coldStart.value
+        XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
+        let afterColdStart = await service.currentIndexedDomainIdentifier()
+        XCTAssertNil(afterColdStart)
+
+        // An existing B index remains usable when B has its own Library item.
+        let betaDB = try ReaderPodDatabase.inMemory()
+        try betaDB.upsert(LocalLibraryRecord(
+            id: "lib-beta", articleID: "art-beta", canonicalURL: "https://example.org/beta",
+            sourceDomain: "example.org", title: "Beta Article", accessState: "public_full", importStatus: "ready"
+        ))
+        let betaStore = ReaderPodAppStore(
+            database: betaDB, seedItems: [], apiBaseURL: nil, overrideOnboardingCompleted: true,
+            spotlightIndexService: service, spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
+        )
+        betaStore.isAuthenticated = true
+        _ = await service.reindexLibrary(
+            candidates: betaStore.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
+            accountID: "acct-beta", isAuthorized: true
+        )
+        let matching = try XCTUnwrap(betaStore.scheduleSpotlightAccountReconciliation(
+            previousAccountID: nil, currentAccountID: "acct-beta", isAuthorized: true
+        ))
+        await matching.value
+        XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-beta"])
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+        let betaOpen = await betaStore.handleSpotlightIdentifier("article:art-beta")
+        XCTAssertEqual(betaOpen, .openArticle(
+            articleID: "lib-beta", deepLinkURL: try XCTUnwrap(URL(string: "readerpod://article/art-beta"))
+        ))
 
         // Restore acct-alpha & re-index for delete / clear / signOut checks.
         activeAccount.withLock { $0 = "acct-alpha" }

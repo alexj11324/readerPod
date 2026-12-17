@@ -183,35 +183,27 @@ public extension ReaderPodAppStore {
         }
     }
 
-    /// Reconciles Spotlight state on auth transitions, including cold-start cross-account residue detection.
+    /// Reconciles index ownership; an unscoped warm Library is not rebuild input.
+    @discardableResult
     internal func scheduleSpotlightAccountReconciliation(
         previousAccountID: String?,
         currentAccountID: String?,
         isAuthorized: Bool
-    ) {
+    ) -> Task<Void, Never>? {
         let service = spotlightIndexService
-        let candidates = items.map(CoreSpotlightIndexService.makeCandidate(from:))
 
-        // Signed out or deauthorized -> immediate wipe
-        if !isAuthorized || currentAccountID == nil {
-            guard previousAccountID != nil else {
-                // Even on cold start while signed out, scrub any stale persisted domain residue.
-                Task {
-                    if await service.currentIndexedDomainIdentifier() != nil {
-                        _ = await service.handleSignOut(previousAccountID: nil)
-                    }
+        guard isAuthorized, let currentAccountID else {
+            return Task {
+                if previousAccountID != nil {
+                    _ = await service.handleSignOut(previousAccountID: previousAccountID)
+                } else if await service.currentIndexedDomainIdentifier() != nil {
+                    _ = await service.handleSignOut(previousAccountID: nil)
                 }
-                return
             }
-            Task {
-                _ = await service.handleSignOut(previousAccountID: previousAccountID)
-            }
-            return
         }
 
-        // A session change does not authenticate the warm Library snapshot as B's.
         if let previousAccountID, previousAccountID != currentAccountID {
-            Task {
+            return Task {
                 _ = await service.handleAccountSwitch(
                     previousAccountID: previousAccountID,
                     newAccountID: currentAccountID,
@@ -219,29 +211,21 @@ public extension ReaderPodAppStore {
                     newCandidates: []
                 )
             }
-            return
         }
 
-        // Initial active reconciliation -> verify persisted domain matches current account (guards cold-start switch)
-        if previousAccountID == nil {
-            Task {
-                let persistedDomain = await service.currentIndexedDomainIdentifier()
-                let expectedDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: currentAccountID)
-                if let persistedDomain, persistedDomain != expectedDomain {
-                    _ = await service.handleAccountSwitch(
-                        previousAccountID: nil,
-                        newAccountID: currentAccountID,
-                        isAuthorized: true,
-                        newCandidates: []
-                    )
-                } else if await service.currentSettings().isSpotlightIndexingEnabled, !candidates.isEmpty {
-                    _ = await service.reindexLibrary(
-                        candidates: candidates,
-                        accountID: currentAccountID,
-                        isAuthorized: true
-                    )
-                }
+        guard previousAccountID == nil else { return nil }
+        return Task {
+            let persistedDomain = await service.currentIndexedDomainIdentifier()
+            let expectedDomain = CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: currentAccountID)
+            if let persistedDomain, persistedDomain != expectedDomain {
+                _ = await service.handleAccountSwitch(
+                    previousAccountID: nil,
+                    newAccountID: currentAccountID,
+                    isAuthorized: true,
+                    newCandidates: []
+                )
             }
+            // Keep an existing matching index, but never build from a scope-less startup cache.
         }
     }
 
