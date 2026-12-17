@@ -733,11 +733,13 @@ struct AccountSettingsView: View {
         case invalidEmail
         case actionError(AccountErrorPresentation, retryTarget: AccountRetryTarget)
         case message(title: String, message: String)
+        case appleRevocationGuidance
         var id: String {
             switch self {
             case .invalidEmail: "invalidEmail"
             case .actionError(let p, _): "err-\(p.title)-\(p.message)"
             case .message(let title, let message): "msg-\(title)-\(message)"
+            case .appleRevocationGuidance: "appleRevocationGuidance"
             }
         }
         var title: String {
@@ -745,6 +747,7 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Invalid Email Address"
             case .actionError(let p, _): p.title
             case .message(let title, _): title
+            case .appleRevocationGuidance: "Account Deleted"
             }
         }
         var message: String {
@@ -752,6 +755,7 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Enter a valid email address."
             case .actionError(let p, _): p.message
             case .message(_, let message): message
+            case .appleRevocationGuidance: LiveServicesManager.AccountDeletionOutcome.appleRevocationInstructions
             }
         }
     }
@@ -778,6 +782,7 @@ struct AccountSettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.openURL) private var openURL
 
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
@@ -993,6 +998,12 @@ struct AccountSettingsView: View {
                 Button("Cancel", role: .cancel) {}
             case .message:
                 Button("OK", role: .cancel) {}
+            case .appleRevocationGuidance:
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    onAccountClosed()
+                }
+                Button("Done", role: .cancel) { onAccountClosed() }
             }
         } message: { Text($0.message) }
         .background(
@@ -1160,37 +1171,28 @@ struct AccountSettingsView: View {
     }
 
     private func deleteAccount() {
-        guard !isDeletingAccount else { return }
-        isDeletingAccount = true
-        let startedAt = ContinuousClock.now
-        Task { @MainActor in
-            defer { isDeletingAccount = false }
-            do {
-                try await LiveServicesManager.deleteCurrentAccount()
-                userEmail = ""
-                await store.signOut()
-                store.deleteAccountAndWipeLocalData()
-                onAccountClosed()
-            } catch {
-                await waitForAlertTransitionIfNeeded(since: startedAt)
-                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
-                activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
-            }
-        }
+                guard !isDeletingAccount else { return }
+                isDeletingAccount = true
+                let startedAt = ContinuousClock.now
+                Task { @MainActor in
+                    defer { isDeletingAccount = false }
+                    do {
+                        let outcome = try await LiveServicesManager.deleteCurrentAccount()
+                        userEmail = ""
+                        await store.signOut()
+                        store.deleteAccountAndWipeLocalData()
+                        if outcome.appleManualRevocationRequired {
+                            await waitForAlertTransitionIfNeeded(since: startedAt)
+                            activeInfoAlert = .appleRevocationGuidance
+                        } else {
+                            onAccountClosed()
+                        }
+                    } catch {
+                        await waitForAlertTransitionIfNeeded(since: startedAt)
+                        let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
+                        activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
+                    }
+                }
     }
-}
-
-func isValidEmailAddress(_ raw: String) -> Bool {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
-    let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
-    guard parts.count == 2, !parts[0].isEmpty else { return false }
-    let domain = parts[1]
-    guard let dotIndex = domain.lastIndex(of: "."),
-          dotIndex > domain.startIndex,
-          domain.distance(from: domain.index(after: dotIndex), to: domain.endIndex) >= 2 else {
-        return false
-    }
-    return true
 }
 

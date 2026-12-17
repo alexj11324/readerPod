@@ -1208,6 +1208,9 @@ public extension ReaderPodAppStore {
         IntegrationsService.setReadwiseAuthInvalid(false)
         IntegrationsService.setKindleVerified(false)
         LanguagePreferences.shared.followsSystemLanguage = true
+        if let storedPDFDir = LocalDocumentParser.storedPDFDirectory() {
+            try? FileManager.default.removeItem(at: storedPDFDir)
+        }
         clearLocalCachesAndNotifications()
 
         // Re-mint AFTER sweeping readerpod.* defaults so memory and UserDefaults never desync.
@@ -1222,7 +1225,7 @@ public extension ReaderPodAppStore {
             object: nil
         )
 
-        bannerMessage = "Account deletion scheduled and local data cleared."
+        bannerMessage = "Your account and local data have been permanently deleted."
     }
 
     // MARK: - 007 P1 Newsletter & EPUB/PDF Import
