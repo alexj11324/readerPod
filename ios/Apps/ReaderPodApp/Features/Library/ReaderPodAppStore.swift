@@ -755,19 +755,44 @@ public final class ReaderPodAppStore {
         }
         let readable = dto.importStatus == .ready && article.contentVersion > 0
             && (article.accessState == .publicFull || article.accessState == .authorizedFull)
-        if readable, !recovering, let cached, cached.bodyContext == context,
-           cached.contentVersion == article.contentVersion, cached.accessState == article.accessState,
-           cached.sourceType == article.sourceType, cached.canonicalURL == article.canonicalURL,
-           cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty {
+        // The signed list includes the globally unique, owner-scoped LibraryItem ID.
+        // A URL, article ID or locally inferred paragraph count alone is not a match.
+        func cachedRow(afterOutage: Bool) -> LibraryItemViewModel? {
+            guard readable, !recovering, let cached = items.first(where: { $0.id == dto.id }),
+                  cached.articleID == dto.articleID, cached.contentVersion == article.contentVersion,
+                  cached.accessState == article.accessState, cached.sourceType == article.sourceType,
+                  cached.canonicalURL == article.canonicalURL, cached.savedVia == dto.savedVia,
+                  cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty,
+                  cached.bodyContext == context || (afterOutage && cached.bodyContext == nil) else { return nil }
             var row = makeViewModel(from: dto, blocks: cached.blocks)
             row.bodyCompleteness = .full
-            row.bodyContext = context
+            row.bodyContext = cached.bodyContext
             return row
         }
-        guard let payload = try await fetch(), payload.articleID == dto.articleID,
+        if let cached = cachedRow(afterOutage: false) { return cached }
+        let payload: ArticleContentPayload?
+        do {
+            payload = try await fetch()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let transient: Bool
+            switch error {
+            case ReaderPodAPIError.serverError(let status, _), ReaderPodAPIError.unexpectedStatusCode(let status, _):
+                transient = (500...599).contains(status)
+            case let network as URLError:
+                transient = [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(network.code)
+            default:
+                transient = false
+            }
+            if transient, let cached = cachedRow(afterOutage: true) { return cached }
+            payload = nil
+        }
+        guard let payload, payload.articleID == dto.articleID,
               payload.contentVersion == article.contentVersion, payload.ownerPaywallDecision != "held",
               !recovering || payload.ownerPaywallDecision == "not_listed" else {
             var row = makeViewModel(from: dto, blocks: [])
+            row.bodyCompleteness = .empty
             if recovering { row.markOwnerPaywallRemovalPending() }
             return row
         }
@@ -795,9 +820,14 @@ public final class ReaderPodAppStore {
             lease: lease, preferMarkdown: LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
         )
         return try await hydrateLibraryRow(dto, context: context) {
-            let payload = try? await client.getArticleContent(itemID: dto.id, preferMarkdown: context.preferMarkdown)
+            let result: Result<ArticleContentPayload, Error>
+            do {
+                result = .success(try await client.getArticleContent(itemID: dto.id, preferMarkdown: context.preferMarkdown))
+            } catch {
+                result = .failure(error)
+            }
             guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
-            return payload
+            return try result.get()
         }
     }
 
@@ -3457,7 +3487,7 @@ public final class ReaderPodAppStore {
                 try? store.deleteItem(id: record.id)
             }
             let hydratedUserSaved = userSaved.map { record in
-                let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
+                let blocks = hydrateBlocksFromLocalStore(store: store, record: record)
                 let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
             }
@@ -3468,7 +3498,7 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         } else {
             let hydratedPersisted = persisted.map { record in
-                let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
+                let blocks = hydrateBlocksFromLocalStore(store: store, record: record)
                 let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
             }
@@ -3485,17 +3515,20 @@ public final class ReaderPodAppStore {
         guard let store = libraryStore,
               let persisted = try? store.fetchItems(sort: .manual) else { return }
         self.items = persisted.map { record in
-            let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
+            let blocks = hydrateBlocksFromLocalStore(store: store, record: record)
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
         }
         normalizePersistedAuthors()
     }
 
-    private func hydrateBlocksFromLocalStore(store: LibraryStore, articleID: String) -> [ContentBlock] {
+    private func hydrateBlocksFromLocalStore(store: LibraryStore, record: LocalLibraryRecord) -> [ContentBlock] {
+        guard record.bodyCompleteness != BodyCompleteness.empty.rawValue else { return [] }
+        let articleID = record.articleID
         let storedBlocks = (try? store.fetchContentBlocks(articleID: articleID)) ?? []
         if LiveServicesManager.isFeatureEnabled(.markdownFirstReader),
            let doc = try? store.fetchArticleDocument(articleID: articleID),
+           doc.contentVersion == record.contentVersion,
            doc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
            let mdBody = doc.markdownBody,
            !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
