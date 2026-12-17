@@ -462,7 +462,7 @@ enum ReaderNativeAcceptanceSeed {
     static let articleID = "art-acceptance-native-reader-47"
 
     /// Pure, side-effect-free fixture builder safe to call inside SwiftUI `body`.
-    static func makeSeedItem() -> LibraryItemViewModel {
+    static func makeSeedItem(forViewport: Bool = false) -> LibraryItemViewModel {
         let p1 = "A river flows steadily past every reader; every river carries ideas worth keeping; watch the river move without trying to store the ocean."
         let p2 = "Return to the river tomorrow and drink from the river with fresh curiosity."
         let p3 = "把待读清单当作一条河流，你只需掬起打动你的那一瓢水，不必喝光整条河流。"
@@ -471,11 +471,22 @@ enum ReaderNativeAcceptanceSeed {
         let blk2 = ContentBlock(locatorID: "blk_v1_0002_47000002", position: 1, blockType: "paragraph", plainText: p2)
         let blk3 = ContentBlock(locatorID: "blk_v1_0003_47000003", position: 2, blockType: "paragraph", plainText: p3)
 
+        let extraParagraphs = forViewport ? (4...30).map { ordinal in
+            ContentBlock(
+                locatorID: "viewport_paragraph_\(ordinal)",
+                position: ordinal - 1,
+                blockType: "paragraph",
+                plainText: "Reading notebook, passage \(ordinal). A useful reading habit is to leave room for doubt. "
+                    + "Pause at a claim, look at the words around it, and notice which details change your mind."
+            )
+        } : []
         return LibraryItemViewModel(
-            id: itemID,
-            articleID: articleID,
+            id: forViewport ? "item-acceptance-reader-viewport" : itemID,
+            articleID: forViewport ? "art-acceptance-reader-viewport" : articleID,
             sourceType: .web,
-            canonicalURL: "https://readerpod.app/articles/native-reader-acceptance",
+            canonicalURL: forViewport
+                ? "https://readerpod.app/articles/viewport-acceptance"
+                : "https://readerpod.app/articles/native-reader-acceptance",
             sourceDomain: "readerpod.app",
             title: "Treat Your Reading List Like a River",
             authors: ["ReaderPod Editorial"],
@@ -494,7 +505,7 @@ enum ReaderNativeAcceptanceSeed {
             savedAt: Date(timeIntervalSince1970: 1_760_000_000),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: [blk1, blk2, blk3],
+            blocks: [blk1, blk2, blk3] + extraParagraphs,
             transcriptMetadata: nil,
             transcriptSegments: []
         )
