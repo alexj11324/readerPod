@@ -192,3 +192,7 @@ Use a management command over the existing completed ledger, sharing the authent
 ## #299: final publisher exposure
 
 Use one reusable integer selector and canonical publisher identity at the current daily recommendation/response boundaries. Embed the slate and same-day already-issued independent keys in the existing CAS-protected authority object, beside rather than in place of its complete eligibility `items`; use the existing closed daily report to retain completed slate history. Gate recommendation membership separately from public body authorization or explicit publisher browsing. Apply the same ceiling after egress filtering and merge, preserve opaque continuation through examined candidate windows, and verify with isolated Linux fixtures. No new service, data store, transport, compute, production record changes, or source permission changes.
+
+## #416 plan
+
+Use existing verified reading evidence and bounded PostgreSQL aggregation, with no new tracking, schema, or publication workflow. The private Worker/Django projection attests verified-reads semantics before showing Trending. Rank only within the validated Home recommendation cohort, deduplicate against other shelves, and keep the existing final recommendation checks. Withhold unused direct detail rather than truncating the pool or claiming exhaustion without full membership. Retire the live Rising path, keeping wire identifiers only for compatible clients that cannot display old freshness as Trending.

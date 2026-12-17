@@ -59,7 +59,6 @@ import {
   readingKey,
   reviewedArticle,
   validPublicText,
-  isRecentPublication,
   type DiscoverRequestProofCache,
   type ReadingFilter,
 } from "./public-reading";
@@ -143,7 +142,6 @@ export type DiscoverSectionSlug =
   | "for_you"
   | "deep_reads"
   | "five_min_reads"
-  | "rising"
   | "topics";
 
 export const VALID_SIGNAL_TYPES = [
@@ -527,7 +525,6 @@ export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
   "for_you",
   "deep_reads",
   "five_min_reads",
-  "rising",
   "topics",
 ] as const;
 
@@ -540,7 +537,7 @@ export const SECTION_METADATA: Record<
   }
 > = {
   top_picks: {
-    title: "Top Picks",
+    title: "Worth Reading",
     subtitle: "Editorial standouts across flagship publications",
     layout: "carousel_hero",
   },
@@ -555,14 +552,9 @@ export const SECTION_METADATA: Record<
     layout: "carousel_standard",
   },
   five_min_reads: {
-    title: "5-Min Reads",
+    title: "Quick Reads",
     subtitle: "Sharp, high-signal pieces you can finish in minutes",
     layout: "carousel_compact",
-  },
-  rising: {
-    title: "Rising",
-    subtitle: "Freshly published across independent writers and magazines",
-    layout: "carousel_standard",
   },
   topics: {
     title: "Topics",
@@ -2870,6 +2862,18 @@ function canonicalUrlFromApiCard(card: DiscoverApiCardPayload): string {
   return "";
 }
 
+export function isVerifiedDiscoverTrendingCard(card: unknown): boolean {
+  if (!card || typeof card !== "object" || !("reason" in card)) return false;
+  const reason = card.reason;
+  return !!reason && typeof reason === "object" && "reason_type" in reason &&
+    reason.reason_type === "platform_trending" &&
+    "is_external_signal" in reason && reason.is_external_signal === false;
+}
+
+export function confirmsVerifiedDiscoverTrending(response: Response): boolean {
+  return response.headers.get("X-ReaderPod-Discover-Trending") === "verified-reads-v1";
+}
+
 export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
   edgePayload: T,
   backendPayload: Record<string, unknown>,
@@ -2923,6 +2927,11 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
     return result;
   };
 
+  const trending = backendByKey.get("trending");
+  const trendingCards = trending && Array.isArray(trending.cards)
+    ? take(trending.cards.filter(isVerifiedDiscoverTrendingCard), limitPerSection, PUBLISHER_DIVERSITY_CAP)
+    : [];
+
   for (const edgeSection of edgeSections) {
     const key = String(edgeSection.section_key || edgeSection.slug || "");
     const local = Array.isArray(edgeSection.cards) ? edgeSection.cards : [];
@@ -2943,6 +2952,10 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
       const cards = take(related.cards, limitPerSection, PUBLISHER_DIVERSITY_CAP);
       if (cards.length > 0) mergedSections.push({ ...related, cards, items: cards });
     }
+  }
+
+  if (trending && trendingCards.length) {
+    mergedSections.push({ ...trending, cards: trendingCards, items: trendingCards });
   }
 
   return {
@@ -6206,15 +6219,9 @@ export function buildSectionItems(
         (long ? item.reading_time_minutes >= 10 : item.reading_time_minutes > 0 && item.reading_time_minutes <= 6)
       );
       halfLifeDays = long ? 30 : 7;
-      reasonLabel = long ? "Deep long-form essay" : "Quick 5-min read";
+      reasonLabel = long ? "Deep long-form essay" : "Quick read";
       break;
     }
-    case "rising":
-      filtered = eligible.filter(i => isRecentPublication(i, options.nowMs));
-      halfLifeDays = 3;
-      reasonType = "external_trending";
-      reasonLabel = "Freshly published";
-      break;
     case "topics":
       halfLifeDays = 14;
       reasonLabel = "Topic spotlight";
@@ -6231,13 +6238,6 @@ export function buildSectionItems(
         score += 0.15;
       } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
         score += 0.15;
-      } else if (section === "rising") {
-        const ageHours = Math.max(
-          0,
-          (options.nowMs - (Date.parse(item.published_at || item.discovered_at || "") || options.nowMs)) /
-            3_600_000
-        );
-        score += Math.exp(-ageHours / 48) * 0.35;
       }
       const matches = item.topics.filter((topic) => affinity.has(topic) || (profile?.topic_weights[topic] ?? 0) > 0);
       const topic = section === "topics" ? item.topics[0] : undefined;
@@ -6425,6 +6425,10 @@ async function loadFeedPersonalization(
     return selectionUnavailable();
   }
   const result = backend as Record<string, unknown>;
+  if (!confirmsVerifiedDiscoverTrending(response)) {
+    result.sections = (result.sections as DiscoverApiSectionPayload[])
+      .filter(section => section?.section_key !== "trending" && section?.slug !== "trending");
+  }
   // Ordinals apply only to this particular in-memory list. Never add this
   // private response header or its values to an API record or telemetry.
   if (shortlist.length) {
@@ -6559,8 +6563,7 @@ function cardReasonForRail(
     return { reasonType: "editorial_pick", reasonLabel: "Discover pick" };
   }
   if (slug === "deep_reads") return { reasonType: "editorial_pick", reasonLabel: "Deep long-form essay" };
-  if (slug === "five_min_reads") return { reasonType: "editorial_pick", reasonLabel: "Quick 5-min read" };
-  if (slug === "rising") return { reasonType: "external_trending", reasonLabel: "Freshly published" };
+  if (slug === "five_min_reads") return { reasonType: "editorial_pick", reasonLabel: "Quick read" };
   if (slug === "topics") {
     const topic = entry.item.topics[0];
     return { reasonType: "editorial_pick", reasonLabel: topic ? "In " + topic.toUpperCase() : "Topic spotlight" };
@@ -6568,7 +6571,7 @@ function cardReasonForRail(
   return { reasonType: entry.reasonType, reasonLabel: entry.reasonLabel };
 }
 
-function railAcceptsItem(slug: DiscoverSectionSlug, item: DiscoverCatalogArticle, nowMs: number, personal: boolean): boolean {
+function railAcceptsItem(slug: DiscoverSectionSlug, item: DiscoverCatalogArticle, personal: boolean): boolean {
   switch (slug) {
     case "top_picks":
     case "topics":
@@ -6580,8 +6583,6 @@ function railAcceptsItem(slug: DiscoverSectionSlug, item: DiscoverCatalogArticle
     case "five_min_reads":
       return !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" &&
         item.reading_time_minutes > 0 && item.reading_time_minutes <= 6;
-    case "rising":
-      return isRecentPublication(item, nowMs);
   }
 }
 
@@ -6629,7 +6630,7 @@ function buildContiguousHomeScanSections(
     const domain = entry.item.source_domain.toLowerCase();
     let placed = false;
     for (const slug of activeSlugs) {
-      if (!railAcceptsItem(slug, entry.item, options.nowMs, options.personal)) continue;
+      if (!railAcceptsItem(slug, entry.item, options.personal)) continue;
       const bucket = buckets.get(slug)!;
       const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
       if (bucket.cards.length >= options.limitPerSection) continue;
@@ -7370,6 +7371,8 @@ export async function handleDiscoverFeed(
   const signedReadGuard = !!userId && !!backend && !!loadProjection && scoped;
   const response = Response.json({ ...payload, ...refill,
     ...(signedReadGuard ? { home_read_policy: "completed-v3" } : {}),
+    ...(payload.sections.some(section => String(section.section_key) === "trending")
+      ? { trending_policy: "verified-reads-v1" } : {}),
     ...(receipt ? { home_scan: receipt } : {}),
     ...(viewport ? { home_viewport: viewport } : {}),
   }, {

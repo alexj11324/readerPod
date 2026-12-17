@@ -33,7 +33,10 @@ public struct DiscoverView: View {
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
     @State private var feedbackToastMessage: String? = nil
+    @State private var feedbackToastLease: LiveServicesManager.ProductReadLease?
     @State private var feedbackToastIsError: Bool = false
+    @State private var rotationLease: LiveServicesManager.ProductReadLease?
+    @State private var previousLeads: [String] = []
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -50,7 +53,10 @@ public struct DiscoverView: View {
         card.hasValidCoverImageURL && !failedCoverCardIDs.contains(card.id)
     }
 
-    private var visibleLiveSections: [LiveDiscoverSectionModel] { store.visibleLiveDiscoverSections }
+    private var visibleLiveSections: [LiveDiscoverSectionModel] {
+        guard store.hasCurrentDiscoverFeedLease else { return [] }
+        return store.visibleLiveDiscoverSections
+    }
 
     private var allVisibleCards: [DiscoverCardItem] {
         var seen: Set<String> = []
@@ -59,9 +65,20 @@ public struct DiscoverView: View {
             .filter { isQualifiedVisualCard($0) && seen.insert($0.id).inserted }
     }
 
+    static func worthReadingCards(in sections: [LiveDiscoverSectionModel]) -> [DiscoverCardItem] {
+        sections.first(where: { $0.slug == "top_picks" })?.items ?? []
+    }
+
     private var visibleTopPicks: [DiscoverCardItem] {
-        let raw = visibleLiveSections.first(where: { $0.slug == "top_picks" })?.items ?? allVisibleCards
-        return raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        let raw = Self.worthReadingCards(in: visibleLiveSections)
+        let eligible = raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        guard rotationLease == store.currentDiscoverLease, let last = previousLeads.last else { return eligible }
+        guard let index = eligible.firstIndex(where: { !previousLeads.contains($0.id) })
+                ?? eligible.firstIndex(where: { $0.id != last }), index > 0 else { return eligible }
+        var reordered = eligible
+        let lead = reordered.remove(at: index)
+        reordered.insert(lead, at: 0)
+        return reordered
     }
 
     private var visibleSecondarySections: [LiveDiscoverSectionModel] {
@@ -101,93 +118,117 @@ public struct DiscoverView: View {
     }
 
     public var body: some View {
+        let lease = store.currentDiscoverLease
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
 
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
-                    if store.isLoadingDiscover && allVisibleCards.isEmpty {
+                    CurrentDiscoverPresentation(lease: lease, load: {
+                        await store.fetchDiscoverFromCloud(forceRefresh: false)
+                    }, waiting: {
                         discoverLoadingSkeleton
-                    } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
-                        ContentUnavailableView {
-                            Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
-                        } description: {
-                            Text(errorMessage)
-                        } actions: {
-                            primaryCapsuleButton("Try Again") {
-                                Task { await store.fetchDiscoverFromCloud() }
-                            }
-                        }
-                        .padding(.top, 48)
-                    } else if allVisibleCards.isEmpty {
-                        ContentUnavailableView {
-                            Label(
-                                store.discoverCatalog.isEmpty ? "Nothing New Right Now" : "You've Seen Today's Picks",
-                                systemImage: "safari"
-                            )
-                        } description: {
-                            Text(
-                                store.discoverCatalog.isEmpty
-                                    ? "Check back soon for fresh picks."
-                                    : "You've hidden all of today's recommendations."
-                            )
-                        } actions: {
-                            if store.discoverCatalog.isEmpty {
+                    }) {
+                        if store.hasCurrentDiscoverFeedLease && store.isLoadingDiscover && allVisibleCards.isEmpty {
+                            discoverLoadingSkeleton
+                        } else if store.hasCurrentDiscoverFeedLease,
+                                  let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
+                            ContentUnavailableView {
+                                Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
+                            } description: {
+                                Text(errorMessage)
+                                    .onAppear { store.discoverRenderedLoadError?(errorMessage) }
+                            } actions: {
                                 primaryCapsuleButton("Try Again") {
                                     Task { await store.fetchDiscoverFromCloud() }
                                 }
-                            } else {
-                                primaryCapsuleButton("Restore Hidden Picks") {
-                                    store.resetPersonalization()
+                            }
+                            .padding(.top, 48)
+                        } else if allVisibleCards.isEmpty {
+                            ContentUnavailableView {
+                                Label(
+                                    store.discoverCatalog.isEmpty ? "Nothing New Right Now" : "You've Seen Today's Picks",
+                                    systemImage: "safari"
+                                )
+                            } description: {
+                                Text(
+                                    store.discoverCatalog.isEmpty
+                                        ? "Check back soon for fresh picks."
+                                        : "You've hidden all of today's recommendations."
+                                )
+                            } actions: {
+                                if store.discoverCatalog.isEmpty {
+                                    primaryCapsuleButton("Try Again") {
+                                        Task { await store.fetchDiscoverFromCloud() }
+                                    }
+                                } else {
+                                    primaryCapsuleButton("Restore Hidden Picks") {
+                                        store.resetPersonalization()
+                                    }
                                 }
                             }
-                        }
-                        .padding(.top, 48)
-                    } else {
-                        // 1. Top Picks (Lead wide feature + adaptive 2-up / wide mix)
-                        if !visibleTopPicks.isEmpty {
-                            adaptiveSectionView(
-                                title: "Top Picks",
-                                sectionSlug: "top_picks",
-                                cards: visibleTopPicks
-                            )
-                        }
+                            .padding(.top, 48)
+                        } else {
+                            // 1. Worth Reading (Lead wide feature + adaptive 2-up / wide mix)
+                            if !visibleTopPicks.isEmpty {
+                                adaptiveSectionView(
+                                    title: "Worth Reading",
+                                    sectionSlug: "top_picks",
+                                    cards: visibleTopPicks
+                                )
+                                #if DEBUG
+                                .onChange(of: visibleTopPicks.first?.title, initial: true) { _, title in
+                                    if let title { store.discoverRenderedLead?(title) }
+                                }
+                                #endif
+                            }
 
-                        // 2. Live Recommendation Sections (For You, Deep Reads, 5-Min Reads, Rising, Topics)
-                        ForEach(visibleSecondarySections) { section in
-                            adaptiveSectionView(
-                                title: section.title,
-                                sectionSlug: section.slug,
-                                cards: section.items
-                            )
-                        }
+                            // 2. Live Recommendation Sections (For You, Deep Reads, Quick Reads, Trending, Topics)
+                            ForEach(visibleSecondarySections) { section in
+                                adaptiveSectionView(
+                                    title: section.title,
+                                    sectionSlug: section.slug,
+                                    cards: section.items
+                                )
+                            }
 
-                        // 3. Daily Cap Footer (Figma 03A)
-                        dailyCapFooterView
+                            // 3. Daily Cap Footer (Figma 03A)
+                            dailyCapFooterView
+                        }
                     }
                 }
                 .padding(.top, DesignTokens.Spacing.sm)
                 .padding(.bottom, 112)
-            }
-            .task {
-                if store.liveDiscoverSections.isEmpty {
-                    await store.fetchDiscoverFromCloud(forceRefresh: false)
+                #if DEBUG
+                .background {
+                    if let receive = store.discoverRefreshActionObserved {
+                        DiscoverRefreshActionWitness(receive: receive)
+                    }
                 }
+                #endif
             }
             .refreshable {
-                failedCoverCardIDs.removeAll()
-                let refreshTask = Task {
-                    await store.fetchDiscoverFromCloud(forceRefresh: true)
+                guard let lease, lease == store.currentDiscoverLease else { return }
+                let previousLead = visibleTopPicks.first?.id
+                await store.fetchDiscoverFromCloud(forceRefresh: true) {
+                    if rotationLease != lease {
+                        rotationLease = lease
+                        previousLeads = []
+                    }
+                    if let previousLead {
+                        previousLeads = Array((previousLeads + [previousLead]).suffix(2))
+                    }
+                    failedCoverCardIDs.removeAll()
                 }
-                await refreshTask.value
-                if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
+                guard !Task.isCancelled, lease == store.currentDiscoverLease else { return }
+                if store.hasCurrentDiscoverFeedLease, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }
             }
             .readerPodSoftScrollEdges()
 
             let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
-            if let message = feedbackToastMessage {
+            if let message = feedbackToastMessage, feedbackToastLease == lease {
                 DiscoverDarkToastBar(
                     systemImage: feedbackToastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
                     message: message
@@ -243,7 +284,7 @@ public struct DiscoverView: View {
     private var discoverLoadingSkeleton: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Text("Top Picks")
+                Text("Worth Reading")
                     .font(.title2.weight(.bold))
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                     .fill(Color.primary.opacity(0.08))
@@ -372,6 +413,7 @@ public struct DiscoverView: View {
                 failedCoverCardIDs.insert(card.id)
             }
         )
+        .onAppear { store.discoverRenderedCard?(card.title) }
     }
 
     // MARK: - Daily Cap Footer (Figma 03A)
@@ -422,13 +464,15 @@ public struct DiscoverView: View {
     }
 
     private func showFeedbackToast(_ message: String, isError: Bool = false) {
+        let lease = LiveServicesManager.productReadLease
         withAnimation(.snappy) {
+            feedbackToastLease = lease
             feedbackToastIsError = isError
             feedbackToastMessage = message
         }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            if feedbackToastMessage == message {
+            if feedbackToastMessage == message, feedbackToastLease == lease {
                 withAnimation(.snappy) {
                     feedbackToastMessage = nil
                     feedbackToastIsError = false
@@ -712,3 +756,55 @@ public struct DiscoverDarkToastBar: View {
 }
 
 #Preview { NavigationStack { DiscoverView(store: ReaderPodAppStore.previewStore()) } }
+
+@MainActor
+struct CurrentDiscoverPresentation<Waiting: View, Content: View>: View {
+    let lease: LiveServicesManager.ProductReadLease?
+    let load: () async -> Void
+    @ViewBuilder let waiting: () -> Waiting
+    @ViewBuilder let content: () -> Content
+    @State private var settled = false
+    @State private var settledLease: LiveServicesManager.ProductReadLease?
+
+    init(
+        lease: LiveServicesManager.ProductReadLease?,
+        load: @escaping () async -> Void,
+        @ViewBuilder waiting: @escaping () -> Waiting,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.lease = lease
+        self.load = load
+        self.waiting = waiting
+        self.content = content
+    }
+
+    var body: some View {
+        Group {
+            if settled && settledLease == lease { content() } else { waiting() }
+        }
+        .task(id: lease) {
+            settled = false
+            await load()
+            guard !Task.isCancelled else { return }
+            settledLease = lease
+            settled = true
+        }
+        .onDisappear { settled = false }
+    }
+}
+
+#if DEBUG
+@MainActor
+private struct DiscoverRefreshActionWitness: View {
+    @Environment(\.refresh) private var refresh
+    let receive: (@escaping @MainActor () async -> Void) -> Void
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onAppear {
+                if let refresh { receive { await refresh() } }
+            }
+    }
+}
+#endif

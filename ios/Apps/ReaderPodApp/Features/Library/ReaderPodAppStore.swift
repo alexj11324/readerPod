@@ -135,6 +135,25 @@ public final class ReaderPodAppStore {
     // MARK: - 002–007 Feature State (Live Edge/Cloud Discover + Bounded Disk Cache)
     public var discoverCatalog: [DiscoverSectionModel] = []
     public var liveDiscoverSections: [LiveDiscoverSectionModel] = []
+    private var discoverFeedRequestID: UUID?
+    private var discoverFeedLease: LiveServicesManager.ProductReadLease?
+    @ObservationIgnored var discoverLeaseSource: @MainActor () -> LiveServicesManager.ProductReadLease? = {
+        LiveServicesManager.productReadLease
+    }
+    @ObservationIgnored var discoverHomeTransport:
+        @MainActor ([String], Bool, LiveServicesManager.ProductReadLease) async -> LiveDiscoverFeedResponse? = {
+            await LiveDiscoverService.shared.fetchFeed(topics: $0, forceRefresh: $1, expectedLease: $2)
+        }
+    @ObservationIgnored var discoverRenderedCard: (@MainActor (String) -> Void)?
+    @ObservationIgnored var discoverRenderedLoadError: (@MainActor (String) -> Void)?
+    #if DEBUG
+    @ObservationIgnored var discoverRenderedLead: (@MainActor (String) -> Void)?
+    @ObservationIgnored var discoverRefreshActionObserved: (@MainActor (@escaping @MainActor () async -> Void) -> Void)?
+    #endif
+    var currentDiscoverLease: LiveServicesManager.ProductReadLease? { discoverLeaseSource() }
+    var hasCurrentDiscoverFeedLease: Bool {
+        discoverFeedLease != nil && discoverFeedLease == currentDiscoverLease
+    }
     public var discoverRankingEngine: String? = nil
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
@@ -314,9 +333,6 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
-        if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cachedDiscover)
-        }
         if apiBaseURL != nil {
             if database == nil {
                 Self.current = self
@@ -865,31 +881,35 @@ public final class ReaderPodAppStore {
         }
     }
 
-    public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
-        // Hydrate instantaneously from bounded disk cache if memory is empty.
-        if liveDiscoverSections.isEmpty,
-           let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cached)
+    public func fetchDiscoverFromCloud(
+        forceRefresh: Bool = false, onCommit: (@MainActor () -> Void)? = nil
+    ) async {
+        let requestID = UUID()
+        discoverFeedRequestID = requestID
+        let lease = currentDiscoverLease
+        let preserveCurrent = forceRefresh && lease != nil && discoverFeedLease == lease
+        discoverFeedLease = lease
+        // Never show an unverified cache on first render or after a session switch.
+        if !preserveCurrent {
+            liveDiscoverSections = []
+            discoverCatalog = []
         }
-
-        isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
         discoverErrorMessage = nil
-        defer { isLoadingDiscover = false }
-
-        let topics = preferredDiscoverTopics()
-        if let liveResponse = await LiveDiscoverService.shared.fetchFeed(
-            topics: topics,
-            forceRefresh: forceRefresh
-        ) {
-            applyLiveDiscoverResponse(liveResponse)
-            return
+        isLoadingDiscover = lease != nil
+        guard let lease else { return }
+        defer {
+            if discoverFeedRequestID == requestID { isLoadingDiscover = false }
         }
 
-        // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
-        if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+        let response = await discoverHomeTransport(preferredDiscoverTopics(), forceRefresh, lease)
+        let currentLease = currentDiscoverLease
+        guard discoverFeedRequestID == requestID, currentLease == lease, !Task.isCancelled else { return }
+        if let liveResponse = LiveDiscoverService.feedForCurrentLease(response, expected: lease, current: currentLease) {
+            // Presentation state and the fresh, verified slate commit together on MainActor.
+            onCommit?()
+            applyLiveDiscoverResponse(liveResponse)
+        } else {
             discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
-        } else if forceRefresh {
-            discoverErrorMessage = "Offline — showing cached Discover feed."
         }
     }
 
@@ -914,7 +934,6 @@ public final class ReaderPodAppStore {
 
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
-        guard !mapped.liveSections.isEmpty else { return }
         let allCards = mapped.liveSections.flatMap(\.items)
         // Immediately hydrate Frame-0 author avatars & registry IDs for every Discover card.
         AuthorDirectory.hydrateDiscoverCards(allCards)
