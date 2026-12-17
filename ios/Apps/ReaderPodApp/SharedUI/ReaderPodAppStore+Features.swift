@@ -1217,8 +1217,8 @@ public extension ReaderPodAppStore {
         LanguagePreferences.shared.followsSystemLanguage = true
         clearLocalCachesAndNotifications()
 
-        // Re-mint AFTER sweeping readerpod.* defaults so memory and UserDefaults never desync.
-        newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
+        // Never fabricate a local `reader-*` address after account erasure; wait for server provisioning.
+        newsletterForwardingAddress = ""
 
         NotificationCenter.default.post(
             name: Notification.Name("app.readerpod.gmailAuthDidChange"),
@@ -1501,13 +1501,6 @@ public extension ReaderPodAppStore {
             return date
         }
         return Date()
-    }
-
-    func rotateNewsletterAddress() {
-        let alias = Self.generateForwardingAlias()
-        UserDefaults.standard.set(alias, forKey: Self.forwardingAliasDefaultsKey)
-        newsletterForwardingAddress = "reader-\(alias)@mail.getreaderpod.app"
-        bannerMessage = "Newsletter forwarding address rotated."
     }
 
     @discardableResult
