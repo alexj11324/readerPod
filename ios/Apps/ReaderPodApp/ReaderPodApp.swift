@@ -29,9 +29,30 @@ struct ReaderPodApp: App {
     @State private var signInPresentationTask: Task<Void, Never>?
     @State private var isSceneActive: Bool = true
 
+    @State private var expiredProductSessionAt: Date?
+
+    private var activeProductLease: LiveServicesManager.ProductReadLease? {
+        if let expiredProductSessionAt, expiredProductSessionAt == LiveServicesManager.productSessionExpiry {
+            return nil
+        }
+        return LiveServicesManager.productReadLease
+    }
+
+    private var rootAdmission: ReaderPodRootAdmission.Surface {
+        ReaderPodRootAdmission.surface(
+            hasCompletedOnboarding: store.hasCompletedOnboarding,
+            hasActiveSession: activeProductLease != nil
+        )
+    }
+
+    private var saveLinkPresentation: Binding<Bool> {
+        Binding(get: { rootAdmission == .product && store.isPresentingSaveLinkSheet },
+                set: { store.isPresentingSaveLinkSheet = $0 && rootAdmission == .product })
+    }
+
     private var isShowingInvalidLinkAlert: Binding<Bool> {
         Binding(
-            get: { invalidLinkErrorMessage != nil },
+            get: { rootAdmission == .product && invalidLinkErrorMessage != nil },
             set: { if !$0 { invalidLinkErrorMessage = nil } }
         )
     }
@@ -103,7 +124,7 @@ struct ReaderPodApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AdaptiveRootView(store: store)
+            AdaptiveRootView(store: store, hasActiveProductSession: activeProductLease != nil)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
                     #if DEBUG && targetEnvironment(simulator)
@@ -114,6 +135,21 @@ struct ReaderPodApp: App {
                     store.reconcileAuthenticationState()
                     store.ingestSharedPendingImports()
                     syncModalsFromStore()
+                }
+                .task(id: LiveServicesManager.productSessionExpiry) {
+                    guard let expiry = LiveServicesManager.productSessionExpiry else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+                        guard !Task.isCancelled, LiveServicesManager.productSessionExpiry == expiry else { return }
+                        expiredProductSessionAt = expiry
+                    } catch { }
+                }
+                .onChange(of: activeProductLease) { previous, current in
+                    if ReaderPodRootAdmission.discardsProductPresentation(previous: previous, current: current) {
+                        dismissTransientOverlaysForNavigation()
+                    } else if current != nil, case .signIn = activeSheet {
+                        activeSheet = nil
+                    }
                 }
                 .onChange(of: keepScreenAwake) { _, _ in
                     updateIdleTimer()
@@ -239,7 +275,7 @@ struct ReaderPodApp: App {
                 .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                     handleSpotlightUserActivity(userActivity)
                 }
-                .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
+                .alert("Save a link to your Queue", isPresented: saveLinkPresentation) {
                     TextField("Enter or paste a URL", text: $saveLinkInput)
                         .keyboardType(.URL)
                         .textContentType(.URL)
@@ -371,7 +407,7 @@ struct ReaderPodApp: App {
                     }
                 }
                 .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
-                    Group {
+                    ReaderPodRootPresentationGate(isAdmitted: allowsSheet(sheet)) {
                         switch sheet {
                         case .paywallNotice(let paywallItem):
                             PaywallSavedNoticeSheet(
@@ -441,31 +477,33 @@ struct ReaderPodApp: App {
                     }
                 }
                 .fullScreenCover(item: $activeFullScreenCover, onDismiss: handleCoverDismiss) { cover in
-                    switch cover {
-                    case .profile:
-                        ProfileSheetView(store: store)
-                    case .onboardingReplay:
-                        OnboardingView(
-                            onContinue: {
-                                store.completeOnboarding()
-                                activeFullScreenCover = nil
-                            },
-                            onExplorePro: {
-                                shouldPresentProPaywallAfterOnboardingDismiss = true
-                                store.isPresentingOnboardingReplay = false
-                                activeFullScreenCover = nil
-                            },
-                            onImportFile: { url in try await store.importSelectedFile(at: url) },
-                            onDismiss: {
-                                store.isPresentingOnboardingReplay = false
-                                activeFullScreenCover = nil
-                            }
-                        )
+                    ReaderPodRootPresentationGate(isAdmitted: rootAdmission == .product) {
+                        switch cover {
+                        case .profile:
+                            ProfileSheetView(store: store)
+                        case .onboardingReplay:
+                            OnboardingView(
+                                onContinue: {
+                                    store.completeOnboarding()
+                                    activeFullScreenCover = nil
+                                },
+                                onExplorePro: {
+                                    shouldPresentProPaywallAfterOnboardingDismiss = true
+                                    store.isPresentingOnboardingReplay = false
+                                    activeFullScreenCover = nil
+                                },
+                                onImportFile: { url in try await store.importSelectedFile(at: url) },
+                                onDismiss: {
+                                    store.isPresentingOnboardingReplay = false
+                                    activeFullScreenCover = nil
+                                }
+                            )
+                        }
                     }
                 }
         }
         .commands {
-            ReaderPodCommands(store: store)
+            ReaderPodCommands(store: store, hasActiveProductSession: activeProductLease != nil)
         }
     }
 
@@ -485,7 +523,19 @@ struct ReaderPodApp: App {
         }
     }
 
+    private func allowsSheet(_ sheet: RootSheet) -> Bool {
+        switch sheet {
+        case .signIn:
+            return rootAdmission != .signIn
+        case .proPaywall:
+            return rootAdmission != .signIn
+        default:
+            return rootAdmission == .product
+        }
+    }
+
     private func scheduleSignInPresentation(reauthenticate: Bool) {
+        guard rootAdmission != .signIn else { return }
         signInPresentationTask?.cancel()
         signInPresentationTask = Task { @MainActor in
             if store.isPresentingRootAudioSheet {
@@ -521,6 +571,7 @@ struct ReaderPodApp: App {
     #endif
 
     private func presentSheet(_ sheet: RootSheet, allowRetryOnDrop: Bool = true) {
+        guard allowsSheet(sheet) else { return }
         if activeFullScreenCover != nil || lastPresentedCover != nil {
             pendingSheetAfterCoverDismiss = sheet
             activeFullScreenCover = nil
@@ -574,6 +625,7 @@ struct ReaderPodApp: App {
     }
 
     private func presentCover(_ cover: RootFullScreenCover) {
+        guard rootAdmission == .product else { return }
         if activeFullScreenCover == cover {
             return
         }
@@ -779,6 +831,7 @@ struct ReaderPodApp: App {
     }
 
     private func attemptSaveLink(_ raw: String) {
+        guard rootAdmission == .product else { return }
         var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else {
             saveLinkInput = ""
@@ -819,8 +872,33 @@ struct ReaderPodApp: App {
     }
 }
 
+enum ReaderPodRootAdmission {
+    enum Surface: Equatable { case onboarding, signIn, product }
+
+    static func discardsProductPresentation<T: Equatable>(previous: T?, current: T?) -> Bool {
+        previous != nil && previous != current
+    }
+
+    static func surface(hasCompletedOnboarding: Bool, hasActiveSession: Bool) -> Surface {
+        guard hasCompletedOnboarding else { return .onboarding }
+        return hasActiveSession ? .product : .signIn
+    }
+}
+
+struct ReaderPodRootPresentationGate<Content: View>: View {
+    let isAdmitted: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if isAdmitted {
+            content()
+        }
+    }
+}
+
 private struct AdaptiveRootView: View {
     @Bindable var store: ReaderPodAppStore
+    let hasActiveProductSession: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
 
@@ -918,7 +996,11 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private var standardRootView: some View {
-        if !store.hasCompletedOnboarding {
+        switch ReaderPodRootAdmission.surface(
+            hasCompletedOnboarding: store.hasCompletedOnboarding,
+            hasActiveSession: hasActiveProductSession
+        ) {
+        case .onboarding:
             OnboardingView(
                 onContinue: {
                     store.completeOnboarding()
@@ -928,7 +1010,9 @@ private struct AdaptiveRootView: View {
                 },
                 onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
-        } else {
+        case .signIn:
+            SignInSheet(store: store, reauthenticate: true) {}
+        case .product:
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
@@ -1438,9 +1522,13 @@ final class DebugNavigationBridge {
 
 private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore
+    let hasActiveProductSession: Bool
 
     private var commandsDisabled: Bool {
-        !store.hasCompletedOnboarding
+        ReaderPodRootAdmission.surface(
+            hasCompletedOnboarding: store.hasCompletedOnboarding,
+            hasActiveSession: hasActiveProductSession && LiveServicesManager.productReadLease != nil
+        ) != .product
     }
 
     private func dismissModals() {
@@ -1456,6 +1544,7 @@ private struct ReaderPodCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Save Link to Queue") {
+                guard !commandsDisabled else { return }
                 store.isPresentingSaveLinkSheet = true
             }
             .keyboardShortcut("n", modifiers: .command)
@@ -1464,6 +1553,7 @@ private struct ReaderPodCommands: Commands {
 
         CommandMenu("Navigate") {
             Button("Discover") {
+                guard !commandsDisabled else { return }
                 dismissModals()
                 store.selectedPrimaryTab = .discover
                 store.selectedSidebarDestination = .primary(.discover)
@@ -1472,6 +1562,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Inbox") {
+                guard !commandsDisabled else { return }
                 dismissModals()
                 store.selectedPrimaryTab = .inbox
                 store.selectedSidebarDestination = .primary(.inbox)
@@ -1480,6 +1571,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Queue") {
+                guard !commandsDisabled else { return }
                 dismissModals()
                 store.selectedPrimaryTab = .queue
                 store.selectedSidebarDestination = .primary(.queue)
@@ -1488,6 +1580,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Search") {
+                guard !commandsDisabled else { return }
                 dismissModals()
                 store.selectedPrimaryTab = .search
                 store.selectedSidebarDestination = .primary(.search)
@@ -1499,12 +1592,14 @@ private struct ReaderPodCommands: Commands {
 
             if store.activeReaderDepth > 0 {
                 Button("Find in Article") {
+                    guard !commandsDisabled else { return }
                     NotificationCenter.default.post(name: .readerPodPresentNativeFind, object: nil)
                 }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(commandsDisabled)
             } else {
                 Button("Find in Library") {
+                    guard !commandsDisabled else { return }
                     dismissModals()
                     store.selectedPrimaryTab = .search
                     store.selectedSidebarDestination = .primary(.search)

@@ -164,6 +164,11 @@ public enum LiveServicesManager {
 
     // Pin the SDK-owned user and active session before and after token retrieval.
     // This is the same first-party lease boundary used by the protected native client.
+    static var productSessionExpiry: Date? {
+        guard isClerkConfigured else { return nil }
+        return Clerk.shared.session?.expireAt
+    }
+
     static var productReadLease: ProductReadLease? {
         guard !productSigningOut, isClerkConfigured, let session = Clerk.shared.session, session.status == .active,
               session.expireAt > Date(), let user = Clerk.shared.user,
