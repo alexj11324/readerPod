@@ -262,7 +262,12 @@ public final class AudioPlayerController: NSObject {
     private var prefetchedAudioCache: [String: Data] = [:]
     private var cloudWordTask: Task<Void, Never>?
     private var currentSpokenText: String = ""
+    private var currentSpokenTimeline = SpokenTextTimeline(text: "")
+    private var currentBlockVoiceKey: TTSVoiceRateKey?
+    private var currentSpokenHighWaterLength: Int = 0
+    private var subtitleCalibrator = TTSSpeechRateCalibrator()
     private var blockDurations: [Double] = []
+    private var lockedBlockDurationIndices: Set<Int> = []
     private var sleepDeadline: Date?
     private var lastAppliedVoicePreference: String?
     private var activeTranscriptTask: Task<Void, Never>?
@@ -389,6 +394,9 @@ public final class AudioPlayerController: NSObject {
         }
 
         teardownRemoteStreamPlayer()
+        let activeLang = activeSpokenLanguageCode
+        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
+        ensureSelectedVoiceSupports(languageCode: activeLang)
         recalculateDurations()
 
         if let startingAtLocatorID,
@@ -414,9 +422,6 @@ public final class AudioPlayerController: NSObject {
             elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
         }
         wasPlayingBeforePreview = false
-        let activeLang = activeSpokenLanguageCode
-        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
-        ensureSelectedVoiceSupports(languageCode: activeLang)
         refreshRemoteCommandPreferences()
         configureAudioSession()
         speakCurrentBlock()
@@ -521,6 +526,11 @@ public final class AudioPlayerController: NSObject {
         activeItem = nil
         activeLocatorID = nil
         activeSpokenRange = nil
+        currentSpokenText = ""
+        currentSpokenTimeline = SpokenTextTimeline(text: "")
+        currentBlockVoiceKey = nil
+        currentSpokenHighWaterLength = 0
+        lockedBlockDurationIndices.removeAll()
         currentBlockIndex = 0
         elapsedSeconds = 0
         totalSeconds = 0
@@ -631,8 +641,14 @@ public final class AudioPlayerController: NSObject {
         cancelAllPrefetches()
         if !isPlayingRemoteStream {
             stopLocalAndCloudTTS(shuttingDownEngine: !shouldResume)
+            if activeItem != nil {
+                recalculateDurations()
+                elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
+            }
             if shouldResume {
                 speakCurrentBlock()
+            } else {
+                updateNowPlayingInfo()
             }
         }
     }
@@ -863,7 +879,12 @@ public final class AudioPlayerController: NSObject {
             targetIndex = idx
         }
         if delta > 0 && targetIndex == currentBlockIndex {
-            let activeDur = max(streamingPlayer.decodedDuration, currentBlockIndex < blockDurations.count ? blockDurations[currentBlockIndex] : 0)
+            let estimatedDur = currentBlockIndex < blockDurations.count ? blockDurations[currentBlockIndex] : 0
+            let activeDur = TTSSubtitlePacingEngine.effectiveDuration(
+                decodedDuration: streamingPlayer.decodedDuration,
+                estimatedDuration: estimatedDur,
+                isStreaming: streamingPlayer.isStreaming
+            )
             if streamingBlockHasStarted, !streamingPlayer.isStreaming, streamingPlayer.currentTime + delta < activeDur - 0.5 {
                 seek(to: targetTime)
                 return
@@ -905,11 +926,12 @@ public final class AudioPlayerController: NSObject {
            !isPlayingRemoteStream,
            !streamingPlayer.isStreaming,
            let buffered = streamingBlockAudioData ?? (streamingPlayer.accumulatedData.count > 256 ? streamingPlayer.accumulatedData : nil),
-           streamingPlayer.decodedDuration > 0.5 {
+           streamingPlayer.decodedDuration > 0.1 {
             let blockStart = cumulativeDuration(before: currentBlockIndex)
             let offsetInBlock = min(max(targetTime - blockStart, 0), max(streamingPlayer.decodedDuration - 0.05, 0))
             let wasPlaying = isPlaying
             let seekBlockIdx = currentBlockIndex
+            currentSpokenHighWaterLength = 0
             streamingPlayer.playData(
                 buffered,
                 rate: playbackRate,
@@ -923,9 +945,10 @@ public final class AudioPlayerController: NSObject {
             streamingBlockHasStarted = true
             if !wasPlaying {
                 streamingPlayer.pause()
+                syncCloudSubtitleProgress(allowBackward: true)
             } else {
                 isPlaying = true
-                startCloudWordTimer()
+                startCloudWordTimer(allowBackwardInitialSync: true)
             }
             elapsedSeconds = blockStart + offsetInBlock
             updateNowPlayingInfo()
@@ -1422,30 +1445,74 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private func containsCJKCharacters(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
-            switch scalar.value {
-            case 0x4E00...0x9FFF,
-                 0x3400...0x4DBF,
-                 0x3040...0x309F,
-                 0x30A0...0x30FF,
-                 0xAC00...0xD7AF:
-                return true
-            default:
-                return false
-            }
-        }
+    private func activeVoiceRateKey(
+        voice: TTSVoiceOption? = nil,
+        languageCode: String? = nil
+    ) -> TTSVoiceRateKey {
+        let resolvedLang = languageCode ?? activeSpokenLanguageCode
+        let resolvedVoice = voice ?? TTSVoiceCatalog.voice(named: selectedVoiceName)
+        return TTSVoiceRateKey(voiceID: resolvedVoice.id, languageCode: resolvedLang)
     }
 
     private func recalculateDurations() {
-        let translatedIsCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)
+        let voiceKey = activeVoiceRateKey()
+        lockedBlockDurationIndices.removeAll()
         blockDurations = spokenBlocks.map { block in
             let text = textToSpeak(for: block)
-            let charsPerSecond: Double = (translatedIsCJK || containsCJKCharacters(text)) ? 4.5 : 14.0
-            let wordEstimate = max(4.0, Double(text.count) / charsPerSecond)
-            return wordEstimate
+            return subtitleCalibrator.estimatedDuration(forText: text, voiceKey: voiceKey)
         }
         totalSeconds = max(1, blockDurations.reduce(0, +))
+    }
+
+    private func applyObservedBlockDuration(
+        _ actualDuration: TimeInterval,
+        forBlockIndex blockIdx: Int,
+        text: String,
+        voice: TTSVoiceOption,
+        language: String
+    ) {
+        guard actualDuration.isFinite, actualDuration > 0.05 else { return }
+        let blocks = spokenBlocks
+        if blockDurations.count != blocks.count {
+            recalculateDurations()
+        }
+        guard blockIdx >= 0, blockIdx < blockDurations.count else { return }
+
+        let voiceKey = activeVoiceRateKey(voice: voice, languageCode: language)
+        let timeline = (blockIdx == currentBlockIndex && text == currentSpokenText)
+            ? currentSpokenTimeline
+            : SpokenTextTimeline(text: text)
+
+        let wasAlreadyLocked = lockedBlockDurationIndices.contains(blockIdx)
+        if !wasAlreadyLocked {
+            subtitleCalibrator.recordObservation(
+                timeline: timeline,
+                actualDuration: actualDuration,
+                voiceKey: voiceKey
+            )
+            lockedBlockDurationIndices.insert(blockIdx)
+        }
+
+        blockDurations[blockIdx] = actualDuration
+
+        // Rescale remaining unplayed/unlocked blocks using the newly calibrated voice cadence
+        // so both upcoming streaming estimates and total remaining time lock onto the real voice speed.
+        let nextIndex = blockIdx + 1
+        if !wasAlreadyLocked, nextIndex < blocks.count {
+            for futureIdx in nextIndex..<min(blocks.count, blockDurations.count) {
+                guard !lockedBlockDurationIndices.contains(futureIdx) else { continue }
+                let futureText = textToSpeak(for: blocks[futureIdx])
+                blockDurations[futureIdx] = subtitleCalibrator.estimatedDuration(
+                    forText: futureText,
+                    voiceKey: voiceKey
+                )
+            }
+        }
+
+        totalSeconds = max(1, blockDurations.reduce(0, +))
+        let blockStart = cumulativeDuration(before: currentBlockIndex)
+        elapsedSeconds = min(totalSeconds, blockStart + streamingPlayer.currentTime)
+        updateNowPlayingInfo()
     }
 
     private func cumulativeDuration(before index: Int) -> Double {
@@ -1504,6 +1571,8 @@ public final class AudioPlayerController: NSObject {
 
         let text = textToSpeak(for: block)
         currentSpokenText = text
+        currentSpokenTimeline = SpokenTextTimeline(text: text)
+        currentSpokenHighWaterLength = 0
         isPlaying = true
         updateNowPlayingInfo()
 
@@ -1511,6 +1580,7 @@ public final class AudioPlayerController: NSObject {
         syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
         ensureSelectedVoiceSupports(languageCode: activeLang)
         let selectedVoice = resolvedCloudVoice(for: text)
+        currentBlockVoiceKey = activeVoiceRateKey(voice: selectedVoice, languageCode: activeLang)
         let cacheKey = "\(blockIdx)::\(selectedVoice.id)"
 
         let cachedData = prefetchedAudioCache.removeValue(forKey: cacheKey)
@@ -1579,10 +1649,13 @@ public final class AudioPlayerController: NSObject {
             startOffset: 0,
             onComplete: { [weak self] completedData, actualDuration in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
-                if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
-                    self.blockDurations[blockIdx] = actualDuration
-                    self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
-                }
+                self.applyObservedBlockDuration(
+                    actualDuration,
+                    forBlockIndex: blockIdx,
+                    text: text,
+                    voice: voice,
+                    language: language
+                )
                 self.streamingBlockAudioData = completedData
                 self.stopCloudWordTimer()
                 self.advanceAfterBlockFinished()
@@ -1595,12 +1668,14 @@ public final class AudioPlayerController: NSObject {
         )
         if streamingPlayer.isPlaying {
             streamingBlockHasStarted = true
-            if blockIdx < blockDurations.count, streamingPlayer.decodedDuration > 0.5 {
-                blockDurations[blockIdx] = streamingPlayer.decodedDuration
-                totalSeconds = max(1, blockDurations.reduce(0, +))
-            }
+            applyObservedBlockDuration(
+                streamingPlayer.decodedDuration,
+                forBlockIndex: blockIdx,
+                text: text,
+                voice: voice,
+                language: language
+            )
             startCloudWordTimer()
-            updateNowPlayingInfo()
             prefetchUpcomingBlocks(startingAfter: blockIdx, voice: voice, language: language)
         }
     }
@@ -1658,12 +1733,28 @@ public final class AudioPlayerController: NSObject {
                 // lookahead never competes for upstream concurrency or first-byte latency.
                 self.prefetchUpcomingBlocks(startingAfter: blockIdx, voice: voice, language: language)
             },
+            onDecodedDurationFinalized: { [weak self] actualDuration in
+                guard let self, self.currentBlockIndex == blockIdx else { return }
+                self.applyObservedBlockDuration(
+                    actualDuration,
+                    forBlockIndex: blockIdx,
+                    text: text,
+                    voice: voice,
+                    language: language
+                )
+                if self.isPlaying {
+                    self.syncCloudSubtitleProgress()
+                }
+            },
             onComplete: { [weak self] completedData, actualDuration in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
-                if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
-                    self.blockDurations[blockIdx] = actualDuration
-                    self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
-                }
+                self.applyObservedBlockDuration(
+                    actualDuration,
+                    forBlockIndex: blockIdx,
+                    text: text,
+                    voice: voice,
+                    language: language
+                )
                 self.streamingBlockAudioData = completedData
                 self.stopCloudWordTimer()
                 self.advanceAfterBlockFinished()
@@ -1780,12 +1871,58 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private func startCloudWordTimer() {
+    private func syncCloudSubtitleProgress(allowBackward: Bool = false) {
+        let currentPos = streamingPlayer.currentTime
+        let estimatedDur: TimeInterval
+        if currentBlockIndex < blockDurations.count {
+            estimatedDur = blockDurations[currentBlockIndex]
+        } else if let voiceKey = currentBlockVoiceKey {
+            estimatedDur = subtitleCalibrator.estimatedDuration(
+                for: currentSpokenTimeline,
+                voiceKey: voiceKey
+            )
+        } else {
+            estimatedDur = TTSSubtitlePacingEngine.defaultEstimatedDuration(for: currentSpokenTimeline)
+        }
+
+        let effectiveDuration = TTSSubtitlePacingEngine.effectiveDuration(
+            decodedDuration: streamingPlayer.decodedDuration,
+            estimatedDuration: estimatedDur,
+            isStreaming: streamingPlayer.isStreaming
+        )
+
+        if let computedRange = TTSSubtitlePacingEngine.spokenRange(
+            at: currentPos,
+            effectiveDuration: effectiveDuration,
+            timeline: currentSpokenTimeline
+        ) {
+            let targetLength: Int
+            if allowBackward {
+                targetLength = computedRange.length
+            } else {
+                targetLength = max(currentSpokenHighWaterLength, computedRange.length)
+            }
+            currentSpokenHighWaterLength = targetLength
+            let resolvedRange = NSRange(location: 0, length: targetLength)
+            if activeSpokenRange != resolvedRange {
+                activeSpokenRange = resolvedRange
+            }
+        }
+
+        let blockStart = cumulativeDuration(before: currentBlockIndex)
+        let nextElapsed = min(totalSeconds, blockStart + currentPos)
+        if allowBackward || abs(elapsedSeconds - nextElapsed) >= 0.10 {
+            elapsedSeconds = nextElapsed
+        }
+    }
+
+    private func startCloudWordTimer(allowBackwardInitialSync: Bool = false) {
         stopCloudWordTimer()
+        syncCloudSubtitleProgress(allowBackward: allowBackwardInitialSync)
         cloudWordTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .milliseconds(120))
+                    try await Task.sleep(for: .milliseconds(50))
                 } catch {
                     break
                 }
@@ -1804,31 +1941,7 @@ public final class AudioPlayerController: NSObject {
                         self.updateSleepTimerRemainingLabel()
                     }
                 }
-                let currentPos = self.streamingPlayer.currentTime
-                let estimatedDur = self.currentBlockIndex < self.blockDurations.count
-                    ? self.blockDurations[self.currentBlockIndex]
-                    : 4.0
-                let effectiveDuration = self.streamingPlayer.isStreaming
-                    ? max(estimatedDur, self.streamingPlayer.decodedDuration, 0.5)
-                    : max(self.streamingPlayer.decodedDuration, estimatedDur, 0.5)
-                let fraction = min(1.0, max(0.0, currentPos / effectiveDuration))
-                let utf16 = self.currentSpokenText.utf16
-                let totalLen = utf16.count
-                if totalLen > 0 {
-                    let targetOffset = min(totalLen - 1, Int(Double(totalLen) * fraction))
-                    var wordEndIndex = utf16.index(utf16.startIndex, offsetBy: targetOffset)
-                    while wordEndIndex < utf16.endIndex {
-                        if let scalar = Unicode.Scalar(utf16[wordEndIndex]),
-                           CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                            break
-                        }
-                        wordEndIndex = utf16.index(after: wordEndIndex)
-                    }
-                    let wordEndOffset = utf16.distance(from: utf16.startIndex, to: wordEndIndex)
-                    self.activeSpokenRange = NSRange(location: 0, length: max(1, wordEndOffset))
-                }
-                let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
-                self.elapsedSeconds = min(self.totalSeconds, blockStart + currentPos)
+                self.syncCloudSubtitleProgress()
             }
         }
     }
@@ -1840,6 +1953,7 @@ public final class AudioPlayerController: NSObject {
 
     private func advanceAfterBlockFinished() {
         activeSpokenRange = nil
+        currentSpokenHighWaterLength = 0
         if currentBlockIndex + 1 < spokenBlocks.count {
             let nextIndex = currentBlockIndex + 1
             if sleepTimerOption == .endOfSection,

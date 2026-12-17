@@ -270,6 +270,7 @@ public final class StreamingMP3AudioPlayer {
     private var pendingBuffers = 0
     private var streamFinished = false
     private var hasStartedPlayback = false
+    private var isPausedForUnderrun = false
     private var currentRate: Double = 1.0
     private var baseOffsetSeconds: TimeInterval = 0
     private var pausedElapsedSeconds: TimeInterval = 0
@@ -280,18 +281,33 @@ public final class StreamingMP3AudioPlayer {
     public init() {}
 
     public var currentTime: TimeInterval {
-        if !isPlaying {
+        if !isPlaying || isPausedForUnderrun {
             return pausedElapsedSeconds
         }
         guard hasStartedPlayback,
-              let nodeTime = playerNode.lastRenderTime,
-              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-              playerTime.sampleRate > 0 else {
+              let playerTime = currentValidPlayerTime() else {
             return baseOffsetSeconds
         }
         let timelineZero = hasPlaybackTimelineZero ? playbackTimelineZeroSampleTime : 0
-        let streamSampleTime = max(0, playerTime.sampleTime - timelineZero)
-        let elapsed = baseOffsetSeconds + Double(streamSampleTime) / playerTime.sampleRate
+        return Self.resolvedAudioTimelinePosition(
+            baseOffsetSeconds: baseOffsetSeconds,
+            sampleTime: playerTime.sampleTime,
+            timelineZeroSampleTime: timelineZero,
+            sampleRate: playerTime.sampleRate,
+            decodedDuration: decodedDuration
+        )
+    }
+
+    nonisolated internal static func resolvedAudioTimelinePosition(
+        baseOffsetSeconds: TimeInterval,
+        sampleTime: AVAudioFramePosition,
+        timelineZeroSampleTime: AVAudioFramePosition,
+        sampleRate: Double,
+        decodedDuration: TimeInterval
+    ) -> TimeInterval {
+        guard sampleRate > 0 else { return max(0, baseOffsetSeconds) }
+        let streamSampleTime = max(0, sampleTime - timelineZeroSampleTime)
+        let elapsed = max(0, baseOffsetSeconds) + Double(streamSampleTime) / sampleRate
         if decodedDuration > 0 {
             return min(max(0, elapsed), decodedDuration)
         }
@@ -306,8 +322,11 @@ public final class StreamingMP3AudioPlayer {
 
     public func pause() {
         guard isPlaying else { return }
-        pausedElapsedSeconds = currentTime
-        playerNode.pause()
+        if !isPausedForUnderrun {
+            pausedElapsedSeconds = currentTime
+            playerNode.pause()
+        }
+        isPausedForUnderrun = false
         isPlaying = false
     }
 
@@ -318,8 +337,17 @@ public final class StreamingMP3AudioPlayer {
                 try engine.start()
             }
             timePitch.rate = Float(currentRate)
-            playerNode.play()
-            isPlaying = true
+            if pendingBuffers > 0 {
+                isPausedForUnderrun = false
+                playerNode.play()
+                rebasePlaybackTimelineZero(baseOffset: pausedElapsedSeconds)
+                isPlaying = true
+            } else if isStreaming {
+                isPausedForUnderrun = true
+                isPlaying = true
+            } else {
+                isPlaying = false
+            }
         } catch {
             isPlaying = false
         }
@@ -344,6 +372,7 @@ public final class StreamingMP3AudioPlayer {
         pendingBuffers = 0
         streamFinished = false
         hasStartedPlayback = false
+        isPausedForUnderrun = false
         isPlaying = false
         isStreaming = false
         baseOffsetSeconds = 0
@@ -370,6 +399,7 @@ public final class StreamingMP3AudioPlayer {
         onHeaderValidation: (@MainActor (HTTPURLResponse) -> String?)? = nil,
         canContinue: (@MainActor () -> Bool)? = nil,
         onFirstAudio: (@MainActor () -> Void)? = nil,
+        onDecodedDurationFinalized: (@MainActor (TimeInterval) -> Void)? = nil,
         onComplete: (@MainActor (Data, TimeInterval) -> Void)? = nil,
         onError: (@MainActor (Error) -> Void)? = nil
     ) {
@@ -419,9 +449,6 @@ public final class StreamingMP3AudioPlayer {
                     if let format = decoder.outputFormat, !buffers.isEmpty {
                         try self.ensureEngineConfigured(for: format)
                         self.decodedDuration = decoder.decodedDurationSeconds
-                        if !firedFirstAudio {
-                            self.markPlaybackTimelineZeroIfNeeded()
-                        }
                         for pcm in buffers {
                             self.schedule(pcmBuffer: pcm, session: activeSession)
                         }
@@ -429,9 +456,16 @@ public final class StreamingMP3AudioPlayer {
                             firedFirstAudio = true
                             self.hasStartedPlayback = true
                             self.isPlaying = true
+                            self.isPausedForUnderrun = false
                             self.timePitch.rate = Float(self.currentRate)
                             self.playerNode.play()
+                            self.rebasePlaybackTimelineZero(baseOffset: 0)
                             onFirstAudio?()
+                        } else if self.isPausedForUnderrun && self.isPlaying {
+                            self.isPausedForUnderrun = false
+                            self.timePitch.rate = Float(self.currentRate)
+                            self.playerNode.play()
+                            self.rebasePlaybackTimelineZero(baseOffset: self.pausedElapsedSeconds)
                         }
                     }
                 }
@@ -465,9 +499,6 @@ public final class StreamingMP3AudioPlayer {
                 if let format = decoder.outputFormat, !finalBuffers.isEmpty {
                     try self.ensureEngineConfigured(for: format)
                     self.decodedDuration = decoder.decodedDurationSeconds
-                    if !firedFirstAudio {
-                        self.markPlaybackTimelineZeroIfNeeded()
-                    }
                     for pcm in finalBuffers {
                         self.schedule(pcmBuffer: pcm, session: activeSession)
                     }
@@ -475,9 +506,16 @@ public final class StreamingMP3AudioPlayer {
                         firedFirstAudio = true
                         self.hasStartedPlayback = true
                         self.isPlaying = true
+                        self.isPausedForUnderrun = false
                         self.timePitch.rate = Float(self.currentRate)
                         self.playerNode.play()
+                        self.rebasePlaybackTimelineZero(baseOffset: 0)
                         onFirstAudio?()
+                    } else if self.isPausedForUnderrun && self.isPlaying {
+                        self.isPausedForUnderrun = false
+                        self.timePitch.rate = Float(self.currentRate)
+                        self.playerNode.play()
+                        self.rebasePlaybackTimelineZero(baseOffset: self.pausedElapsedSeconds)
                     }
                 }
 
@@ -488,6 +526,7 @@ public final class StreamingMP3AudioPlayer {
                 self.isStreaming = false
                 self.streamFinished = true
                 self.decodedDuration = max(self.decodedDuration, decoder.decodedDurationSeconds)
+                onDecodedDurationFinalized?(self.decodedDuration)
                 self.finishIfDrained(session: activeSession)
             } catch is CancellationError {
                 // Expected cancellation on stop/skip/voice switch
@@ -537,10 +576,7 @@ public final class StreamingMP3AudioPlayer {
             let sampleRate = format.sampleRate
             let clampedOffset = min(max(0, startOffset), max(decodedDuration - 0.05, 0))
             let framesToSkip = AVAudioFramePosition(clampedOffset * sampleRate)
-            baseOffsetSeconds = clampedOffset
-            pausedElapsedSeconds = clampedOffset
 
-            markPlaybackTimelineZeroIfNeeded()
             var cursor: AVAudioFramePosition = 0
             var scheduledAny = false
             for buffer in allBuffers {
@@ -566,22 +602,39 @@ public final class StreamingMP3AudioPlayer {
 
             hasStartedPlayback = true
             isPlaying = true
+            isPausedForUnderrun = false
             streamFinished = true
             timePitch.rate = Float(currentRate)
             playerNode.play()
+            rebasePlaybackTimelineZero(baseOffset: clampedOffset)
         } catch {
             guard sessionID == activeSession else { return }
             isPlaying = false
+            isPausedForUnderrun = false
             hasStartedPlayback = false
             onCompleteHandler = nil
             onError?(error)
         }
     }
 
-    private func markPlaybackTimelineZeroIfNeeded() {
-        guard !hasPlaybackTimelineZero else { return }
-        if let nodeTime = playerNode.lastRenderTime,
-           let playerTime = playerNode.playerTime(forNodeTime: nodeTime) {
+    private func currentValidPlayerTime() -> AVAudioTime? {
+        guard let nodeTime = playerNode.lastRenderTime,
+              nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid else {
+            return nil
+        }
+        guard let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
+              playerTime.isSampleTimeValid,
+              playerTime.sampleRate > 0 else {
+            return nil
+        }
+        return playerTime
+    }
+
+    private func rebasePlaybackTimelineZero(baseOffset: TimeInterval) {
+        let clampedBase = max(0, baseOffset)
+        baseOffsetSeconds = clampedBase
+        pausedElapsedSeconds = clampedBase
+        if let playerTime = currentValidPlayerTime() {
             playbackTimelineZeroSampleTime = playerTime.sampleTime
         } else {
             playbackTimelineZeroSampleTime = 0
@@ -630,6 +683,11 @@ public final class StreamingMP3AudioPlayer {
             Task { @MainActor [weak self] in
                 guard let self, self.sessionID == session else { return }
                 self.pendingBuffers = max(0, self.pendingBuffers - 1)
+                if self.pendingBuffers == 0 && self.isStreaming && self.isPlaying && !self.isPausedForUnderrun {
+                    self.pausedElapsedSeconds = self.currentTime
+                    self.playerNode.pause()
+                    self.isPausedForUnderrun = true
+                }
                 self.finishIfDrained(session: session)
             }
         }
@@ -641,6 +699,10 @@ public final class StreamingMP3AudioPlayer {
         let completedDuration = decodedDuration
         let handler = onCompleteHandler
         onCompleteHandler = nil
+        if attachedNodes {
+            playerNode.pause()
+        }
+        isPausedForUnderrun = false
         isPlaying = false
         hasStartedPlayback = false
         pausedElapsedSeconds = completedDuration
