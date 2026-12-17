@@ -205,3 +205,43 @@ public actor OfflineImportSyncEngine {
         }
     }
 }
+
+// A just-confirmed Share must not enter the unpartitioned local replica.
+public struct SessionBoundShareQueue<Lease: Equatable, Row> {
+    private var lease: Lease?
+    private var rows: [Row] = []
+    private let id: KeyPath<Row, String>
+    private var offeredIDs: Set<String> = []
+
+    public init(id: KeyPath<Row, String>) { self.id = id }
+
+    public mutating func record(_ row: Row, for expected: Lease, current: Lease?) -> Bool {
+        guard current == expected else { return false }
+        discardUnlessCurrent(current)
+        lease = expected
+        let key = row[keyPath: id]
+        offeredIDs.insert(key)
+        rows.removeAll { $0[keyPath: id] == key }
+        rows.insert(row, at: 0)
+        return true
+    }
+
+    public mutating func discardUnlessCurrent(_ current: Lease?) {
+        guard lease != current else { return }
+        rows.removeAll()
+        lease = nil
+    }
+
+    public func isShareReceipt(_ key: String) -> Bool { offeredIDs.contains(key) }
+
+    public func row(for key: String, current: Lease?) -> Row? {
+        guard lease != nil, lease == current else { return nil }
+        return rows.first { $0[keyPath: id] == key }
+    }
+
+    public func queue(from baseline: [Row], current: Lease?) -> [Row] {
+        let ordinary = baseline.filter { !offeredIDs.contains($0[keyPath: id]) }
+        guard lease != nil, lease == current else { return ordinary }
+        return rows + ordinary
+    }
+}

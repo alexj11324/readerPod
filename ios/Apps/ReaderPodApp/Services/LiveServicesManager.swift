@@ -261,7 +261,7 @@ public enum LiveServicesManager {
     }
 
     // Share handoff has no unowned offline queue or local-success path.
-    static func submitSharedLink(_ payload: ImportContentRequest, expectedLease: ProductReadLease) async throws {
+    static func submitSharedLink(_ payload: ImportContentRequest, expectedLease: ProductReadLease) async throws -> (LibraryItemDTO, ArticleContentPayload?) {
         guard productReadLease == expectedLease,
               let token = try await preparedProductToken(),
               hasProductAdmission(expectedLease), !Task.isCancelled else {
@@ -270,10 +270,16 @@ public enum LiveServicesManager {
         let client = ReaderPodAPIClient(baseURL: apiBaseURL,
             tokenProvider: StaticAuthTokenProvider(token: token), transport: ReaderPodURLSessions.api)
         let receipt = try await client.importContentUrl(payload, idempotencyKey: "ios-share-\(UUID().uuidString)")
+        let row = receipt.libraryItem
         guard hasProductAdmission(expectedLease), !Task.isCancelled,
-              receipt.libraryItem.state == .queue, !receipt.libraryItem.id.isEmpty else {
+              row.state == .queue, !row.id.isEmpty else {
             throw URLError(.cannotParseResponse)
         }
+        let body = try? await client.getArticleContent(itemID: row.id, preferMarkdown: false)
+        guard hasProductAdmission(expectedLease), !Task.isCancelled else { throw CancellationError() }
+        return (row, body.flatMap {
+            $0.articleID == row.articleID && $0.contentVersion == row.article.contentVersion ? $0 : nil
+        })
     }
 
     public static var isTelemetryEnabled: Bool {

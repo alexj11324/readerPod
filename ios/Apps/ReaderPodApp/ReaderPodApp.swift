@@ -142,6 +142,12 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+                    store.reconcileConfirmedShares()
+                    if sharedLinkConfirmation?.lease != LiveServicesManager.productReadLease {
+                        sharedLinkConfirmation = nil
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
                     guard activeFullScreenCover != .profile else { return }
                     let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
@@ -493,8 +499,13 @@ struct ReaderPodApp: App {
             return
         }
         do {
-            try await LiveServicesManager.submitSharedLink(confirmation.payload, expectedLease: confirmation.lease)
-            guard LiveServicesManager.hasProductAdmission(confirmation.lease) else { return }
+            let (row, content) = try await LiveServicesManager.submitSharedLink(
+                confirmation.payload, expectedLease: confirmation.lease
+            )
+            guard store.showConfirmedShare(row, content: content, expectedLease: confirmation.lease) else { return }
+            dismissTransientOverlaysForNavigation()
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
             store.bannerMessage = "Saved to your Queue."
         } catch {
             guard LiveServicesManager.productReadLease == confirmation.lease else { return }

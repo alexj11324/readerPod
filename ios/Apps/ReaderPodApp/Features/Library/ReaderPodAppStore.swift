@@ -383,6 +383,7 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
+        reconcileConfirmedShares()
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -425,6 +426,8 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
+        if let id = selectedArticleID, confirmedShares.isShareReceipt(id) { selectedArticleID = nil }
+        confirmedShares.discardUnlessCurrent(nil)
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
@@ -883,6 +886,30 @@ public final class ReaderPodAppStore {
         return report
     }
 
+    private var confirmedShares = SessionBoundShareQueue<LiveServicesManager.ProductReadLease, LibraryItemViewModel>(id: \.id)
+
+    internal func showConfirmedShare(
+        _ dto: LibraryItemDTO, content: ArticleContentPayload?, expectedLease: LiveServicesManager.ProductReadLease
+    ) -> Bool {
+        guard LiveServicesManager.hasProductAdmission(expectedLease) else { return false }
+        let blocks = content?.blocks ?? []
+        var row = makeViewModel(from: dto, blocks: blocks)
+        row.savedVia = dto.savedVia
+        if let content {
+            row.contentVersion = content.contentVersion
+        }
+        return confirmedShares.record(row, for: expectedLease, current: LiveServicesManager.productReadLease)
+    }
+
+    internal func reconcileConfirmedShares() {
+        let current = LiveServicesManager.productReadLease
+        if let id = selectedArticleID, confirmedShares.isShareReceipt(id),
+           confirmedShares.row(for: id, current: current) == nil {
+            selectedArticleID = nil
+        }
+        confirmedShares.discardUnlessCurrent(current)
+    }
+
     // MARK: - Filtered Queries
 
     public var allTags: [String] {
@@ -894,7 +921,7 @@ public final class ReaderPodAppStore {
         filter: LibraryFilterCriteria,
         sort: LibrarySortOption = .manual
     ) -> [LibraryItemViewModel] {
-        let matching = items.filter { item in
+        let matching = confirmedShares.queue(from: items, current: LiveServicesManager.productReadLease).filter { item in
             guard item.state == state else { return false }
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let category = filter.contentCategory, !category.matches(item) { return false }
@@ -976,6 +1003,9 @@ public final class ReaderPodAppStore {
 
     public func item(for id: String?) -> LibraryItemViewModel? {
         guard let id else { return nil }
+        if confirmedShares.isShareReceipt(id) {
+            return confirmedShares.row(for: id, current: LiveServicesManager.productReadLease)
+        }
         return items.first(where: { $0.id == id })
     }
 
@@ -3248,7 +3278,7 @@ public final class ReaderPodAppStore {
     }
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
-        guard let store = libraryStore else { return }
+        guard !confirmedShares.isShareReceipt(item.id), let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }

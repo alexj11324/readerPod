@@ -395,6 +395,24 @@ struct ReaderPodCoreTests {
         #expect(try db.fetchPendingImports().first?.idempotencyKey == legacy.idempotencyKey)
     }
 
+    @Test("A Share receipt is immediately visible only to its exact live lease")
+    func currentShareQueueReceiptOnly() {
+        struct Row { let id: String }
+        var queue = SessionBoundShareQueue<String, Row>(id: \.id)
+        let baseline = [Row(id: "normal")]
+        #expect(!queue.record(Row(id: "stale"), for: "alice-session-1", current: nil))
+        #expect(queue.record(Row(id: "alice"), for: "alice-session-1", current: "alice-session-1"))
+        #expect(queue.queue(from: baseline, current: "alice-session-1").map(\.id) == ["alice", "normal"])
+        #expect(queue.row(for: "alice", current: "alice-session-1")?.id == "alice")
+        #expect(queue.row(for: "alice", current: "bob-session-1") == nil)
+        #expect(queue.queue(from: baseline + [Row(id: "alice")], current: nil).map(\.id) == ["normal"])
+        queue.discardUnlessCurrent("bob-session-1")
+        #expect(!queue.record(Row(id: "stale"), for: "alice-session-1", current: "bob-session-1"))
+        #expect(queue.record(Row(id: "bob"), for: "bob-session-1", current: "bob-session-1"))
+        #expect(queue.queue(from: baseline, current: "bob-session-1").map(\.id) == ["bob", "normal"])
+        #expect(queue.row(for: "alice", current: "alice-session-2") == nil)
+    }
+
     // MARK: - ReaderPodAPIClient Contract Compliance
 
     @Test("ReaderPodAPIClient sends Clerk Bearer JWT, Idempotency-Key, and decodes OpenAPI v0.2.0 payloads")
