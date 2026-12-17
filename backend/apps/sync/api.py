@@ -25,10 +25,12 @@ from apps.sync.service import (
     process_clerk_user_deleted_webhook,
     process_revenuecat_webhook,
     pull_sync_deltas,
+    read_account_erasure_receipt,
     push_sync_mutations,
     search_user_library,
     serialize_entitlement,
     serialize_export_job,
+    valid_erasure_receipt_secret,
     verify_clerk_svix_webhook_signature,
 )
 
@@ -191,7 +193,8 @@ class ExportJobSchema(Schema):
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
     recent_auth_token: str | None = None
-    apple_authorization_code: str | None = None
+    receipt_request_id: UUID | None = None
+    receipt_access_secret: str | None = None
 
 
 class ErasureCompletionReceiptSchema(Schema):
@@ -441,10 +444,11 @@ def request_permanent_account_erasure(
                 message="Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.",
             ),
         )
+    if payload.receipt_request_id is None or not valid_erasure_receipt_secret(payload.receipt_access_secret):
+        return _account_erasure_unavailable(response)
     try:
         outcome = execute_permanent_account_erasure(
-            user=user,
-            apple_authorization_code=payload.apple_authorization_code,
+            user=user, request_id=payload.receipt_request_id, receipt_secret=payload.receipt_access_secret,
         )
     except AccountErasureUnavailableError:
         return _account_erasure_unavailable(response)
@@ -453,7 +457,7 @@ def request_permanent_account_erasure(
             502,
             ErrorResponseSchema(
                 error_code="clerk_erasure_failed",
-                message="Could not confirm identity deletion with Clerk. Please retry or check deletion status.",
+                message="Account deletion could not be confirmed. It may still be pending.",
             ),
         )
     except OwnerStorageReconciliationError:
@@ -461,7 +465,7 @@ def request_permanent_account_erasure(
             502,
             ErrorResponseSchema(
                 error_code="owner_storage_erasure_failed",
-                message="Owner storage could not be verified empty; deletion completion was not recorded and reconciliation remains queued.",
+                message="Account deletion is not confirmed; owner storage reconciliation remains pending.",
             ),
         )
     return Status(
@@ -481,29 +485,36 @@ def request_permanent_account_erasure(
 
 @router.get(
     "/account/erasure-requests/{job_id}",
-    auth=ExistingClerkBearerAuth(),
-    response={503: ErrorResponseSchema},
+    auth=None,
+    response={200: ErasureCompletionReceiptSchema, 202: ErrorResponseSchema, 404: ErrorResponseSchema, 503: ErrorResponseSchema},
     operation_id="getAccountErasureStatus",
 )
-def get_account_erasure_status(
-    request: Any,
-    job_id: UUID,
-    response: HttpResponse,
-):
-    _get_current_user(request)
-    # Permanent erasure executes synchronously and returns its receipt directly on POST;
-    # reject legacy status/query-token lookups so historical receipts are never reissued (#336).
-    return _account_erasure_unavailable(response)
+def get_account_erasure_status(request: Any, job_id: UUID, response: HttpResponse):
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    scheme, _, secret = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "erasurereceipt":
+        if not ExistingClerkBearerAuth()(request):
+            return Status(401, ErrorResponseSchema(error_code="sign_in_required", message="Sign in required."))
+        return _account_erasure_unavailable(response)
+    recognized, receipt = read_account_erasure_receipt(request_id=job_id, receipt_secret=secret)
+    if not recognized:
+        return Status(404, ErrorResponseSchema(error_code="erasure_receipt_not_found", message="Receipt not found."))
+    if receipt is None:
+        return Status(202, ErrorResponseSchema(error_code="account_erasure_pending", message="Deletion is not yet confirmed."))
+    return Status(200, ErasureCompletionReceiptSchema(
+        receipt_id=receipt.receipt_id, erasure_request_id=receipt.erasure_request_id,
+        status="completed", clerk_deleted=True, r2_verified_empty=True,
+        apple_token_revoked=False, apple_manual_revocation_required=True,
+        completed_at=receipt.completed_at,
+    ))
 
 
 @router.post(
     "/webhooks/clerk",
     auth=None,
     response={
-        200: ClerkWebhookResponseSchema,
-        400: ErrorResponseSchema,
-        401: ErrorResponseSchema,
-        502: ErrorResponseSchema,
+        200: ClerkWebhookResponseSchema, 400: ErrorResponseSchema, 401: ErrorResponseSchema, 502: ErrorResponseSchema,
     },
     operation_id="ingestClerkWebhook",
 )
@@ -542,12 +553,9 @@ def ingest_clerk_webhook(request: Any, response: HttpResponse):
         )
     try:
         res = process_clerk_user_deleted_webhook(payload)
-    except OwnerStorageReconciliationError:
-        return Status(
-            502,
-            ErrorResponseSchema(
-                error_code="owner_storage_erasure_failed",
-                message="Owner storage reconciliation did not verify empty; retry scheduled.",
-            ),
-        )
+    except (OwnerStorageReconciliationError, AccountErasureUnavailableError):
+        return Status(502, ErrorResponseSchema(
+            error_code="owner_storage_erasure_failed",
+            message="Owner storage reconciliation remains pending.",
+        ))
     return Status(200, ClerkWebhookResponseSchema(**res))

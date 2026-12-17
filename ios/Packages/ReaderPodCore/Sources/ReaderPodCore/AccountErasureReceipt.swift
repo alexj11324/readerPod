@@ -9,6 +9,7 @@ public enum AccountErasureReceiptValidationError: Error, Equatable, Sendable {
     case missingReceiptID
     case clerkDeletionNotConfirmed
     case storageNotVerifiedEmpty
+    case unboundCompletion
 }
 
 /// Verified server completion proof for permanent account erasure.
@@ -24,6 +25,8 @@ public struct VerifiedAccountErasureReceipt: Equatable, Sendable {
 
     private struct RawDTO: Decodable {
         let receipt_id: String?
+        let erasure_request_id: UUID?
+        let completed_at: String?
         let status: String?
         let clerk_deleted: Bool?
         let r2_verified_empty: Bool?
@@ -33,9 +36,10 @@ public struct VerifiedAccountErasureReceipt: Equatable, Sendable {
 
     public static func decodeAndValidate(
         from data: Data,
-        statusCode: Int
+        statusCode: Int,
+        expectedRequestID: UUID? = nil
     ) throws -> VerifiedAccountErasureReceipt {
-        guard (200...299).contains(statusCode) else {
+        guard statusCode == 200 else {
             throw AccountErasureReceiptValidationError.nonSuccessStatus(statusCode)
         }
         guard !data.isEmpty,
@@ -54,6 +58,18 @@ public struct VerifiedAccountErasureReceipt: Equatable, Sendable {
         }
         guard raw.r2_verified_empty == true else {
             throw AccountErasureReceiptValidationError.storageNotVerifiedEmpty
+        }
+        if let expectedRequestID {
+            let clock = ISO8601DateFormatter()
+            clock.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let completedAt = raw.completed_at ?? ""
+            let timestampValid = clock.date(from: completedAt) != nil
+            clock.formatOptions = [.withInternetDateTime]
+            guard UUID(uuidString: receiptID) != nil,
+                  raw.erasure_request_id == expectedRequestID,
+                  timestampValid || clock.date(from: completedAt) != nil else {
+                throw AccountErasureReceiptValidationError.unboundCompletion
+            }
         }
         let appleRevoked = raw.apple_token_revoked == true
         let manualRequired = raw.apple_manual_revocation_required ?? !appleRevoked

@@ -325,13 +325,18 @@ paths:
                   type: string
                   nullable: true
                   description: Optional legacy field retained for backward client payload compatibility
-                apple_authorization_code:
+                receipt_request_id:
                   type: string
-                  nullable: true
-                  description: Optional fresh Sign in with Apple authorization code for server-side /auth/revoke
+                  format: uuid
+                  description: Required for new erasures; preserves the exact request across a lost response.
+                receipt_access_secret:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                  writeOnly: true
+                  description: Random device-held receipt capability; only its hash is stored.
       responses:
         '200':
-          description: Clerk account deleted and owner-scoped Zone B/C PG & R2 storage atomically purged
+          description: Clerk account deleted and first-party owner storage and credentials verified erased; completion persisted
           headers:
             Cache-Control:
               schema:
@@ -376,7 +381,7 @@ paths:
         '401':
           description: Missing, invalid, erased, or unprovisioned Clerk credential (never auto-provisions a profile)
         '502':
-          description: Clerk Backend API failed to confirm identity deletion, or owner R2/PG storage could not be verified empty (no receipt emitted; durable FAILED fence preserved on ambiguous/post-Clerk errors for webhook recovery)
+          description: Clerk Backend API failed to confirm identity deletion, or owner R2/PG storage could not be verified empty (no receipt emitted; durable unfinished erasure fence preserved on ambiguous/post-Clerk errors for webhook recovery)
           content:
             application/json:
               schema:
@@ -410,7 +415,7 @@ paths:
         '401':
           description: Missing or invalid Svix webhook signature
         '502':
-          description: Owner storage reconciliation could not verify empty; durable FAILED fence preserved and Svix retry requested
+          description: Owner storage reconciliation could not verify empty; durable unfinished erasure fence preserved and Svix retry requested
           content:
             application/json:
               schema:
@@ -419,7 +424,9 @@ paths:
   /account/erasure-requests/{job_id}:
     get:
       operationId: getAccountErasureStatus
-      summary: Reject unauthenticated or legacy receipt polling safely with 503 while erasure is held (#336)
+      summary: Read only the bound outcome of a current erasure request
+      security:
+        - erasureReceiptAuth: []
       parameters:
         - name: job_id
           in: path
@@ -428,26 +435,24 @@ paths:
             type: string
             format: uuid
       responses:
+        '200':
+          $ref: '#/paths/~1account~1erasure-requests/post/responses/200'
+        '202':
+          description: The matching request is not yet confirmed complete; no receipt is returned
         '401':
-          description: Missing, invalid, or unprovisioned Clerk credential
+          description: Missing valid auth or unavailable receipt capability
+        '404':
+          description: Unknown, expired, or mismatched receipt capability; no owner information disclosed
         '503':
-          description: Account deletion status is unavailable; unverified historical receipts are never reissued
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                const: private, no-store
-            Vary:
-              schema:
-                type: string
-                const: Authorization
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          description: Legacy receipt polling is unavailable
 
 components:
   securitySchemes:
+    erasureReceiptAuth:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: ErasureReceipt followed by the request-bound secret, never an account bearer or URL parameter.
     clerkBearerAuth:
       type: http
       scheme: bearer

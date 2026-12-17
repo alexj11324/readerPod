@@ -1452,6 +1452,14 @@ def test_saved_read_replay_is_bound_to_observation_instant(sync_client, sync_use
     assert snapshot["items"][0]["occurred_at"] == original
 
 
+def _durable_erasure_payload(request_id=None, secret="a" * 64):
+    return {
+        "confirmation_phrase": "DELETE MY ACCOUNT",
+        "receipt_request_id": str(request_id or uuid4()),
+        "receipt_access_secret": secret,
+    }
+
+
 @pytest.mark.django_db
 def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and_fences_resurrection(
     sync_users, settings, monkeypatch
@@ -1459,6 +1467,7 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
     alice = sync_users["alice"]
     bob = sync_users["bob"]
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
     settings.CLERK_ISSUER = "https://fixture.invalid"
     settings.CLERK_AUDIENCE = "readerpod-fixture"
@@ -1517,15 +1526,16 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
 
     def fake_clerk_delete(url: str, *, headers: dict[str, str], timeout: float):
         clerk_calls.append((url, headers.get("Authorization", "")))
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True})
 
     monkeypatch.setattr("apps.sync.service.httpx.delete", fake_clerk_delete)
 
     app = Client()
     alice_jwt = sign(alice.clerk_user_id)
+    payload = _durable_erasure_payload()
     resp = app.post(
         "/v1/sync/account/erasure-requests",
-        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        data=json.dumps(payload),
         content_type="application/json",
         headers={"Authorization": f"Bearer {alice_jwt}"},
     )
@@ -1541,6 +1551,13 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
     assert len(clerk_calls) == 1
     assert clerk_calls[0][0].endswith(f"/users/{alice.clerk_user_id}")
     assert clerk_calls[0][1] == "Bearer clerk_synthetic_erasure_key"
+
+    lookup = f"/v1/sync/account/erasure-requests/{payload['receipt_request_id']}"
+    recognized = app.get(lookup, headers={"Authorization": "ErasureReceipt " + payload["receipt_access_secret"]})
+    assert recognized.status_code == 200
+    assert recognized.json()["receipt_id"] == body["receipt_id"]
+    assert app.get(lookup, headers={"Authorization": "ErasureReceipt " + "b" * 64}).status_code == 404
+    assert app.get(lookup + "?receipt_token=" + payload["receipt_access_secret"]).status_code == 401
 
     # Alice's profile, library, private translations, and R2 blobs are 100% purged
     assert not UserProfile.objects.filter(id=alice.id).exists()
@@ -1592,6 +1609,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     alice = sync_users["alice"]
     bob = sync_users["bob"]
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
     settings.CLERK_ISSUER = "https://fixture.invalid"
     settings.CLERK_AUDIENCE = "readerpod-fixture"
@@ -1627,7 +1645,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     )
     resp_403 = app.post(
         "/v1/sync/account/erasure-requests",
-        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        data=json.dumps(_durable_erasure_payload()),
         content_type="application/json",
         headers={"Authorization": f"Bearer {alice_jwt}"},
     )
@@ -1650,7 +1668,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     )
     resp_500 = app.post(
         "/v1/sync/account/erasure-requests",
-        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        data=json.dumps(_durable_erasure_payload()),
         content_type="application/json",
         headers={"Authorization": f"Bearer {alice_jwt}"},
     )
@@ -1659,7 +1677,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     assert UserProfile.objects.filter(id=alice.id).exists()
     assert LibraryItem.objects.filter(id=alice_item.id, user=alice).exists()
     alice_fence = ErasureRequest.objects.get(clerk_user_id=alice.clerk_user_id)
-    assert alice_fence.status == ErasureRequest.Status.FAILED
+    assert alice_fence.status == ErasureRequest.Status.DELETING_CLERK
     assert not ErasureAuditReceipt.objects.exists()
     assert app.get(
         "/v1/sync/entitlements/me",
@@ -1680,7 +1698,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     bob_jwt = sign(bob.clerk_user_id)
     resp_timeout = app.post(
         "/v1/sync/account/erasure-requests",
-        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        data=json.dumps(_durable_erasure_payload()),
         content_type="application/json",
         headers={"Authorization": f"Bearer {bob_jwt}"},
     )
@@ -1689,7 +1707,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
     assert UserProfile.objects.filter(id=bob.id).exists()
     assert LibraryItem.objects.filter(id=bob_item.id, user=bob).exists()
     bob_fence = ErasureRequest.objects.get(clerk_user_id=bob.clerk_user_id)
-    assert bob_fence.status == ErasureRequest.Status.FAILED
+    assert bob_fence.status == ErasureRequest.Status.DELETING_CLERK
     assert not ErasureAuditReceipt.objects.exists()
     assert app.get(
         "/v1/sync/entitlements/me",
@@ -1707,6 +1725,7 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
     bob = sync_users["bob"]
     raw_secret = b"readerpod-synthetic-svix-r2-recovery-32b"
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     settings.CLERK_WEBHOOK_SIGNING_SECRET = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
     settings.CLERK_JWKS_URL = "https://fixture.invalid/jwks"
     settings.CLERK_ISSUER = "https://fixture.invalid"
@@ -1742,7 +1761,9 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
 
     monkeypatch.setattr(
         "apps.sync.service.httpx.delete",
-        lambda *args, **kwargs: SimpleNamespace(status_code=200),
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        ),
     )
 
     real_purge_r2 = sync_service._purge_r2_prefixes_for_user
@@ -1759,7 +1780,7 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
     # 1. Clerk confirms deletion, but R2 verification fails -> 502, PG rolled back, 0 receipts, FAILED fence kept.
     fail_resp = app.post(
         "/v1/sync/account/erasure-requests",
-        data=json.dumps({"confirmation_phrase": "DELETE MY ACCOUNT"}),
+        data=json.dumps(_durable_erasure_payload()),
         content_type="application/json",
         headers={"Authorization": f"Bearer {alice_jwt}"},
     )
@@ -1770,7 +1791,7 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
     assert TranslationArtifact.objects.filter(id=alice_tr.id, owner_user=alice).exists()
     assert not ErasureAuditReceipt.objects.exists()
     fence = ErasureRequest.objects.get(clerk_user_id=alice.clerk_user_id)
-    assert fence.status == ErasureRequest.Status.FAILED
+    assert fence.status == ErasureRequest.Status.PURGING_PG
 
     # Alice's cached JWT is fenced immediately despite PG rollback
     assert app.get(
@@ -1799,7 +1820,7 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
     assert retry_fail.json()["error_code"] == "owner_storage_erasure_failed"
     assert not ErasureAuditReceipt.objects.exists()
     fence.refresh_from_db()
-    assert fence.status == ErasureRequest.Status.FAILED
+    assert fence.status == ErasureRequest.Status.PURGING_PG
     assert UserProfile.objects.filter(id=alice.id).exists()
 
     # 3. Once R2 recovers, Svix webhook retry purges PG + R2 completely and emits verified receipt.
@@ -1831,8 +1852,9 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
 
 @pytest.mark.django_db
 def test_clerk_user_deleted_svix_webhook_verifies_signature_purges_idempotently_and_fences(
-    sync_users, settings
+    sync_users, settings, monkeypatch
 ):
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     alice = sync_users["alice"]
     raw_secret = b"readerpod-synthetic-svix-signing-key-32b"
     settings.CLERK_WEBHOOK_SIGNING_SECRET = "whsec_" + base64.b64encode(raw_secret).decode("ascii")

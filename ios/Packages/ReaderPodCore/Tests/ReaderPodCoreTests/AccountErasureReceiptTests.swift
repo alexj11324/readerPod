@@ -63,4 +63,26 @@ struct AccountErasureReceiptTests {
         #expect(verified.appleTokenRevoked == false)
         #expect(verified.appleManualRevocationRequired == true)
     }
+
+    @Test("Durable completion must match the exact operation")
+    func matchesDurableOperation() throws {
+        let expected = try #require(UUID(uuidString: "22345678-1234-1234-1234-123456789abc"))
+        let other = try #require(UUID(uuidString: "32345678-1234-1234-1234-123456789abc"))
+        let fixture = Data("""
+        {"receipt_id":"12345678-1234-1234-1234-123456789abc","erasure_request_id":"22345678-1234-1234-1234-123456789abc","completed_at":"2026-12-17T02:48:01.083Z","status":"completed","clerk_deleted":true,"r2_verified_empty":true}
+        """.utf8)
+        #expect(try VerifiedAccountErasureReceipt.decodeAndValidate(
+            from: fixture, statusCode: 200, expectedRequestID: expected
+        ).clerkDeleted)
+        #expect(throws: AccountErasureReceiptValidationError.self) {
+            _ = try VerifiedAccountErasureReceipt.decodeAndValidate(
+                from: fixture, statusCode: 200, expectedRequestID: other
+            )
+        }
+        #expect(throws: AccountErasureReceiptValidationError.self) {
+            _ = try VerifiedAccountErasureReceipt.decodeAndValidate(
+                from: fixture, statusCode: 202, expectedRequestID: expected
+            )
+        }
+    }
 }

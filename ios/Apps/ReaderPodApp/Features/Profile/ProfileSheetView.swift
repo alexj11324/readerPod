@@ -933,6 +933,12 @@ struct AccountSettingsView: View {
                 } footer: {
                     Text("Sign in to sync your library and highlights across devices.")
                 }
+                if LiveServicesManager.canCheckPendingAccountDeletion {
+                    Section {
+                        Button("Check Account Deletion Status") { checkDeletionStatus() }
+                            .disabled(isDeletingAccount)
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -1170,6 +1176,32 @@ struct AccountSettingsView: View {
         }
     }
 
+    private func checkDeletionStatus() {
+        guard !isDeletingAccount else { return }
+        isDeletingAccount = true
+        Task { @MainActor in
+            defer { isDeletingAccount = false }
+            do {
+                let outcome = try await LiveServicesManager.checkPendingAccountDeletion()
+                LiveServicesManager.acknowledgeDeletionReceipt(outcome)
+                // A signed-out receipt does not authorize wiping another local account's files.
+                if outcome.appleManualRevocationRequired {
+                    activeInfoAlert = .appleRevocationGuidance
+                } else {
+                    activeInfoAlert = .message(
+                        title: "Account Deletion Confirmed",
+                        message: "ReaderPod verified that your account and its server data were deleted."
+                    )
+                }
+            } catch {
+                activeInfoAlert = .message(
+                    title: "Deletion Not Yet Confirmed",
+                    message: "ReaderPod has not verified completion. You can check the status again."
+                )
+            }
+        }
+    }
+
     private func deleteAccount() {
                 guard !isDeletingAccount else { return }
                 isDeletingAccount = true
@@ -1177,9 +1209,12 @@ struct AccountSettingsView: View {
                 Task { @MainActor in
                     defer { isDeletingAccount = false }
                     do {
+                        let owner = LiveServicesManager.currentUserID
                         let outcome = try await LiveServicesManager.deleteCurrentAccount()
+                        guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == owner else { return }
                         userEmail = ""
                         await store.signOut()
+                        guard LiveServicesManager.currentUserID == nil else { return }
                         store.deleteAccountAndWipeLocalData()
                         if outcome.appleManualRevocationRequired {
                             await waitForAlertTransitionIfNeeded(since: startedAt)
