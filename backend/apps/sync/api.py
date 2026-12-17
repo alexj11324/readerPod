@@ -234,18 +234,10 @@ def _verify_revenuecat_webhook_auth(request: Any) -> bool:
     return bool(expected) and secrets.compare_digest(provided, expected)
 
 
-# The parent router already mounts /sync. Keep the old, double-prefixed paths
-# callable for existing clients without advertising them to new SDKs.
 @router.post(
     "/push",
     response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
     operation_id="pushSyncMutations",
-)
-@router.post(
-    "/sync/push",
-    response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
-    url_name="legacy_sync_push",
-    include_in_schema=False,
 )
 def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
     user = _get_current_user(request)
@@ -265,12 +257,6 @@ def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
     response={200: SyncPullResponseSchema},
     operation_id="pullSyncDeltas",
 )
-@router.get(
-    "/sync/pull",
-    response={200: SyncPullResponseSchema},
-    url_name="legacy_sync_pull",
-    include_in_schema=False,
-)
 def pull_sync_deltas_endpoint(
     request: Any,
     cursor: Annotated[int, Query(ge=0)],
@@ -286,12 +272,6 @@ def pull_sync_deltas_endpoint(
     "/snapshot",
     response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
     operation_id="getSyncSnapshot",
-)
-@router.get(
-    "/sync/snapshot",
-    response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
-    url_name="legacy_sync_snapshot",
-    include_in_schema=False,
 )
 def get_sync_snapshot_endpoint(
     request: Any,
