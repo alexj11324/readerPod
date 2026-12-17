@@ -4,7 +4,7 @@ import { canonicalizeUrl, isNonEssayDiscoverCandidate } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { isBlocklistedDomain } from "./extract";
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
-import { parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
+import { observeFeed, parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
 import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
@@ -329,7 +329,9 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     return { outcome: "http_" + response.status };
   }
   const { text, clipped } = await readFeedEnvelope(response, { maxBytes: 2_000_000 });
-  const doc = parseAuthorFeed(text, feed.feed_url);
+  let rawEntries: number | undefined;
+  const observed = namespace ? observeFeed(text, feed.feed_url, 0, count => { rawEntries = count; }) : null;
+  const doc = namespace ? observed?.metadata : parseAuthorFeed(text, feed.feed_url);
   if (!doc) return { outcome: "invalid_feed" };
   if (!feed.is_substack && substackChannel(doc.generator, feed.feed_url)) {
     await rssOnlyOrigins(env.CONTENT_BUCKET, [feed.source_domain]);
@@ -342,8 +344,8 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   const validators: Validators = clipped || future ? {} : {
     etag: response.headers.get("etag") || "", modified: response.headers.get("last-modified") || "",
   };
-  if (!items.length) return finish({ outcome: clipped ? "partial_feed" :
-    namespace && doc.entries.length === 0 ? "verified_empty_feed" : "no_recent_items" }, validators);
+  if (!items.length) return finish({ outcome: clipped || observed?.preview.next_page_url ? "partial_feed" :
+    observed && rawEntries === 0 ? "verified_empty_feed" : "no_recent_items" }, validators);
   const snapshot: Snapshot = { day: job.day, chunks: await stage(env, job, items, namespace), total: items.length,
     substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped, validators };
   await persist({ pending: snapshot });
