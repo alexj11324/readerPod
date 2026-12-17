@@ -347,6 +347,43 @@ function isAudioUrlOrMime(url: string, mime?: string | null): boolean {
   return /\.(?:mp3|m4a|aac|ogg|opus|wav)(?:[?#]|$)/i.test(url);
 }
 
+const PODCAST_TRANSCRIPT_MIME_RANK: Record<string, number> = {
+  "application/json": 0,
+  "application/podcast+json": 0,
+  "text/vtt": 1,
+  "application/srt": 2,
+  "application/x-subrip": 2,
+  "text/srt": 2,
+  "text/plain": 3,
+  "text/html": 4,
+};
+
+function selectBestPodcastTranscript(
+  transcripts: Array<{ url?: string; type?: string }> | undefined,
+  baseUrl: string
+): { url: string; type: string | null } | null {
+  if (!Array.isArray(transcripts) || transcripts.length === 0) return null;
+  let best: { url: string; type: string | null; rank: number } | null = null;
+  for (const item of transcripts) {
+    const resolved = resolveFeedUrl(item?.url, baseUrl);
+    if (!resolved) continue;
+    const rawType = typeof item?.type === "string" && item.type.trim() ? item.type.trim() : null;
+    const mime = (rawType || "").split(";")[0].trim().toLowerCase();
+    let rank = mime ? (PODCAST_TRANSCRIPT_MIME_RANK[mime] ?? 5) : 5;
+    if (!mime) {
+      if (/\.json(?:[?#]|$)/i.test(resolved)) rank = 0;
+      else if (/\.vtt(?:[?#]|$)/i.test(resolved)) rank = 1;
+      else if (/\.srt(?:[?#]|$)/i.test(resolved)) rank = 2;
+      else if (/\.txt(?:[?#]|$)/i.test(resolved)) rank = 3;
+      else if (/\.html?(?:[?#]|$)/i.test(resolved)) rank = 4;
+    }
+    if (!best || rank < best.rank) {
+      best = { url: resolved, type: rawType, rank };
+    }
+  }
+  return best ? { url: best.url, type: best.type } : null;
+}
+
 function appendMediaNamespacePlaybackEnclosures(
   media: Record<string, unknown> | undefined,
   baseUrl: string,
@@ -1052,15 +1089,15 @@ function parseFeedDocument(
       extractFirstEditorialImageFromHtml(summaryHtml, entryUrl);
 
     const audioEnclosure = enclosures.find((e) => isAudioUrlOrMime(e.url, e.type));
-    const firstTranscript = podcastNs?.transcripts?.[0];
-    const transcriptUrl = resolveFeedUrl(firstTranscript?.url, baseUrl);
+    const bestTranscript = selectBestPodcastTranscript(podcastNs?.transcripts, baseUrl);
+    const transcriptUrl = bestTranscript?.url ?? null;
     const podcast: CanonicalPodcastMeta | null =
       audioEnclosure || transcriptUrl || itunes?.duration !== undefined
         ? {
             audio_url: audioEnclosure?.url ?? null,
             duration: itunes?.duration !== undefined ? String(itunes.duration) : null,
             transcript_url: transcriptUrl,
-            transcript_type: typeof firstTranscript?.type === "string" ? firstTranscript.type : null,
+            transcript_type: bestTranscript?.type ?? null,
             season: typeof itunes?.season === "number" ? itunes.season : null,
             episode: typeof itunes?.episode === "number" ? itunes.episode : null,
           }

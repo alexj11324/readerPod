@@ -4937,7 +4937,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId,
+            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )
