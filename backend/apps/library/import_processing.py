@@ -289,6 +289,17 @@ def mark_import_job_extracted(
         )
     service = extraction_service or ContentExtractionService()
     extracted = service.extract(article.canonical_url)
+    with transaction.atomic():
+        if article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC:
+            # Public bytes are shared across owners. A result which arrived
+            # while this source was in flight must not be overwritten.
+            article.refresh_from_db(from_queryset=CanonicalArticle.objects.select_for_update())
+            if article_has_stored_content(article):
+                return mark_import_job_extracted(article=article, item=item, job=job, allow_origin=False)
+        return _persist_import_extraction(article, item, job, extracted)
+
+
+def _persist_import_extraction(article: CanonicalArticle, item: LibraryItem, job: ImportJob, extracted) -> ImportJob:
     content_payload = extracted.to_content_payload(
         str(article.id), content_version=article.content_version
     )

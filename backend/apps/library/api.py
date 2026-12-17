@@ -778,6 +778,64 @@ def _trusted_import_worker(request: Any) -> bool:
     return bool(secret and supplied and hmac.compare_digest(secret, supplied))
 
 
+def _import_receipt(item: LibraryItem, job_id: UUID | None) -> Status:
+    return Status(
+        200, ImportResponseSchema(deduplicated=True, import_job_id=job_id, library_item=_serialize_library_item(item))
+    )
+
+
+def _import_state(status: int, code: str, message: str) -> Status:
+    return Status(status, ErrorResponseSchema(code=code, message=message))
+
+
+def _import_pending() -> Status:
+    return _import_state(503, "import_pending", "The import has not finished yet.")
+
+
+def _reserve_library_origin_attempt(
+    user: UserProfile, idem_key: str, canonical_url: str, url_hash: str,
+) -> LibraryOriginAttempt | Status:
+    """One committed grant across gateways and Django, never held across publisher IO."""
+    with transaction.atomic():
+        # Serialize the identity decision before looking at older receipts or inserting.
+        UserProfile.objects.select_for_update().only("id").get(pk=user.pk)
+        attempt_for_key = LibraryOriginAttempt.objects.filter(user=user, idempotency_key=idem_key).first()
+        if attempt_for_key is not None and attempt_for_key.url_hash != url_hash:
+            return _import_state(409, "idempotency_key_conflict", "The import key belongs to another URL.")
+        prior = ImportJob.objects.filter(user=user, idempotency_key=idem_key).first()
+        if prior is not None and attempt_for_key is None:
+            # Old versions had no grant row. Validate the key before creating anything.
+            if prior.submitted_url != canonical_url:
+                return _import_state(409, "idempotency_key_conflict", "The import key belongs to another URL.")
+            item = LibraryItem.objects.select_related("article").filter(user=user, idempotency_key=idem_key).first()
+            if item is not None and item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC:
+                return _import_state(409, "idempotency_key_conflict", "The import key belongs to a different import mode.")
+            return _import_receipt(item, prior.id) if item is not None else _import_pending()
+        try:
+            attempt, created = LibraryOriginAttempt.objects.get_or_create(
+                user=user, url_hash=url_hash, defaults={"idempotency_key": idem_key},
+            )
+        except IntegrityError:
+            return _import_state(409, "idempotency_key_conflict", "The import key belongs to another URL.")
+
+    if created:
+        return attempt
+    if attempt.item_id:
+        item = LibraryItem.objects.select_related("article").filter(pk=attempt.item_id, user=user).first()
+        if item is not None:
+            return _import_receipt(item, attempt.job_id)
+    if (timezone.now() - attempt.created_at).total_seconds() >= 45:
+        return _import_state(504, "import_result_unavailable", "The original import result is unavailable.")
+    return _import_pending()
+
+
+def _import_state_response(result: Status) -> JsonResponse:
+    headers = {"Cache-Control": "private, no-store"}
+    if result.status_code == 503:
+        headers["Retry-After"] = "3"
+    return JsonResponse(result.value.model_dump(mode="json"), status=result.status_code, headers=headers)
+
+
 @router.post("/imports/origin-attempt", include_in_schema=False, auth=ExistingClerkBearerAuth())
 def claim_library_origin_attempt(
     request: Any,
@@ -789,43 +847,25 @@ def claim_library_origin_attempt(
         return JsonResponse({"code": "not_found"}, status=404)
     key = (idempotency_key or "").strip()
     if not 8 <= len(key) <= 128:
-        return JsonResponse({"code": "invalid_idempotency_key"}, status=400)
+        return _import_state_response(_import_state(400, "invalid_idempotency_key", "Invalid import key."))
     try:
         canonical_url, url_hash = canonicalize_url(validate_safe_public_url(payload.url, resolve_dns=False))
     except UnsafeURLError:
-        return JsonResponse({"code": "invalid_url"}, status=400)
-    user = _get_current_user(request)
-    try:
-        attempt, created = LibraryOriginAttempt.objects.get_or_create(
-            user=user, url_hash=url_hash, defaults={"idempotency_key": key},
-        )
-    except IntegrityError:
-        # The same client key has already been bound to another URL.
-        return JsonResponse({"code": "idempotency_key_conflict"}, status=409)
-    if created:
-        prior = ImportJob.objects.filter(user=user, idempotency_key=key).first()
-        if prior is None:
-            return JsonResponse({"attempt_id": str(attempt.id)}, status=201)
-        # A previous version already handled the key. Do not reacquire its source.
-        if prior.submitted_url != canonical_url:
-            return JsonResponse({"code": "idempotency_key_conflict"}, status=409)
-        item = LibraryItem.objects.filter(user=user, idempotency_key=key).first()
-        if item is not None:
-            attempt.item, attempt.job = item, prior
-            attempt.save(update_fields=["item", "job"])
-    if attempt.item_id:
-        item = LibraryItem.objects.select_related("article").filter(pk=attempt.item_id, user=user).first()
-        if item is not None:
-            reply = ImportResponseSchema(deduplicated=True, import_job_id=attempt.job_id, library_item=_serialize_library_item(item))
-            return JsonResponse(reply.model_dump(mode="json"), status=200)
-    if (timezone.now() - attempt.created_at).total_seconds() >= 45:
-        return JsonResponse({"code": "import_result_unavailable"}, status=504)
-    return JsonResponse({"code": "import_pending"}, status=503, headers={"Retry-After": "3"})
+        return _import_state_response(_import_state(400, "invalid_url", "Invalid import URL."))
+    reservation = _reserve_library_origin_attempt(_get_current_user(request), key, canonical_url, url_hash)
+    if isinstance(reservation, Status):
+        return _import_state_response(reservation)
+    return JsonResponse(
+        {"attempt_id": str(reservation.id)}, status=201, headers={"Cache-Control": "private, no-store"}
+    )
 
 
 @router.post(
     "/imports",
-    response={200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema},
+    response={
+        200: ImportResponseSchema, 201: ImportResponseSchema, 400: ErrorResponseSchema,
+        409: ErrorResponseSchema, 503: ErrorResponseSchema, 504: ErrorResponseSchema,
+    },
     operation_id="importContentUrl",
 )
 def import_content_url(
@@ -851,7 +891,9 @@ def import_content_url(
         return Status(400, ErrorResponseSchema(code="invalid_url", message=str(exc)))
 
     origin_attempt = _extract_header(request, "X-ReaderPod-Edge-Origin-Attempt", "HTTP_X_READERPOD_EDGE_ORIGIN_ATTEMPT")
-    if origin_attempt and _trusted_import_worker(request):
+    if origin_attempt:
+        if not _trusted_import_worker(request):
+            return Status(400, ErrorResponseSchema(code="invalid_origin_attempt", message="Invalid import attempt."))
         try:
             attempt_id = UUID(origin_attempt)
         except ValueError:
@@ -867,13 +909,31 @@ def import_content_url(
             if attempt is None or payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
                 return Status(400, ErrorResponseSchema(code="invalid_origin_attempt", message="Invalid import attempt."))
             result = _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash, edge_origin_owned=True)
-            receipt = result.value
-            if isinstance(receipt, ImportResponseSchema):
-                attempt.item_id = receipt.library_item.id
-                attempt.job_id = receipt.import_job_id
-                attempt.save(update_fields=["item", "job"])
-            return result
-    return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
+            return _record_library_origin_receipt(attempt, result)
+
+    if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+        return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
+
+    if payload.preextracted_content is not None and _can_trust_preextracted_content(request):
+        # A supplied, authorized body may settle a previous timeout, but never
+        # receives implied permission to scrape the source if its write fails.
+        with transaction.atomic():
+            return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash, edge_origin_owned=True)
+
+    reservation = _reserve_library_origin_attempt(user, idem_key, canonical_url, url_hash)
+    if isinstance(reservation, Status):
+        return _import_state_response(reservation) if reservation.status_code == 503 else reservation
+    result = _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
+    return _record_library_origin_receipt(reservation, result)
+
+
+def _record_library_origin_receipt(attempt: LibraryOriginAttempt, result: Status) -> Status:
+    receipt = result.value
+    if isinstance(receipt, ImportResponseSchema):
+        attempt.item_id = receipt.library_item.id
+        attempt.job_id = receipt.import_job_id
+        attempt.save(update_fields=["item", "job"])
+    return result
 
 
 def _finish_import_content(
@@ -890,8 +950,16 @@ def _finish_import_content(
     normalized_tags = _normalize_tags(payload.tags)
 
     with transaction.atomic():
+        if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+            # Private imports never enter the public grant path. A public grant's
+            # client key cannot be redirected into a private receipt, or vice versa.
+            UserProfile.objects.select_for_update().only("id").get(pk=user.pk)
+            if LibraryOriginAttempt.objects.filter(user=user, idempotency_key=idem_key).exists():
+                return _import_state(409, "idempotency_key_conflict", "The import key belongs to a different import mode.")
         existing_job = ImportJob.objects.filter(user=user, idempotency_key=idem_key).first()
         if existing_job is not None:
+            if existing_job.submitted_url != canonical_url:
+                return _import_state(409, "idempotency_key_conflict", "The import key belongs to another URL.")
             existing_item = (
                 LibraryItem.objects.select_related("article")
                 .filter(user=user, idempotency_key=idem_key)
@@ -904,6 +972,10 @@ def _finish_import_content(
                     .first()
                 )
             if existing_item is not None:
+                needs_private = payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
+                is_private = existing_item.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
+                if is_private != needs_private:
+                    return _import_state(409, "idempotency_key_conflict", "The import key belongs to a different import mode.")
                 preextracted = payload.preextracted_content
                 if (
                     existing_job.submitted_url == canonical_url

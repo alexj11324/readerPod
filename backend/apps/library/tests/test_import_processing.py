@@ -547,3 +547,38 @@ def test_private_stored_body_enforces_owner_and_corrupt_json_fails_cleanly():
     assert corrupt_item.import_status == LibraryItem.ImportStatus.FAILED
     assert corrupt_processed.status == ImportJob.Status.FAILED
     assert corrupt_processed.error_category == "stored_content_unavailable"
+
+
+@pytest.mark.django_db
+def test_direct_import_does_not_replace_body_written_during_source_fetch():
+    user = UserProfile.objects.create(clerk_user_id="import-late-already-ready")
+    url, url_hash = canonicalize_url("https://example.org/synthetic/late-direct")
+    article = CanonicalArticle.objects.create(
+        source_type="web", canonical_url=url, url_hash=url_hash,
+        source_domain="example.org", title="Winning edition",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    item = LibraryItem.objects.create(user=user, article=article)
+    job = ImportJob.objects.create(user=user, idempotency_key="synthetic-late-direct", submitted_url=url)
+    winner = [{
+        "locator_id": "blk_v1_0000_1111aaaa", "position": 0, "block_type": "paragraph",
+        "plain_text": "Existing successful source content.", "media_ref": None,
+    }]
+
+    def finish_while_fetching(_url):
+        latest = CanonicalArticle.objects.get(pk=article.pk)
+        article_content_repo.write_article_content(latest, blocks=winner)
+        # No method to serialize a stale incoming body: the pre-existing
+        # successful edition must be reused before considering the response.
+        return object()
+
+    result = mark_import_job_extracted(
+        article=article, item=item, job=job,
+        extraction_service=SimpleNamespace(extract=finish_while_fetching),  # type: ignore[arg-type]
+    )
+    assert result.status == ImportJob.Status.COMPLETED
+    item.refresh_from_db()
+    assert item.import_status == LibraryItem.ImportStatus.READY
+    article.refresh_from_db()
+    document = article_content_repo.read_article_content(article, requesting_user_id=user.pk)
+    assert document["blocks"][0]["plain_text"] == "Existing successful source content."

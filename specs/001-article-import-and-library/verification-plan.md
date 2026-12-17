@@ -58,7 +58,7 @@ Separately on an eligible native candidate, exercise two signed test owners, no 
 
 #### #9 owner-scoped source admission
 
-- Across independent gateway requests and PostgreSQL connections, the same authenticated owner and normalized submitted URL acquire one origin attempt, including when the client uses a new idempotency key. Other owners do not share attempt or receipt.
+- Across independent gateway and direct Django requests and PostgreSQL connections, the same authenticated owner and normalized submitted URL acquire one origin attempt, including when the client uses a new idempotency key. Other owners do not share attempt or receipt.
 - A foreground request has a bounded deadline. The admitted work can complete in the background; the same original request can settle the original Library item/job, and replays return that receipt. An unavailable or ambiguous result never hands source acquisition to Django or permits another attempt.
-- A forged internal marker, different owner, different submitted URL, or wrong key cannot settle the attempt. An already readable body is not overwritten; authorized private imports retain their own path.
+- Reusing a pre-claim idempotency key associated with a different URL returns a conflict without reserving the new URL. A forged internal marker, different owner, different submitted URL, or wrong key cannot settle the attempt. An already readable body is not overwritten; authorized private imports retain their own path.
 - Run Worker fixture tests with outbound networking disabled, plus the Django test_origin_attempt_is_single matrix on PostgreSQL 17. A SQLite replay pass does not prove concurrent PostgreSQL admission. A synthetic fixture does not prove deployed Cloudflare background execution.

@@ -1610,3 +1610,91 @@ def test_origin_attempt_is_single(auth_client, users, monkeypatch, concurrent):
     )
     assert other_owner.status_code == 201
     assert other_owner.json()["attempt_id"] != attempt_id
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("path", ["/v1/library/imports/origin-attempt", "/v1/library/imports"])
+def test_legacy_key_conflict_does_not_reserve_other_url(auth_client, users, monkeypatch, path):
+    secret = "synthetic-origin-attempt-secret"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", secret)
+    old_url = "https://example.org/synthetic/legacy"
+    new_url = "https://example.org/synthetic/unrelated"
+    old_key = "synthetic-legacy-key"
+    ImportJob.objects.create(user=users["alice"], submitted_url=old_url, idempotency_key=old_key)
+    body = {"url": new_url, "saved_via": "manual"}
+    rejected = auth_client.post(
+        path, body, content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY=old_key, HTTP_X_WORKER_SECRET=secret),
+    )
+    assert rejected.status_code == 409
+    assert not LibraryOriginAttempt.objects.filter(user=users["alice"]).exists()
+    fresh = auth_client.post(
+        "/v1/library/imports/origin-attempt", body, content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY="synthetic-valid-new-key", HTTP_X_WORKER_SECRET=secret),
+    )
+    assert fresh.status_code == 201
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("first_is_django", [False, True], ids=["edge-first", "django-first"])
+def test_edge_and_direct_public_import_share_origin_grant(auth_client, users, monkeypatch, first_is_django):
+    secret = "synthetic-origin-attempt-secret"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", secret)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    body = {"url": "https://example.org/synthetic/single-source", "saved_via": "manual"}
+    direct = "/v1/library/imports"
+    edge = direct + "/origin-attempt"
+    edge_headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="synthetic-edge-key", HTTP_X_WORKER_SECRET=secret)
+    direct_headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="synthetic-direct-key")
+    origin_calls = []
+
+    def mock_source(*, article, item, job, allow_origin):
+        assert allow_origin
+        origin_calls.append(article.canonical_url)
+        if first_is_django:
+            competing = auth_client.post(edge, body, content_type="application/json", **edge_headers)
+            assert competing.status_code == 503
+            assert not competing.json().get("attempt_id")
+        item.import_status = LibraryItem.ImportStatus.READY
+        item.save(update_fields=["import_status"])
+        job.status = ImportJob.Status.COMPLETED
+        job.save(update_fields=["status"])
+
+    monkeypatch.setattr("apps.library.api.mark_import_job_extracted", mock_source)
+    if first_is_django:
+        first = auth_client.post(direct, body, content_type="application/json", **direct_headers)
+        assert first.status_code == 201
+        initial_receipt = first.json()
+        assert origin_calls == [body["url"]]
+        edge_replay = auth_client.post(edge, body, content_type="application/json", **edge_headers)
+        assert edge_replay.status_code == 200
+        assert edge_replay.json()["import_job_id"] == initial_receipt["import_job_id"]
+    else:
+        claim = auth_client.post(edge, body, content_type="application/json", **edge_headers)
+        assert claim.status_code == 201
+        waiting = auth_client.post(direct, body, content_type="application/json", **direct_headers)
+        assert waiting.status_code == 503
+        assert waiting["Retry-After"] == "3"
+        assert not origin_calls
+        edge_body = {
+            **body,
+            "preextracted_content": {
+                "access_state": "public_full",
+                "blocks": [{"block_type": "paragraph", "plain_text": "Body acquired by Edge from a synthetic fixture."}],
+            },
+        }
+        finished = auth_client.post(
+            direct, edge_body, content_type="application/json",
+            HTTP_X_READERPOD_EDGE_ORIGIN_ATTEMPT=claim.json()["attempt_id"], **edge_headers,
+        )
+        assert finished.status_code == 201
+        initial_receipt = finished.json()
+
+    replay = auth_client.post(direct, body, content_type="application/json", **direct_headers)
+    assert replay.status_code == 200
+    assert replay.json()["import_job_id"] == initial_receipt["import_job_id"]
+    assert replay.json()["library_item"]["id"] == initial_receipt["library_item"]["id"]
+    assert len(origin_calls) == (1 if first_is_django else 0)
+    assert LibraryOriginAttempt.objects.filter(user=users["alice"]).count() == 1
+    assert ImportJob.objects.filter(user=users["alice"]).count() == 1
+    assert LibraryItem.objects.filter(user=users["alice"]).count() == 1
