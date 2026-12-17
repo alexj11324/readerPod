@@ -2532,6 +2532,7 @@ public final class ReaderPodAppStore {
             persist(updated, includeContent: false)
             return
         }
+        let hadOwnerBadge = updated.hasOwnerPaywallBadge
         updated.ownerPaywallConfirmedInSession = false
         if extracted.accessState == .fetchFailed {
             updated.blocks = []
