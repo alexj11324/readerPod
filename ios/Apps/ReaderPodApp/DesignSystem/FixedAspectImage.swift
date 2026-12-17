@@ -507,7 +507,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 
     /// Off-MainActor ImageIO downsampling & immediate pixel buffer decode so Core Animation
     /// never stalls the main thread decoding multi-megapixel images during scroll commits.
-    private static func decodeDownsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+    static func decodeDownsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
         #if canImport(ImageIO)
         let clampedCap = max(64, maxPixelSize)
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
