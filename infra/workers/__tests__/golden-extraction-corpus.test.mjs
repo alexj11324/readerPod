@@ -29,6 +29,47 @@ function makeExtractRequest(payload) {
 }
 
 describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("keeps query-selected public article figures and suppresses duplicate renditions", async () => {
+    const source = "https://publisher.example/news/editorial-images";
+    const image = (id, width) => `https://cdn.example.com/media?asset=${id}&w=${width}`;
+    const figure = (id, width, caption) => `<figure><img src="${image(id, width).replaceAll("&", "&amp;")}" width="800" height="600"><figcaption>${caption}</figcaption></figure>`;
+    const html = `<!doctype html><html><head><title>Editorial photo report</title>
+      <link rel="canonical" href="${source}"><meta name="author" content="Morgan Field">
+      </head><body><article><h1>Editorial photo report</h1>
+      <p>${"This report describes how observers document changes in a public park over the course of several months. ".repeat(4)}</p>
+      ${figure("river", 800, "River bank at dawn")}
+      <p>${"Across the meadow, the local survey recorded a different habitat and noted the arrival of migratory birds. ".repeat(4)}</p>
+      ${figure("meadow", 800, "Meadow during spring")}
+      <p>${"The project combines observations from volunteers and staff to build a reliable record of seasonal change. ".repeat(4)}</p>
+      ${figure("river", 400, "River bank at dawn")}
+      </article></body></html>`;
+    const originalFetch = globalThis.fetch;
+    let originReads = 0;
+    globalThis.fetch = async (input) => {
+      assert.equal(input instanceof Request ? input.url : String(input), source);
+      originReads++;
+      return new Response(html, {headers: {"content-type": "text/html; charset=utf-8"}});
+    };
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url: source }), {});
+      const result = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(result.access_state, "public_full");
+      assert.equal(result.canonical_url, source);
+      assert.deepEqual(result.authors, ["Morgan Field"]);
+      assert.equal(originReads, 1);
+      const figures = result.blocks.filter((block) => block.block_type === "image" || block.block_type === "cover");
+      assert.deepEqual(figures.map((block) => [block.media_ref, block.plain_text]), [
+        [image("river", 800), "River bank at dawn"],
+        [image("meadow", 800), "Meadow during spring"],
+      ]);
+      assert.ok(result.markdown_body.includes("![River bank at dawn]"));
+      assert.ok(result.markdown_body.includes("![Meadow during spring]"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("shared metadata-only contract extracts Defuddle/OpenGraph origin metadata without body coupling", () => {
     const html = loadFixture("nyt-longform.html");
     const metadata = extractOriginMetadataFromHtml(

@@ -347,7 +347,7 @@ export function sanitizeMediaUrl(rawUrl: string | null | undefined, baseUrl?: st
 
 // Figure metadata may follow a rendition of the same asset, not just another
 // image on the same CDN path. Keep all unrecognized query values and URL order.
-function figureRenditionKey(rawUrl: string): string | null {
+export function figureRenditionKey(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl);
     const optimizer = url.pathname === "/.netlify/images" || url.pathname === "/_next/image";
