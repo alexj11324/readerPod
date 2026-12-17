@@ -194,7 +194,7 @@ struct MemoryLeakTests {
 
             try engine.enqueueSave(
                 url: "https://example.com/sync-leak-test",
-                savedVia: .shareExtension,
+                savedVia: .manual,
                 idempotencyKey: "sync_leak_key_001"
             )
             let report = await engine.flushPendingImports()
