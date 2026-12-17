@@ -51,7 +51,22 @@ export async function inspectManualReceipt({ day, run, read }) {
       receipt.qualification!=="normal_pool_only"||receipt.paid_review!=="not_requested")) {
     throw new Error("Completion invariants disagree");
   }
+  const settlements = receipt.settlements;
+  if (settlements !== undefined && (!Array.isArray(settlements) || settlements.length !== receipt.cursor ||
+      settlements.some((row, i) => !row || row.kind !== plan.entries[i]?.kind ||
+        row.reference !== plan.entries[i]?.reference || !/^[a-f0-9]{64}$/.test(row.reference) ||
+        !["admission","capture","catalog"].includes(row.stage) ||
+        !["not_attempted","failed","zero","observed","unchanged","no_eligible_items"].includes(row.outcome)))) {
+    throw new Error("Invalid per-feed settlement");
+  }
+  const pending = receipt.pendingSettlement;
+  if (pending && (complete || pending.stage !== "catalog" || pending.kind !== plan.entries[receipt.cursor]?.kind ||
+      pending.reference !== plan.entries[receipt.cursor]?.reference || !/^[a-f0-9]{64}$/.test(pending.reference))) {
+    throw new Error("Invalid pending settlement");
+  }
   return {
+    ...(settlements ? { settlements: settlements.map(({kind,reference,stage,outcome})=>({kind,reference,stage,outcome})) } : {}),
+    ...(pending ? { pendingSettlement: {kind:pending.kind,reference:pending.reference,stage:pending.stage} } : {}),
     state:complete ? "catalog_stage_complete" : terminal ? terminalState : "in_progress_or_held",
     admitted:true,planned,complete:Boolean(complete),
     entriesReconciled:receipt.cursor,entriesRemaining:plan.entries.length-receipt.cursor,
