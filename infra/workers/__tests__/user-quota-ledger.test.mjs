@@ -448,7 +448,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
     const quotaNamespace = makeMockQuotaNamespace(storeByName);
     const configuredEnv = {
       USER_QUOTA_LEDGER: quotaNamespace,
-      REVENUECAT_SECRET_API_KEY: "sk_test_rc_configured",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_fixture_configured",
     };
 
     // 1. 402 TIER_REQUIRED: Plus user requests Fish frontier TTS
@@ -631,7 +631,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
     );
 
     // Immediately after operator provisions REVENUECAT_SECRET_API_KEY, same user resolves to "pro" with zero stale delay
-    const recoveredEnv = { ...degradedEnv, REVENUECAT_SECRET_API_KEY: "sk_live_rc_restored" };
+    const recoveredEnv = { ...degradedEnv, REVENUECAT_SECRET_API_KEY: "rc_secret_fixture_restored" };
     const recoveredTier = await resolveAuthoritativePaidTier({
       env: recoveredEnv,
       stub,
@@ -668,7 +668,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
       QUOTA_DEGRADED_MISSING_RC_SECRET
     );
 
-    const healthyDo = new UserQuotaLedgerDO(mockCtx, { REVENUECAT_SECRET_API_KEY: "sk_live_rc" });
+    const healthyDo = new UserQuotaLedgerDO(mockCtx, { REVENUECAT_SECRET_API_KEY: "rc_secret_fixture_healthy" });
     const doStatusHealthy = await healthyDo.fetch(
       new Request("https://quota-do.internal/status", {
         method: "POST",

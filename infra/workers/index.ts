@@ -228,6 +228,7 @@ export interface Env
   RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  CLERK_SECRET_KEY?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   CLOUDFLARE_R2_ENDPOINT?: string;
   CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
@@ -4407,6 +4408,7 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
       ...(env.CLOUDFLARE_R2_ACCESS_KEY_ID
