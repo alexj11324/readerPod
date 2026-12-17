@@ -51,13 +51,26 @@ struct FencedCodeCopyTests {
         #expect(FencedCodeCopy.Fingerprints(blocks: [block("x", kind: "paragraph"), first]).isEmpty)
     }
 
-    @Test func onlyExplicitOfflineTransportRetainsExistingEvidence() {
-        #expect(FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.notConnectedToInternet)))
-        #expect(FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.dataNotAllowed)))
-        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.userAuthenticationRequired)))
-        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.cancelled)))
-        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(URLError(.timedOut)))
-        #expect(!FencedCodeCopy.keepsCurrentEvidenceWhenOffline(CocoaError(.fileReadCorruptFile)))
+    @Test func failedReadPreservesOnlyTheExactLiveAdmittedOfflineEvidence() {
+        typealias Disposition = FencedCodeCopy.FailedReadDisposition
+        func settle(_ code: URLError.Code, current: Bool = true, cancelled: Bool = false,
+                    admitted: Bool = true) -> Disposition {
+            FencedCodeCopy.resolveFailedRead(
+                isCurrent: current, isCancelled: cancelled, isAdmitted: admitted, error: URLError(code)
+            )
+        }
+        #expect(settle(.notConnectedToInternet) == .retain)
+        #expect(settle(.dataNotAllowed) == .retain)
+        #expect(settle(.notConnectedToInternet, cancelled: true) == .invalidate)
+        #expect(settle(.notConnectedToInternet, admitted: false) == .invalidate)
+        #expect(settle(.notConnectedToInternet, current: false, cancelled: true, admitted: false) == .ignore)
+        #expect(settle(.userAuthenticationRequired, current: false) == .ignore)
+        #expect(settle(.userAuthenticationRequired) == .invalidate)
+        #expect(settle(.cancelled) == .invalidate)
+        #expect(settle(.timedOut) == .invalidate)
+        #expect(FencedCodeCopy.resolveFailedRead(
+            isCurrent: true, isCancelled: false, isAdmitted: true, error: CocoaError(.fileReadCorruptFile)
+        ) == .invalidate)
     }
 
     private func block(_ text: String, locator: String = "code", kind: String = "code") -> ContentBlock {

@@ -235,6 +235,7 @@ public final class ReaderPodAppStore {
     private var podcastArtworkAttemptedItemIDs: Set<String> = []
     var readerCopyEvidenceByItem: [String: ReaderCodeCopyEvidence] = [:]
     @ObservationIgnored var readerCopyReads: [String: UUID] = [:]
+    @ObservationIgnored private var readerCopyLibraryRefreshID: UUID?
 
     public init(
         database: ReaderPodDatabase? = nil,
@@ -759,15 +760,21 @@ public final class ReaderPodAppStore {
         })
         do {
             let content = try await client.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown)
-            guard !Task.isCancelled, readerCopyReads[item.id] == id,
-                  LiveServicesManager.hasProductAdmission(lease) else { return nil }
+            guard readerCopyReads[item.id] == id else { return nil }
+            guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else {
+                readerCopyEvidenceByItem[item.id] = nil
+                return nil
+            }
             readerCopyEvidenceByItem[item.id] = ReaderCodeCopyEvidence(
                 item: item, payload: content, preferMarkdown: preferMarkdown, lease: lease, readID: id
             )
             return content
         } catch {
-            if readerCopyReads[item.id] == id,
-               !FencedCodeCopy.keepsCurrentEvidenceWhenOffline(error) {
+            let resolution = FencedCodeCopy.resolveFailedRead(
+                isCurrent: readerCopyReads[item.id] == id, isCancelled: Task.isCancelled,
+                isAdmitted: LiveServicesManager.hasProductAdmission(lease), error: error
+            )
+            if resolution == .invalidate {
                 readerCopyEvidenceByItem[item.id] = nil
             }
             return nil
@@ -775,14 +782,22 @@ public final class ReaderPodAppStore {
     }
 
     public func refreshFromCloud() async {
+        let copyRefreshID = UUID()
+        readerCopyLibraryRefreshID = copyRefreshID
+        let copyLease = LiveServicesManager.productReadLease
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
         guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            let listedIDs = Set(page.items.map(\.id))
-            readerCopyEvidenceByItem = readerCopyEvidenceByItem.filter { listedIDs.contains($0.key) }
+            if readerCopyLibraryRefreshID == copyRefreshID, let copyLease {
+                let listedIDs = Set(page.items.map(\.id))
+                let stillAdmitted = !Task.isCancelled && LiveServicesManager.hasProductAdmission(copyLease)
+                readerCopyEvidenceByItem = readerCopyEvidenceByItem.filter { key, proof in
+                    proof.lease != copyLease || (stillAdmitted && listedIDs.contains(key))
+                }
+            }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
@@ -903,8 +918,11 @@ public final class ReaderPodAppStore {
             await refreshPrivateDocumentRows(lease: fileOwnerLease)
             await healIncompleteQueueItems()
         } catch {
-            if !FencedCodeCopy.keepsCurrentEvidenceWhenOffline(error) {
-                readerCopyEvidenceByItem.removeAll()
+            if let copyLease, FencedCodeCopy.resolveFailedRead(
+                isCurrent: readerCopyLibraryRefreshID == copyRefreshID, isCancelled: Task.isCancelled,
+                isAdmitted: LiveServicesManager.hasProductAdmission(copyLease), error: error
+            ) == .invalidate {
+                readerCopyEvidenceByItem = readerCopyEvidenceByItem.filter { $0.value.lease != copyLease }
             }
             // Stay gracefully on local cache when offline or unauthenticated
         }

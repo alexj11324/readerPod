@@ -4,10 +4,16 @@ import Foundation
 /// Compares a rendered fenced block with the current, already authorized reader projection.
 /// This type does not resolve a reader, authorize content, or write to the clipboard.
 public enum FencedCodeCopy {
-    /// Offline does not mint or extend proof; the same current lease and exact body still have to match.
-    public static func keepsCurrentEvidenceWhenOffline(_ error: Error) -> Bool {
-        guard let urlError = error as? URLError else { return false }
-        return urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed
+    public enum FailedReadDisposition: Equatable { case ignore, retain, invalidate }
+
+    /// A superseded operation cannot mutate the newer read's proof. Cancellation
+    /// and lost admission win even when the transport concurrently reports offline.
+    public static func resolveFailedRead(
+        isCurrent: Bool, isCancelled: Bool, isAdmitted: Bool, error: Error
+    ) -> FailedReadDisposition {
+        guard isCurrent else { return .ignore }
+        guard !isCancelled, isAdmitted, let urlError = error as? URLError else { return .invalidate }
+        return urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed ? .retain : .invalidate
     }
 
     /// Digests for unambiguous fenced blocks in an already authorized projection.
