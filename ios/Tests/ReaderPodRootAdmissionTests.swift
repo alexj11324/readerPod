@@ -99,6 +99,20 @@ extension ReaderPodRootAdmissionTests {
         state.wantsProductPresentation = true
         let newPresentation = try await observeMountedState { state.presentationVisible }
         XCTAssertTrue(newPresentation, "A fresh product presentation must work for the new lease")
+        guard newPresentation else { return }
+
+        // The system can replace its current signed session without publishing a nil interval.
+        state.lease = 3
+        let replaced = try await observeMountedState {
+            state.productVisible && !state.inlineSignInVisible &&
+                !state.wantsProductPresentation && !state.presentationVisible
+        }
+        XCTAssertTrue(replaced, "A direct session replacement must dismiss the mounted old presentation")
+        guard replaced else { return }
+
+        state.wantsProductPresentation = true
+        let replacementPresentation = try await observeMountedState { state.presentationVisible }
+        XCTAssertTrue(replacementPresentation, "A fresh presentation must work after direct replacement")
     }
 
     @MainActor
