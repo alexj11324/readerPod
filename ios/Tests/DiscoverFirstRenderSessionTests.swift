@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor
 final class DiscoverFirstRenderSessionTests: XCTestCase {
-    @Observable private final class Fixture {
+    @Observable final class Fixture {
         var lease = LiveServicesManager.ProductReadLease(subject: "synthetic-a", session: "fixture-a", generation: 1)
         var started: [String] = []
         var finished: [String] = []
