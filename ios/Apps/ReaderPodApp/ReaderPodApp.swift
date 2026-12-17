@@ -21,6 +21,12 @@ struct ReaderPodApp: App {
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
     @State private var saveLinkInput: String = ""
+    @State private var sharedLinkConfirmation: SharedLinkConfirmation?
+
+    private struct SharedLinkConfirmation {
+        let payload: ImportContentRequest
+        let lease: LiveServicesManager.ProductReadLease
+    }
     @State private var invalidLinkErrorMessage: String?
     @State private var isPendingInvalidLinkAlert: Bool = false
     @State private var invalidLinkAlertTask: Task<Void, Never>?
@@ -112,7 +118,6 @@ struct ReaderPodApp: App {
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
                     store.reconcileAuthenticationState()
-                    store.ingestSharedPendingImports()
                     syncModalsFromStore()
                 }
                 .onChange(of: keepScreenAwake) { _, _ in
@@ -126,7 +131,6 @@ struct ReaderPodApp: App {
                     if newPhase == .active {
                         updateIdleTimer()
                         store.reconcileAuthenticationState()
-                        store.ingestSharedPendingImports()
                         Task {
                             _ = await store.flushPendingImports()
                             await store.healIncompleteQueueItems()
@@ -198,43 +202,38 @@ struct ReaderPodApp: App {
                         store.bannerMessage = "Unsupported ReaderPod link."
                         return
                     }
-                    let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
-                    let tags = tagsRaw
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value ?? ""
-                    let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
-                    let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
-                    let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
-
-                    dismissTransientOverlaysForNavigation()
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    if let (saved, _) = store.saveURL(
-                        targetURL,
-                        tags: tags,
-                        note: note,
-                        savedVia: .shareExtension,
-                        silentDuplicateBanner: true
-                    ) {
-                        if let idempotencyKey,
-                           !idempotencyKey.isEmpty,
-                           let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
-                            try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
-                        }
-                        if isFavorite && !saved.isFavorite {
-                            store.toggleFavorite(saved.id)
-                        }
-                        if isArchived {
-                            store.bulkArchive([saved.id])
-                        }
-                        if store.hasCompletedOnboarding {
-                            store.selectedArticleID = saved.id
-                        } else {
-                            store.bannerMessage = "Saved to your Queue — finish signing in to read."
-                        }
+                    guard let webURL = URLComponents(string: targetURL),
+                          let scheme = webURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                          let host = webURL.host, !host.isEmpty, webURL.user == nil, webURL.password == nil,
+                          let validated = webURL.url else {
+                        store.bannerMessage = "Share a valid web link."
+                        return
                     }
+                    guard let lease = LiveServicesManager.productReadLease else {
+                        sharedLinkConfirmation = nil
+                        scheduleSignInPresentation(reauthenticate: false)
+                        store.bannerMessage = "Sign in, then share the link again. It has not been saved."
+                        return
+                    }
+                    let tagsValue = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
+                    let tags = tagsValue.split(separator: ",").map(String.init)
+                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value
+                    sharedLinkConfirmation = SharedLinkConfirmation(
+                        payload: ImportContentRequest(
+                            url: validated.absoluteString, savedVia: .shareExtension, tags: tags, note: note
+                        ),
+                        lease: lease
+                    )
+                }
+                .confirmationDialog("Save this link to your Queue?", isPresented: Binding(
+                    get: { sharedLinkConfirmation != nil },
+                    set: { if !$0 { sharedLinkConfirmation = nil } }
+                ), presenting: sharedLinkConfirmation) { confirmation in
+                    Button("Save to Queue") {
+                        sharedLinkConfirmation = nil
+                        Task { await confirmSharedLink(confirmation) }
+                    }
+                    Button("Cancel", role: .cancel) { sharedLinkConfirmation = nil }
                 }
                 .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                     handleSpotlightUserActivity(userActivity)
@@ -484,6 +483,22 @@ struct ReaderPodApp: App {
             presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
+        }
+    }
+
+    private func confirmSharedLink(_ confirmation: SharedLinkConfirmation) async {
+        guard LiveServicesManager.productReadLease == confirmation.lease else { return }
+        guard !store.isOfflineMode else {
+            store.bannerMessage = "Not saved. Reconnect and share the link again."
+            return
+        }
+        do {
+            try await LiveServicesManager.submitSharedLink(confirmation.payload, expectedLease: confirmation.lease)
+            guard LiveServicesManager.hasProductAdmission(confirmation.lease) else { return }
+            store.bannerMessage = "Saved to your Queue."
+        } catch {
+            guard LiveServicesManager.productReadLease == confirmation.lease else { return }
+            store.bannerMessage = "Couldn’t confirm the save. Please share the link again."
         }
     }
 

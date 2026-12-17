@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 
 public enum OfflineImportError: Error, Equatable, Sendable {
+    case unownedShare
     case emptyURL
     case invalidIdempotencyKey(String)
 }
@@ -34,12 +35,11 @@ public actor OfflineImportSyncEngine {
         self.apiClient = apiClient
     }
 
-    /// Synchronously enqueues a URL save into `pending_import_queue` (< 1s Share Extension budget).
-    /// Marked `nonisolated` so Share Extensions can invoke it synchronously without hopping actors.
+    /// Synchronously enqueues a main-app offline save. External Share must go through the signed handoff.
     @discardableResult
     public nonisolated func enqueueSave(
         url: String,
-        savedVia: SavedVia = .shareExtension,
+        savedVia: SavedVia = .manual,
         tags: [String] = [],
         note: String = "",
         xSaveMode: XSaveMode? = nil,
@@ -48,6 +48,7 @@ public actor OfflineImportSyncEngine {
         idempotencyKey: String? = nil,
         createdAt: Date = Date()
     ) throws -> PendingImportRecord {
+        guard savedVia != .shareExtension else { throw OfflineImportError.unownedShare }
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else {
             throw OfflineImportError.emptyURL
@@ -74,7 +75,10 @@ public actor OfflineImportSyncEngine {
     }
 
     public nonisolated func pendingCount() throws -> Int {
-        try database.fetchPendingImports().count
+        try database.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_import_queue WHERE savedVia != ?",
+                             arguments: [SavedVia.shareExtension.rawValue]) ?? 0
+        }
     }
 
     /// Flushes queued offline saves idempotently when connectivity resumes.
@@ -85,7 +89,8 @@ public actor OfflineImportSyncEngine {
             pending = try await database.dbWriter.read { db in
                 try PendingImportRecord.fetchAll(
                     db,
-                    sql: "SELECT * FROM pending_import_queue ORDER BY createdAt ASC"
+                    sql: "SELECT * FROM pending_import_queue WHERE savedVia != ? ORDER BY createdAt ASC",
+                    arguments: [SavedVia.shareExtension.rawValue]
                 )
             }
         } catch {
@@ -103,7 +108,7 @@ public actor OfflineImportSyncEngine {
                 continue
             }
 
-            let savedVia = SavedVia(rawValue: item.savedVia) ?? .shareExtension
+            let savedVia = SavedVia(rawValue: item.savedVia) ?? .manual
             let effectiveSavedVia: SavedVia = (savedVia == .rss) ? .manual : savedVia
             let request = ImportContentRequest(
                 url: item.submittedURL,

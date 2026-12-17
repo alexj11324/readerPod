@@ -338,19 +338,29 @@ struct ReaderPodCoreTests {
         )
         let engine = OfflineImportSyncEngine(database: db, apiClient: apiClient)
 
-        // Measure synchronous enqueue latency (< 1s Share Extension budget)
+        let legacy = PendingImportRecord(
+            idempotencyKey: "unowned_share_001", submittedURL: "https://example.com/legacy-share",
+            savedVia: SavedVia.shareExtension.rawValue, tags: [], note: "",
+            xSaveMode: nil, isFavorite: false, isArchived: false, createdAt: Date(), retryCount: 0, lastError: nil
+        )
+        try db.enqueuePendingImport(legacy)
+        #expect(throws: OfflineImportError.unownedShare) {
+            try engine.enqueueSave(url: "https://example.com/new-share", savedVia: .shareExtension)
+        }
+
+        // Ordinary in-app offline saves retain their existing fast enqueue and retry behavior.
         let clock = ContinuousClock()
         let elapsed = try clock.measure {
             try engine.enqueueSave(
                 url: "https://paulgraham.com/greatwork.html",
-                savedVia: .shareExtension,
+                savedVia: .manual,
                 tags: ["Essays"],
                 note: "Read on flight",
                 idempotencyKey: "share_ext_key_001"
             )
             try engine.enqueueSave(
                 url: "http://127.0.0.1/internal",
-                savedVia: .shareExtension,
+                savedVia: .manual,
                 idempotencyKey: "bad_ssrf_key_001"
             )
         }
@@ -363,7 +373,7 @@ struct ReaderPodCoreTests {
         #expect(firstReport.deferredKeys == ["share_ext_key_001"])
         #expect(firstReport.permanentlyFailedKeys == ["bad_ssrf_key_001"])
 
-        let remainingAfterFirst = try db.fetchPendingImports()
+        let remainingAfterFirst = try db.fetchPendingImports().filter { $0.idempotencyKey != legacy.idempotencyKey }
         #expect(remainingAfterFirst.count == 1)
         #expect(remainingAfterFirst.first?.idempotencyKey == "share_ext_key_001")
         #expect(remainingAfterFirst.first?.retryCount == 1)
@@ -381,6 +391,8 @@ struct ReaderPodCoreTests {
             .compactMap { $0.headers["Idempotency-Key"] }
             .filter { $0 == "share_ext_key_001" }
         #expect(sentKeys.count == 2)
+        #expect(!transport.recordedRequests.contains { $0.headers["Idempotency-Key"] == legacy.idempotencyKey })
+        #expect(try db.fetchPendingImports().first?.idempotencyKey == legacy.idempotencyKey)
     }
 
     // MARK: - ReaderPodAPIClient Contract Compliance

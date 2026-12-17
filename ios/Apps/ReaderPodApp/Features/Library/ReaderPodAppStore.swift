@@ -875,59 +875,12 @@ public final class ReaderPodAppStore {
     }
 
     public func flushPendingImports() async -> OfflineFlushReport {
-        ingestSharedPendingImports()
         guard let syncEngine else { return OfflineFlushReport() }
         let report = await syncEngine.flushPendingImports()
         if !report.succeeded.isEmpty {
             reloadFromDatabase()
         }
         return report
-    }
-
-    /// Immediately drains links saved via Share Extension from the shared App Group SQLite
-    /// `pending_import_queue` into the user's Queue while preserving main-app offline sync records.
-    @discardableResult
-    public func ingestSharedPendingImports() -> Int {
-        guard let database else { return 0 }
-        let pending = (try? database.fetchPendingImports()) ?? []
-        var ingestedCount = 0
-        for record in pending where record.savedVia == SavedVia.shareExtension.rawValue {
-            guard let parsed = URL(string: record.submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  let scheme = parsed.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = parsed.host, !host.isEmpty else {
-                // Purge invalid/poison non-HTTP records so they never loop forever on foreground.
-                try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
-                continue
-            }
-            if let (saved, _) = saveURL(
-                record.submittedURL,
-                tags: record.tags,
-                note: record.note,
-                savedVia: .shareExtension,
-                silentDuplicateBanner: true
-            ) {
-                if let idx = items.firstIndex(where: { $0.id == saved.id }) {
-                    var updated = items[idx]
-                    var needsPersist = false
-                    if record.isFavorite && !updated.isFavorite {
-                        updated.isFavorite = true
-                        needsPersist = true
-                    }
-                    if record.isArchived && updated.state != .archive {
-                        updated.state = .archive
-                        needsPersist = true
-                    }
-                    if needsPersist {
-                        items[idx] = updated
-                        persist(updated, includeContent: false)
-                    }
-                }
-                try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
-                ingestedCount += 1
-            }
-        }
-        return ingestedCount
     }
 
     // MARK: - Filtered Queries

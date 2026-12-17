@@ -260,6 +260,22 @@ public enum LiveServicesManager {
         return result
     }
 
+    // Share handoff has no unowned offline queue or local-success path.
+    static func submitSharedLink(_ payload: ImportContentRequest, expectedLease: ProductReadLease) async throws {
+        guard productReadLease == expectedLease,
+              let token = try await preparedProductToken(),
+              hasProductAdmission(expectedLease), !Task.isCancelled else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let client = ReaderPodAPIClient(baseURL: apiBaseURL,
+            tokenProvider: StaticAuthTokenProvider(token: token), transport: ReaderPodURLSessions.api)
+        let receipt = try await client.importContentUrl(payload, idempotencyKey: "ios-share-\(UUID().uuidString)")
+        guard hasProductAdmission(expectedLease), !Task.isCancelled,
+              receipt.libraryItem.state == .queue, !receipt.libraryItem.id.isEmpty else {
+            throw URLError(.cannotParseResponse)
+        }
+    }
+
     public static var isTelemetryEnabled: Bool {
         !UserDefaults.standard.bool(forKey: telemetryOptOutDefaultsKey)
     }

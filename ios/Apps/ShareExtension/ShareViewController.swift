@@ -15,7 +15,7 @@ public enum ShareQueueError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .appGroupUnavailable:
-            return "Shared offline storage is unavailable. Tap Read Now & Save to open in ReaderPod."
+            return "Shared offline storage is unavailable. Tap Open ReaderPod to open in ReaderPod."
         case .invalidURL:
             return "No valid web link was found to save."
         }
@@ -31,7 +31,6 @@ public final class ShareViewController: UIViewController {
 
     private let model = InstantShareModel()
     private var hostingController: UIHostingController<InstantShareSheetView>?
-    private var pendingWriteTask: Task<Void, Never>?
 
     public override func viewDidLoad() {
         super.viewDidLoad()
@@ -54,8 +53,8 @@ public final class ShareViewController: UIViewController {
         let rootView = InstantShareSheetView(
             model: model,
             onReadNow: { [weak self] in self?.openInMainApp() },
-            onDelete: { [weak self] in self?.deleteAndDismiss() },
-            onUpdateMetadata: { [weak self] in self?.persistMetadataUpdate() },
+            onDelete: {},
+            onUpdateMetadata: {},
             onRetry: { [weak self] in self?.beginInstantSave() },
             onDismiss: { [weak self] in
                 self?.dismissAfterPendingWrites()
@@ -76,27 +75,14 @@ public final class ShareViewController: UIViewController {
         self.hostingController = host
     }
 
-    private func enqueueSerializedWrite(_ work: @escaping @MainActor () async -> Void) {
-        let previous = pendingWriteTask
-        let next = Task { @MainActor in
-            await previous?.value
-            await work()
-        }
-        pendingWriteTask = next
-    }
-
     private func dismissAfterPendingWrites() {
-        let inFlight = pendingWriteTask
-        Task { @MainActor [weak self] in
-            await inFlight?.value
-            self?.extensionContext?.completeRequest(returningItems: nil)
-        }
+        extensionContext?.completeRequest(returningItems: nil)
     }
 
     private func beginInstantSave() {
         model.state = .saving
         model.openError = nil
-        enqueueSerializedWrite { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
             let payload = await self.extractSharedPayload()
             guard let url = payload.url else {
@@ -107,87 +93,8 @@ public final class ShareViewController: UIViewController {
             self.model.sharedURL = url.absoluteString
             self.model.displayHost = Self.cleanHost(from: url)
             self.model.displaySubtitle = Self.cleanPreviewSubtitle(title: payload.title, url: url)
-            await self.writePendingImport(urlString: url.absoluteString, isInitialSave: true)
-        }
-    }
-
-    private func writePendingImport(urlString: String, isInitialSave: Bool) async {
-        let key = model.idempotencyKey
-        let tags = model.tags
-        let note = model.note
-        let isFavorite = model.isFavorite
-        let isArchived = model.isArchived
-        let appGroupID = Self.appGroupIdentifier
-        do {
-            // detached-justification: Offloads synchronous App Group GRDB queue write off MainActor while awaiting completion.
-            let result = try await Task.detached(priority: .userInitiated) {
-                try Self.enqueuePendingImport(
-                    idempotencyKey: key,
-                    submittedURL: urlString,
-                    tags: tags,
-                    note: note,
-                    isFavorite: isFavorite,
-                    isArchived: isArchived,
-                    appGroupIdentifier: appGroupID
-                )
-            }.value
-            if isInitialSave {
-                model.alreadyInLibrary = result.alreadyExists
-                model.libraryTags = result.existingTags
-                model.state = .saved
-                let announcement: String
-                if result.alreadyExists {
-                    announcement = "Already in ReaderPod."
-                } else {
-                    announcement = "Saved to ReaderPod."
-                }
-                announceVoiceOver(announcement)
-            }
-        } catch ShareQueueError.appGroupUnavailable {
-            Self.logger.info("App Group unavailable; prompting explicit Read Now & Save handoff")
-            if isInitialSave {
-                model.state = .needsAppHandoff
-                announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
-            } else {
-                model.statusFeedback = "Couldn't save changes offline — tap Read Now to sync."
-            }
-        } catch {
-            Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
-            if isInitialSave {
-                model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
-                announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
-            } else {
-                model.statusFeedback = "Couldn't save changes — tap Read Now to sync."
-            }
-        }
-    }
-
-    private func persistMetadataUpdate() {
-        guard !model.sharedURL.isEmpty, model.state == .saved else { return }
-        let urlString = model.sharedURL
-        enqueueSerializedWrite { [weak self] in
-            await self?.writePendingImport(urlString: urlString, isInitialSave: false)
-        }
-    }
-
-    private func deleteAndDismiss() {
-        let key = model.idempotencyKey
-        let appGroupID = Self.appGroupIdentifier
-        let inFlight = pendingWriteTask
-        Task { @MainActor [weak self] in
-            await inFlight?.value
-            do {
-                // detached-justification: Offloads synchronous App Group GRDB queue delete off MainActor before dismissing extension.
-                try await Task.detached(priority: .userInitiated) {
-                    try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
-                }.value
-                self?.announceVoiceOver(self?.model.alreadyInLibrary == true ? "Update canceled." : "Removed from queue.")
-                self?.extensionContext?.completeRequest(returningItems: nil)
-            } catch {
-                Self.logger.error("Share delete failed: \(error.localizedDescription, privacy: .public)")
-                self?.model.statusFeedback = "Couldn't remove from queue. Try again."
-                self?.announceVoiceOver("Couldn't remove from queue.")
-            }
+            self.model.state = .needsAppHandoff
+            self.announceVoiceOver("Not saved yet. Open ReaderPod and confirm while signed in.")
         }
     }
 
@@ -200,20 +107,11 @@ public final class ShareViewController: UIViewController {
         if !model.sharedURL.isEmpty {
             queryItems.append(URLQueryItem(name: "url", value: model.sharedURL))
         }
-        if !model.idempotencyKey.isEmpty {
-            queryItems.append(URLQueryItem(name: "idempotencyKey", value: model.idempotencyKey))
-        }
         if !model.tags.isEmpty {
             queryItems.append(URLQueryItem(name: "tags", value: model.tags.joined(separator: ",")))
         }
         if !model.note.isEmpty {
             queryItems.append(URLQueryItem(name: "note", value: model.note))
-        }
-        if model.isFavorite {
-            queryItems.append(URLQueryItem(name: "favorite", value: "1"))
-        }
-        if model.isArchived {
-            queryItems.append(URLQueryItem(name: "archive", value: "1"))
         }
         if !queryItems.isEmpty {
             components.queryItems = queryItems
@@ -223,9 +121,7 @@ public final class ShareViewController: UIViewController {
             return
         }
 
-        let inFlight = pendingWriteTask
         Task { @MainActor [weak self] in
-            await inFlight?.value
             guard let self else { return }
             if let windowScene = self.view.window?.windowScene {
                 let opened = await windowScene.open(targetURL, options: nil)
@@ -248,67 +144,6 @@ public final class ShareViewController: UIViewController {
 
     private func announceVoiceOver(_ message: String) {
         AccessibilityNotification.Announcement(message).post()
-    }
-
-    // MARK: - App Group Shared ReaderPodDatabase
-
-    public struct EnqueueResult: Sendable {
-        public let alreadyExists: Bool
-        public let existingTags: [String]
-    }
-
-    @discardableResult
-    nonisolated public static func enqueuePendingImport(
-        idempotencyKey: String,
-        submittedURL: String,
-        tags: [String],
-        note: String,
-        isFavorite: Bool = false,
-        isArchived: Bool = false,
-        appGroupIdentifier: String = ShareViewController.appGroupIdentifier
-    ) throws -> EnqueueResult {
-        let trimmed = submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = parsed.host, !host.isEmpty else {
-            throw ShareQueueError.invalidURL
-        }
-        guard FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) != nil else {
-            throw ShareQueueError.appGroupUnavailable
-        }
-
-        let database = try ReaderPodDatabase.appGroup(identifier: appGroupIdentifier)
-        let alreadyExists = (try? database.containsLibraryURL(trimmed)) ?? false
-        let existingTags = (try? database.fetchAllDistinctTags()) ?? []
-        let record = PendingImportRecord(
-            idempotencyKey: idempotencyKey,
-            submittedURL: trimmed,
-            savedVia: SavedVia.shareExtension.rawValue,
-            tags: tags,
-            note: note,
-            xSaveMode: nil,
-            isFavorite: isFavorite,
-            isArchived: isArchived,
-            createdAt: Date(),
-            retryCount: 0,
-            lastError: nil
-        )
-        try database.enqueuePendingImport(record)
-        return EnqueueResult(alreadyExists: alreadyExists, existingTags: existingTags)
-    }
-
-    nonisolated private static func deletePendingImport(
-        idempotencyKey: String,
-        appGroupIdentifier: String
-    ) throws {
-        guard FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) != nil else { return }
-        let database = try ReaderPodDatabase.appGroup(identifier: appGroupIdentifier)
-        try database.deletePendingImport(idempotencyKey: idempotencyKey)
     }
 
     // MARK: - Multi-Provider URL & Title Extraction
@@ -642,31 +477,6 @@ private struct InstantShareSheetView: View {
                             activeSubSheet = .note
                         }
 
-                        actionCircle(
-                            icon: model.isFavorite ? "star.fill" : "star",
-                            label: "Favorite",
-                            active: model.isFavorite
-                        ) {
-                            isConfirmingDelete = false
-                            model.isFavorite.toggle()
-                            model.statusFeedback = model.isFavorite
-                                ? (model.state == .saved ? "Added to Favorites" : "Will favorite on Read Now")
-                                : "Removed from Favorites"
-                            onUpdateMetadata()
-                        }
-
-                        actionCircle(
-                            icon: model.isArchived ? "archivebox.fill" : "archivebox",
-                            label: "Archive",
-                            active: model.isArchived
-                        ) {
-                            isConfirmingDelete = false
-                            model.isArchived.toggle()
-                            model.statusFeedback = model.isArchived
-                                ? "Will save to Archive"
-                                : "Will save to Queue"
-                            onUpdateMetadata()
-                        }
                     }
                     .disabled(actionsDisabled)
                     .opacity(actionsDisabled ? 0.45 : 1.0)
@@ -897,7 +707,7 @@ private struct InstantShareSheetView: View {
     private var primaryButtonTitle: String {
         switch model.state {
         case .noLink: return "Dismiss"
-        case .needsAppHandoff, .failed: return "Read Now & Save"
+        case .needsAppHandoff, .failed: return "Open ReaderPod"
         default: return "Read Now"
         }
     }
@@ -907,11 +717,11 @@ private struct InstantShareSheetView: View {
         case .saving:
             return "Saving…"
         case .needsAppHandoff:
-            return "Dismissing won't save — tap Read Now & Save to open in ReaderPod"
+            return "Dismissing won't save — tap Open ReaderPod to open in ReaderPod"
         case .noLink:
             return "Tap anywhere to close"
         case .failed:
-            return "Tap Read Now & Save to open directly in ReaderPod"
+            return "Tap Open ReaderPod to open directly in ReaderPod"
         case .saved:
             return "Tap anywhere to dismiss"
         }
