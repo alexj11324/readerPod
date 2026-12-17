@@ -109,7 +109,7 @@ public struct DiscoverView: View {
     }
 
     public var body: some View {
-        let lease = LiveServicesManager.productReadLease
+        let lease = store.currentDiscoverLease
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
 
@@ -128,6 +128,7 @@ public struct DiscoverView: View {
                                 Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
                             } description: {
                                 Text(errorMessage)
+                                    .onAppear { store.discoverRenderedLoadError?(errorMessage) }
                             } actions: {
                                 primaryCapsuleButton("Try Again") {
                                     Task { await store.fetchDiscoverFromCloud() }
@@ -188,7 +189,7 @@ public struct DiscoverView: View {
             .refreshable {
                 failedCoverCardIDs.removeAll()
                 await store.fetchDiscoverFromCloud(forceRefresh: true)
-                guard !Task.isCancelled, lease == LiveServicesManager.productReadLease else { return }
+                guard !Task.isCancelled, lease == store.currentDiscoverLease else { return }
                 if store.hasCurrentDiscoverFeedLease, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }
@@ -381,6 +382,7 @@ public struct DiscoverView: View {
                 failedCoverCardIDs.insert(card.id)
             }
         )
+        .onAppear { store.discoverRenderedCard?(card.title) }
     }
 
     // MARK: - Daily Cap Footer (Figma 03A)

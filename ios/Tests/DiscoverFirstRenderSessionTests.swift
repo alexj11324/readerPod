@@ -1,67 +1,95 @@
 import Observation
 @testable import ReaderPod
+import ReaderPodCore
 import SwiftUI
 import UIKit
 import XCTest
 
 @MainActor
 final class DiscoverFirstRenderSessionTests: XCTestCase {
-    @MainActor @Observable private final class Fixture {
+    @Observable private final class Fixture {
         var lease = LiveServicesManager.ProductReadLease(subject: "synthetic-a", session: "fixture-a", generation: 1)
-        // This represents data intentionally still resident from before the read.
-        var candidate = "stale-completed-a"
         var started: [String] = []
-        var shown: [String] = []
-        var waiting = false
-        private var pending: [String: CheckedContinuation<Void, Never>] = [:]
+        var finished: [String] = []
+        var cards: [String] = []
+        var errors: [String] = []
+        private var pending: [String: CheckedContinuation<LiveDiscoverFeedResponse?, Never>] = [:]
 
-        func fetch(for subject: String) async {
+        func fetch(for subject: String) async -> LiveDiscoverFeedResponse? {
             started.append(subject)
-            await withCheckedContinuation { pending[subject] = $0 }
-            candidate = subject == "synthetic-a" ? "late-a-result" : "fresh-unread-b"
+            let result = await withCheckedContinuation { pending[subject] = $0 }
+            finished.append(subject)
+            return result
         }
 
-        func release(_ subject: String) { pending.removeValue(forKey: subject)?.resume() }
-    }
-
-    private struct MountedHome: View {
-        let model: Fixture
-
-        var body: some View {
-            let lease = model.lease
-            CurrentDiscoverPresentation(lease: lease, load: {
-                await model.fetch(for: lease.subject)
-            }, waiting: {
-                Text("Loading synthetic Home").onAppear { model.waiting = true }
-            }) {
-                let card = model.candidate
-                Text(card).id(card).onAppear { model.shown.append(card) }
-            }
+        func release(_ subject: String, with response: LiveDiscoverFeedResponse?) {
+            pending.removeValue(forKey: subject)?.resume(returning: response)
         }
     }
 
-    func testMountedHomeHidesWarmCompletedCardAndStartsNewOwnerBeforeOldRequestReturns() async throws {
+    func testRealDiscoverViewDoesNotFlashWarmReadOrReplaceBWithLateACards() async throws {
+        try await verifyLateA(returnsError: false)
+    }
+
+    func testRealDiscoverViewKeepsBAndDoesNotDisplayLateAError() async throws {
+        try await verifyLateA(returnsError: true)
+    }
+
+    private func response(_ title: String) -> LiveDiscoverFeedResponse {
+        let card = LiveDiscoverCard(
+            catalogItemID: title, articleID: title, canonicalURL: "https://fixture.invalid/" + title,
+            title: title, summary: "Synthetic Discover regression article.",
+            sourceName: "Fixture", sourceDomain: "fixture.invalid",
+            coverImageURL: "http://127.0.0.1:9/fixture.png"
+        )
+        return LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "top_picks", title: "Worth Reading", cards: [card])
+        ])
+    }
+
+    private func verifyLateA(returnsError: Bool) async throws {
         let model = Fixture()
-        let controller = UIHostingController(rootView: MountedHome(model: model))
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.discoverLeaseSource = { model.lease }
+        store.discoverHomeTransport = { _, _, lease in await model.fetch(for: lease.subject) }
+        store.discoverRenderedCard = { model.cards.append($0) }
+        store.discoverRenderedLoadError = { model.errors.append($0) }
+
+        // Warm state can already have been hydrated during the preceding session.
+        // Use a real serialized fixture, never an application's cache path.
+        let fixtureFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try JSONEncoder().encode(response("warm-completed-a")).write(to: fixtureFile)
+        defer { try? FileManager.default.removeItem(at: fixtureFile) }
+        let warm = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: Data(contentsOf: fixtureFile))
+        let mapped = LiveDiscoverService.mapSections(from: warm)
+        store.liveDiscoverSections = mapped.liveSections
+        store.discoverCatalog = mapped.catalogSections
+        XCTAssertEqual(store.liveDiscoverSections.first?.items.first?.title, "warm-completed-a")
+
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        window.rootViewController = controller
+        window.rootViewController = UIHostingController(rootView: DiscoverView(store: store))
         window.makeKeyAndVisible()
         defer {
-            model.release("synthetic-a")
-            model.release("synthetic-b")
+            model.release("synthetic-a", with: nil)
+            model.release("synthetic-b", with: nil)
             window.isHidden = true
             window.rootViewController = nil
         }
+        try await waitUntil { model.started == ["synthetic-a"] }
+        XCTAssertTrue(model.cards.isEmpty, "Warm completed work must never render on first mount")
 
-        try await waitUntil { model.waiting && model.started == ["synthetic-a"] }
-        XCTAssertTrue(model.shown.isEmpty, "Warm completed card cannot flash while A waits")
         model.lease = .init(subject: "synthetic-b", session: "fixture-b", generation: 2)
         try await waitUntil { model.started == ["synthetic-a", "synthetic-b"] }
-        model.release("synthetic-a")
-        try await waitUntil { model.candidate == "late-a-result" }
-        XCTAssertTrue(model.shown.isEmpty, "Returning A must not unlock the mounted B view")
-        model.release("synthetic-b")
-        try await waitUntil { model.shown == ["fresh-unread-b"] }
+        model.release("synthetic-b", with: response("fresh-unread-b"))
+        try await waitUntil { model.cards.contains("fresh-unread-b") }
+        model.release("synthetic-a", with: returnsError ? nil : response("late-a-card"))
+        try await waitUntil { model.finished.contains("synthetic-a") }
+        // Yield past Store completion and the next SwiftUI rendering turn.
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(Set(model.cards), ["fresh-unread-b"])
+        XCTAssertTrue(model.errors.isEmpty, "A's delayed failure must not show on B")
+        XCTAssertNil(store.discoverErrorMessage)
+        XCTAssertEqual(store.liveDiscoverSections.first?.items.first?.title, "fresh-unread-b")
         XCTAssertEqual(model.started, ["synthetic-a", "synthetic-b"])
     }
 
