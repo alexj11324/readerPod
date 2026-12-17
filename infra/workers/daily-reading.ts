@@ -20,7 +20,7 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
@@ -141,7 +141,7 @@ function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
 }
 
 export type DailyReadingPhase = "start" | "completion" | "retraction" | "marker" |
-  "catalog" | "lease" | "prior" | "collection" | "enqueue";
+  "catalog" | "lease" | "collection" | "enqueue";
 
 // Never send an arbitrary exception message, name, body, key, or request.
 export function dailyReadingFailureCode(error: unknown) {
@@ -195,18 +195,6 @@ export async function scheduleDailyReading(
   if (!current || classificationUnavailable(current)) {
     phase?.("lease");
     if (!await claim(env, day, "collection", 14 * 60)) return;
-    phase?.("prior");
-    // Freeze the previous reviewed set before overwriting the raw collection
-    // on first deployment. No reader can observe a partially built release.
-    if (!await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY)) {
-      const prior = await publishedReading(env);
-      if (prior && !prior.automated) {
-        // A legacy chart entry has no verified episode directory yet.
-        const items = prior.items.filter(i => i.content_kind !== "podcast_episode")
-          .map(i => ({ ...i, jev_answers: undefined }));
-        await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, item_count: items.length, podcast_item_count: 0, automated: true }), createOnce);
-      }
-    }
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
     if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
