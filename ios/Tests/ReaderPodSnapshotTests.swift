@@ -100,11 +100,12 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertNil(QueueProfilePortrait(subject: "b", userID: "b", hasImage: true, imageURL: ""))
 
         let portrait = makeDeterministicHeroImage(size: CGSize(width: 40, height: 40))
-        RemoteImageCache.shared.seedMemoryCache(portrait, for: first.url, maxPixelSize: 96)
         for trait in multiTraitMatrix {
-            let photo = try renderSwiftUIView(QueueProfileLabel(portrait: first).labelStyle(.iconOnly), minHeight: 44, trait: trait)
+            let photo = try renderSwiftUIView(QueueProfileLabel(portrait: first, load: { _ in portrait }).labelStyle(.iconOnly), minHeight: 44, trait: trait)
             let fallback = try renderSwiftUIView(QueueProfileLabel(portrait: nil).labelStyle(.iconOnly), minHeight: 44, trait: trait)
-            XCTAssertNotEqual(photo.pngData(), fallback.pngData(), trait.suffix)
+            let failed = try renderSwiftUIView(QueueProfileLabel(portrait: second, load: { _ in nil }).labelStyle(.iconOnly), minHeight: 44, trait: trait)
+            XCTAssertNotEqual(try XCTUnwrap(photo.pngData()), try XCTUnwrap(fallback.pngData()), trait.suffix)
+            XCTAssertEqual(try XCTUnwrap(failed.pngData()), try XCTUnwrap(fallback.pngData()), trait.suffix)
         }
     }
 
