@@ -59,7 +59,7 @@ public enum SpotlightClientError: Error, Equatable, Sendable {
 }
 
 /// A timeout is not cancellation. Associate late compensation with the exact submission, never a later write.
-struct SpotlightNativeWrites: Sendable {
+final class SpotlightNativeWrites: Sendable {
     private let latest = Mutex<[String: UUID]>([:])
 
     func submit(_ ticket: UUID, keys: [String], send: () -> Void) {
