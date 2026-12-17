@@ -35,6 +35,8 @@ public struct DiscoverView: View {
     @State private var feedbackToastMessage: String? = nil
     @State private var feedbackToastLease: LiveServicesManager.ProductReadLease?
     @State private var feedbackToastIsError: Bool = false
+    @State private var rotationLease: LiveServicesManager.ProductReadLease?
+    @State private var previousLeads: [String] = []
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -69,7 +71,14 @@ public struct DiscoverView: View {
 
     private var visibleTopPicks: [DiscoverCardItem] {
         let raw = Self.worthReadingCards(in: visibleLiveSections)
-        return raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        let eligible = raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        guard rotationLease == store.currentDiscoverLease, let last = previousLeads.last else { return eligible }
+        guard let index = eligible.firstIndex(where: { !previousLeads.contains($0.id) })
+                ?? eligible.firstIndex(where: { $0.id != last }), index > 0 else { return eligible }
+        var reordered = eligible
+        let lead = reordered.remove(at: index)
+        reordered.insert(lead, at: 0)
+        return reordered
     }
 
     private var visibleSecondarySections: [LiveDiscoverSectionModel] {
@@ -167,6 +176,11 @@ public struct DiscoverView: View {
                                     sectionSlug: "top_picks",
                                     cards: visibleTopPicks
                                 )
+                                #if DEBUG
+                                .onChange(of: visibleTopPicks.first?.title, initial: true) { _, title in
+                                    if let title { store.discoverRenderedLead?(title) }
+                                }
+                                #endif
                             }
 
                             // 2. Live Recommendation Sections (For You, Deep Reads, Quick Reads, Trending, Topics)
@@ -185,8 +199,24 @@ public struct DiscoverView: View {
                 }
                 .padding(.top, DesignTokens.Spacing.sm)
                 .padding(.bottom, 112)
+                #if DEBUG
+                .background {
+                    if let receive = store.discoverRefreshActionObserved {
+                        DiscoverRefreshActionWitness(receive: receive)
+                    }
+                }
+                #endif
             }
             .refreshable {
+                guard let lease, lease == store.currentDiscoverLease else { return }
+                let previousLead = visibleTopPicks.first?.id
+                if rotationLease != lease {
+                    rotationLease = lease
+                    previousLeads = []
+                }
+                if let previousLead {
+                    previousLeads = Array((previousLeads + [previousLead]).suffix(2))
+                }
                 failedCoverCardIDs.removeAll()
                 await store.fetchDiscoverFromCloud(forceRefresh: true)
                 guard !Task.isCancelled, lease == store.currentDiscoverLease else { return }
@@ -761,3 +791,19 @@ struct CurrentDiscoverPresentation<Waiting: View, Content: View>: View {
         .onDisappear { settled = false }
     }
 }
+
+#if DEBUG
+@MainActor
+private struct DiscoverRefreshActionWitness: View {
+    @Environment(\.refresh) private var refresh
+    let receive: (@escaping @MainActor () async -> Void) -> Void
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onAppear {
+                if let refresh { receive { await refresh() } }
+            }
+    }
+}
+#endif

@@ -146,6 +146,10 @@ public final class ReaderPodAppStore {
         }
     @ObservationIgnored var discoverRenderedCard: (@MainActor (String) -> Void)?
     @ObservationIgnored var discoverRenderedLoadError: (@MainActor (String) -> Void)?
+    #if DEBUG
+    @ObservationIgnored var discoverRenderedLead: (@MainActor (String) -> Void)?
+    @ObservationIgnored var discoverRefreshActionObserved: (@MainActor (@escaping @MainActor () async -> Void) -> Void)?
+    #endif
     var currentDiscoverLease: LiveServicesManager.ProductReadLease? { discoverLeaseSource() }
     var hasCurrentDiscoverFeedLease: Bool {
         discoverFeedLease != nil && discoverFeedLease == currentDiscoverLease

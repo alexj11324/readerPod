@@ -13,6 +13,9 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
         var finished: [String] = []
         var cards: [String] = []
         var errors: [String] = []
+        var leads: [String] = []
+        var forceRefreshValues: [Bool] = []
+        @ObservationIgnored var refresh: (@MainActor () async -> Void)?
         private var pending: [String: CheckedContinuation<LiveDiscoverFeedResponse?, Never>] = [:]
 
         func fetch(for subject: String) async -> LiveDiscoverFeedResponse? {
@@ -33,6 +36,55 @@ final class DiscoverFirstRenderSessionTests: XCTestCase {
 
     func testRealDiscoverViewKeepsBAndDoesNotDisplayLateAError() async throws {
         try await verifyLateA(returnsError: true)
+    }
+
+    func testMountedHomeRotatesEligibleLeadTwiceThroughItsRefreshAction() async throws {
+        let model = Fixture()
+        model.lease = .init(subject: "synthetic-b", session: "fixture-b", generation: 2)
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.discoverLeaseSource = { model.lease }
+        store.discoverRenderedLead = { model.leads.append($0) }
+        store.discoverRefreshActionObserved = { model.refresh = $0 }
+        let titles = ["eligible-first", "eligible-second", "eligible-third"]
+        let art = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        let cards = try titles.map { title in
+            let cover = try XCTUnwrap(URL(string: "http://127.0.0.1:9/" + title + ".png"))
+            RemoteImageCache.shared.seedMemoryCache(art, for: cover)
+            return LiveDiscoverCard(
+                catalogItemID: title, articleID: title, canonicalURL: "https://fixture.invalid/" + title,
+                title: title, summary: "Synthetic eligible, unread Discover card.",
+                sourceName: "Fixture", sourceDomain: "fixture.invalid", coverImageURL: cover.absoluteString
+            )
+        }
+        let fixed = LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "top_picks", title: "Worth Reading", cards: cards)
+        ])
+        store.discoverHomeTransport = { _, forceRefresh, lease in
+            XCTAssertEqual(lease, model.lease)
+            model.forceRefreshValues.append(forceRefresh)
+            // One fixed response: the fixture never rotates or replaces titles for the view.
+            return fixed
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = UIHostingController(rootView: DiscoverView(store: store))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await waitUntil { model.refresh != nil && model.leads.last == titles[0] }
+        let refresh = try XCTUnwrap(model.refresh)
+        await refresh()
+        try await waitUntil { model.leads.last == titles[1] }
+        await refresh()
+        try await waitUntil { model.leads.last == titles[2] }
+        XCTAssertEqual(model.forceRefreshValues, [false, true, true])
+        XCTAssertEqual(Set(model.leads), Set(titles))
+        XCTAssertEqual(store.liveDiscoverSections.first?.items.map(\.title), titles,
+                       "Rotation changes the presentation lead, not the backend eligibility or membership")
     }
 
     private func response(_ title: String) -> LiveDiscoverFeedResponse {
