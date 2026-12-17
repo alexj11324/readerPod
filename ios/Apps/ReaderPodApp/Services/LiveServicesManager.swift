@@ -806,12 +806,6 @@ public enum LiveServicesManager {
         return currentUserID == nil || currentUserID == pending.subject
     }
 
-    static func acknowledgeDeletionReceipt(_ outcome: AccountDeletionOutcome) {
-        guard let pending = try? loadErasureTicket(),
-              pending.requestID == outcome.receiptRequestID else { return }
-        SecItemDelete(erasureTicketKey as CFDictionary)
-    }
-
     private static var erasureURL: URL {
         let base = apiBaseURL.path.contains("/v1") ? apiBaseURL : apiBaseURL.appendingPathComponent("v1")
         return base.appendingPathComponent("sync").appendingPathComponent("account")
@@ -911,11 +905,8 @@ public enum LiveServicesManager {
             }
         }
         guard currentUserID == nil || currentUserID == lease.subject else { throw AccountActionError.notSignedIn }
-        try? await Clerk.shared.auth.signOut()
-        if Purchases.isConfigured { _ = try? await Purchases.shared.logOut() }
-        postHogDispatchQueue.async { PostHogSDK.shared.reset() }
-        reliabilityTelemetry.reset()
-        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        // Server completion does not grant authority over whichever local account
+        // happens to be active now. Preserve the scoped ticket for owned cleanup.
         return outcome(receipt, pending: pending)
     }
 

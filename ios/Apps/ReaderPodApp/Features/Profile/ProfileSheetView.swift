@@ -1183,14 +1183,13 @@ struct AccountSettingsView: View {
             defer { isDeletingAccount = false }
             do {
                 let outcome = try await LiveServicesManager.checkPendingAccountDeletion()
-                LiveServicesManager.acknowledgeDeletionReceipt(outcome)
                 // A signed-out receipt does not authorize wiping another local account's files.
                 if outcome.appleManualRevocationRequired {
                     activeInfoAlert = .appleRevocationGuidance
                 } else {
                     activeInfoAlert = .message(
                         title: "Account Deletion Confirmed",
-                        message: "ReaderPod verified that your account and its server data were deleted."
+                        message: "ReaderPod verified deletion on the server. Data on this device has not been verified removed."
                     )
                 }
             } catch {
@@ -1209,18 +1208,17 @@ struct AccountSettingsView: View {
                 Task { @MainActor in
                     defer { isDeletingAccount = false }
                     do {
-                        let owner = LiveServicesManager.currentUserID
                         let outcome = try await LiveServicesManager.deleteCurrentAccount()
-                        guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == owner else { return }
-                        userEmail = ""
-                        await store.signOut()
-                        guard LiveServicesManager.currentUserID == nil else { return }
-                        store.deleteAccountAndWipeLocalData()
+                        // The existing cache is not scoped to the receipt's owner.
+                        // Do not wipe it or discard the ticket while ownership is unresolved.
                         if outcome.appleManualRevocationRequired {
                             await waitForAlertTransitionIfNeeded(since: startedAt)
                             activeInfoAlert = .appleRevocationGuidance
                         } else {
-                            onAccountClosed()
+                            activeInfoAlert = .message(
+                                title: "Server Account Deleted",
+                                message: "ReaderPod verified deletion on the server. Data on this device has not been verified removed."
+                            )
                         }
                     } catch {
                         await waitForAlertTransitionIfNeeded(since: startedAt)
