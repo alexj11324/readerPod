@@ -793,7 +793,8 @@ def _import_pending() -> Status:
 
 
 def _reserve_library_origin_attempt(
-    user: UserProfile, idem_key: str, canonical_url: str, url_hash: str,
+    user: UserProfile, idem_key: str, canonical_url: str, url_hash: str, *,
+    trusted_body: bool = False, canonical_hash: str | None = None,
 ) -> LibraryOriginAttempt | Status:
     """One committed grant across gateways and Django, never held across publisher IO."""
     with transaction.atomic():
@@ -810,7 +811,18 @@ def _reserve_library_origin_attempt(
             item = LibraryItem.objects.select_related("article").filter(user=user, idempotency_key=idem_key).first()
             if item is not None and item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC:
                 return _import_state(409, "idempotency_key_conflict", "The import key belongs to a different import mode.")
-            return _import_receipt(item, prior.id) if item is not None else _import_pending()
+            if item is None:
+                return _import_pending()
+            if not trusted_body or not _can_repair_timeout(prior, item, canonical_url):
+                return _import_receipt(item, prior.id)
+        if trusted_body and canonical_hash is not None and canonical_hash != url_hash:
+            canonical_attempt = LibraryOriginAttempt.objects.filter(
+                user=user, url_hash=canonical_hash, item__isnull=True,
+            ).first()
+            if canonical_attempt is not None:
+                # A cache hit with an alias cannot jump ahead of an existing
+                # claimant for the actual canonical URL either.
+                return _unsettled_import_state(canonical_attempt)
         try:
             attempt, created = LibraryOriginAttempt.objects.get_or_create(
                 user=user, url_hash=url_hash, defaults={"idempotency_key": idem_key},
@@ -823,10 +835,34 @@ def _reserve_library_origin_attempt(
     if attempt.item_id:
         item = LibraryItem.objects.select_related("article").filter(pk=attempt.item_id, user=user).first()
         if item is not None:
+            # Only a settled same-key timeout may reuse its receipt without a
+            # grant header. A bare in-flight attempt never authorizes a writer.
+            if (
+                trusted_body and attempt.idempotency_key == idem_key and attempt.job is not None
+                and _can_repair_timeout(attempt.job, item, canonical_url)
+            ):
+                return attempt
             return _import_receipt(item, attempt.job_id)
+    return _unsettled_import_state(attempt)
+
+
+def _unsettled_import_state(attempt: LibraryOriginAttempt) -> Status:
     if (timezone.now() - attempt.created_at).total_seconds() >= 45:
         return _import_state(504, "import_result_unavailable", "The original import result is unavailable.")
     return _import_pending()
+
+
+def _can_repair_timeout(job: ImportJob, item: LibraryItem, canonical_url: str) -> bool:
+    return (
+        job.submitted_url == canonical_url
+        and job.status == ImportJob.Status.FAILED
+        and job.error_category == "TimeoutError"
+        and item.idempotency_key == job.idempotency_key
+        and item.import_status == LibraryItem.ImportStatus.FAILED
+        and item.article.canonical_url == canonical_url
+        and item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and item.article.source_type == CanonicalArticle.SourceType.WEB
+    )
 
 
 def _import_state_response(result: Status) -> JsonResponse:
@@ -914,15 +950,27 @@ def import_content_url(
     if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
         return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
 
-    if payload.preextracted_content is not None and _can_trust_preextracted_content(request):
-        # A supplied, authorized body may settle a previous timeout, but never
-        # receives implied permission to scrape the source if its write fails.
-        with transaction.atomic():
-            return _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash, edge_origin_owned=True)
-
-    reservation = _reserve_library_origin_attempt(user, idem_key, canonical_url, url_hash)
+    trusted_body = payload.preextracted_content is not None and _can_trust_preextracted_content(request)
+    reservation_hash = url_hash
+    if trusted_body and payload.original_url and _trusted_import_worker(request):
+        try:
+            _, reservation_hash = canonicalize_url(validate_safe_public_url(payload.original_url, resolve_dns=False))
+        except UnsafeURLError:
+            return _import_state(400, "invalid_url", "Invalid original import URL.")
+    reservation = _reserve_library_origin_attempt(
+        user, idem_key, canonical_url, reservation_hash, trusted_body=trusted_body, canonical_hash=url_hash,
+    )
     if isinstance(reservation, Status):
         return _import_state_response(reservation) if reservation.status_code == 503 else reservation
+    if trusted_body:
+        # An authenticated body can fill a new or previously settled matching
+        # attempt only. It cannot start source acquisition or supersede a grant.
+        with transaction.atomic():
+            attempt = LibraryOriginAttempt.objects.select_for_update().get(pk=reservation.pk)
+            result = _finish_import_content(
+                request, payload, user, idem_key, canonical_url, url_hash, edge_origin_owned=True,
+            )
+            return _record_library_origin_receipt(attempt, result)
     result = _finish_import_content(request, payload, user, idem_key, canonical_url, url_hash)
     return _record_library_origin_receipt(reservation, result)
 
@@ -978,14 +1026,7 @@ def _finish_import_content(
                     return _import_state(409, "idempotency_key_conflict", "The import key belongs to a different import mode.")
                 preextracted = payload.preextracted_content
                 if (
-                    existing_job.submitted_url == canonical_url
-                    and existing_job.status == ImportJob.Status.FAILED
-                    and existing_job.error_category == "TimeoutError"
-                    and existing_item.idempotency_key == idem_key
-                    and existing_item.import_status == LibraryItem.ImportStatus.FAILED
-                    and existing_item.article.canonical_url == canonical_url
-                    and existing_item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
-                    and existing_item.article.source_type == CanonicalArticle.SourceType.WEB
+                    _can_repair_timeout(existing_job, existing_item, canonical_url)
                     and payload.saved_via != LibraryItem.SavedVia.AUTHORIZED_WEB
                     and preextracted is not None
                     and preextracted.access_state == CanonicalArticle.AccessState.PUBLIC_FULL

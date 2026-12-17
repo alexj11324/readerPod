@@ -1698,3 +1698,83 @@ def test_edge_and_direct_public_import_share_origin_grant(auth_client, users, mo
     assert LibraryOriginAttempt.objects.filter(user=users["alice"]).count() == 1
     assert ImportJob.objects.filter(user=users["alice"]).count() == 1
     assert LibraryItem.objects.filter(user=users["alice"]).count() == 1
+
+
+@pytest.mark.django_db
+def test_trusted_body_without_grant_cannot_hijack_pending_origin(auth_client, users, monkeypatch):
+    secret = "synthetic-trusted-body-secret"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", secret)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    url = "https://example.org/synthetic/original-claim"
+    other_url = "https://example.org/synthetic/wrong-claim"
+    key = "synthetic-trusted-hijack-owner"
+    headers = _headers("tok-alice", HTTP_X_WORKER_SECRET=secret, HTTP_IDEMPOTENCY_KEY=key)
+    owner = auth_client.post(
+        "/v1/library/imports/origin-attempt", {"url": url, "saved_via": "manual"},
+        content_type="application/json", **headers,
+    )
+    assert owner.status_code == 201
+    owner_attempt = owner.json()["attempt_id"]
+    body = {"url": url, "saved_via": "manual", "preextracted_content": {
+        "access_state": "public_full",
+        "blocks": [{"block_type": "paragraph", "plain_text": "Successful result from the admitted synthetic request."}],
+    }}
+    conflicting = auth_client.post(
+        "/v1/library/imports", {**body, "url": other_url}, content_type="application/json", **headers,
+    )
+    assert conflicting.status_code == 409
+    for client_key in (key, "synthetic-trusted-different-key"):
+        waiter_headers = {**headers, "HTTP_IDEMPOTENCY_KEY": client_key}
+        waiting = auth_client.post("/v1/library/imports", body, content_type="application/json", **waiter_headers)
+        assert waiting.status_code == 503
+        assert waiting["Retry-After"] == "3"
+    alias_waiting = auth_client.post(
+        "/v1/library/imports", {**body, "original_url": other_url}, content_type="application/json",
+        **{**headers, "HTTP_IDEMPOTENCY_KEY": "synthetic-do-not-bypass-canonical"},
+    )
+    assert alias_waiting.status_code == 503
+    assert not ImportJob.objects.filter(user=users["alice"]).exists()
+    assert not LibraryItem.objects.filter(user=users["alice"]).exists()
+    assert list(LibraryOriginAttempt.objects.filter(user=users["alice"]).values_list("idempotency_key", flat=True)) == [key]
+
+    completed = auth_client.post(
+        "/v1/library/imports", body, content_type="application/json",
+        HTTP_X_READERPOD_EDGE_ORIGIN_ATTEMPT=owner_attempt, **headers,
+    )
+    assert completed.status_code == 201
+    correct = completed.json()
+    assert correct["library_item"]["import_status"] == "ready"
+    assert ImportJob.objects.filter(user=users["alice"]).count() == 1
+    assert LibraryItem.objects.filter(user=users["alice"]).count() == 1
+    content = auth_client.get(
+        f'/v1/library/items/{correct["library_item"]["id"]}/content', **_headers("tok-alice"),
+    )
+    assert content.status_code == 200
+    assert content.json()["blocks"][0]["plain_text"] == body["preextracted_content"]["blocks"][0]["plain_text"]
+
+
+@pytest.mark.django_db
+def test_trusted_body_first_binds_submitted_alias_and_replays_receipt(auth_client, users, monkeypatch):
+    secret = "synthetic-trusted-cache-secret"
+    monkeypatch.setenv("WORKER_SHARED_SECRET", secret)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    raw = "https://example.org/synthetic/submitted-url"
+    final = "https://example.org/synthetic/resolved-url"
+    first = auth_client.post(
+        "/v1/library/imports",
+        {"url": final, "original_url": raw, "saved_via": "manual", "preextracted_content": {
+            "access_state": "public_full",
+            "blocks": [{"block_type": "paragraph", "plain_text": "Verified cached body for a synthetic resolved article."}],
+        }},
+        content_type="application/json",
+        **_headers("tok-alice", HTTP_X_WORKER_SECRET=secret, HTTP_IDEMPOTENCY_KEY="synthetic-cache-first"),
+    )
+    assert first.status_code == 201
+    competing = auth_client.post(
+        "/v1/library/imports/origin-attempt", {"url": raw, "saved_via": "manual"}, content_type="application/json",
+        **_headers("tok-alice", HTTP_X_WORKER_SECRET=secret, HTTP_IDEMPOTENCY_KEY="synthetic-cache-later"),
+    )
+    assert competing.status_code == 200
+    assert competing.json()["import_job_id"] == first.json()["import_job_id"]
+    assert competing.json()["library_item"]["id"] == first.json()["library_item"]["id"]
+    assert LibraryOriginAttempt.objects.filter(user=users["alice"]).count() == 1

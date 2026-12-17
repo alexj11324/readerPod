@@ -140,7 +140,11 @@ test("current authority gates guest, signed and overlaid cards and reserve, not 
 test("trusted public prose is never copied, re-fetched or admitted as a new visit after withdrawal",async t => {
   const f = mounted(t);
   const url = f.items[0].canonical_url;
-  assert.equal((await f.save(url)).status,201);
+  const saved = await f.request("library/imports", {...bearer,"Idempotency-Key":"approval-only"}, {
+    url, saved_via:"manual", original_url:"https://different.example.org/fictional",
+  });
+  assert.equal(saved.status,201);
+  assert.equal(f.copies[0].original_url,url,"the no-grant cached save binds the submitted URL, not client provenance");
   assert.equal(f.copies[0].preextracted_content.blocks.length,3);
   assert.equal((await f.event(url)).status,202);
   for (const context of ["discover","reader","import",undefined]) {

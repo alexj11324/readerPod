@@ -74,6 +74,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
         },
         body: JSON.stringify({
           url: "https://example-journal.org/essays/edge-ssot",
+          original_url: "https://different.example.org/spoofed",
           saved_via: "manual",
           tags: ["architecture"],
           preextracted_content: {
@@ -97,6 +98,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       assert.equal(forwarded.idempotencyKey, "idem-edge-ssot-01");
       assert.equal(forwarded.auth, "Bearer clerk-user-jwt");
       assert.deepEqual(forwarded.body.tags, ["architecture"]);
+      assert.equal(forwarded.body.original_url, "https://example-journal.org/essays/edge-ssot");
 
       const pre = forwarded.body.preextracted_content;
       assert.ok(pre, "Forwarded request must include Edge preextracted_content");

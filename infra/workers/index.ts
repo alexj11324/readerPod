@@ -1070,7 +1070,11 @@ export async function handleLibraryImportWithEdgeSSOT(
     if (mustUseEdge && !originAttempt && !parsedBody.preextracted_content) {
       return Response.json({ code: "import_unavailable" }, { status: 503 });
     }
-    if (originAttempt) parsedBody.original_url = rawUrl;
+    if (originAttempt || (mustUseEdge && parsedBody.preextracted_content)) {
+      // For an internal extraction/cache result, bind the claim to the URL we
+      // actually received, never to caller-supplied provenance.
+      parsedBody.original_url = rawUrl;
+    }
     return fetchDjangoContainer(
       env,
       buildContainerForwardRequest(request, {
