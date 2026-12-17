@@ -41,7 +41,7 @@ public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
         case .topPicks: return "Curated long-form essays from our editors"
         case .forYou: return "Matched to your reading topics and saved authors"
         case .becauseYouRead: return "Connected to articles you recently read"
-        case .trending: return "External hotlists and verified reader activity"
+        case .trending: return "Widely read right now"
         case .favoriteAuthors: return "Recent essays from writers you follow"
         case .timelessClassics: return "Enduring essays worth revisiting"
         }
