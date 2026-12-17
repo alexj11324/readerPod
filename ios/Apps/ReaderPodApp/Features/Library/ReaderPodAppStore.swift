@@ -2780,6 +2780,9 @@ public final class ReaderPodAppStore {
         let previousRatio = current.progressRatio
         let maxAllowedRatio = canComplete ? 1.0 : 0.85
         let clamped = min(max(ratio, 0), maxAllowedRatio)
+        if current.progressLocatorID == locatorID && abs(previousRatio - clamped) < 0.001 {
+            return
+        }
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
         if clamped > previousRatio || (clamped > 0 && lastReadTimestamps[itemID] == nil) {
