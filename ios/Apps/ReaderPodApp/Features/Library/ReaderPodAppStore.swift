@@ -137,8 +137,18 @@ public final class ReaderPodAppStore {
     public var liveDiscoverSections: [LiveDiscoverSectionModel] = []
     private var discoverFeedRequestID: UUID?
     private var discoverFeedLease: LiveServicesManager.ProductReadLease?
+    @ObservationIgnored var discoverLeaseSource: @MainActor () -> LiveServicesManager.ProductReadLease? = {
+        LiveServicesManager.productReadLease
+    }
+    @ObservationIgnored var discoverHomeTransport:
+        @MainActor ([String], Bool, LiveServicesManager.ProductReadLease) async -> LiveDiscoverFeedResponse? = {
+            await LiveDiscoverService.shared.fetchFeed(topics: $0, forceRefresh: $1, expectedLease: $2)
+        }
+    @ObservationIgnored var discoverRenderedCard: (@MainActor (String) -> Void)?
+    @ObservationIgnored var discoverRenderedLoadError: (@MainActor (String) -> Void)?
+    var currentDiscoverLease: LiveServicesManager.ProductReadLease? { discoverLeaseSource() }
     var hasCurrentDiscoverFeedLease: Bool {
-        discoverFeedLease != nil && discoverFeedLease == LiveServicesManager.productReadLease
+        discoverFeedLease != nil && discoverFeedLease == currentDiscoverLease
     }
     public var discoverRankingEngine: String? = nil
     public var isLoadingDiscover: Bool = false
@@ -873,7 +883,7 @@ public final class ReaderPodAppStore {
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
         let requestID = UUID()
         discoverFeedRequestID = requestID
-        let lease = LiveServicesManager.productReadLease
+        let lease = currentDiscoverLease
         discoverFeedLease = lease
         // Cached cards cannot attest the signed account's current completions.
         liveDiscoverSections = []
@@ -885,10 +895,8 @@ public final class ReaderPodAppStore {
             if discoverFeedRequestID == requestID { isLoadingDiscover = false }
         }
 
-        let response = await LiveDiscoverService.shared.fetchFeed(
-            topics: preferredDiscoverTopics(), forceRefresh: forceRefresh, expectedLease: lease
-        )
-        let currentLease = LiveServicesManager.productReadLease
+        let response = await discoverHomeTransport(preferredDiscoverTopics(), forceRefresh, lease)
+        let currentLease = currentDiscoverLease
         guard discoverFeedRequestID == requestID, currentLease == lease, !Task.isCancelled else { return }
         if let liveResponse = LiveDiscoverService.feedForCurrentLease(response, expected: lease, current: currentLease) {
             applyLiveDiscoverResponse(liveResponse)
