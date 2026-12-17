@@ -28,6 +28,7 @@ public struct ProfileSheetView: View {
 
     @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
+    @State private var isAnalyticsEnabled: Bool = LiveServicesManager.isTelemetryEnabled
 
     public init(store: ReaderPodAppStore) { self.store = store }
 
@@ -134,7 +135,37 @@ public struct ProfileSheetView: View {
                     }
                 }
 
-                // Section 4: Support & Share
+                // Section 4: Privacy
+                Section {
+                    Toggle(
+                        isOn: Binding(
+                            get: { isAnalyticsEnabled },
+                            set: { newValue in
+                                isAnalyticsEnabled = newValue
+                                LiveServicesManager.setTelemetryEnabled(newValue)
+                            }
+                        )
+                    ) {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            Image(systemName: "hand.raised")
+                                .font(.body)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                .frame(width: 24, alignment: .center)
+                                .accessibilityHidden(true)
+
+                            Text("Share Usage Analytics")
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.privacy.analytics")
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("Share product usage analytics and crash diagnostics to help improve ReaderPod. Your saved articles, highlights, and notes are never included.")
+                }
+
+                // Section 5: Support & Share
                 Section {
                     Button { activeNestedSheet = .feedback } label: {
                         ProfileSettingsRow(icon: "text.bubble", title: "Help & Feedback")
@@ -208,6 +239,7 @@ public struct ProfileSheetView: View {
             }
             .onAppear {
                 store.reconcileAuthenticationState()
+                isAnalyticsEnabled = LiveServicesManager.isTelemetryEnabled
                 if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !liveEmail.isEmpty, userEmail != liveEmail {
                     userEmail = liveEmail
@@ -480,12 +512,16 @@ struct AccountSettingsView: View {
 
         var id: String { rawValue }
         var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
-        var message: String {
+        func message(isSignedInWithApple: Bool) -> String {
             switch self {
             case .signOut:
                 "You can sign back in anytime to access your library and highlights."
             case .deleteAccount:
-                "This permanently deletes your ReaderPod account and data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+                if isSignedInWithApple {
+                    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone."
+                } else {
+                    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+                }
             }
         }
     }
@@ -520,6 +556,14 @@ struct AccountSettingsView: View {
     }
 
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
+    private var isDataExportEnabled: Bool { LiveServicesManager.isFeatureEnabled(.dataExportEnabled) }
+    private var isSignedInWithApple: Bool { authProviderCaption == "Signed in with Apple" }
+
+    private var deleteAccountFooterText: String {
+        let base = "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription."
+        guard isSignedInWithApple else { return base }
+        return "\(base) To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple."
+    }
 
     private var displayedEmail: String {
         guard isSignedIn else { return "Not signed in" }
@@ -577,33 +621,39 @@ struct AccountSettingsView: View {
                     .listRowBackground(Color.clear)
             }
 
-            Section {
-                if isSignedIn {
-                    Button {
-                        pendingEmailInput = ""
-                        isPresentingChangeEmailAlert = true
-                    } label: {
-                        SettingsActionRow(
-                            icon: "envelope",
-                            title: isSendingEmailCode
-                                ? "Sending Verification Code…"
-                                : (isVerifyingEmailCode ? "Verifying Email…" : "Change Email"),
-                            isLoading: isSendingEmailCode || isVerifyingEmailCode
-                        )
+            if isSignedIn || isDataExportEnabled {
+                Section {
+                    if isSignedIn {
+                        Button {
+                            pendingEmailInput = ""
+                            isPresentingChangeEmailAlert = true
+                        } label: {
+                            SettingsActionRow(
+                                icon: "envelope",
+                                title: isSendingEmailCode
+                                    ? "Sending Verification Code…"
+                                    : (isVerifyingEmailCode ? "Verifying Email…" : "Change Email"),
+                                isLoading: isSendingEmailCode || isVerifyingEmailCode
+                            )
+                        }
+                        .disabled(isSendingEmailCode || isVerifyingEmailCode)
                     }
-                    .disabled(isSendingEmailCode || isVerifyingEmailCode)
-                }
 
-                Button {
-                    isPresentingExportSheet = true
-                } label: {
-                    SettingsActionRow(
-                        icon: "square.and.arrow.up",
-                        title: "Export Data"
-                    )
+                    if isDataExportEnabled {
+                        Button {
+                            isPresentingExportSheet = true
+                        } label: {
+                            SettingsActionRow(
+                                icon: "square.and.arrow.up",
+                                title: "Export Data"
+                            )
+                        }
+                    }
+                } footer: {
+                    if isDataExportEnabled {
+                        Text("Download a copy of your saved articles, highlights, notes, and followed feeds.")
+                    }
                 }
-            } footer: {
-                Text("Download a copy of your saved articles, highlights, and notes.")
             }
 
             if isSignedIn {
@@ -634,7 +684,7 @@ struct AccountSettingsView: View {
                     }
                     .disabled(isDeletingAccount || isSigningOut)
                 } footer: {
-                    Text("Permanently deletes your ReaderPod account and data. Deleting your account does not cancel an active App Store subscription.")
+                    Text(deleteAccountFooterText)
                 }
             } else {
                 Section {
@@ -679,7 +729,7 @@ struct AccountSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { confirmation in
-            Text(confirmation.message)
+            Text(confirmation.message(isSignedInWithApple: isSignedInWithApple))
         }
         .alert(
             activeInfoAlert?.title ?? "",
