@@ -50,24 +50,180 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     // MARK: - Long-Form Reader Scroll & Deceleration Hitch Performance
 
+    private enum ReaderBenchmarkGesture: String { case slow, fast }
+    private enum ReaderBenchmarkMode: String { case original, bilingual }
+
     @MainActor
     func testReaderScrollAndDecelerationPerformance() throws {
-        let app = XCUIApplication()
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
-        app.launch()
+        // The Release app ignores DEBUG acceptance routes.
+        let environment = ProcessInfo.processInfo.environment
+        guard let title = environment["READERPOD_PERF_QUEUE_TITLE"], !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let bodyMarker = environment["READERPOD_PERF_BODY"], !bodyMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let revealedMarker = environment["READERPOD_PERF_REVEALED_BODY"],
+              !revealedMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !revealedMarker.contains(bodyMarker), !bodyMarker.contains(revealedMarker) else {
+            XCTFail("Provision distinct starting and below-fold prose markers for the synthetic Release Reader fixture.")
+            return
+        }
 
-        let scrollContainer = resolveScrollContainer(in: app)
-        XCTAssertTrue(scrollContainer.waitForExistence(timeout: 8), "Reader scroll container must exist before measuring scroll hitches.")
+        guard let gestureName = environment["READERPOD_PERF_GESTURE"],
+              let gesture = ReaderBenchmarkGesture(rawValue: gestureName) else {
+            XCTFail("Select an explicit slow or fast Reader gesture before launch.")
+            return
+        }
+
+        guard let modeName = environment["READERPOD_PERF_MODE"],
+              let mode = ReaderBenchmarkMode(rawValue: modeName),
+              let translatedMarker = environment["READERPOD_PERF_TRANSLATED_BODY"],
+              !translatedMarker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !translatedMarker.contains(bodyMarker), !bodyMarker.contains(translatedMarker),
+              !translatedMarker.contains(revealedMarker), !revealedMarker.contains(translatedMarker) else {
+            XCTFail("Specify the actual reading mode and distinct adjacent translated prose sentinel.")
+            return
+        }
+
+        let app = XCUIApplication()
+        app.launch()
+        let queuePicker = app.segmentedControls["queue.segment.picker"].firstMatch
+        if !queuePicker.exists {
+            let queue = app.tabBars.buttons["Queue"].firstMatch
+            guard queue.waitForExistence(timeout: 8), queue.isHittable else {
+                XCTFail("Expected the regular signed-in Queue.")
+                return
+            }
+            queue.tap()
+        }
+        XCTAssertTrue(queuePicker.waitForExistence(timeout: 8), "Expected the regular signed-in Queue.")
+        let rows = app.descendants(matching: .any).matching(identifier: "queue.article.row").matching(
+            NSPredicate(format: "label CONTAINS %@", title)
+        )
+        guard rows.firstMatch.waitForExistence(timeout: 8), rows.count == 1, rows.firstMatch.isHittable else {
+            XCTFail("Expected one hittable synthetic article in Queue.")
+            return
+        }
+        rows.firstMatch.tap()
+
+        let readers = app.scrollViews.matching(identifier: "reader.article.scroll")
+        let reader = readers.firstMatch
+        guard reader.waitForExistence(timeout: 8), readers.count == 1, reader.isHittable else {
+            XCTFail("Expected the actual Reader article scroll surface.")
+            return
+        }
+        func readerMarkers(for marker: String) -> (XCUIElement, XCUIElement) {
+            let prose = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", marker, marker)
+            return (reader.staticTexts.matching(prose).firstMatch, reader.textViews.matching(prose).firstMatch)
+        }
+        let (staticMarker, textMarker) = readerMarkers(for: bodyMarker)
+        let (belowStaticMarker, belowTextMarker) = readerMarkers(for: revealedMarker)
+        let (translatedStaticMarker, translatedTextMarker) = readerMarkers(for: translatedMarker)
+        let window = app.frame
+        let viewport = reader.frame.intersection(window.insetBy(dx: 4, dy: 88))
+        guard !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty,
+              viewport.width >= 80, viewport.height >= 120 else {
+            XCTFail("Expected a finite Reader viewport.")
+            return
+        }
+        func visibleFrame(_ marker: XCUIElement) -> CGRect? {
+            guard marker.exists else { return nil }
+            let frame = marker.frame
+            guard !frame.isNull, !frame.isInfinite, !frame.isEmpty else { return nil }
+            let visible = viewport.intersection(frame)
+            guard !visible.isNull, visible.width >= min(frame.width, 64),
+                  visible.height >= min(frame.height, 24) else { return nil }
+            return frame
+        }
+        let marker: XCUIElement
+        if staticMarker.waitForExistence(timeout: 4), visibleFrame(staticMarker) != nil {
+            marker = staticMarker
+        } else if textMarker.waitForExistence(timeout: 4), visibleFrame(textMarker) != nil {
+            marker = textMarker
+        } else {
+            XCTFail("Expected the rendered synthetic article text before measuring.")
+            return
+        }
+        guard let initial = visibleFrame(marker),
+              visibleFrame(belowStaticMarker) == nil, visibleFrame(belowTextMarker) == nil else {
+            XCTFail("Expected visible starting prose and a separate marker below the Reader viewport.")
+            return
+        }
+
+        let translationIsVisible = visibleFrame(translatedStaticMarker) != nil
+            || visibleFrame(translatedTextMarker) != nil
+        guard translationIsVisible == (mode == .bilingual) else {
+            XCTFail("Rendered Reader prose does not match the declared Original/Bilingual fixture.")
+            return
+        }
+
+        @MainActor func scrollReader(up: Bool) {
+            switch gesture {
+            case .fast:
+                if up { reader.swipeUp(velocity: .fast) } else { reader.swipeDown(velocity: .fast) }
+            case .slow:
+                // The two endpoints stay inside the proven Reader viewport.
+                // This drives the finger-down phase, not a custom scroll jump.
+                let offset = viewport.height * 0.22
+                let startY = viewport.midY + (up ? offset : -offset)
+                let endY = viewport.midY + (up ? -offset : offset)
+                let origin = app.coordinate(withNormalizedOffset: .zero)
+                let x = viewport.midX - window.minX
+                let originPoint = origin.withOffset(CGVector(dx: x, dy: startY - window.minY))
+                let destination = origin.withOffset(CGVector(dx: x, dy: endY - window.minY))
+                originPoint.press(forDuration: 0.05, thenDragTo: destination,
+                                  withVelocity: .slow, thenHoldForDuration: 0.08)
+            }
+        }
+
+        // Selectable prose need not have a native tap target. Establish its
+        // actual movement before recording hitch metrics, not inside them.
+        scrollReader(up: true)
+        let displaced = visibleFrame(marker).map { initial.midY - $0.midY > 24 } ?? false
+        if !displaced {
+            let revealed = (belowStaticMarker.waitForExistence(timeout: 2) && visibleFrame(belowStaticMarker) != nil)
+                || (belowTextMarker.waitForExistence(timeout: 2) && visibleFrame(belowTextMarker) != nil)
+            guard revealed else {
+                XCTFail("No displaced starting prose or newly visible below-fold prose after the Reader gesture.")
+                return
+            }
+        }
+        guard reader.exists, reader.isHittable else {
+            XCTFail("The article Reader left the foreground during the gesture.")
+            return
+        }
+        scrollReader(up: false)
+        func isAtMeasurementStart() -> Bool {
+            guard reader.exists, reader.isHittable, let start = visibleFrame(marker),
+                  abs(start.midY - initial.midY) <= 12,
+                  visibleFrame(belowStaticMarker) == nil, visibleFrame(belowTextMarker) == nil else {
+                return false
+            }
+            let translated = visibleFrame(translatedStaticMarker) != nil
+                || visibleFrame(translatedTextMarker) != nil
+            return translated == (mode == .bilingual)
+        }
+        guard marker.waitForExistence(timeout: 8), isAtMeasurementStart() else {
+            XCTFail("The synthetic fixture could not return to the same section and mode.")
+            return
+        }
 
         let options = XCTMeasureOptions()
-        options.iterationCount = 3
+        options.iterationCount = 5
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        var fixtureRemainedValid = true
 
         measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             MainActor.assumeIsolated {
-                scrollContainer.swipeUp(velocity: .fast)
-                scrollContainer.swipeDown(velocity: .fast)
+                let canMeasure = fixtureRemainedValid && isAtMeasurementStart()
+                fixtureRemainedValid = canMeasure
+                startMeasuring()
+                if canMeasure {
+                    scrollReader(up: true)
+                    scrollReader(up: false)
+                }
+                stopMeasuring()
             }
         }
+        XCTAssertTrue(fixtureRemainedValid,
+                      "Reader start position or rendered mode drifted; discard this performance result.")
     }
 
     // MARK: - Reader -> Author Push & Interactive Swipe-Back Navigation Hitch Performance
