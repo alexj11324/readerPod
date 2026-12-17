@@ -620,7 +620,7 @@ public struct FullAudioPlayerSheet: View {
 
                             Spacer()
 
-                            // 2. Voice Orb Picker (Fish Audio / Xiaomi MiMo / Edge TTS) — hidden for direct podcast streams
+                            // 2. Voice Orb Picker (filtered by live catalog flags) — hidden for direct podcast streams
                             if !controller.isPlayingRemoteStream {
                                 Button {
                                     isPresentingVoicePicker = true
@@ -752,18 +752,6 @@ public struct FullAudioPlayerSheet: View {
     private func coverArtTopBar(for item: LibraryItemViewModel) -> some View {
         HStack {
             collapsePlayerButton
-
-            Spacer(minLength: DesignTokens.Spacing.sm)
-
-            if controller.isOfflinePreviewFallback && !controller.isPlayingRemoteStream {
-                Label("Device Voice", systemImage: "waveform")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(secondaryInk)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.vertical, DesignTokens.Spacing.xs)
-                    .background(primaryInk.opacity(0.12), in: Capsule())
-                    .accessibilityLabel("Using device voice")
-            }
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 

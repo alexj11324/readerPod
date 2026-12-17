@@ -861,11 +861,11 @@ public struct TranscriptReaderView: View {
                 activeAlert = .authRequired("Your session expired. Please sign in to transcribe audio.")
             case .audioTooLong:
                 activeAlert = .untranscribable(
-                    "This recording exceeds Fish Audio's 60-minute single-file limit."
+                    "This recording exceeds the 60-minute single-file transcription limit."
                 )
             case .requestTooLarge:
                 activeAlert = .untranscribable(
-                    "This audio file exceeds Fish Audio's 60 MB single-file limit."
+                    "This audio file exceeds the 60 MB single-file transcription limit."
                 )
             case .invalidAudio:
                 activeAlert = .sttFailed(

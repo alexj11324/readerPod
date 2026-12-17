@@ -1,5 +1,6 @@
 import os
 import secrets
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -9,13 +10,17 @@ from django.http import HttpResponse
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.accounts.auth import ExistingClerkBearerAuth
+from apps.accounts.auth import ClerkBearerAuth, ExistingClerkBearerAuth, _clerk_identity
 from apps.accounts.models import UserProfile
-from apps.sync.models import ExportJob
+from apps.sync.models import ErasureRequest, ExportJob
 from apps.sync.service import (
     REQUIRED_CONFIRMATION_PHRASE,
+    ClerkDeletionFailedError,
+    ClerkErasureUnavailableError,
     RecentHistoryChanged,
     create_and_build_export,
+    execute_verified_account_erasure,
+    get_erasure_status_for_owner,
     get_or_create_entitlement,
     get_sync_snapshot,
     process_revenuecat_webhook,
@@ -23,6 +28,7 @@ from apps.sync.service import (
     push_sync_mutations,
     search_user_library,
     serialize_entitlement,
+    serialize_erasure_status,
     serialize_export_job,
 )
 
@@ -185,6 +191,82 @@ class ExportJobSchema(Schema):
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
     recent_auth_token: str | None = None
+
+
+class ErasureAuditReceiptSchema(Schema):
+    receipt_id: UUID
+    user_id_sha256: str
+    pg_rows_deleted: dict[str, int]
+    deleted_r2_prefixes: list[str]
+    r2_objects_deleted: int
+    r2_verified_empty: bool
+    clerk_deleted: bool
+    completed_at: datetime
+
+
+class ErasureRequestStatusSchema(Schema):
+    job_id: UUID
+    status: Literal[
+        "pending",
+        "purging_pg",
+        "purging_r2",
+        "verifying_r2",
+        "deleting_clerk",
+        "completed",
+        "failed",
+    ]
+    receipt_token: str | None = None
+    requested_at: datetime
+    receipt: ErasureAuditReceiptSchema | None = None
+
+
+@dataclass(frozen=True)
+class ErasureStatusPrincipal:
+    clerk_user_id: str
+    user_id: UUID | None = None
+
+
+class ErasureStatusClerkBearerAuth(ClerkBearerAuth):
+    """Authenticate an active or already-erased owner for read-only erasure status lookup.
+
+    Never auto-provisions a UserProfile and never accepts unauthenticated query tokens.
+    """
+
+    def _resolve_erasure_principal(self, subject: str) -> ErasureStatusPrincipal | None:
+        profile = UserProfile.objects.filter(clerk_user_id=subject).first()
+        if profile is not None:
+            return ErasureStatusPrincipal(
+                clerk_user_id=profile.clerk_user_id,
+                user_id=profile.id,
+            )
+        erasure_req = ErasureRequest.objects.filter(clerk_user_id=subject).first()
+        if erasure_req is not None:
+            return ErasureStatusPrincipal(
+                clerk_user_id=subject,
+                user_id=erasure_req.user_id,
+            )
+        return None
+
+    def __call__(self, request: Any) -> ErasureStatusPrincipal | None:
+        subject = self._verified_worker_subject(request)
+        if subject is not None:
+            return self._resolve_erasure_principal(subject)
+        return super().__call__(request)
+
+    def authenticate(self, request: Any, token: str) -> ErasureStatusPrincipal | None:
+        subject = self._verified_worker_subject(request)
+        if subject is not None:
+            return self._resolve_erasure_principal(subject)
+        profile = super().authenticate(request, token)
+        if isinstance(profile, UserProfile):
+            return ErasureStatusPrincipal(
+                clerk_user_id=profile.clerk_user_id,
+                user_id=profile.id,
+            )
+        identity = _clerk_identity(token, enrollment=True)
+        if identity is None:
+            return None
+        return self._resolve_erasure_principal(identity[0])
 
 
 def _get_current_user(request: Any) -> UserProfile:
@@ -378,22 +460,20 @@ def get_personal_data_export(request: Any, job_id: UUID):
     return Status(200, ExportJobSchema(**serialize_export_job(job)))
 
 
-def _account_erasure_unavailable(response: HttpResponse):
+def _set_private_no_store(response: HttpResponse) -> None:
     response["Cache-Control"] = "private, no-store"
     response["Vary"] = "Authorization"
-    return Status(
-        503,
-        ErrorResponseSchema(
-            error_code="account_erasure_unavailable",
-            message="Account deletion is currently unavailable. Your request did not start.",
-        ),
-    )
 
 
 @router.post(
     "/account/erasure-requests",
     auth=ExistingClerkBearerAuth(),
-    response={400: ErrorResponseSchema, 503: ErrorResponseSchema},
+    response={
+        202: ErasureRequestStatusSchema,
+        400: ErrorResponseSchema,
+        502: ErrorResponseSchema,
+        503: ErrorResponseSchema,
+    },
     operation_id="requestPermanentAccountErasure",
 )
 def request_permanent_account_erasure(
@@ -401,10 +481,9 @@ def request_permanent_account_erasure(
     payload: CreateErasureRequestSchema,
     response: HttpResponse,
 ):
-    _get_current_user(request)
+    _set_private_no_store(response)
+    user = _get_current_user(request)
     if payload.confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
-        response["Cache-Control"] = "private, no-store"
-        response["Vary"] = "Authorization"
         return Status(
             400,
             ErrorResponseSchema(
@@ -412,15 +491,42 @@ def request_permanent_account_erasure(
                 message="Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.",
             ),
         )
-    # Never delete data or fabricate a completion receipt before verified Clerk/Apple
-    # identity deletion and signed iOS release acceptance are wired (#336).
-    return _account_erasure_unavailable(response)
+    try:
+        erasure_req, receipt = execute_verified_account_erasure(
+            user=user,
+            confirmation_phrase=payload.confirmation_phrase,
+        )
+    except ValueError as exc:
+        return Status(
+            400,
+            ErrorResponseSchema(error_code="invalid_erasure_request", message=str(exc)),
+        )
+    except ClerkErasureUnavailableError as exc:
+        return Status(
+            503,
+            ErrorResponseSchema(error_code="account_erasure_unavailable", message=str(exc)),
+        )
+    except ClerkDeletionFailedError as exc:
+        return Status(
+            502,
+            ErrorResponseSchema(error_code="clerk_deletion_failed", message=str(exc)),
+        )
+    except RuntimeError as exc:
+        return Status(
+            503,
+            ErrorResponseSchema(error_code="account_erasure_failed", message=str(exc)),
+        )
+
+    return Status(
+        202,
+        ErasureRequestStatusSchema(**serialize_erasure_status(erasure_req, receipt)),
+    )
 
 
 @router.get(
     "/account/erasure-requests/{job_id}",
-    auth=ExistingClerkBearerAuth(),
-    response={503: ErrorResponseSchema},
+    auth=ErasureStatusClerkBearerAuth(),
+    response={200: ErasureRequestStatusSchema, 404: ErrorResponseSchema},
     operation_id="getAccountErasureStatus",
 )
 def get_account_erasure_status(
@@ -428,6 +534,25 @@ def get_account_erasure_status(
     job_id: UUID,
     response: HttpResponse,
 ):
-    _get_current_user(request)
-    # Reject unauthenticated/query-token lookups and never reissue unverified historical receipts (#336).
-    return _account_erasure_unavailable(response)
+    _set_private_no_store(response)
+    principal = getattr(request, "auth", None)
+    if not isinstance(principal, ErasureStatusPrincipal):
+        raise PermissionError("Authenticated account owner required")
+    result = get_erasure_status_for_owner(
+        job_id=job_id,
+        owner_user_id=principal.user_id,
+        owner_clerk_user_id=principal.clerk_user_id,
+    )
+    if result is None:
+        return Status(
+            404,
+            ErrorResponseSchema(
+                error_code="not_found",
+                message="Erasure request not found.",
+            ),
+        )
+    erasure_req, receipt = result
+    return Status(
+        200,
+        ErasureRequestStatusSchema(**serialize_erasure_status(erasure_req, receipt)),
+    )

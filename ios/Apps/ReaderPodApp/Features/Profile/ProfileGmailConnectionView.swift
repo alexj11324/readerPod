@@ -122,32 +122,17 @@ enum GmailFollowedSendersStore {
 
     static func decode(_ json: String) -> Set<String> {
         guard let data = json.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String].self, from: data)
-        else {
-            return []
-        }
-        return Set(
-            decoded
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(decoded.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
     }
 
     static func loadCurrent() -> Set<String> {
-        let raw = UserDefaults.standard.string(forKey: storageKey) ?? "[]"
-        return decode(raw)
+        decode(UserDefaults.standard.string(forKey: storageKey) ?? "[]")
     }
 
     static func encode(_ senders: Set<String>) -> String {
-        let sorted = senders
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-            .sorted()
-        guard let data = try? JSONEncoder().encode(sorted),
-              let encoded = String(data: data, encoding: .utf8)
-        else {
-            return "[]"
-        }
+        let sorted = senders.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }.sorted()
+        guard let data = try? JSONEncoder().encode(sorted), let encoded = String(data: data, encoding: .utf8) else { return "[]" }
         return encoded
     }
 }
@@ -194,22 +179,13 @@ private struct GmailSenderIconView: View {
 
     private var initialsText: String {
         let cleanedName = sender.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = cleanedName
-            .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
-            .compactMap { part -> String? in
-                guard let ch = part.first(where: { $0.isLetter || $0.isNumber }) else { return nil }
-                return String(ch).uppercased()
-            }
-        if tokens.count >= 2 {
-            return tokens[0] + tokens[1]
+        let tokens = cleanedName.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" }).compactMap { part -> String? in
+            part.first(where: { $0.isLetter || $0.isNumber }).map { String($0).uppercased() }
         }
+        if tokens.count >= 2 { return tokens[0] + tokens[1] }
         let alnum = cleanedName.filter { $0.isLetter || $0.isNumber }
-        if alnum.count >= 2 {
-            return String(alnum.prefix(2)).uppercased()
-        }
-        if let first = alnum.first {
-            return String(first).uppercased()
-        }
+        if alnum.count >= 2 { return String(alnum.prefix(2)).uppercased() }
+        if let first = alnum.first { return String(first).uppercased() }
         let domainAlnum = cleanDomain.filter { $0.isLetter || $0.isNumber }
         return domainAlnum.isEmpty ? "NL" : String(domainAlnum.prefix(2)).uppercased()
     }
@@ -317,10 +293,19 @@ struct GmailConnectionDetailView: View {
     @State private var alertRecoveryAction: GmailAlertRecoveryAction = .none
     @State private var alertTitle: String = ""
     @State private var alertMessage: String?
+    @State private var copiedUnavailableForwarding: Bool = false
 
     @AppStorage("readerpod.gmail.lastSyncTimestamp") private var lastSyncTimestamp: Double = 0
     @AppStorage("readerpod.gmail.lastSyncCount") private var lastSyncCount: Int = 0
     @AppStorage(GmailFollowedSendersStore.storageKey) private var followedSendersJSON: String = "[]"
+
+    private var isGmailSyncEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
+    }
+
+    private var sanitizedForwardingAddress: String? {
+        AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(forwardingAddress)
+    }
 
     private var effectiveConnected: Bool {
         previewConnectedOverride ?? isConnected
@@ -396,16 +381,18 @@ struct GmailConnectionDetailView: View {
 
     var body: some View {
         Group {
-            if effectiveConnected {
+            if !isGmailSyncEnabled {
+                gmailSyncUnavailableView
+            } else if effectiveConnected {
                 connectedManageSyncView
             } else {
                 disconnectedConnectView
             }
         }
-        .navigationTitle(effectiveConnected ? "Manage Gmail Sync" : "Gmail")
+        .navigationTitle(isGmailSyncEnabled && effectiveConnected ? "Manage Gmail Sync" : "Gmail")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if effectiveConnected {
+            if isGmailSyncEnabled && effectiveConnected {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Text("Manage Gmail Sync")
@@ -447,57 +434,33 @@ struct GmailConnectionDetailView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if isSessionExpired {
-                            Button {
-                                startGmailOAuth()
-                            } label: {
-                                Label("Reconnect Gmail", systemImage: "arrow.clockwise.circle")
-                            }
-                            .disabled(isConnecting)
+                            Button("Reconnect Gmail", systemImage: "arrow.clockwise.circle") { startGmailOAuth() }
+                                .disabled(isConnecting)
                         } else {
-                            Button {
-                                Task { @MainActor in
-                                    await scanSenders(forceRefresh: true)
-                                }
-                            } label: {
-                                Label("Re-scan Senders", systemImage: "arrow.clockwise")
+                            Button("Re-scan Senders", systemImage: "arrow.clockwise") {
+                                Task { @MainActor in await scanSenders(forceRefresh: true) }
                             }
                             .disabled(isScanningSenders || isConnecting)
 
-                            Button {
-                                Task { @MainActor in
-                                    await syncAllFollowedSenders()
-                                }
-                            } label: {
-                                Label(
-                                    followedSenderSet.isEmpty
-                                        ? "Sync Followed Now"
-                                        : "Sync Followed (\(followedSenderSet.count))",
-                                    systemImage: "arrow.triangle.2.circlepath"
-                                )
+                            Button(
+                                followedSenderSet.isEmpty ? "Sync Followed Now" : "Sync Followed (\(followedSenderSet.count))",
+                                systemImage: "arrow.triangle.2.circlepath"
+                            ) {
+                                Task { @MainActor in await syncAllFollowedSenders() }
                             }
                             .disabled(isSyncingFollowed || isConnecting || followedSenderSet.isEmpty)
 
-                            Button {
-                                startGmailOAuth()
-                            } label: {
-                                Label("Reconnect Gmail", systemImage: "arrow.clockwise.circle")
-                            }
-                            .disabled(isConnecting || isBusySyncing)
+                            Button("Reconnect Gmail", systemImage: "arrow.clockwise.circle") { startGmailOAuth() }
+                                .disabled(isConnecting || isBusySyncing)
                         }
 
-                        Button {
-                            startGmailOAuth()
-                        } label: {
-                            Label("Switch Google Account", systemImage: "person.crop.circle.badge.plus")
-                        }
-                        .disabled(isConnecting || isBusySyncing)
+                        Button("Switch Google Account", systemImage: "person.crop.circle.badge.plus") { startGmailOAuth() }
+                            .disabled(isConnecting || isBusySyncing)
 
                         Divider()
 
-                        Button(role: .destructive) {
+                        Button("Disconnect Gmail", systemImage: "minus.circle", role: .destructive) {
                             isConfirmingDisconnect = true
-                        } label: {
-                            Label("Disconnect Gmail", systemImage: "minus.circle")
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -515,6 +478,7 @@ struct GmailConnectionDetailView: View {
             let wasConnected = isConnected
             let wasExpired = isSessionExpired
             refreshConnectionState()
+            guard isGmailSyncEnabled else { return }
             if suppressNextAuthChangeScan {
                 suppressNextAuthChangeScan = false
                 return
@@ -527,6 +491,7 @@ struct GmailConnectionDetailView: View {
         }
         .task {
             refreshConnectionState()
+            guard isGmailSyncEnabled else { return }
             if effectiveConnected && !isSessionExpired {
                 await scanSenders(forceRefresh: false)
                 await hydrateConnectedAccountEmailIfNeeded()
@@ -541,8 +506,12 @@ struct GmailConnectionDetailView: View {
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertRecoveryAction {
             case .reconnectGmail:
-                Button("Reconnect Gmail") { alertRecoveryAction = .none; startGmailOAuth() }
-                Button("Later", role: .cancel) { alertRecoveryAction = .none }
+                if isGmailSyncEnabled {
+                    Button("Reconnect Gmail") { alertRecoveryAction = .none; startGmailOAuth() }
+                    Button("Later", role: .cancel) { alertRecoveryAction = .none }
+                } else {
+                    Button("OK", role: .cancel) { alertRecoveryAction = .none }
+                }
             case .retryScan:
                 Button("Try Again") { alertRecoveryAction = .none; Task { @MainActor in await scanSenders(forceRefresh: true) } }
                 Button("Cancel", role: .cancel) { alertRecoveryAction = .none }
@@ -553,10 +522,14 @@ struct GmailConnectionDetailView: View {
                 Button("Try Again") { alertRecoveryAction = .none; retryFollowSender(sender) }
                 Button("Cancel", role: .cancel) { alertRecoveryAction = .none }
             case .copyForwarding:
-                Button("Copy ReaderPod Email") {
-                    UIPasteboard.general.string = forwardingAddress
-                    ClipboardLinkPromptModifier.markInternalCopyHandled()
-                    alertRecoveryAction = .none
+                if let validAddress = sanitizedForwardingAddress {
+                    Button("Copy ReaderPod Email") {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = validAddress
+                        ClipboardLinkPromptModifier.markInternalCopyHandled()
+                        #endif
+                        alertRecoveryAction = .none
+                    }
                 }
                 Button("OK", role: .cancel) { alertRecoveryAction = .none }
             case .openSafari(let fallbackURL):
@@ -568,6 +541,48 @@ struct GmailConnectionDetailView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+    }
+
+    // MARK: - Unavailable State (Remote Flag Disabled)
+
+    private var gmailSyncUnavailableView: some View {
+        ZStack {
+            surfaceBackground.ignoresSafeArea()
+            ContentUnavailableView {
+                Label("Gmail Sync Unavailable", systemImage: "envelope.badge")
+            } description: {
+                Text(
+                    "Direct Gmail sync is temporarily unavailable. You can still receive all your newsletters in Inbox by forwarding them to your personal ReaderPod email."
+                )
+            } actions: {
+                VStack(spacing: DesignTokens.Spacing.sm) {
+                    if let validAddress = sanitizedForwardingAddress {
+                        Button {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = validAddress
+                            ClipboardLinkPromptModifier.markInternalCopyHandled()
+                            #endif
+                            copiedUnavailableForwarding = true
+                        } label: {
+                            Text(copiedUnavailableForwarding ? "Copied ReaderPod Email" : "Copy ReaderPod Email")
+                        }
+                        .buttonStyle(IntegrationPrimaryButtonStyle())
+                        .accessibilityIdentifier("gmail.unavailable.copyForwardingButton")
+                    }
+                    if isConnected {
+                        Button(role: .destructive) {
+                            isConfirmingDisconnect = true
+                        } label: {
+                            Text("Disconnect Gmail")
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                        }
+                        .padding(.top, DesignTokens.Spacing.xs)
+                    }
+                }
+            }
+            .padding(.horizontal, DesignTokens.Spacing.xl)
+        }
+        .accessibilityIdentifier("gmail.unavailableView")
     }
 
     // MARK: - Connected State (1:1 Matter Manage Gmail Sync)
@@ -625,15 +640,9 @@ struct GmailConnectionDetailView: View {
                 } description: {
                     Text(errorDescription)
                 } actions: {
-                    Button {
-                        Task { @MainActor in
-                            await scanSenders(forceRefresh: true)
-                        }
-                    } label: {
-                        Text("Try Again")
-                    }
-                    .buttonStyle(IntegrationPrimaryButtonStyle())
-                    .accessibilityIdentifier("gmail.manage.retryScanButton")
+                    Button("Try Again") { Task { @MainActor in await scanSenders(forceRefresh: true) } }
+                        .buttonStyle(IntegrationPrimaryButtonStyle())
+                        .accessibilityIdentifier("gmail.manage.retryScanButton")
                 }
                 .padding(.horizontal, DesignTokens.Spacing.xl)
             } else if displayedSenders.isEmpty && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -644,15 +653,9 @@ struct GmailConnectionDetailView: View {
                 } description: {
                     Text("We scanned recent Gmail messages and didn't find newsletter senders yet.")
                 } actions: {
-                    Button {
-                        Task { @MainActor in
-                            await scanSenders(forceRefresh: true)
-                        }
-                    } label: {
-                        Text("Re-scan Senders")
-                    }
-                    .buttonStyle(IntegrationPrimaryButtonStyle())
-                    .accessibilityIdentifier("gmail.manage.rescanEmptyButton")
+                    Button("Re-scan Senders") { Task { @MainActor in await scanSenders(forceRefresh: true) } }
+                        .buttonStyle(IntegrationPrimaryButtonStyle())
+                        .accessibilityIdentifier("gmail.manage.rescanEmptyButton")
                 }
                 .padding(.horizontal, DesignTokens.Spacing.xl)
             } else {
@@ -994,34 +997,37 @@ struct GmailConnectionDetailView: View {
             scanState = .loaded
             await hydrateConnectedAccountEmailIfNeeded()
         } catch let error as IntegrationsError {
-            switch error {
-            case .serverError(let statusCode, _) where statusCode == 401:
+            if case .serverError(let statusCode, _) = error, statusCode == 401 {
                 scanState = .sessionExpired
                 if !displayedSenders.isEmpty { presentReconnectAlert() }
-            default:
-                let message = "We couldn't reach Gmail right now. Check your connection and try again."
-                scanState = .failed(message)
-                if !displayedSenders.isEmpty {
-                    alertRecoveryAction = .retryScan
-                    alertTitle = "Couldn't Scan Gmail Senders"
-                    alertMessage = message
-                }
+            } else {
+                handleScanFailure()
             }
         } catch {
-            let message = "We couldn't reach Gmail right now. Check your connection and try again."
-            scanState = .failed(message)
-            if !displayedSenders.isEmpty {
-                alertRecoveryAction = .retryScan
-                alertTitle = "Couldn't Scan Gmail Senders"
-                alertMessage = message
-            }
+            handleScanFailure()
+        }
+    }
+
+    private func presentAlert(_ title: String, _ message: String, action: GmailAlertRecoveryAction = .none) {
+        alertRecoveryAction = action
+        alertTitle = title
+        alertMessage = message
+    }
+
+    private func handleScanFailure() {
+        let message = "We couldn't reach Gmail right now. Check your connection and try again."
+        scanState = .failed(message)
+        if !displayedSenders.isEmpty {
+            presentAlert("Couldn't Scan Gmail Senders", message, action: .retryScan)
         }
     }
 
     private func presentReconnectAlert() {
-        alertRecoveryAction = .reconnectGmail
-        alertTitle = "Gmail Session Expired"
-        alertMessage = "Your Google authorization for \(displayedConnectedEmail) has expired. Reconnect now to resume syncing newsletters."
+        presentAlert(
+            "Gmail Session Expired",
+            "Your Google authorization for \(displayedConnectedEmail) has expired. Reconnect now to resume syncing newsletters.",
+            action: .reconnectGmail
+        )
     }
 
     @MainActor
@@ -1053,20 +1059,23 @@ struct GmailConnectionDetailView: View {
             lastSyncCount = max(lastSyncCount, added)
         } catch let error as IntegrationsError {
             if rollbackOnFailure { rollbackFollow(for: senderKey) }
-            switch error {
-            case .serverError(let statusCode, _) where statusCode == 401:
+            if case .serverError(let statusCode, _) = error, statusCode == 401 {
                 scanState = .sessionExpired
                 presentReconnectAlert()
-            default:
-                alertRecoveryAction = .retrySyncSender(sender)
-                alertTitle = "Couldn't Sync \(sender.senderName)"
-                alertMessage = "We couldn't fetch recent issues right now. Try syncing again in a moment."
+            } else {
+                presentAlert(
+                    "Couldn't Sync \(sender.senderName)",
+                    "We couldn't fetch recent issues right now. Try syncing again in a moment.",
+                    action: .retrySyncSender(sender)
+                )
             }
         } catch {
             if rollbackOnFailure { rollbackFollow(for: senderKey) }
-            alertRecoveryAction = .retrySyncSender(sender)
-            alertTitle = "Couldn't Sync \(sender.senderName)"
-            alertMessage = "We couldn't fetch recent issues right now. Try syncing again in a moment."
+            presentAlert(
+                "Couldn't Sync \(sender.senderName)",
+                "We couldn't fetch recent issues right now. Try syncing again in a moment.",
+                action: .retrySyncSender(sender)
+            )
         }
     }
 
@@ -1074,17 +1083,16 @@ struct GmailConnectionDetailView: View {
     private func syncAllFollowedSenders() async {
         let followed = Array(followedSenderSet)
         guard !followed.isEmpty else {
-            alertRecoveryAction = .none
-            alertTitle = "No Followed Senders"
-            alertMessage = "Tap Follow next to any newsletter sender below to start bringing their issues into your Inbox."
+            presentAlert(
+                "No Followed Senders",
+                "Tap Follow next to any newsletter sender below to start bringing their issues into your Inbox."
+            )
             return
         }
         let accessToken = IntegrationCredentialStore.load(.gmailAccessToken) ?? ""
         let refreshToken = IntegrationCredentialStore.load(.gmailRefreshToken)
         guard !accessToken.isEmpty || (refreshToken?.isEmpty == false) else {
-            alertRecoveryAction = .reconnectGmail
-            alertTitle = "Gmail Not Connected"
-            alertMessage = "Connect Gmail first to sync followed newsletters."
+            presentAlert("Gmail Not Connected", "Connect Gmail first to sync followed newsletters.", action: .reconnectGmail)
             return
         }
         guard !isSyncingFollowed else { return }
@@ -1102,31 +1110,43 @@ struct GmailConnectionDetailView: View {
             lastSyncTimestamp = Date().timeIntervalSince1970
             lastSyncCount = added
         } catch let error as IntegrationsError {
-            switch error {
-            case .serverError(let statusCode, _) where statusCode == 401:
+            if case .serverError(let statusCode, _) = error, statusCode == 401 {
                 scanState = .sessionExpired
                 presentReconnectAlert()
-            default:
-                alertRecoveryAction = .retrySyncAll
-                alertTitle = "Couldn't Sync Newsletters"
-                alertMessage = "We couldn't reach Gmail right now. Please try again in a moment."
+            } else {
+                presentAlert("Couldn't Sync Newsletters", "We couldn't reach Gmail right now. Please try again in a moment.", action: .retrySyncAll)
             }
         } catch {
-            alertRecoveryAction = .retrySyncAll
-            alertTitle = "Couldn't Sync Newsletters"
-            alertMessage = "We couldn't reach Gmail right now. Please try again in a moment."
+            presentAlert("Couldn't Sync Newsletters", "We couldn't reach Gmail right now. Please try again in a moment.", action: .retrySyncAll)
         }
     }
 
     private func startGmailOAuth() {
+        guard isGmailSyncEnabled else {
+            presentAlert(
+                "Gmail Sync Unavailable",
+                "Direct Gmail sync is currently unavailable. Use Email Forwarding to receive newsletters in ReaderPod.",
+                action: sanitizedForwardingAddress != nil ? .copyForwarding : .none
+            )
+            return
+        }
         isConnecting = true
         Task { @MainActor in
             defer { isConnecting = false }
             do {
                 guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
-                    alertRecoveryAction = .copyForwarding
-                    alertTitle = "Gmail Sign-In Unavailable"
-                    alertMessage = "Gmail sign-in isn’t available right now. In the meantime, you can forward newsletters to your ReaderPod email (\(forwardingAddress))."
+                    if let validAddress = sanitizedForwardingAddress {
+                        presentAlert(
+                            "Gmail Sign-In Unavailable",
+                            "Gmail sign-in isn’t available right now. In the meantime, you can forward newsletters to your ReaderPod email (\(validAddress)).",
+                            action: .copyForwarding
+                        )
+                    } else {
+                        presentAlert(
+                            "Gmail Sign-In Unavailable",
+                            "Gmail sign-in isn’t available right now. You can forward newsletters using your personal ReaderPod email in Add Sources."
+                        )
+                    }
                     return
                 }
                 do {
@@ -1146,25 +1166,17 @@ struct GmailConnectionDetailView: View {
                         scanState = .idle
                         await scanSenders(forceRefresh: true)
                     case .error:
-                        alertRecoveryAction = .reconnectGmail
-                        alertTitle = "Couldn’t Connect Gmail"
-                        alertMessage = "Google sign-in didn’t complete. Please try again."
+                        presentAlert("Couldn’t Connect Gmail", "Google sign-in didn’t complete. Please try again.", action: .reconnectGmail)
                     case .missingToken:
-                        alertRecoveryAction = .reconnectGmail
-                        alertTitle = "Couldn’t Finish Sign-In"
-                        alertMessage = "Google sign-in didn’t finish connecting your account. Please try again."
+                        presentAlert("Couldn’t Finish Sign-In", "Google sign-in didn’t finish connecting your account. Please try again.", action: .reconnectGmail)
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
                     return
                 } catch {
-                    alertRecoveryAction = .openSafari(connectURL)
-                    alertTitle = "Unable to Open Google Sign-In"
-                    alertMessage = "In-app sign-in couldn't start. You can continue in Safari instead."
+                    presentAlert("Unable to Open Google Sign-In", "In-app sign-in couldn't start. You can continue in Safari instead.", action: .openSafari(connectURL))
                 }
             } catch {
-                alertRecoveryAction = .reconnectGmail
-                alertTitle = "Couldn't Connect Gmail"
-                alertMessage = "Please check your internet connection and try again."
+                presentAlert("Couldn't Connect Gmail", "Please check your internet connection and try again.", action: .reconnectGmail)
             }
         }
     }
