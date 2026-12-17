@@ -28,6 +28,7 @@ struct ReaderPodApp: App {
     @State private var sheetWatchdogTask: Task<Void, Never>?
     @State private var signInPresentationTask: Task<Void, Never>?
     @State private var isSceneActive: Bool = true
+    private let usesIsolatedQueueAcceptanceStore: Bool
 
     private var isShowingInvalidLinkAlert: Binding<Bool> {
         Binding(
@@ -70,12 +71,27 @@ struct ReaderPodApp: App {
     }
 
     init() {
-        LiveServicesManager.configureIfNeeded()
-        MetricKitDiagnosticsMonitor.shared.start()
-        EditorialBrandMetadataCache.preloadFromDiskAsync()
-        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
+        var isolatedQueueStore: ReaderPodAppStore? = nil
         let launchArguments = ProcessInfo.processInfo.arguments
+        if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
+           screenIdx + 1 < launchArguments.count,
+           ["queue_first_save", "queue_saved_articles"].contains(launchArguments[screenIdx + 1]),
+           let database = try? ReaderPodDatabase.inMemory() {
+            isolatedQueueStore = ReaderPodAppStore(database: database, apiBaseURL: nil, overrideOnboardingCompleted: true)
+        }
+        #else
+        let isolatedQueueStore: ReaderPodAppStore? = nil
+        #endif
+        usesIsolatedQueueAcceptanceStore = isolatedQueueStore != nil
+        if !usesIsolatedQueueAcceptanceStore {
+            LiveServicesManager.configureIfNeeded()
+            MetricKitDiagnosticsMonitor.shared.start()
+            EditorialBrandMetadataCache.preloadFromDiskAsync()
+        }
+        let initialStore = isolatedQueueStore
+            ?? ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        #if DEBUG
         if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
@@ -111,8 +127,10 @@ struct ReaderPodApp: App {
                     #endif
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
-                    store.reconcileAuthenticationState()
-                    store.ingestSharedPendingImports()
+                    if !usesIsolatedQueueAcceptanceStore {
+                        store.reconcileAuthenticationState()
+                        store.ingestSharedPendingImports()
+                    }
                     syncModalsFromStore()
                 }
                 .onChange(of: keepScreenAwake) { _, _ in
@@ -123,6 +141,7 @@ struct ReaderPodApp: App {
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     isSceneActive = (newPhase == .active)
+                    guard !usesIsolatedQueueAcceptanceStore else { return }
                     if newPhase == .active {
                         updateIdleTimer()
                         store.reconcileAuthenticationState()
@@ -144,6 +163,7 @@ struct ReaderPodApp: App {
                     scheduleSignInPresentation(reauthenticate: reauth)
                 }
                 .task {
+                    guard !usesIsolatedQueueAcceptanceStore else { return }
                     await LiveServicesManager.syncAuthenticatedIdentity()
                     store.reconcileAuthenticationState()
                     // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
@@ -162,6 +182,7 @@ struct ReaderPodApp: App {
                     }
                 }
                 .task {
+                    guard !usesIsolatedQueueAcceptanceStore else { return }
                     var wasOffline: Bool?
                     var reconnectFlushTask: Task<Void, Never>?
                     defer { reconnectFlushTask?.cancel() }
@@ -974,7 +995,7 @@ private struct AdaptiveRootView: View {
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
-            if screen == "queue" {
+            if screen == "queue" || screen == "queue_saved_articles" {
                 store.ensureDeterministicAcceptanceQueueItemIfNeeded()
             }
         }
@@ -990,7 +1011,7 @@ private struct AdaptiveRootView: View {
                 onExplorePro: { store.isPresentingProPaywall = true },
                 onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
-        case "queue", "discover", "inbox", "search", "profile":
+        case "queue", "queue_first_save", "queue_saved_articles", "discover", "inbox", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
