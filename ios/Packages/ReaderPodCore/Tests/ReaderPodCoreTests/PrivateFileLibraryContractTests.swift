@@ -20,3 +20,25 @@ func signedLibraryFileRowsPreserveServerTypeAndProvenance(type: String, provenan
     #expect(roundTrip.savedVia.rawValue == provenance)
     #expect(roundTrip.article.accessState.rawValue == access)
 }
+
+@Test func privateFileIdentityRequiresProvenanceAndExactCanonicalRoute() throws {
+    let id = "3c84af11-2b4b-4d4c-b95c-76ac666ba584"
+    #expect(LibraryFileDocument(canonicalURL: "document://epub/\(id)", sourceType: .epub, savedVia: .fileImport, access: .authorizedFull)?.id.uuidString.lowercased() == id)
+    for invalid in ["https://epub/\(id)", "document://pdf/\(id)", "document://epub/\(id)/extra", "document://epub/\(id)?x=y"] {
+        #expect(LibraryFileDocument(canonicalURL: invalid, sourceType: .epub, savedVia: .fileImport, access: .authorizedFull) == nil)
+    }
+    #expect(LibraryFileDocument(canonicalURL: "document://epub/\(id)", sourceType: .epub, savedVia: .manual, access: .authorizedFull) == nil)
+}
+
+@Test func privateFileBearerIsOnlyForExactFirstPartyPaths() throws {
+    let id = "3c84af11-2b4b-4d4c-b95c-76ac666ba584"
+    let authority = ReaderPodProductRequest(baseURL: try #require(URL(string: "https://api.fixture.invalid/v1")))
+    for (host, route, allowed) in [
+        ("api.fixture.invalid", "/extended/documents/\(id)/download", true),
+        ("cdn.fixture.invalid", "/extended/documents/\(id)/download", false),
+        ("api.fixture.invalid", "/extended/documents/\(id)/anything", false)
+    ] {
+        let request = URLRequest(url: try #require(URL(string: "https://\(host)/v1\(route)")))
+        #expect(authority.permits(request, purpose: .document) == allowed)
+    }
+}
