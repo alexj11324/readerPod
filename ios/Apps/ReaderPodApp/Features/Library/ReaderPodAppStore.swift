@@ -329,9 +329,6 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
-        if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
-            applyLiveDiscoverResponse(cachedDiscover)
-        }
         if apiBaseURL != nil {
             if database == nil {
                 Self.current = self
