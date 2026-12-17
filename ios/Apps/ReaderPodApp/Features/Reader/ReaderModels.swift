@@ -1262,7 +1262,10 @@ public final class ArticleDocumentProjectionCache {
             contentVersion: payload.contentVersion,
             contentSha256: "\(preferMarkdown ? "md" : "v1"):\(resolvedSha)"
         )
-        if var existing = entriesByKey[key] {
+        // A block count is not a content digest. A newly fetched legacy payload
+        // must replace the projection even if its block count is unchanged.
+        if payload.contentSha256?.isEmpty == false || payload.markdownBody?.isEmpty == false,
+           var existing = entriesByKey[key] {
             existing.lastAccessedAt = Date()
             entriesByKey[key] = existing
             latestKeyByArticleID[payload.articleID] = key

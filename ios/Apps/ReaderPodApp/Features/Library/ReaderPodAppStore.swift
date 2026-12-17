@@ -625,7 +625,8 @@ public final class ReaderPodAppStore {
             progressRatio: dto.progressRatio,
             blocks: blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            contentVersion: art.contentVersion
         )
         vm.savedVia = dto.savedVia
         if dto.savedVia == .fileImport {
@@ -734,29 +735,72 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    // Metadata always comes from the latest signed list. Only the body is reused.
+    func hydrateLibraryRow(
+        _ dto: LibraryItemDTO, context: LibraryItemViewModel.BodyContext,
+        fetch: () async throws -> ArticleContentPayload?
+    ) async throws -> LibraryItemViewModel {
+        let article = dto.article
+        guard article.id == dto.articleID else { return makeViewModel(from: dto, blocks: []) }
+        let readable = dto.importStatus == .ready && article.contentVersion > 0
+            && (article.accessState == .publicFull || article.accessState == .authorizedFull)
+        if readable, let cached = items.first(where: { $0.id == dto.id }),
+           cached.bodyContext == context, cached.articleID == dto.articleID,
+           cached.contentVersion == article.contentVersion, cached.accessState == article.accessState,
+           cached.sourceType == article.sourceType, cached.canonicalURL == article.canonicalURL,
+           cached.importStatus == "ready", cached.bodyCompleteness == .full, !cached.blocks.isEmpty {
+            var row = makeViewModel(from: dto, blocks: cached.blocks)
+            row.bodyCompleteness = .full
+            row.bodyContext = context
+            return row
+        }
+        guard let payload = try await fetch(), payload.articleID == dto.articleID,
+              payload.contentVersion == article.contentVersion else {
+            return makeViewModel(from: dto, blocks: [])
+        }
+        let blocks = ArticleDocumentProjectionCache.shared.projectAndCache(
+            payload: payload, preferMarkdown: context.preferMarkdown
+        ).blocks
+        persistArticleDocumentIfMarkdown(payload)
+        var row = makeViewModel(from: dto, blocks: blocks)
+        if readable && blocks.contains(where: {
+            !["cover", "image", "video", "divider"].contains($0.blockType)
+                && $0.locatorID != "blk_0001_summary" && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed:")
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            row.bodyCompleteness = .full
+            row.bodyContext = context
+        }
+        return row
+    }
+
+    private func loadLibraryRow(
+        _ dto: LibraryItemDTO, client: ReaderPodAPIClient, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> LibraryItemViewModel {
+        let context = LibraryItemViewModel.BodyContext(
+            lease: lease, preferMarkdown: LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+        )
+        return try await hydrateLibraryRow(dto, context: context) {
+            let payload = try? await client.getArticleContent(itemID: dto.id, preferMarkdown: context.preferMarkdown)
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
+            return payload
+        }
+    }
+
     public func refreshFromCloud() async {
-        let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
+        let admission = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let apiClient, let lease = admission, LiveServicesManager.hasProductAdmission(lease) else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
-                var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
-                    blocks = projected.blocks
-                    persistArticleDocumentIfMarkdown(content)
-                }
-                let vm = makeViewModel(from: dto, blocks: blocks)
-                hydrated.append(vm)
+                hydrated.append(try await loadLibraryRow(dto, client: apiClient, lease: lease))
             }
             if !hydrated.isEmpty {
                 var merged = items
@@ -767,58 +811,22 @@ public final class ReaderPodAppStore {
                     let remoteURL = remote.canonicalURL.lowercased()
                     if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
                         let existing = merged[idx]
-                        let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
-                            && (remote.title.hasSuffix(" / X")
-                                || remote.authorsDisplay.hasPrefix("http")
-                                || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
-                                || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
-                        let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let keepLocalContent = isDirtyRemoteX
-                            || existing.sourceType == .podcast
-                            || existing.sourceType == .youtube
-                            || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
-                            || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
-                            || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
-
+                        // A matching URL or a larger paragraph count never authorizes another edition.
+                        guard existing.id == remote.id, existing.articleID == remote.articleID,
+                              existing.bodyContext == nil || existing.bodyContext?.lease == lease else {
+                            merged[idx] = remote
+                            continue
+                        }
                         var updated = remote
-                        if keepLocalContent {
-                            updated.title = existing.title
-                            updated.authors = existing.authors
-                            updated.summary = existing.summary
-                            updated.blocks = existing.blocks
+                        if existing.contentVersion == remote.contentVersion, existing.accessState == remote.accessState,
+                           existing.sourceType == remote.sourceType, existing.canonicalURL == remote.canonicalURL,
+                           (remote.accessState == .publicFull || remote.accessState == .authorizedFull),
+                           TranscriptReusePolicy.shouldPreserveExistingTranscript(
+                               existingSegmentCount: existing.transcriptSegments.count
+                           ) {
                             updated.transcriptSegments = existing.transcriptSegments
                             updated.transcriptMetadata = existing.transcriptMetadata
-                            updated.estimatedMinutes = existing.estimatedMinutes
-                            updated.sourceType = existing.sourceType
-                            updated.canonicalURL = existing.canonicalURL
-                            updated.accessState = existing.accessState
-                            updated.fallbackReason = existing.fallbackReason
-                            updated.importStatus = existing.importStatus
-                        } else {
-                            if updated.blocks.isEmpty && !existing.blocks.isEmpty {
-                                updated.blocks = existing.blocks
-                            }
-                            if TranscriptReusePolicy.shouldPreserveExistingTranscript(
-                                existingSegmentCount: existing.transcriptSegments.count
-                            ) {
-                                updated.transcriptSegments = existing.transcriptSegments
-                                if let existingMetadata = existing.transcriptMetadata {
-                                    updated.transcriptMetadata = existingMetadata
-                                }
-                            }
-                            if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
-                                updated.estimatedMinutes = existing.estimatedMinutes
-                            }
-                            if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
-                                updated.authors = existing.authors
-                            }
-                        }
-                        if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
-                            updated.accessState = .publicFull
-                            updated.fallbackReason = nil
+                            updated.estimatedMinutes = max(existing.estimatedMinutes, updated.estimatedMinutes)
                         }
                         // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
                         var seenTags = Set<String>()
@@ -858,7 +866,7 @@ public final class ReaderPodAppStore {
                     persist(item, includeContent: !item.blocks.isEmpty)
                 }
             }
-            await refreshPrivateDocumentRows(lease: fileOwnerLease)
+            await refreshPrivateDocumentRows(lease: lease)
             await healIncompleteQueueItems()
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -1270,6 +1278,7 @@ public final class ReaderPodAppStore {
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
                 do {
+                    guard let importLease = LiveServicesManager.productReadLease else { return }
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
                             url: normalizedURL,
@@ -1280,29 +1289,14 @@ public final class ReaderPodAppStore {
                         ),
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
+                    guard LiveServicesManager.hasProductAdmission(importLease), !Task.isCancelled else { return }
                     let dto = response.libraryItem
-                    let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
-                    let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
-                    let backendBlocks: [ContentBlock]
-                    if let content {
-                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                            payload: content,
-                            preferMarkdown: preferMarkdown
-                        )
-                        backendBlocks = projected.blocks
-                        self.persistArticleDocumentIfMarkdown(content)
-                    } else {
-                        backendBlocks = []
-                    }
+                    var synced = try await self.loadLibraryRow(dto, client: apiClient, lease: importLease)
+                    let backendBlocks = synced.blocks
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
                     let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
                     let existingItem = existingIdx.map { self.items[$0] }
                     let oldArticleID = existingItem?.articleID ?? newItem.articleID
-                    var synced = self.makeViewModel(
-                        from: dto,
-                        blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
-                        fallbackSummary: existingItem?.summary ?? newItem.summary
-                    )
                     if let idx = existingIdx, let existing = existingItem {
                         synced.isFavorite = synced.isFavorite || existing.isFavorite
                         synced.isPinned = synced.isPinned || existing.isPinned
@@ -1366,6 +1360,8 @@ public final class ReaderPodAppStore {
                             }
                         }
                     }
+                } catch is CancellationError {
+                    return
                 } catch {
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
