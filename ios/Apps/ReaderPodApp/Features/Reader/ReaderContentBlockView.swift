@@ -1015,12 +1015,15 @@ struct InlineVideoBlockView: View {
 extension ArticleReaderView {
     func copyCodeAction(for block: ContentBlock, item: LibraryItemViewModel) -> (() -> Void)? {
         #if canImport(UIKit)
-        guard block.blockType == "code", let context = item.bodyContext else { return nil }
+        guard block.blockType == "code", item.hasReadableCodeSource, let lease = presentedRead?.lease else { return nil }
+        // Discover previews can be readable without ever being saved to Library.
+        let saved = item.bodyContext != nil || store.isArticleIDSaved(item.articleID)
         return {
-            guard isPresentingCopySource, store.isAuthenticated, liveItem.id == item.id,
-                  LiveServicesManager.hasProductAdmission(context.lease),
-                  let current = store.item(for: item.id),
-                  let text = current.copyableCode(block, displayedIn: item) else { return }
+            guard presentedRead?.id == item.id, presentedRead?.lease == lease, store.isAuthenticated,
+                  LiveServicesManager.hasProductAdmission(lease),
+                  !saved || store.item(for: item.id) != nil,
+                  item.savedVia != .fileImport || store.canReadPrivateDocument(item),
+                  let text = liveItem.copyableCode(block, displayedIn: item, lease: lease) else { return }
             UIPasteboard.general.string = text
             showToast(icon: "doc.on.doc", message: "Code copied")
             UIAccessibility.post(notification: .announcement, argument: "Code copied")

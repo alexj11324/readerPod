@@ -223,11 +223,18 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     }
     var bodyContext: BodyContext?
 
-    func copyableCode(_ block: ContentBlock, displayedIn displayed: Self) -> String? {
-        guard let bodyContext, bodyContext == displayed.bodyContext,
+    var hasReadableCodeSource: Bool {
+        (accessState == .publicFull || accessState == .authorizedFull) && importStatus == "ready" && bodyCompleteness == .full
+    }
+
+    func copyableCode(
+        _ block: ContentBlock, displayedIn displayed: Self, lease: LiveServicesManager.ProductReadLease
+    ) -> String? {
+        guard hasReadableCodeSource, displayed.hasReadableCodeSource,
+              bodyContext == displayed.bodyContext, bodyContext == nil || bodyContext?.lease == lease,
               id == displayed.id, articleID == displayed.articleID, contentVersion == displayed.contentVersion,
-              accessState == displayed.accessState, accessState == .publicFull || accessState == .authorizedFull,
-              importStatus == "ready", bodyCompleteness == .full else { return nil }
+              canonicalURL == displayed.canonicalURL, sourceType == displayed.sourceType,
+              savedVia == displayed.savedVia, accessState == displayed.accessState else { return nil }
         return FencedCodeCopy.matchingText(for: block, in: blocks)
     }
 

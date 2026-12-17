@@ -5,9 +5,8 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter-style native long-form Reader (Figma `03A`–`03E`):
-/// - Top-left circular `<` Liquid Glass Back button
-/// - Top-right Liquid Glass pill (`▶` Listen | `↑` Share | `🔖` Bookmark | `•••` More)
+/// Native long-form Reader (Figma `03A`–`03E`):
+/// - Liquid Glass Back button on the left; Listen, Share, Bookmark and More on the right.
 /// - Sans-serif bold title + clickable author avatar/byline (`AuthorDetailView`) + hero editorial art
 /// - Full extracted English long-form content + Original / Translated / Bilingual modes
 /// - Bottom floating `More like this` pill + `[Trash | Archive]` pill + dark Undo/confirmation toasts
@@ -25,7 +24,7 @@ public struct ArticleReaderView: View {
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
-    @State var isPresentingCopySource = false
+    @State var presentedRead: (id: String, lease: LiveServicesManager.ProductReadLease)?
     @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
@@ -535,7 +534,7 @@ public struct ArticleReaderView: View {
                 await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
             }
             .onAppear {
-                isPresentingCopySource = true
+                presentedRead = LiveServicesManager.productReadLease.map { (liveItem.id, $0) }
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
                 findController.preferredStartLocatorProvider = { centeredBlockLocatorID ?? firstVisibleBlockLocatorID ?? activeLocatorID }
@@ -566,7 +565,7 @@ public struct ArticleReaderView: View {
                 }
             }
             .onDisappear {
-                isPresentingCopySource = false
+                presentedRead = nil
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
                 if !isShowingAuthorDetail && pushedSimilarArticle == nil {
@@ -577,6 +576,7 @@ public struct ArticleReaderView: View {
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
             }
+            .onChange(of: liveItem.id) { _, id in presentedRead?.id = id }
             .onChange(of: isShowingAuthorDetail) { wasShowing, isShowing in
                 if wasShowing && !isShowing { refreshAuthorIdentityState() }
             }

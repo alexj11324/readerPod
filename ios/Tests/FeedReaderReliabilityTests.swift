@@ -54,6 +54,31 @@ final class FeedReaderReliabilityTests: XCTestCase {
         }
         XCTAssertTrue(stale.blocks.isEmpty)
         XCTAssertNil(stale.bodyContext)
+        // A restart drops the transient session lease, not this signed item's saved edition.
+        store.persist(original, includeContent: true)
+        store.reloadFromDatabase()
+        XCTAssertNil(store.item(for: original.id)?.bodyContext)
+        let unavailable = ReaderPodAPIError.unexpectedStatusCode(statusCode: 503, body: "")
+        let offline = try await store.hydrateLibraryRow(listed(4, title: "Latest"), context: first) { throw unavailable }
+        XCTAssertEqual(offline.blocks, original.blocks)
+        XCTAssertEqual(offline.title, "Latest")
+        XCTAssertNil(offline.bodyContext, "An outage is not a fresh content receipt")
+        let timeout = try await store.hydrateLibraryRow(listed(4), context: first) { throw URLError(.timedOut) }
+        XCTAssertEqual(timeout.blocks, original.blocks)
+        for mismatch in [listed(5), listed(4, id: "other"), listed(4, access: .paywallPreview)] {
+            let missing = try await store.hydrateLibraryRow(mismatch, context: first) { throw unavailable }
+            XCTAssertTrue(missing.blocks.isEmpty)
+        }
+        let denied = try await store.hydrateLibraryRow(listed(4), context: first) {
+            throw ReaderPodAPIError.unexpectedStatusCode(statusCode: 403, body: "")
+        }
+        XCTAssertTrue(denied.blocks.isEmpty)
+        store.persist(denied, includeContent: false)
+        store.reloadFromDatabase()
+        XCTAssertEqual(store.item(for: original.id)?.blocks, [])
+        store.items = [original]
+        let differentOwner = try await store.hydrateLibraryRow(listed(4), context: second) { throw unavailable }
+        XCTAssertTrue(differentOwner.blocks.isEmpty)
         store.items = [original, other]
         store.reconcileLibraryReads(for: first.lease, with: .init(items: [], nextCursor: "more"))
         XCTAssertEqual(store.items[0].bodyContext, first)
@@ -85,23 +110,39 @@ final class FeedReaderReliabilityTests: XCTestCase {
             }
         }
         let visible = try await row(article: articleID)
-        XCTAssertEqual(visible.copyableCode(block, displayedIn: visible), block.plainText)
+        XCTAssertEqual(visible.copyableCode(block, displayedIn: visible, lease: first.lease), block.plainText)
+        XCTAssertNil(visible.copyableCode(block, displayedIn: visible, lease: .init(subject: "bob", session: "b", generation: 2)))
+        var preview = try await row(id: "preview-example", article: articleID)
+        preview.bodyContext = nil
+        preview.state = .inbox
+        XCTAssertEqual(preview.copyableCode(block, displayedIn: preview, lease: first.lease), block.plainText)
+        var local = try await row(id: "local-example", article: articleID)
+        local.bodyContext = nil
+        local.state = .queue
+        XCTAssertEqual(local.copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
+        XCTAssertNil(local.copyableCode(block, displayedIn: preview, lease: first.lease))
+        var stale = preview
+        stale.canonicalURL = "https://example.org/changed"
+        XCTAssertNil(stale.copyableCode(block, displayedIn: preview, lease: first.lease))
+        stale = preview
+        stale.bodyCompleteness = .partial
+        XCTAssertNil(stale.copyableCode(block, displayedIn: preview, lease: first.lease))
         let otherArticle = try await row(article: UUID().uuidString)
         let otherItem = try await row(id: "other", article: articleID)
-        XCTAssertNil(otherArticle.copyableCode(block, displayedIn: visible))
-        XCTAssertNil(otherItem.copyableCode(block, displayedIn: visible))
+        XCTAssertNil(otherArticle.copyableCode(block, displayedIn: visible, lease: first.lease))
+        XCTAssertNil(otherItem.copyableCode(block, displayedIn: visible, lease: first.lease))
         var changed = visible
         changed.bodyContext = .init(lease: .init(subject: "bob", session: "session-b", generation: 2), preferMarkdown: true)
-        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible, lease: first.lease))
         changed = visible
         changed.contentVersion += 1
-        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible, lease: first.lease))
         changed = visible
         changed.accessState = .paywallPreview
-        XCTAssertNil(changed.copyableCode(block, displayedIn: visible))
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible, lease: first.lease))
         changed = visible
         changed.blocks = [block]
-        XCTAssertNil(changed.copyableCode(block, displayedIn: visible), "Unscoped replacements do not inherit the previous signed read")
+        XCTAssertNil(changed.copyableCode(block, displayedIn: visible, lease: first.lease), "Unscoped replacements do not inherit the previous signed read")
     }
 
     func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
