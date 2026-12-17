@@ -380,19 +380,26 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 
-        // Must reflect Matter-aligned Pro entitlements + Side-by-side translation + frontier TTS copy (zero hour promises, zero Co-Reader)
-        #expect(src.contains("Unlimited standard text-to-speech"))
-        #expect(src.contains("Access to frontier TTS models"))
-        #expect(src.contains("Side-by-side translation"))
-        #expect(src.contains("Folio AI reader"))
+        // Must reflect honest, shipped Free / Plus / Pro entitlements (zero hour promises, zero Co-Reader, zero CLI/Notion/Kindle)
+        #expect(src.contains("Queue, offline reader & highlights"))
+        #expect(src.contains("Standard AI voices (unlimited)"))
+        #expect(src.contains("REST API access"))
+        #expect(src.contains("Discover, Inbox & Following"))
+        #expect(src.contains("RSS & newsletter forwarding"))
+        #expect(src.contains("Bilingual translation"))
+        #expect(src.contains("Folio AI assistant"))
+        #expect(src.contains("Frontier AI voices"))
         #expect(!src.contains("Co-Reader"))
+        #expect(!src.contains("Co" + "Reader"))
 
-        // Discover and Inbox must enforce the blurred Pro gate for non-Pro / expired-trial users
+        // Discover, Inbox, and Following must enforce the blurred Plus/Pro gate for Free / expired-trial users
         let inboxSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxListView.swift"), encoding: .utf8)
         let discoverSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/DiscoverView.swift"), encoding: .utf8)
+        let followingSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift"), encoding: .utf8)
         let voiceCatalogSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift"), encoding: .utf8)
         #expect(inboxSrc.contains(".proFeatureGate("))
         #expect(discoverSrc.contains(".proFeatureGate("))
+        #expect(followingSrc.contains(".proFeatureGate("))
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
 
         // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
@@ -413,6 +420,81 @@ struct StoreKitPricingContractTests {
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedPriceSample) == true)
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedYenSample) == true)
         #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: injectedFakeDiscountSample) == true)
+    }
+
+    @Test func paywallMatrixAndFeatureGateOverlayStayHonestAcrossFreePlusAndPro() throws {
+        let iosDir = iosDirectoryURL()
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let componentsURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallComponents.swift")
+        let gateURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProFeatureGateOverlay.swift")
+
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        let componentsSrc = try String(contentsOf: componentsURL, encoding: .utf8)
+        let gateSrc = try String(contentsOf: gateURL, encoding: .utf8)
+        let combinedPaywallSrc = paywallSrc + "\n" + componentsSrc
+
+        // Architecture guard safety: ProPaywallView.swift must remain strictly under 1,200 lines
+        let paywallLineCount = paywallSrc.split(separator: "\n", omittingEmptySubsequences: false).count
+        #expect(paywallLineCount < 1200, "ProPaywallView.swift has \(paywallLineCount) lines (must stay < 1,200)")
+
+        // Zero retired, unlaunched, or legacy-branded strings across Paywall views
+        #expect(try containsRegexMatch(#"\bCLI\b"#, in: combinedPaywallSrc) == false)
+        #expect(!combinedPaywallSrc.contains("Co-Reader"))
+        #expect(!combinedPaywallSrc.contains("Co" + "Reader"))
+        #expect(!combinedPaywallSrc.contains("Notion"))
+        #expect(!combinedPaywallSrc.contains("Kindle"))
+        #expect(!combinedPaywallSrc.contains("Sync newsletters"))
+        #expect(!combinedPaywallSrc.contains("Podcast & YouTube transcription"))
+        #expect(!combinedPaywallSrc.contains("MiMo"))
+
+        // Comparison matrix must accurately reflect real iOS & Edge enforcement
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Discover, Inbox & Following", free: .unavailable, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)"#
+            )
+        )
+
+        // ProFeatureGateOverlay must accurately represent Plus & Pro access (not misleading Pro-only badge/copy)
+        #expect(gateSrc.contains(#"defaultBadgeLabel = "PLUS & PRO""#))
+        #expect(!gateSrc.contains(#"LiquidMetalProBadge(label: "PRO""#))
+        #expect(gateSrc.contains(#"requires Plus or Pro"#))
+        #expect(gateSrc.contains("normalizedTitle(for:"))
+        #expect(!gateSrc.contains("Co-Reader"))
     }
 
     @Test func promotionalOfferPopupAndReviewSettingsComplyWithAppleGuidelines() throws {

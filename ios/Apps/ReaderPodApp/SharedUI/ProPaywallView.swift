@@ -72,19 +72,14 @@ public struct ProPaywallView: View {
     }
 
     private let comparisonRows: [PaywallComparisonRow] = [
-        PaywallComparisonRow(feature: "Unlimited saves", inFree: true, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Offline reader mode", inFree: true, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Tags", inFree: true, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Personalized discovery", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Inbox", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Unlimited standard text-to-speech", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Side-by-side translation", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Folio AI reader", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Highlights & annotations", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Sync newsletters", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Follow writers and feeds", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Podcast & YouTube transcription", inFree: false, inPlus: true, inPro: true),
-        PaywallComparisonRow(feature: "Access to frontier TTS models", inFree: false, inPlus: false, inPro: true)
+        PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Discover, Inbox & Following", free: .unavailable, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)
     ]
 
     public let currentPaidTier: SubscriptionTier
@@ -130,34 +125,28 @@ public struct ProPaywallView: View {
 
     private let plusBenefits: [PaywallTierBenefit] = [
         PaywallTierBenefit(
-            id: "tts_standard",
-            icon: "waveform",
-            title: "Unlimited Standard Voices",
-            subtitle: "Unlimited text-to-speech in 75+ languages with synced text."
+            id: "discover_inbox_following",
+            icon: "tray.full",
+            title: "Discover, Inbox & Following",
+            subtitle: "Personalized discovery, followed writers, RSS feeds, and newsletter forwarding."
         ),
         PaywallTierBenefit(
             id: "translate",
             icon: "globe",
-            title: "Side-by-Side Translation",
-            subtitle: "Read original and translated text together as you scroll."
+            title: "Bilingual Translation",
+            subtitle: "Expanded side-by-side translation to read original and translated text together."
         ),
         PaywallTierBenefit(
             id: "ai",
             icon: "text.alignleft",
-            title: "Folio AI Reader",
-            subtitle: "Ask Folio questions, get summaries, and jump to cited passages."
+            title: "Folio AI Assistant",
+            subtitle: "Expanded Folio AI summaries, cited Q&A, and instant passage jumps."
         ),
         PaywallTierBenefit(
-            id: "discover_inbox",
-            icon: "tray.full",
-            title: "Discover, Inbox & Newsletters",
-            subtitle: "Personalized discovery, synced newsletters, and writers & feeds."
-        ),
-        PaywallTierBenefit(
-            id: "transcripts",
-            icon: "highlighter",
-            title: "Transcripts & Annotations",
-            subtitle: "Podcast & YouTube transcription plus highlights and annotations."
+            id: "tts_standard",
+            icon: "waveform",
+            title: "Unlimited Standard AI Voices",
+            subtitle: "Unlimited neural text-to-speech in 75+ languages with synced text."
         )
     ]
 
@@ -165,32 +154,26 @@ public struct ProPaywallView: View {
         PaywallTierBenefit(
             id: "tts_frontier",
             icon: "waveform.badge.mic",
-            title: "Access to Frontier TTS Models",
-            subtitle: "Lifelike Fish Audio and next-gen voices for immersive listening."
+            title: "Frontier AI Voices",
+            subtitle: "Lifelike Fish Audio voices for immersive long-form listening."
+        ),
+        PaywallTierBenefit(
+            id: "discover_inbox_following",
+            icon: "tray.full",
+            title: "Everything in Plus",
+            subtitle: "Discover, Inbox, Following, RSS feeds, and newsletter forwarding."
+        ),
+        PaywallTierBenefit(
+            id: "ai_and_translation",
+            icon: "text.alignleft",
+            title: "Highest Folio AI & Translation Limits",
+            subtitle: "Our largest daily and monthly allowance for Folio AI and bilingual translation."
         ),
         PaywallTierBenefit(
             id: "tts_standard",
             icon: "waveform",
-            title: "Unlimited Standard Voices",
-            subtitle: "Unlimited text-to-speech in 75+ languages whenever you listen."
-        ),
-        PaywallTierBenefit(
-            id: "translate",
-            icon: "globe",
-            title: "Side-by-Side Translation",
-            subtitle: "Read original and translated text together as you scroll."
-        ),
-        PaywallTierBenefit(
-            id: "ai",
-            icon: "text.alignleft",
-            title: "Folio AI Reader",
-            subtitle: "Ask Folio questions, get summaries, and jump to cited passages."
-        ),
-        PaywallTierBenefit(
-            id: "discover_inbox",
-            icon: "tray.full",
-            title: "Discover, Inbox & Transcripts",
-            subtitle: "Newsletters, followed writers & feeds, podcasts, YouTube, and highlights."
+            title: "Unlimited Standard AI Voices",
+            subtitle: "Unlimited neural voices in 75+ languages, offline reading, and REST API access."
         )
     ]
 
@@ -267,7 +250,7 @@ public struct ProPaywallView: View {
                     }
 
                     VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text(selectedTier == .pro ? "Unlock frontier voices & full ReaderPod" : "Everything for deep reading & listening")
+                        Text(selectedTier == .pro ? "Unlock Frontier AI voices & full ReaderPod" : "Unlock Discover, Inbox & expanded AI")
                             .font(DesignTokens.Typography.editorialTitle(size: 26))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
@@ -280,8 +263,8 @@ public struct ProPaywallView: View {
                         } else {
                             Text(
                                 selectedTier == .pro
-                                    ? "All Plus features plus access to frontier TTS models."
-                                    : "Unlimited standard TTS, translation, Folio AI, Discover & Inbox."
+                                    ? "Everything in Plus, plus Frontier AI voices and our highest AI limits."
+                                    : "Discover, Inbox, Following, newsletter forwarding, and expanded Folio AI & translation."
                             )
                             .font(DesignTokens.Typography.footnote)
                             .foregroundStyle(.white.opacity(0.76))

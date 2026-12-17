@@ -202,15 +202,31 @@ struct PaywallRedemptionToastBanner: View {
     }
 }
 
+enum PaywallTierAvailability: Equatable, Sendable {
+    case included
+    case limited
+    case unavailable
+
+    var accessibilityDescription: String {
+        switch self {
+        case .included: return "Included"
+        case .limited: return "Limited"
+        case .unavailable: return "Not included"
+        }
+    }
+}
+
 struct PaywallComparisonRow: Identifiable, Sendable {
     let id = UUID()
     let feature: String
-    let inFree: Bool
-    let inPlus: Bool
-    let inPro: Bool
+    let free: PaywallTierAvailability
+    let plus: PaywallTierAvailability
+    let pro: PaywallTierAvailability
 }
 
 struct ProComparisonSheetView: View {
+    private let tierColumnWidth: CGFloat = 50
+
     let rows: [PaywallComparisonRow]
     let onDismiss: () -> Void
 
@@ -224,7 +240,7 @@ struct ProComparisonSheetView: View {
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
 
-                        Text("Plus includes everything except frontier TTS models")
+                        Text("Plus unlocks Discover, Inbox, Following & expanded AI. Pro adds Frontier AI voices.")
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(.white.opacity(0.68))
                             .multilineTextAlignment(.center)
@@ -240,15 +256,15 @@ struct ProComparisonSheetView: View {
                             Text("Free")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white.opacity(0.60))
-                                .frame(width: 42)
+                                .frame(width: tierColumnWidth)
                             Text("Plus")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 42)
+                                .frame(width: tierColumnWidth)
                             Text("Pro")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white)
-                                .frame(width: 42)
+                                .frame(width: tierColumnWidth)
                         }
                         .padding(.horizontal, DesignTokens.Spacing.lg)
                         .padding(.vertical, DesignTokens.Spacing.md)
@@ -260,12 +276,16 @@ struct ProComparisonSheetView: View {
                                     .foregroundStyle(.white.opacity(0.92))
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: DesignTokens.Spacing.xs)
-                                comparisonCheckmark(row.inFree, opacity: 0.65)
-                                comparisonCheckmark(row.inPlus, opacity: 0.88)
-                                comparisonCheckmark(row.inPro, opacity: 1.0)
+                                comparisonCell(row.free, opacity: 0.65)
+                                comparisonCell(row.plus, opacity: 0.88)
+                                comparisonCell(row.pro, opacity: 1.0)
                             }
                             .padding(.horizontal, DesignTokens.Spacing.lg)
                             .padding(.vertical, DesignTokens.Spacing.sm + 1)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(
+                                "\(row.feature): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
+                            )
                         }
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
@@ -292,19 +312,27 @@ struct ProComparisonSheetView: View {
         .preferredColorScheme(.dark)
     }
 
-    private func comparisonCheckmark(_ included: Bool, opacity: Double) -> some View {
+    @ViewBuilder
+    private func comparisonCell(_ availability: PaywallTierAvailability, opacity: Double) -> some View {
         Group {
-            if included {
+            switch availability {
+            case .included:
                 Image(systemName: "checkmark")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(.white.opacity(opacity))
-            } else {
-                Text(" ")
+            case .limited:
+                Text("Limited")
+                    .font(DesignTokens.Typography.badge)
+                    .foregroundStyle(.white.opacity(max(opacity, 0.72)))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            case .unavailable:
+                Text("—")
                     .font(DesignTokens.Typography.captionSemibold)
-                    .accessibilityHidden(true)
+                    .foregroundStyle(.white.opacity(0.28))
             }
         }
-        .frame(width: 42)
+        .frame(width: tierColumnWidth)
     }
 }
 
