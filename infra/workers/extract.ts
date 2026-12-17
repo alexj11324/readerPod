@@ -4621,7 +4621,8 @@ export async function handleWebExtract(
   env?: ExtractEnv,
   ctx?: ExecutionContext,
   existingImport?: () => Promise<Response | null>,
-  didImportFallbackStart?: () => boolean
+  didImportFallbackStart?: () => boolean,
+  beginImportOrigin?: () => boolean
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -4667,6 +4668,7 @@ export async function handleWebExtract(
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
     if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
+      if (beginImportOrigin?.() === false) return new Response(null, { status: 499 });
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
@@ -4707,6 +4709,10 @@ export async function handleWebExtract(
         !matchUrlResolverAdapter(parsedUrl)) {
       const prior = await existingImport();
       if (prior) return prior;
+    }
+
+    if (!suppliedHtml.trim() && beginImportOrigin?.() === false) {
+      return new Response(null, { status: 499 });
     }
 
     // Unified URL Resolution Stage (Issue #37):

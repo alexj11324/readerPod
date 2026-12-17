@@ -45,6 +45,8 @@ Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ord
 
 Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
 
+Add the opposite race: while an admitted Edge origin request is active, expiring the pre-origin watchdog must not launch a concurrent Django import; release the origin fixture and check that the normal single handoff uses the resolved URL. In migrated PostgreSQL, deliver an authorized readable public result to the same owner and idempotency key after a transient `TimeoutError`; the original failed job and Library item must recover without new rows. Reject unreadable, wrong-owner, mismatched-URL, already-ready, and untrusted results without overwriting stored content. Two independent requests with the same owner and URL must additionally demonstrate a single cross-request origin admission before marking #9 complete.
+
 Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
 
 ## Confirm a readable article save (#354)

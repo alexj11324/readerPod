@@ -1022,6 +1022,69 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
 
 
+@pytest.mark.django_db
+def test_same_key_transient_public_import_reuses_original_job_and_item(auth_client, monkeypatch):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "retry-import-fixture-secret")
+    headers = _headers(
+        "tok-alice", HTTP_IDEMPOTENCY_KEY="idem-recover-public-01",
+        HTTP_X_WORKER_SECRET="retry-import-fixture-secret",
+    )
+    base = {"url": "https://retry.example.org/essay", "saved_via": "manual"}
+
+    def submit(extraction):
+        return auth_client.post(
+            "/v1/library/imports",
+            data=json.dumps({**base, "preextracted_content": extraction}),
+            content_type="application/json",
+            **headers,
+        )
+
+    def timed_out(*args, **kwargs):
+        raise TimeoutError("synthetic upstream timeout")
+
+    with monkeypatch.context() as first_attempt:
+        first_attempt.delenv("PYTEST_CURRENT_TEST", raising=False)
+        first_attempt.setattr("apps.library.api.mark_import_job_extracted", timed_out)
+        failed = auth_client.post(
+            "/v1/library/imports", data=json.dumps(base), content_type="application/json", **headers,
+        )
+    assert failed.status_code == 201
+    first = failed.json()
+    item_id = first["library_item"]["id"]
+    job_id = first["import_job_id"]
+    assert first["library_item"]["import_status"] == "failed"
+    failed_job = ImportJob.objects.get(id=job_id)
+    assert failed_job.status == ImportJob.Status.FAILED
+    assert failed_job.error_category == "TimeoutError"
+    counts = (LibraryItem.objects.count(), ImportJob.objects.count())
+    assert auth_client.get(f"/v1/library/items/{item_id}/content", **headers).status_code == 404
+
+    success = submit({
+        "title": "Synthetic transient article", "access_state": "public_full",
+        "blocks": [{"block_type": "paragraph", "plain_text": "Original synthetic article prose after the timeout."}],
+    })
+    assert success.status_code == 200
+    replay = success.json()
+    assert replay["deduplicated"] is True
+    assert replay["import_job_id"] == job_id
+    assert replay["library_item"]["id"] == item_id
+    assert replay["library_item"]["import_status"] == "ready"
+    job = ImportJob.objects.get(id=job_id)
+    assert job.status == ImportJob.Status.COMPLETED
+    assert not job.error_category
+    assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
+
+    verified = auth_client.post(
+        "/v1/library/imports/existing-readable", data=json.dumps(base),
+        content_type="application/json", HTTP_X_READERPOD_IMPORT_REPLAY="1", **headers,
+    )
+    assert verified.status_code == 200
+    assert verified.json()["library_item"]["id"] == item_id
+    content = auth_client.get(f"/v1/library/items/{item_id}/content", **headers)
+    assert content.status_code == 200
+    assert any("Original synthetic article prose" in b["plain_text"] for b in content.json()["blocks"])
+
+
 def _build_synthetic_pdf(text: str | None = "Synthetic PDF chapter") -> bytes:
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",

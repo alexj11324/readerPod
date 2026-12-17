@@ -913,8 +913,16 @@ export async function handleLibraryImportWithEdgeSSOT(
         body: JSON.stringify({ url: rawUrl, context: "import" }),
       });
       let fallbackStarted = false;
+      let originStarted = false;
+      const beginOrigin = () => {
+        if (fallbackStarted) return false;
+        originStarted = true;
+        return true;
+      };
       const timeoutPromise = new Promise<null>((resolve) => {
         timeoutHandle = setTimeout(() => {
+          // The normal Django fallback may start only before Edge owns origin work.
+          if (originStarted) return;
           fallbackStarted = true;
           resolve(null);
         }, EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS);
@@ -945,7 +953,7 @@ export async function handleLibraryImportWithEdgeSSOT(
         }
       } : undefined;
       const extractResp = await Promise.race<Response | null>([
-        handleWebExtract(extractReq, env, ctx, lookup, () => fallbackStarted),
+        handleWebExtract(extractReq, env, ctx, lookup, () => fallbackStarted, beginOrigin),
         timeoutPromise,
       ]);
       if (extractResp && extractResp === existingImport) return extractResp;

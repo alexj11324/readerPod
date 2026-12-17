@@ -237,7 +237,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     }
   });
 
-  it("does not start publisher extraction after a known wrapper resolves past the import handoff", async () => {
+  it("does not hand an active wrapper import to Django when the pre-origin watchdog expires", async () => {
     const originalFetch = globalThis.fetch;
     const originalSetTimeout = globalThis.setTimeout;
     let expireImport;
@@ -256,9 +256,10 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       originPaths.push(target);
-      if (target !== APPLE_NEWS_WSJ_URL) {
-        throw new Error("publisher work must not start after import handoff");
+      if (target === EXPECTED_WSJ_URL) {
+        return new Response("Blocked", { status: 401, headers: { "Content-Type": "text/html" } });
       }
+      assert.equal(target, APPLE_NEWS_WSJ_URL);
       wrapperEntered();
       await hold;
       return new Response(APPLE_NEWS_WSJ_FIXTURE, {
@@ -272,7 +273,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       const path = new URL(request.url).pathname;
       containerPaths.push(path);
       assert.equal(path, "/v1/library/imports");
-      assert.equal((await request.json()).url, APPLE_NEWS_WSJ_URL);
+      assert.equal((await request.json()).url, EXPECTED_WSJ_URL);
       return Response.json({ deduplicated: false }, { status: 201 });
     });
     try {
@@ -295,11 +296,13 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       }
       assert.equal(typeof expireImport, "function");
       expireImport();
-      assert.equal((await pending).status, 201);
-      releaseWrapper();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, [], "Django must not start a parallel import");
       assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
+      releaseWrapper();
+      assert.equal((await pending).status, 201);
+      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.ok(originPaths.includes(EXPECTED_WSJ_URL));
     } finally {
       releaseWrapper();
       globalThis.fetch = originalFetch;

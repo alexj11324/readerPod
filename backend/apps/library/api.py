@@ -358,6 +358,8 @@ def _apply_preextracted_content(
     item: LibraryItem,
     job: ImportJob,
     preextracted: PreextractedContentSchema,
+    *,
+    require_readable: bool = False,
 ) -> bool:
     """Persist canonical Edge-extracted Markdown/blocks directly into DB & R2 (ADR-0019 SSOT)."""
     terminal_empty_block_states = (
@@ -407,6 +409,8 @@ def _apply_preextracted_content(
             preextracted.markdown_body or "",
             sidecar=preextracted.sidecar,
         )
+        if require_readable and not has_readable_text_blocks(parsed_doc["blocks"]):
+            return False
         if retain_unreadable_attempt(parsed_doc["blocks"]):
             return True
         if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
@@ -445,7 +449,7 @@ def _apply_preextracted_content(
             raw_blocks.append(raw_entry)
 
         if not raw_blocks and preextracted.access_state not in terminal_empty_block_states:
-            return retain_unreadable_attempt([])
+            return False if require_readable else retain_unreadable_attempt([])
 
         built_blocks = build_content_blocks(raw_blocks)
         serialized_blocks = []
@@ -464,6 +468,8 @@ def _apply_preextracted_content(
                     block_dict[meta_key] = raw_blocks[idx][meta_key]
             serialized_blocks.append(block_dict)
 
+        if require_readable and not has_readable_text_blocks(serialized_blocks):
+            return False
         if retain_unreadable_attempt(serialized_blocks):
             return True
         detected_lang_pre = (
@@ -534,6 +540,7 @@ def _apply_preextracted_content(
     else:
         item.import_status = LibraryItem.ImportStatus.READY
         job.status = ImportJob.Status.COMPLETED
+        job.error_category = ""
     item.save(update_fields=["import_status"])
     job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
     job.completed_at = timezone.now()
@@ -809,6 +816,39 @@ def import_content_url(
                     .first()
                 )
             if existing_item is not None:
+                preextracted = payload.preextracted_content
+                if (
+                    existing_job.submitted_url == canonical_url
+                    and existing_job.status == ImportJob.Status.FAILED
+                    and existing_job.error_category == "TimeoutError"
+                    and existing_item.idempotency_key == idem_key
+                    and existing_item.import_status == LibraryItem.ImportStatus.FAILED
+                    and existing_item.article.canonical_url == canonical_url
+                    and existing_item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+                    and existing_item.article.source_type == CanonicalArticle.SourceType.WEB
+                    and payload.saved_via != LibraryItem.SavedVia.AUTHORIZED_WEB
+                    and preextracted is not None
+                    and preextracted.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+                    and _can_trust_preextracted_content(request)
+                ):
+                    # Serialize successful delivery on the original job, then
+                    # check the article's current edition under its existing row.
+                    existing_job = ImportJob.objects.select_for_update().get(id=existing_job.id)
+                    existing_item = LibraryItem.objects.select_for_update().get(id=existing_item.id)
+                    article = CanonicalArticle.objects.select_for_update().get(id=existing_item.article_id)
+                    existing_item.article = article
+                    if (
+                        existing_job.status == ImportJob.Status.FAILED
+                        and existing_job.error_category == "TimeoutError"
+                        and existing_item.import_status == LibraryItem.ImportStatus.FAILED
+                        and article.canonical_url == canonical_url
+                        and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+                        and article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+                        and not _article_has_stored_content(article)
+                    ):
+                        _apply_preextracted_content(
+                            article, existing_item, existing_job, preextracted, require_readable=True
+                        )
                 return Status(
                     200,
                     ImportResponseSchema(
