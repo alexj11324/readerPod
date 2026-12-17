@@ -621,7 +621,8 @@ public final class ReaderPodAppStore {
             progressRatio: dto.progressRatio,
             blocks: blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            contentVersion: art.contentVersion
         )
         vm.ownerPaywallConfirmedInSession = art.accessState == .paywallPreview
             && art.fallbackReason == "owner_paywall_policy"
@@ -1069,10 +1070,9 @@ public final class ReaderPodAppStore {
                 persist(updated, includeContent: false)
             }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = hasSafariCapture
-                || updated.accessState != .publicFull
-                || existingTextBlocks < 2
-                || updated.importStatus != "ready"
+            let needsReExtract = hasSafariCapture || (updated.sourceType == .web
+                ? !updated.hasVerifiedSavedWebBody
+                : updated.accessState != .publicFull || existingTextBlocks < 2 || updated.importStatus != "ready")
             if needsReExtract {
                 let targetID = updated.id
                 Task { [weak self] in
@@ -1081,7 +1081,7 @@ public final class ReaderPodAppStore {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
                     case .failure(let error):
-                        self.markExtractionFailed(targetID: targetID, fallbackLocalID: targetID, error: error, showBanner: true)
+                        await self.markExtractionFailed(targetID: targetID, fallbackLocalID: targetID, error: error, showBanner: true)
                     }
                 }
             }
@@ -1153,6 +1153,7 @@ public final class ReaderPodAppStore {
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
                 do {
+                    let importOwner = LiveServicesManager.currentUserID
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
                             url: normalizedURL,
@@ -1166,8 +1167,10 @@ public final class ReaderPodAppStore {
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
                     let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    guard importOwner == LiveServicesManager.currentUserID else { return }
                     let backendBlocks: [ContentBlock]
-                    if let content {
+                    if let content, content.articleID == dto.articleID,
+                       content.contentVersion == dto.article.contentVersion {
                         let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
                             payload: content,
                             preferMarkdown: preferMarkdown
@@ -1186,6 +1189,19 @@ public final class ReaderPodAppStore {
                         blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
                         fallbackSummary: existingItem?.summary ?? newItem.summary
                     )
+                    let hasVerifiedBackendBody = importOwner != nil
+                        && synced.sourceType == .web
+                        && synced.importStatus == "ready"
+                        && dto.article.id == dto.articleID
+                        && (synced.accessState == .publicFull || synced.accessState == .authorizedFull)
+                        && !backendBlocks.isEmpty
+                    if hasVerifiedBackendBody {
+                        synced.bodyCompleteness = .full
+                        if !synced.hasReadableAuthorizedWebBody(backendBlocks) {
+                            synced.bodyCompleteness = .unknown
+                        }
+                    }
+                    let shouldReuseBackendBody = hasVerifiedBackendBody && synced.hasVerifiedSavedWebBody
                     if let idx = existingIdx, let existing = existingItem {
                         synced.isFavorite = synced.isFavorite || existing.isFavorite
                         synced.isPinned = synced.isPinned || existing.isPinned
@@ -1230,10 +1246,10 @@ public final class ReaderPodAppStore {
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                    if hasSafariCapture
+                    if !shouldReuseBackendBody && (hasSafariCapture
                         || backendTextCount < 2
                         || synced.accessState != .publicFull
-                        || (synced.sourceType == .web && !backendHasCover) {
+                        || (synced.sourceType == .web && !backendHasCover)) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
@@ -1245,10 +1261,10 @@ public final class ReaderPodAppStore {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
                         case .failure(.publisherRestricted):
-                            self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: .publisherRestricted, showBanner: true)
+                            await self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: .publisherRestricted, showBanner: true)
                         case .failure(let error):
                             if backendTextCount == 0 {
-                                self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
+                                await self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
                             }
                         }
                     }
@@ -1267,7 +1283,7 @@ public final class ReaderPodAppStore {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                     case .failure(let error):
-                        self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
+                        await self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
                     }
                 }
             }
@@ -1288,7 +1304,7 @@ public final class ReaderPodAppStore {
                 case .success(let extracted):
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                 case .failure(let error):
-                    self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
+                    await self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
                 }
             }
         }
@@ -1911,9 +1927,9 @@ public final class ReaderPodAppStore {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
                 applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                await markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
             case .failure(let error):
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                await markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
             }
         }
 
@@ -2003,16 +2019,46 @@ public final class ReaderPodAppStore {
         fallbackLocalID: String,
         error: ExtractionError,
         showBanner: Bool
-    ) {
-        guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
+    ) async {
+        guard let initial = items.first(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
             return
         }
-        var updated = items[idx]
         let reason = error.localizedDescription
+        let owner = LiveServicesManager.currentUserID
+        var preserveDurableSavedState = false
+        var ownedEditionNoLongerReadable = false
+        if case .publisherRestricted = error, initial.hasVerifiedSavedWebBody {
+            preserveDurableSavedState = true
+        }
+        if preserveDurableSavedState,
+           let owner, let apiClient,
+           let owned = try? await apiClient.getLibraryItem(itemID: initial.id) {
+            guard owner == LiveServicesManager.currentUserID else { return }
+            if owned.id == initial.id {
+                if owned.articleID == initial.articleID, owned.article.id == initial.articleID,
+                   owned.article.contentVersion == initial.contentVersion, owned.importStatus == .ready,
+                   owned.article.accessState == .publicFull || owned.article.accessState == .authorizedFull {
+                    return
+                }
+                ownedEditionNoLongerReadable = true
+            }
+        }
+        guard owner == LiveServicesManager.currentUserID,
+              let idx = items.firstIndex(where: {
+                  $0.id == initial.id && $0.articleID == initial.articleID && $0.contentVersion == initial.contentVersion
+              }) else { return }
+        var updated = items[idx]
         if case .publisherRestricted = error, updated.sourceType == .web {
             updated.recordVerifiedPublisherRestriction()
+            if ownedEditionNoLongerReadable {
+                // This is the authenticated Library decision, not a statement about the publisher.
+                updated.fallbackReason = "article_public_access_unverified"
+            }
             items[idx] = updated
-            persist(updated, includeContent: false)
+            // Origin refusal alone cannot permanently revoke an existing saved edition.
+            if !preserveDurableSavedState || ownedEditionNoLongerReadable {
+                persist(updated, includeContent: false)
+            }
             if showBanner { bannerMessage = "Couldn't extract article: \(reason)" }
             return
         }

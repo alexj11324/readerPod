@@ -270,6 +270,11 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         importStatus = existing.importStatus
     }
 
+    var hasVerifiedSavedWebBody: Bool {
+        sourceType == .web && importStatus == "ready" && bodyCompleteness == .full
+            && !suppressesReaderBody && hasReadableAuthorizedWebBody(blocks)
+    }
+
     nonisolated func hasReadableAuthorizedWebBody(_ inspectedBlocks: [ContentBlock]) -> Bool {
         guard accessState == .publicFull || accessState == .authorizedFull else { return false }
         let readable = inspectedBlocks.filter {

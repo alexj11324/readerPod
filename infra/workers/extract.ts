@@ -3972,7 +3972,8 @@ async function fetchFirecrawlLocalFallback(
 export async function fetchCfBrowserRunFallback(
   targetUrl: string,
   browserRunUrl: string,
-  token?: string
+  token?: string,
+  onDispatch?: () => void
 ): Promise<WebExtractResponse | "publisher_restricted" | "article_identity_conflict" | null> {
   if (!browserRunUrl.trim()) return null;
   const controller = new AbortController();
@@ -3986,6 +3987,7 @@ export async function fetchCfBrowserRunFallback(
     if (token?.trim()) {
       headers.Authorization = `Bearer ${token.trim()}`;
     }
+    onDispatch?.();
     const resp = await fetch(browserRunUrl.trim(), {
       method: "POST",
       signal: controller.signal,
@@ -4962,24 +4964,29 @@ export async function handleWebExtract(
         if (!browserRunUrl || !browserGate.allowed) {
           skippedProviders.push("cf_browser_run");
         } else {
-          let browserSucceeded = false;
+          let browserDispatched = false;
+          let browserReturnedResult = false;
           try {
             const browserResult = await fetchCfBrowserRunFallback(
               effectiveUrl,
               browserRunUrl,
-              env?.CF_BROWSER_RUN_TOKEN
+              env?.CF_BROWSER_RUN_TOKEN,
+              () => { browserDispatched = true; }
             );
-            browserSucceeded = browserResult !== null;
+            browserReturnedResult = browserResult !== null;
             if (typeof browserResult === "string") {
               return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, browserResult);
             }
             bestResult = pickRicherExtraction(bestResult, browserResult);
           } finally {
             reconcileEdgeAdmission(browserGate.handle, {
-              actualUnits: browserSucceeded ? 1 : undefined,
-              succeeded: browserSucceeded,
-              cancelled: !browserSucceeded,
-              reason: browserSucceeded ? "cf_browser_run_ok" : "cf_browser_run_failed",
+              // A sent request may consume browser time even without usable content.
+              actualUnits: browserReturnedResult ? 1 : undefined,
+              succeeded: browserDispatched,
+              cancelled: !browserDispatched,
+              reason: browserReturnedResult
+                ? "cf_browser_run_ok"
+                : browserDispatched ? "cf_browser_run_usage_estimated" : "cf_browser_run_not_dispatched",
             });
           }
         }

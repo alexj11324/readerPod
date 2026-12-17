@@ -916,6 +916,13 @@ final class ReaderPodSnapshotTests: XCTestCase {
         sameBody.fallbackReason = nil
         sameBody.blocks = prose
         sameBody.importStatus = "ready"
+        XCTAssertTrue(sameBody.hasVerifiedSavedWebBody, "One complete prose block needs no source re-extraction")
+        var notComplete = sameBody
+        notComplete.bodyCompleteness = .partial
+        XCTAssertFalse(notComplete.hasVerifiedSavedWebBody)
+        notComplete = sameBody
+        notComplete.recordVerifiedPublisherRestriction()
+        XCTAssertFalse(notComplete.hasVerifiedSavedWebBody, "Retained bytes alone do not authorize reading")
         var neutral = sameBody
         neutral.accessState = .fetchFailed
         neutral.fallbackReason = "article_public_access_unverified"
