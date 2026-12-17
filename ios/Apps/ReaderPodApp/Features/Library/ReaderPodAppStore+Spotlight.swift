@@ -147,27 +147,6 @@ public extension ReaderPodAppStore {
         }
     }
 
-    internal func scheduleSpotlightAccountDeletion(previousAccountID: String?) {
-        lastReconciledSpotlightAccountID = nil
-        spotlightPreferenceMutationVersion &+= 1
-        isSpotlightIndexingEnabled = false
-        includePrivateSpotlightContent = false
-        spotlightStatusMessage = nil
-        let service = spotlightIndexService
-        Task {
-            _ = await service.updateSettings(
-                SpotlightPrivacySettings(
-                    isSpotlightIndexingEnabled: false,
-                    includePrivateNewslettersAndDocs: false
-                ),
-                activeAccountID: nil,
-                isAuthorized: false,
-                currentCandidates: []
-            )
-            _ = await service.handleAccountDeletion(previousAccountID: previousAccountID)
-        }
-    }
-
     internal func scheduleSpotlightEntitlementRevoked(
         affectedCanonicalIDs: [String],
         clearEntireAccountDomain: Bool = false

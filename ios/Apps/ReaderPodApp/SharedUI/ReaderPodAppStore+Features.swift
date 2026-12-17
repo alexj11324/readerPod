@@ -1177,64 +1177,6 @@ public extension ReaderPodAppStore {
         scheduleSpotlightCacheClear()
     }
 
-    func deleteAccountAndWipeLocalData() {
-        let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
-        audioPlayer.stop()
-        dismissUndo()
-        wipeAllPersistedLocalDataForAccountDeletion()
-        scheduleSpotlightAccountDeletion(previousAccountID: previousAccountID)
-
-        // Wipe all integration credentials stored in Keychain.
-        let credentialKeys: [IntegrationCredentialKey] = [
-            .gmailAccessToken,
-            .gmailRefreshToken,
-            .gmailAccountEmail,
-            .gmailTokenExpiresAt,
-            .notionAPIKey,
-            .notionDatabaseID,
-            .readwiseToken
-        ]
-        for key in credentialKeys {
-            IntegrationCredentialStore.delete(key)
-        }
-
-        // Wipe all readerpod.* keys from standard and App Group UserDefaults
-        // (includes AuthorAvatarCache, PodcastArtworkCache, and legacy translation cache keys).
-        let standardDefaults = UserDefaults.standard
-        for key in standardDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
-            standardDefaults.removeObject(forKey: key)
-        }
-        if let sharedDefaults = UserDefaults(suiteName: Self.appGroupIdentifier) {
-            for key in sharedDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
-                sharedDefaults.removeObject(forKey: key)
-            }
-        }
-
-        IntegrationsService.setGmailSessionExpired(false)
-        IntegrationsService.setNotionAuthInvalid(false)
-        IntegrationsService.setReadwiseAuthInvalid(false)
-        IntegrationsService.setKindleVerified(false)
-        LanguagePreferences.shared.followsSystemLanguage = true
-        if let storedPDFDir = LocalDocumentParser.storedPDFDirectory() {
-            try? FileManager.default.removeItem(at: storedPDFDir)
-        }
-        clearLocalCachesAndNotifications()
-
-        // Re-mint AFTER sweeping readerpod.* defaults so memory and UserDefaults never desync.
-        newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
-
-        NotificationCenter.default.post(
-            name: Notification.Name("app.readerpod.gmailAuthDidChange"),
-            object: nil
-        )
-        NotificationCenter.default.post(
-            name: Notification.Name("app.readerpod.authDidChange"),
-            object: nil
-        )
-
-        bannerMessage = "Your account and local data have been permanently deleted."
-    }
-
     // MARK: - 007 P1 Newsletter & EPUB/PDF Import
 
     @discardableResult

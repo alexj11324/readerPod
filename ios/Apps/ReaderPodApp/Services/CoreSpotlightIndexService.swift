@@ -541,11 +541,6 @@ public actor CoreSpotlightIndexService {
     }
 
     @discardableResult
-    public func handleAccountDeletion(previousAccountID: String?) async -> SpotlightExecutionReport {
-        await executePlan(policy.plan(for: .accountDeletion(previousAccountID: previousAccountID)))
-    }
-
-    @discardableResult
     public func handleAccountSwitch(
         previousAccountID: String?,
         newAccountID: String?,

@@ -539,39 +539,6 @@ public final class ReaderPodAppStore {
         )
     }
 
-    internal func wipeAllPersistedLocalDataForAccountDeletion() {
-        isHydratingPersistedState = true
-        defer { isHydratingPersistedState = false }
-
-        try? database?.wipeAllTables()
-
-        items.removeAll()
-        annotations.removeAll()
-        folioThreads.removeAll()
-        subscriptions.removeAll()
-        dismissedDiscoverTargets.removeAll()
-        lastDismissedTarget = nil
-        liveDiscoverSections.removeAll()
-        discoverCatalog.removeAll()
-        lastReadTimestamps.removeAll()
-        selectedArticleID = nil
-        appearance = ReaderAppearanceSettings()
-        var resetLangPrefs = LanguageAudioPreferences()
-        let defaultLang = LanguagePreferences.defaultPreferredLanguage()
-        resetLangPrefs.preferredReadLanguage = defaultLang
-        resetLangPrefs.preferredAudioLanguage = defaultLang
-        languagePreferences = resetLangPrefs
-        previewStyle = .summary
-        queueSort = .manual
-        personalizationEnabled = true
-        userKindleEmail = ""
-        isGetStartedDismissed = false
-        hasEnabledSaveFromPhone = false
-        hasCompletedOnboarding = false
-        isProEntitled = false
-        isAuthenticated = false
-    }
-
     public func persistAppearance() {
         let defaults = UserDefaults.standard
         defaults.set(appearance.theme.rawValue, forKey: Self.readerThemeDefaultsKey)
