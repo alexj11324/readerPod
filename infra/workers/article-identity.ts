@@ -33,9 +33,22 @@ export function feedEntryIdentity(rawUrl: string) {
   return address(rawUrl).href;
 }
 
+// The BBC News RSS pair is attribution, not an edition selector. Keep the
+// rewrite exact: it never changes the publisher host, grants source authority,
+// or removes unknown, duplicate or non-RSS query parameters.
+function isBbcNewsRssAttribution(url: URL): boolean {
+  return url.protocol === "https:" && !url.port && !url.username && !url.password &&
+    /^(?:www\.)?bbc\.(?:co\.uk|com)$/.test(url.hostname) &&
+    /^\/news\/articles\/[a-z0-9]+$/.test(url.pathname) &&
+    [...url.searchParams].length === 2 &&
+    url.searchParams.get("at_medium") === "RSS" &&
+    url.searchParams.get("at_campaign") === "rss";
+}
+
 export function canonicalizeUrl(rawUrl: string): string | null {
   try {
     const parsed = address(rawUrl);
+    if (isBbcNewsRssAttribution(parsed)) parsed.search = "";
     const retainedParams: Array<[string, string]> = [];
     for (const [key, value] of parsed.searchParams.entries()) {
       const lowerKey = key.toLowerCase();
