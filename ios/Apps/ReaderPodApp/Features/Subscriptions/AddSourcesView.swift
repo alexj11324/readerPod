@@ -43,6 +43,11 @@ public struct AddSourcesView: View {
     @State private var copiedForwardingAddress: Bool = false
     @State private var isInstructionsExpanded: Bool = false
     @State private var isCheckingForwarded: Bool = false
+    @State private var fetchedForwardingAddress: String? = nil
+    @State private var isForwardingAliasDisabled: Bool = false
+    @State private var isLoadingForwardingAddress: Bool = false
+    @State private var forwardingAliasStatusMessage: String? = nil
+    @State private var forwardingRefreshNonce = UUID()
     @State private var forwardingStatusMessage: String? = nil
     @State private var forwardingStatusIsNeutral: Bool = false
     @State private var alertTitle: String = ""
@@ -55,7 +60,30 @@ public struct AddSourcesView: View {
         self.store = store
         self.initialRoute = initialRoute
         self._selectedTab = State(initialValue: initialRoute.initialTab)
-        self._isPushingGmailManagement = State(initialValue: initialRoute.openGmailManagement)
+        let gmailEnabled = LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
+        self._isPushingGmailManagement = State(initialValue: gmailEnabled && initialRoute.openGmailManagement)
+    }
+
+    private var isGmailSyncEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
+    }
+
+    private var isSignedInForForwarding: Bool {
+        store.isAuthenticated && LiveServicesManager.isSignedIn
+    }
+
+    /// Returns only a verified backend `rp-*` forwarding address — never a fabricated `reader-*` placeholder.
+    private var resolvedForwardingAddress: String? {
+        guard !isForwardingAliasDisabled else { return nil }
+        if let fetched = AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(fetchedForwardingAddress) {
+            return fetched
+        }
+        guard isSignedInForForwarding else { return nil }
+        return AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(store.newsletterForwardingAddress)
+    }
+
+    private var forwardingRefreshTaskID: String {
+        "\(selectedTab == .newsletters)-\(isSignedInForForwarding)-\(forwardingRefreshNonce.uuidString)"
     }
 
     private var trimmedQuery: String {
@@ -162,7 +190,7 @@ public struct AddSourcesView: View {
             .navigationDestination(isPresented: $isPushingGmailManagement) {
                 GmailConnectionDetailView(
                     store: store,
-                    forwardingAddress: store.newsletterForwardingAddress
+                    forwardingAddress: resolvedForwardingAddress ?? ""
                 )
             }
             .overlay(alignment: .bottom) {
@@ -179,20 +207,32 @@ public struct AddSourcesView: View {
             .animation(.snappy, value: statusBanner)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            guard isGmailSyncEnabled else { return }
             gmailHealth = nil
             gmailAccountEmail = nil
             gmailRefreshID = UUID()
         }
-        .task(id: selectedTab == .newsletters ? gmailRefreshID : nil) {
-            guard selectedTab == .newsletters else { return }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            if !LiveServicesManager.isSignedIn {
+                fetchedForwardingAddress = nil
+                isForwardingAliasDisabled = false
+                forwardingAliasStatusMessage = nil
+                forwardingStatusMessage = nil
+            }
+            forwardingRefreshNonce = UUID()
+        }
+        .task(id: selectedTab == .newsletters && isGmailSyncEnabled ? gmailRefreshID : nil) {
+            guard selectedTab == .newsletters, isGmailSyncEnabled else { return }
             await refreshGmailConnectionState(for: gmailRefreshID)
+        }
+        .task(id: forwardingRefreshTaskID) {
+            guard selectedTab == .newsletters else { return }
+            await refreshForwardingAlias()
         }
         .onChange(of: store.sourceAddCoordinator.presentationRevision) { _, _ in
             if let route = store.sourceAddCoordinator.activeRoute {
                 selectedTab = route.initialTab
-                if route.openGmailManagement {
-                    isPushingGmailManagement = true
-                }
+                isPushingGmailManagement = isGmailSyncEnabled && route.openGmailManagement
             }
         }
         .onAppear {
@@ -217,11 +257,15 @@ public struct AddSourcesView: View {
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
             case .retryConnectGmail:
-                Button("Try Again") {
-                    alertAction = .none
-                    connectGmail()
+                if isGmailSyncEnabled {
+                    Button("Try Again") {
+                        alertAction = .none
+                        connectGmail()
+                    }
+                    Button("Cancel", role: .cancel) { alertAction = .none }
+                } else {
+                    Button("OK", role: .cancel) { alertAction = .none }
                 }
-                Button("Cancel", role: .cancel) { alertAction = .none }
             case .retryForwardingCheck:
                 Button("Try Again") {
                     alertAction = .none
@@ -658,224 +702,135 @@ public struct AddSourcesView: View {
         }
     }
 
-    // MARK: - Tab 2: Newsletters (Gmail Connection Management + Email Forwarding)
+    // MARK: - Tab 2: Newsletters (Optional Gmail Sync + Forward via Email)
 
     private var newslettersContent: some View {
         List {
-            // Section 1: Account-level Gmail OAuth Connection (strictly separated from sender subscriptions)
-            Section {
-                HStack(spacing: DesignTokens.Spacing.md) {
-                    GmailBrandIcon(size: 40)
+            // Section 1: Account-level Gmail OAuth Connection (gated behind remote feature flag)
+            if isGmailSyncEnabled {
+                Section {
+                    HStack(spacing: DesignTokens.Spacing.md) {
+                        GmailBrandIcon(size: 40)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Gmail Sync")
-                            .font(DesignTokens.Typography.cardTitle)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-
-                        Text(gmailStatusDescription)
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(gmailHealth == .sessionExpired ? DesignTokens.Colors.warning : DesignTokens.Colors.textSecondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, DesignTokens.Spacing.xs)
-
-                switch gmailHealth {
-                case .some(.disconnected):
-                    Button {
-                        connectGmail()
-                    } label: {
-                        HStack(spacing: DesignTokens.Spacing.sm) {
-                            if isConnectingGmail {
-                                ProgressView().tint(DesignTokens.Colors.systemBackground)
-                            }
-                            Text(isConnectingGmail ? "Connecting Gmail…" : "Connect Gmail")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                        }
-                        .foregroundStyle(DesignTokens.Colors.systemBackground)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isConnectingGmail)
-                    .accessibilityIdentifier("addSources.newsletters.connectGmailButton")
-                    .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.sm, leading: DesignTokens.Spacing.lg, bottom: DesignTokens.Spacing.sm, trailing: DesignTokens.Spacing.lg))
-
-                case .some(.connected):
-                    Button {
-                        isPushingGmailManagement = true
-                    } label: {
-                        HStack {
-                            Label("Choose Newsletters & Manage Connection", systemImage: "envelope.badge")
-                                .font(DesignTokens.Typography.subheadlineMedium)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Gmail Sync")
+                                .font(DesignTokens.Typography.cardTitle)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+
+                            Text(gmailStatusDescription)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(gmailHealth == .sessionExpired ? DesignTokens.Colors.warning : DesignTokens.Colors.textSecondary)
+                                .lineLimit(2)
                         }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("addSources.newsletters.manageGmailButton")
-
-                case .some(.sessionExpired):
-                    Button {
-                        connectGmail()
-                    } label: {
-                        HStack(spacing: DesignTokens.Spacing.sm) {
-                            if isConnectingGmail {
-                                ProgressView().tint(DesignTokens.Colors.systemBackground)
-                            }
-                            Text(isConnectingGmail ? "Reconnecting Gmail…" : "Reconnect Gmail")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                        }
-                        .foregroundStyle(DesignTokens.Colors.systemBackground)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isConnectingGmail)
-                    .accessibilityIdentifier("addSources.newsletters.reconnectGmailButton")
-
-                    Button {
-                        isPushingGmailManagement = true
-                    } label: {
-                        HStack {
-                            Label("Manage Gmail Connection", systemImage: "gearshape")
-                                .font(DesignTokens.Typography.subheadline)
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                case nil:
-                    EmptyView()
-                }
-            } header: {
-                Text("Gmail Connection")
-            } footer: {
-                Text("Connect your Gmail account to discover and choose which newsletter senders arrive in your Inbox. You stay in control of every sender.")
-            }
-
-            // Section 2: Dedicated Email Forwarding (Inline steps — zero stacked sheet)
-            Section {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(copiedForwardingAddress ? "Copied to clipboard" : "Your ReaderPod email")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(copiedForwardingAddress ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary)
-
-                        Text(store.newsletterForwardingAddress)
-                            .font(DesignTokens.Typography.subheadlineMedium.monospaced())
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                    }
-
-                    Spacer(minLength: DesignTokens.Spacing.xs)
-
-                    Button {
-                        copyForwardingAddress()
-                    } label: {
-                        Image(systemName: copiedForwardingAddress ? "checkmark" : "doc.on.doc")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(copiedForwardingAddress ? DesignTokens.Colors.success : DesignTokens.Colors.textPrimary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Copy ReaderPod forwarding email")
-                    .accessibilityIdentifier("addSources.newsletters.copyForwardingButton")
-
-                    ShareLink(item: store.newsletterForwardingAddress) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Share ReaderPod forwarding email")
-                }
-
-                Button {
-                    checkForwardedIssues()
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isCheckingForwarded {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "tray.and.arrow.down")
-                        }
-                        Text(isCheckingForwarded ? "Checking Forwarded Issues…" : "Check for Forwarded Issues")
-                            .font(DesignTokens.Typography.subheadlineMedium)
-                    }
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isCheckingForwarded)
-                .accessibilityIdentifier("addSources.newsletters.checkForwardedButton")
-
-                if let forwardingStatusMessage {
-                    Label(
-                        forwardingStatusMessage,
-                        systemImage: forwardingStatusIsNeutral ? "info.circle" : "checkmark.circle.fill"
-                    )
-                    .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(forwardingStatusIsNeutral ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
-                }
-
-                DisclosureGroup("Setup Instructions (Gmail, Apple Mail, Outlook)", isExpanded: $isInstructionsExpanded) {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                        forwardingInstructionRow(
-                            provider: "Gmail",
-                            steps: "Settings → Forwarding and POP/IMAP → Add \(store.newsletterForwardingAddress), then create a filter forwarding your newsletters."
-                        )
-                        forwardingInstructionRow(
-                            provider: "Apple Mail / iCloud",
-                            steps: "icloud.com/mail → Settings → Rules → Add a Rule matching newsletter senders and forward to \(store.newsletterForwardingAddress)."
-                        )
-                        forwardingInstructionRow(
-                            provider: "Outlook",
-                            steps: "Settings → Mail → Rules → Add new rule → Action: Forward to \(store.newsletterForwardingAddress)."
-                        )
+                        Spacer(minLength: 0)
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
+
+                    switch gmailHealth {
+                    case .some(.disconnected):
+                        Button {
+                            connectGmail()
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.sm) {
+                                if isConnectingGmail {
+                                    ProgressView().tint(DesignTokens.Colors.systemBackground)
+                                }
+                                Text(isConnectingGmail ? "Connecting Gmail…" : "Connect Gmail")
+                                    .font(DesignTokens.Typography.subheadlineSemibold)
+                            }
+                            .foregroundStyle(DesignTokens.Colors.systemBackground)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isConnectingGmail)
+                        .accessibilityIdentifier("addSources.newsletters.connectGmailButton")
+                        .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.sm, leading: DesignTokens.Spacing.lg, bottom: DesignTokens.Spacing.sm, trailing: DesignTokens.Spacing.lg))
+
+                    case .some(.connected):
+                        Button {
+                            isPushingGmailManagement = true
+                        } label: {
+                            HStack {
+                                Label("Choose Newsletters & Manage Connection", systemImage: "envelope.badge")
+                                    .font(DesignTokens.Typography.subheadlineMedium)
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("addSources.newsletters.manageGmailButton")
+
+                    case .some(.sessionExpired):
+                        Button {
+                            connectGmail()
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.sm) {
+                                if isConnectingGmail {
+                                    ProgressView().tint(DesignTokens.Colors.systemBackground)
+                                }
+                                Text(isConnectingGmail ? "Reconnecting Gmail…" : "Reconnect Gmail")
+                                    .font(DesignTokens.Typography.subheadlineSemibold)
+                            }
+                            .foregroundStyle(DesignTokens.Colors.systemBackground)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isConnectingGmail)
+                        .accessibilityIdentifier("addSources.newsletters.reconnectGmailButton")
+
+                        Button {
+                            isPushingGmailManagement = true
+                        } label: {
+                            HStack {
+                                Label("Manage Gmail Connection", systemImage: "gearshape")
+                                    .font(DesignTokens.Typography.subheadline)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    case nil:
+                        EmptyView()
+                    }
+                } header: {
+                    Text("Gmail Connection")
+                } footer: {
+                    Text("Connect your Gmail account to discover and choose which newsletter senders arrive in your Inbox. You stay in control of every sender.")
                 }
-                .font(DesignTokens.Typography.subheadline)
-            } header: {
-                Text("Email Forwarding")
-            } footer: {
-                Text("Subscribe to any newsletter using your ReaderPod email or set up automatic forwarding rules from your mail provider.")
             }
+
+            // Section 2: Dedicated Email Forwarding (Authoritative `rp-*` alias only — zero stacked sheet)
+            AddSourcesEmailForwardingSection(
+                forwardingAddress: resolvedForwardingAddress,
+                isSignedIn: isSignedInForForwarding,
+                isLoadingAddress: isLoadingForwardingAddress,
+                addressStatusMessage: forwardingAliasStatusMessage,
+                copiedForwardingAddress: copiedForwardingAddress,
+                isCheckingForwarded: isCheckingForwarded,
+                forwardingStatusMessage: forwardingStatusMessage,
+                forwardingStatusIsNeutral: forwardingStatusIsNeutral,
+                isInstructionsExpanded: $isInstructionsExpanded,
+                onCopy: copyForwardingAddress,
+                onRetryAddress: { forwardingRefreshNonce = UUID() },
+                onCheckForwarded: checkForwardedIssues
+            )
         }
         .listStyle(.insetGrouped)
         .accessibilityIdentifier("addSources.newslettersContent")
-    }
-
-    private func forwardingInstructionRow(provider: String, steps: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(provider)
-                .font(DesignTokens.Typography.footnote.weight(.semibold))
-                .foregroundStyle(DesignTokens.Colors.textPrimary)
-            Text(steps)
-                .font(DesignTokens.Typography.caption)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     private var gmailStatusDescription: String {
@@ -1021,17 +976,60 @@ public struct AddSourcesView: View {
 
     @MainActor
     private func refreshGmailConnectionState(for request: UUID) async {
-        guard !Task.isCancelled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        guard !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
         gmailHealth = nil
         gmailAccountEmail = nil
         let connection = await IntegrationsService.shared.gmailConnectionSnapshot()
-        guard !Task.isCancelled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        guard !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
         gmailHealth = connection.health
         gmailAccountEmail = connection.email
     }
 
+    @MainActor
+    private func refreshForwardingAlias() async {
+        guard !Task.isCancelled, selectedTab == .newsletters else { return }
+        guard isSignedInForForwarding else {
+            fetchedForwardingAddress = nil
+            forwardingAliasStatusMessage = nil
+            isLoadingForwardingAddress = false
+            return
+        }
+        isLoadingForwardingAddress = true
+        forwardingAliasStatusMessage = nil
+        defer { isLoadingForwardingAddress = false }
+
+        let result = await AddSourcesForwardingAliasClient.fetchActiveAlias()
+        guard !Task.isCancelled, selectedTab == .newsletters else { return }
+
+        switch result {
+        case .active(let address):
+            isForwardingAliasDisabled = false
+            fetchedForwardingAddress = address
+            forwardingAliasStatusMessage = nil
+            if store.newsletterForwardingAddress != address {
+                store.newsletterForwardingAddress = address
+            }
+        case .disabled:
+            isForwardingAliasDisabled = true
+            fetchedForwardingAddress = nil
+            if !store.newsletterForwardingAddress.isEmpty {
+                store.newsletterForwardingAddress = ""
+            }
+            forwardingAliasStatusMessage = "Your forwarding address is currently disabled."
+        case .signedOut:
+            isForwardingAliasDisabled = false
+            fetchedForwardingAddress = nil
+            forwardingAliasStatusMessage = nil
+        case .failed(let message):
+            guard !message.isEmpty else { return }
+            if resolvedForwardingAddress == nil {
+                forwardingAliasStatusMessage = message
+            }
+        }
+    }
+
     private func connectGmail() {
-        guard !isConnectingGmail else { return }
+        guard isGmailSyncEnabled, !isConnectingGmail else { return }
         isConnectingGmail = true
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
@@ -1116,8 +1114,9 @@ public struct AddSourcesView: View {
     }
 
     private func copyForwardingAddress() {
+        guard let address = resolvedForwardingAddress else { return }
         #if canImport(UIKit)
-        UIPasteboard.general.string = store.newsletterForwardingAddress
+        UIPasteboard.general.string = address
         ClipboardLinkPromptModifier.markInternalCopyHandled()
         #endif
         withAnimation(.easeInOut(duration: 0.18)) {
@@ -1132,7 +1131,7 @@ public struct AddSourcesView: View {
     }
 
     private func checkForwardedIssues() {
-        guard !isCheckingForwarded else { return }
+        guard let address = resolvedForwardingAddress, !isCheckingForwarded else { return }
         isCheckingForwarded = true
         forwardingStatusMessage = nil
         let timer = ReliabilityOperationTimer()
@@ -1146,7 +1145,7 @@ public struct AddSourcesView: View {
             defer { isCheckingForwarded = false }
             do {
                 let forwarded = try await IntegrationsService.shared.fetchForwardedNewsletters(
-                    forwardingAddress: store.newsletterForwardingAddress
+                    forwardingAddress: address
                 )
                 let added = forwarded.isEmpty ? 0 : store.ingestGmailNewsletters(forwarded)
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(

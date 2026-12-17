@@ -124,12 +124,8 @@ public struct DiscoverEditorialCardView: View {
     public let style: PresentationStyle
     public let sectionSlug: String
     public let isSaved: Bool
-    public let showTranslation: Bool
-    public let canToggleTranslation: Bool
-    public let targetLanguage: SupportedLanguage
     public let onOpen: () -> Void
     public let onSave: () -> Void
-    public let onToggleOriginal: () -> Void
     public let onLike: (() -> Void)?
     public let onShowSimilar: () -> Void
     public let onNotInterested: (NotInterestedTarget) -> Void
@@ -143,12 +139,8 @@ public struct DiscoverEditorialCardView: View {
         style: PresentationStyle,
         sectionSlug: String = "top_picks",
         isSaved: Bool,
-        showTranslation: Bool,
-        canToggleTranslation: Bool = true,
-        targetLanguage: SupportedLanguage,
         onOpen: @escaping () -> Void,
         onSave: @escaping () -> Void,
-        onToggleOriginal: @escaping () -> Void,
         onLike: (() -> Void)? = nil,
         onShowSimilar: @escaping () -> Void = {},
         onNotInterested: @escaping (NotInterestedTarget) -> Void,
@@ -158,12 +150,8 @@ public struct DiscoverEditorialCardView: View {
         self.style = style
         self.sectionSlug = sectionSlug
         self.isSaved = isSaved
-        self.showTranslation = showTranslation
-        self.canToggleTranslation = canToggleTranslation
-        self.targetLanguage = targetLanguage
         self.onOpen = onOpen
         self.onSave = onSave
-        self.onToggleOriginal = onToggleOriginal
         self.onLike = onLike
         self.onShowSimilar = onShowSimilar
         self.onNotInterested = onNotInterested
@@ -191,29 +179,12 @@ public struct DiscoverEditorialCardView: View {
         isWideFeature ? DesignTokens.Radius.lg : DesignTokens.Radius.md
     }
 
-    private var hasTranslationAvailable: Bool {
-        card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-    }
-
     private var displayedTitle: String {
-        if showTranslation && hasTranslationAvailable {
-            if targetLanguage == .zhHans, let zh = card.translatedTitle {
-                return zh
-            }
-            return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
-        }
-        return card.title
+        card.title
     }
 
     private var displayedSummary: String {
-        let raw: String
-        if showTranslation && hasTranslationAvailable, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            raw = zh
-        } else {
-            raw = card.summary
-        }
-        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
+        DiscoverView.nonDuplicatedSummary(card.summary, title: displayedTitle)
     }
 
     nonisolated static func compactSourceLabel(for card: DiscoverCardItem) -> String {
@@ -263,7 +234,7 @@ public struct DiscoverEditorialCardView: View {
             return ("sparkle", trimmed, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
-            return ("star.fill", "Top Pick", .purple)
+            return ("star.fill", "Top Story", .purple)
         }
         return nil
     }
@@ -450,15 +421,6 @@ public struct DiscoverEditorialCardView: View {
 
         Button(action: onShowSimilar) {
             Label("Browse Similar Articles", systemImage: "square.stack")
-        }
-
-        if canToggleTranslation && hasTranslationAvailable {
-            Button(action: onToggleOriginal) {
-                Label(
-                    showTranslation ? "Show Original Title" : "Show Translated Title",
-                    systemImage: "globe"
-                )
-            }
         }
 
         Divider()
