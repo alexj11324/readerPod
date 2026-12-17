@@ -44,6 +44,7 @@ public final class ReaderPodAppStore {
     private var ordinaryFlushLease: LiveServicesManager.ProductReadLease?
     private var visibleOrdinaryReceiptIDs: Set<String> = []
     private var managedOrdinaryReceiptIDs: Set<String> = []
+    private var nonPersistentOrdinaryItemIDs: Set<String> = []
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
@@ -781,16 +782,17 @@ public final class ReaderPodAppStore {
             for dto in page.items {
                 if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
                 if managedOrdinaryReceiptIDs.contains(dto.id), !ownReceiptIDs.contains(dto.id) { continue }
-                // An ambiguous first response never becomes a shared optimistic row.
-                if !ownReceiptIDs.contains(dto.id), pendingURLs.contains(Self.normalizedCanonicalURLKey(dto.article.canonicalURL)) {
-                    continue
-                }
+                // A same-URL pending intent is not a receipt and cannot hide a real
+                // result in the account's signed Library. Until exact acknowledgment
+                // that server item remains a current-session-only projection.
+                let keepsOrdinaryItemInSession = ownReceiptIDs.contains(dto.id) ||
+                    pendingURLs.contains(Self.normalizedCanonicalURLKey(dto.article.canonicalURL))
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
                     if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
-                    if ownReceiptIDs.contains(dto.id) {
+                    if keepsOrdinaryItemInSession {
                         blocks = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown).blocks
                     } else {
                         blocks = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -801,7 +803,7 @@ public final class ReaderPodAppStore {
                 }
                 if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
                 let vm = makeViewModel(from: dto, blocks: blocks)
-                if ownReceiptIDs.contains(dto.id) {
+                if keepsOrdinaryItemInSession {
                     ownedReceipts.append(vm)
                 } else {
                     hydrated.append(vm)
@@ -815,7 +817,7 @@ public final class ReaderPodAppStore {
                     }
                     let remoteURL = remote.canonicalURL.lowercased()
                     if let idx = merged.firstIndex(where: {
-                        !managedOrdinaryReceiptIDs.contains($0.id) &&
+                        !managedOrdinaryReceiptIDs.contains($0.id) && !nonPersistentOrdinaryItemIDs.contains($0.id) &&
                             ($0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL)
                     }) {
                         let existing = merged[idx]
@@ -914,6 +916,7 @@ public final class ReaderPodAppStore {
             if usesSignedOrdinaryScope {
                 guard scopedSession?.isCurrent == true else { return }
                 let receivedIDs = Set(ownedReceipts.map(\.id))
+                nonPersistentOrdinaryItemIDs.formUnion(receivedIDs)
                 items.removeAll { receivedIDs.contains($0.id) }
                 items.append(contentsOf: ownedReceipts)
                 visibleOrdinaryReceiptIDs.formUnion(receivedIDs)
@@ -1627,7 +1630,7 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
-            if managedOrdinaryReceiptIDs.contains(candidate.id) {
+            if managedOrdinaryReceiptIDs.contains(candidate.id) || nonPersistentOrdinaryItemIDs.contains(candidate.id) {
                 kept.append(candidate)
                 continue
             }
@@ -3562,7 +3565,8 @@ public final class ReaderPodAppStore {
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         // Private documents are reloaded from the authenticated server, not the shared device cache.
-        guard item.savedVia != .fileImport, !managedOrdinaryReceiptIDs.contains(item.id), let store = libraryStore else { return }
+        guard item.savedVia != .fileImport, !managedOrdinaryReceiptIDs.contains(item.id),
+              !nonPersistentOrdinaryItemIDs.contains(item.id), let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }
