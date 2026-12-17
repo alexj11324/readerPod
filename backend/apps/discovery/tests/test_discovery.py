@@ -1492,12 +1492,13 @@ def test_for_you_bounded_complete_traversal_and_same_cursor_recovery_issue_294(d
         ).status_code
         == 400
     )
-    assert (
-        discover_client.get(
+    # Guests stop at authentication, before cursor decoding or article lookup.
+    with CaptureQueriesContext(connection) as guest_queries:
+        guest = discover_client.get(
             f"/discover/sections/for_you?limit=25&topics=ai&cursor={saved_retry_cursor}",
-        ).status_code
-        == 400
-    )
+        )
+    assert guest.status_code == 401
+    assert len(guest_queries) == 0
     bob_seen: set[str] = set()
     bob_cursor: str | None = None
     while True:
