@@ -377,7 +377,7 @@ public struct QueueListView: View {
             }
             .buttonStyle(.borderless)
 
-            Button("Dismiss Save from your phone guidance") {
+            Button("Dismiss") {
                 withAnimation(.easeOut(duration: 0.2)) {
                     store.isGetStartedDismissed = true
                 }
@@ -386,6 +386,7 @@ public struct QueueListView: View {
             .multilineTextAlignment(.leading)
             .frame(minHeight: 44, alignment: .leading)
             .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss Save from your phone guidance")
         }
     }
 
