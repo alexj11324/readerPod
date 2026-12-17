@@ -207,7 +207,7 @@ test("a sealed operator run retains only its original scope after the assertion 
   assert.equal(complete.published_by_this_run,false);
 });
 
-for(const mode of ["ordinary","empty","unusable-entry","continued"]) test("a planned author stays scoped across midnight: "+mode, async t=>{
+for(const mode of ["ordinary","empty","unusable-entry","continued","continued-items"]) test("a planned author stays scoped across midnight: "+mode, async t=>{
   const {env,bucket,queued}=fixture();
   env.DISCOVER_DAILY_AUTHOR_RSS="true";
   const start=Date.parse(issued.slice(0,10)+"T23:59:20Z");
@@ -240,13 +240,14 @@ for(const mode of ["ordinary","empty","unusable-entry","continued"]) test("a pla
     }
     assert.equal(url,authorUrl);
     authorReads++;
-    if(mode!=="ordinary") {
+    if(mode!=="ordinary" && mode!=="continued-items") {
       const shape=mode==="unusable-entry"?"<item><title>Actual entry has no link</title></item>":
         mode==="continued"?'<atom:link rel="next" href="https://author.example.org/page2"/>':"";
       return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture Writer</title>'+shape+'</channel></rss>',
         {headers:{"content-type":"application/rss+xml"}});
     }
-    return new Response("<rss><channel><title>Fixture Writer</title>"+
+    const continuation=mode==="continued-items"?'<atom:link rel="next" href="https://author.example.org/page2"/>':"";
+    return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture Writer</title>'+continuation+
       "<item><title>Current synthetic author story</title><link>https://author.example.org/current</link><pubDate>"+
       new Date(Date.now()-3600_000).toUTCString()+"</pubDate></item>"+
       "<item><title>Older than eligible arrival window</title><link>https://author.example.org/old</link><pubDate>"+
@@ -259,10 +260,10 @@ for(const mode of ["ordinary","empty","unusable-entry","continued"]) test("a pla
   assert.notEqual(today(),job.day);
   for(let i=0;i<6 && queued.length;i++) await runManualDiscoverCollection(env,queued.shift());
   const done=await (await bucket.get("discover/manual-collection/v1/"+job.day+"/"+job.run_id+"/complete.json")).json();
-  assert.equal(done.authorsAccepted,mode==="ordinary"?1:0);
+  assert.equal(done.authorsAccepted,(mode==="ordinary" || mode==="continued-items")?1:0);
   assert.equal(done.paid_dispatches,0);
-  assert.deepEqual([publisherReads,authorReads,authorPosts],[1,1,mode==="ordinary"?1:0]);
-  const outcome={ordinary:"observed",empty:"zero","unusable-entry":"no_eligible_items",continued:"failed"}[mode];
+  assert.deepEqual([publisherReads,authorReads,authorPosts],[1,1,(mode==="ordinary" || mode==="continued-items")?1:0]);
+  const outcome={ordinary:"observed",empty:"zero","unusable-entry":"no_eligible_items",continued:"failed","continued-items":"failed"}[mode];
   assert.deepEqual(done.settlements.map(({outcome})=>outcome),["zero",outcome]);
 });
 
@@ -395,7 +396,7 @@ for (const crossing of [false,true]) test(
   assert.equal(origins,1);
 });
 
-const indexedScenarios=["ordinary","partial-sample","no-eligible-links","withdrawn","expired"];
+const indexedScenarios=["ordinary","partial-sample","no-eligible-links","negative-resolve","withdrawn","expired"];
 if (process.env.READERPOD_TEST_LOCAL_INDEXED_D) indexedScenarios.push("paired-final","paired-unfinished");
 for(const scenario of indexedScenarios) test("manual index preserves exact page receipts; "+scenario, async t=>{
   const paired=scenario.startsWith("paired-");
@@ -437,6 +438,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
     if(shorts.includes(u)){
       assert.equal(init.method,"HEAD");assert.equal(init.redirect,"manual");
       calls.push(u);
+      if(scenario==="negative-resolve" && shorts.indexOf(u)>=12) return new Response(null,{status:404});
       return new Response(null,{status:302,headers:{location:resolved[shorts.indexOf(u)]}});
     }
     assert.equal(u,env.BACKEND_ORIGIN+"/v1/discover/catalog/upsert-batch","never fetch resolved publisher articles");
@@ -588,11 +590,11 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
   }
   const complete=await (await bucket.get(prefix+"complete.json")).json();
   assert.deepEqual([complete.acknowledged,complete.observed,complete.paid_dispatches,complete.published_by_this_run],
-    [46,46,0,false]);
-  assert.deepEqual(persisted,new Set([...direct,...resolved]));
+    scenario==="negative-resolve"?[43,43,0,false]:[46,46,0,false]);
+  assert.deepEqual(persisted,new Set([...direct,...(scenario==="negative-resolve"?resolved.slice(0,12):resolved)]));
   assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
     scenario==="partial-sample"?[["failed","capture"]]:[["observed","catalog"]]);
   assert.equal(complete.unsuccessful,scenario==="partial-sample"?1:0);
-  assert.equal(rows.size,3); assert.equal(samples,1); assert.deepEqual(calls,shorts);
+  assert.equal(rows.size,scenario==="negative-resolve"?2:3); assert.equal(samples,1); assert.deepEqual(calls,shorts);
   assert.strictEqual(await bucket.get(edition),unchanged[0]);assert.strictEqual(await bucket.get(daily),unchanged[1]);
 });
