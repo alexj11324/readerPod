@@ -53,7 +53,18 @@ test("one current approval changes Reader behavior without redeploy; unknown and
   }), env, ctx);
   assert.equal((await worker.fetch(new Request("https://reader.fixture.example" + OWNER_PAYWALL_INTERNAL_PATH, { headers }), env, ctx)).status, 404);
   assert.equal((await request(false)).status, 401);
-  assert.equal(ownerReads, 0);
+  for (const path of ["signals", "reading-events"]) {
+    const result = await worker.fetch(new Request("https://reader.fixture.example/v1/discover/" + path, {
+      method: "POST", headers, body: "{}",
+    }), env, ctx);
+    assert.ok(result.status >= 400, "invalid event remains rejected");
+  }
+  const sent = [];
+  await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: Date.parse("2026-12-16T05:15:00Z") },
+    { ...env, RSS_QUEUE: { send: async msg => sent.push(msg.kind) } }, ctx);
+  assert.deepEqual(sent, ["poll_due_feeds"]);
+  await worker.queue({ queue: "unrelated", messages: [] }, env, ctx);
+  assert.equal(ownerReads, 0, "telemetry, inbox and empty queues do not fetch paywall policy");
 
   const hold = await (await request()).json();
   assert.equal(hold.fallback_reason, "owner_paywall_policy");

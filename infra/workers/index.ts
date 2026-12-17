@@ -418,14 +418,19 @@ function loadOwnerPaywallForOperation(env: Env) {
   )));
 }
 
-function needsOwnerPaywall(path: string): boolean {
-  // Generic operating-policy administration is separately authenticated and
-  // never reads or changes the owner's paywall policy.
-  const operatingPolicy = "/v1/discover/catalog/operating-policy";
-  if (path === operatingPolicy || path.startsWith(operatingPolicy + "/")) return false;
-  return path === "/v1/extract" || path === "/v1/library/imports" ||
-    path === "/v1/discover" || path.startsWith("/v1/discover/") ||
-    path.startsWith("/v1/ops/discover/") || path.startsWith("/v1/ops/publisher-observations");
+// Reading receipts are checked against Django's active catalog, not a second
+// policy fetch at the edge. Only routes that present or import content need it.
+function needsOwnerPaywall(method: string, path: string, url: URL): boolean {
+  if (method === "POST") return path === "/v1/extract" || path === "/v1/library/imports";
+  return method === "GET" && !isRetiredCatalogRefresh(path, url) &&
+    (path === "/v1/discover/feed" || path.startsWith("/v1/discover/sections/") || path === "/v1/discover/related");
+}
+
+// A mixed batch/tick can contain several policy consumers or none at all.
+function policyForOperation(env: Env) {
+  let pending: ReturnType<typeof loadOwnerPaywallForOperation> | undefined;
+  return async <T>(operation: () => Promise<T>) =>
+    withOwnerPaywallSnapshot(await (pending ??= loadOwnerPaywallForOperation(env)), operation);
 }
 
 const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
@@ -4582,7 +4587,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       productSubject = access.userId;
     }
 
-    const ownerPolicy = needsOwnerPaywall(endpointPath) ? await loadOwnerPaywallForOperation(env) : null;
+    const ownerPolicy = needsOwnerPaywall(request.method, endpointPath, url) ? await loadOwnerPaywallForOperation(env) : null;
     return withOwnerPaywallSnapshot(ownerPolicy, () => this.handleAdmittedFetch(
       request, env, ctx, url, endpointPath, retiredIntegrationPath,
       verifiedApiUserId, productSubject, observation,
@@ -5195,12 +5200,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    if (controller.cron?.trim() && controller.cron.trim() !== "*/15 * * * *") return;
-    return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env),
-      () => this.handleScheduledOperation(controller, env, ctx));
-  },
-
-  async handleScheduledOperation(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const withPolicy = policyForOperation(env);
     const scheduledDate = new Date(controller.scheduledTime || Date.now());
     const scheduledIso = scheduledDate.toISOString();
     const todayUtc = scheduledIso.slice(0, 10);
@@ -5227,14 +5227,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       // Keep inbox polling independent from acquisition failures.
       let phase: DailyReadingPhase = "start";
       try {
-        await scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; });
+        await withPolicy(() => scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; }));
       } catch (error) {
         console.error("discover_cycle_failed", phase, dailyReadingFailureCode(error));
       }
     } else if (isDailyDiscoverTick) {
       try {
         if (await isDailyDiscoverRunDue(env, todayUtc)) {
-          await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc });
+          await withPolicy(() => refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc }));
         }
       } catch (error) {
         capturePostHogEvent(
@@ -5284,7 +5284,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // 4. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
       try {
-        await runScheduledSyntheticCanary(controller, env, ctx);
+        await withPolicy(() => runScheduledSyntheticCanary(controller, env, ctx));
       } catch {
         // Canary failures are reported via PostHog; never fail RSS polling cron
       }
@@ -5314,33 +5314,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env),
-      () => this.handleQueueOperation(batch, env, ctx));
-  },
-
-  async handleQueueOperation(
-    batch: MessageBatch<
-      | IngestionQueueMessage
-      | JevRefreshMessage
-      | ReadingJob
-      | DailyReadingJob
-      | ManualDiscoverCollectionMessage
-      | FirecrawlOperatorJob
-      | EditorialBackfillMessage
-      | AuthorSyncMessage
-      | AuthorJevMessage
-      | FreeRefreshMessage
-      | DiscoverPrewarmQueueMessage
-      | AuthorEnrichQueueMessage
-      | AuthorColdStartQueueMessage
-      | PublisherBrandEnrichQueueMessage
-      | DiscoverMetadataEnrichQueueMessage
-      | DiscoverCatalogPgSyncQueueMessage
-      | DiscoverUserSignalQueueMessage
-    >,
-    env: Env,
-    ctx: ExecutionContext
-  ): Promise<void> {
+    const withPolicy = policyForOperation(env);
     const authorDeadline = Date.now() + 900_000;
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
@@ -5362,7 +5336,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         }
       } else if (body?.kind === "discover_cycle" || body?.kind === "discover_publish" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
         try {
-          await runDailyReading(env, message.body as DailyReadingJob, message.attempts);
+          await withPolicy(() => runDailyReading(env, message.body as DailyReadingJob, message.attempts));
           message.ack();
         } catch (error) {
           const reason = error instanceof Error && /^[a-z0-9_]{1,70}$/.test(error.message) ? error.message : "unavailable";
@@ -5373,7 +5347,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           body?.kind === "public_article_recovery") {
         // Operator-only. Avoid replaying a potentially billable call on ambiguous failures.
         try {
-          await runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
+          const run = () => runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
+          if (body.kind === "firecrawl_credit_check") await run();
+          else await withPolicy(run);
         } catch {
           console.warn("firecrawl_operator_failed", body.kind);
         }
@@ -5382,7 +5358,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
         const job = message.body as ManualDiscoverCollectionMessage;
         try {
-          const outcome = await runManualDiscoverCollection(env, job, message.attempts);
+          const outcome = await withPolicy(() => runManualDiscoverCollection(env, job, message.attempts));
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
           message.ack();
         } catch (error) {
@@ -5405,13 +5381,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {
-          if (body.kind === "discover_reading") await runReadingJob(env, message.body as ReadingJob);
+          if (body.kind === "discover_reading") await withPolicy(() => runReadingJob(env, message.body as ReadingJob));
           else if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") {
             const { scope, retryOf } = message.body as JevRefreshMessage;
-            await runJevRefresh(env, message.id, scope, retryOf, message.attempts);
-          } else await runFreeRefresh(env, message.id, message.attempts);
+            await withPolicy(() => runJevRefresh(env, message.id, scope, retryOf, message.attempts));
+          } else await withPolicy(() => runFreeRefresh(env, message.id, message.attempts));
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });
