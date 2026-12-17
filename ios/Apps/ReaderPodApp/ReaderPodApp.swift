@@ -819,6 +819,15 @@ struct ReaderPodApp: App {
     }
 }
 
+enum ReaderPodRootAdmission {
+    enum Surface: Equatable { case onboarding, signIn, product }
+
+    static func surface(hasCompletedOnboarding: Bool, hasActiveSession: Bool) -> Surface {
+        guard hasCompletedOnboarding else { return .onboarding }
+        return hasActiveSession ? .product : .signIn
+    }
+}
+
 private struct AdaptiveRootView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -918,7 +927,11 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private var standardRootView: some View {
-        if !store.hasCompletedOnboarding {
+        switch ReaderPodRootAdmission.surface(
+            hasCompletedOnboarding: store.hasCompletedOnboarding,
+            hasActiveSession: LiveServicesManager.productReadLease != nil
+        ) {
+        case .onboarding:
             OnboardingView(
                 onContinue: {
                     store.completeOnboarding()
@@ -928,7 +941,9 @@ private struct AdaptiveRootView: View {
                 },
                 onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
-        } else {
+        case .signIn:
+            SignInSheet(store: store, reauthenticate: true) {}
+        case .product:
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
@@ -1440,7 +1455,10 @@ private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore
 
     private var commandsDisabled: Bool {
-        !store.hasCompletedOnboarding
+        ReaderPodRootAdmission.surface(
+            hasCompletedOnboarding: store.hasCompletedOnboarding,
+            hasActiveSession: LiveServicesManager.productReadLease != nil
+        ) != .product
     }
 
     private func dismissModals() {
