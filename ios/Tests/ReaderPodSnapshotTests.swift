@@ -14,6 +14,19 @@ import XCTest
 /// Run with `RECORD_SNAPSHOTS=1` to record or intentionally update reference snapshots.
 @MainActor
 final class ReaderPodSnapshotTests: XCTestCase {
+    func testDeletionNoticeNeverRevivesAfterAnInterveningSessionSignsOut() {
+        var replaced = false
+        for next in ["a-session", nil, "b-session", nil] as [String?] {
+            replaced = AccountSettingsView.recordDeletionNoticeSession(next, original: "a-session", replaced: replaced)
+            if next == "b-session" { XCTAssertTrue(replaced) }
+        }
+        XCTAssertFalse(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: nil, exactLease: false, uninterrupted: !replaced))
+        let removalOnly = AccountSettingsView.recordDeletionNoticeSession(nil, original: "a-session", replaced: false)
+        XCTAssertTrue(AccountSettingsView.canPresentDeletionNotice(
+            confirmedSubject: "synthetic-a", currentSubject: nil, exactLease: false, uninterrupted: !removalOnly))
+    }
+
     func testDeletionNoticeStopsAtAccountOrSessionChange() {
         XCTAssertTrue(AccountSettingsView.canPresentDeletionNotice(
             confirmedSubject: "synthetic-a", currentSubject: "synthetic-a", exactLease: true))
