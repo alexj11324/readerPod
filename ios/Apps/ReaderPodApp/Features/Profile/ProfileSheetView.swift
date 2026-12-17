@@ -732,13 +732,13 @@ struct AccountSettingsView: View {
         case invalidEmail
         case actionError(AccountErrorPresentation, retryTarget: AccountRetryTarget)
         case message(title: String, message: String)
-        case appleRevocationGuidance
+        case deletionSuccess(LiveServicesManager.ProductReadLease, appleManual: Bool)
         var id: String {
             switch self {
             case .invalidEmail: "invalidEmail"
             case .actionError(let p, _): "err-\(p.title)-\(p.message)"
             case .message(let title, let message): "msg-\(title)-\(message)"
-            case .appleRevocationGuidance: "appleRevocationGuidance"
+            case .deletionSuccess(let lease, _): "deletionSuccess-\(lease.session)"
             }
         }
         var title: String {
@@ -746,7 +746,7 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Invalid Email Address"
             case .actionError(let p, _): p.title
             case .message(let title, _): title
-            case .appleRevocationGuidance: "Account Deleted"
+            case .deletionSuccess: "Account Deleted"
             }
         }
         var message: String {
@@ -754,7 +754,9 @@ struct AccountSettingsView: View {
             case .invalidEmail: "Enter a valid email address."
             case .actionError(let p, _): p.message
             case .message(_, let message): message
-            case .appleRevocationGuidance: LiveServicesManager.AccountDeletionOutcome.appleRevocationInstructions
+            case .deletionSuccess(_, let appleManual):
+                appleManual ? LiveServicesManager.AccountDeletionOutcome.appleRevocationInstructions
+                    : "ReaderPod confirmed account and server data deletion. Data on this device has not been verified removed."
             }
         }
     }
@@ -795,16 +797,28 @@ struct AccountSettingsView: View {
     @State private var isPresentingExportSheet: Bool = false
     @State private var activeInfoAlert: AccountInfoAlert? = nil
     @State private var activeConfirmation: AccountConfirmation? = nil
-    private var isPresentingInfoAlert: Binding<Bool> {
-        Binding(get: { activeInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
+    private var visibleInfoAlert: AccountInfoAlert? {
+        switch activeInfoAlert {
+        case .deletionSuccess(let lease, _): return canPresentDeletionNotice(lease) ? activeInfoAlert : nil
+        case .actionError(_, .deleteAccount(let lease)):
+            return LiveServicesManager.productReadLease == lease ? activeInfoAlert : nil
+        default: return activeInfoAlert
+        }
     }
-
+    static func canPresentDeletionNotice(confirmedSubject: String, currentSubject: String?, exactLease: Bool) -> Bool {
+        currentSubject == nil || (currentSubject == confirmedSubject && exactLease)
+    }
+    private func canPresentDeletionNotice(_ lease: LiveServicesManager.ProductReadLease) -> Bool {
+        Self.canPresentDeletionNotice(confirmedSubject: lease.subject, currentSubject: LiveServicesManager.currentUserID,
+                                      exactLease: LiveServicesManager.productReadLease == lease)
+    }
+    private var isPresentingInfoAlert: Binding<Bool> {
+        Binding(get: { visibleInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
+    }
     private var isPresentingConfirmation: Binding<Bool> {
         Binding(get: { activeConfirmation != nil }, set: { if !$0 { activeConfirmation = nil } })
     }
-
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
-
     private var displayedEmail: String {
         guard isSignedIn else { return "Not signed in" }
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
@@ -813,7 +827,6 @@ struct AccountSettingsView: View {
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         return stored.isEmpty ? "Signed in" : stored
     }
-
     private var authProviderCaption: String? {
         guard isSignedIn else { return nil }
         guard LiveServicesManager.currentUserID != nil, let user = Clerk.shared.user else {
@@ -834,7 +847,6 @@ struct AccountSettingsView: View {
         }
         return nil
     }
-
     private var monogramInitials: String? {
         guard isSignedIn else { return nil }
         let localPart = displayedEmail.split(separator: "@").first.map(String.init) ?? displayedEmail
@@ -852,7 +864,6 @@ struct AccountSettingsView: View {
         }
         return nil
     }
-
     var body: some View {
         List {
             Section {
@@ -860,7 +871,6 @@ struct AccountSettingsView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
             }
-
             Section {
                 if isSignedIn {
                     Button {
@@ -877,7 +887,6 @@ struct AccountSettingsView: View {
                     }
                     .disabled(isSendingEmailCode || isVerifyingEmailCode)
                 }
-
                 Button {
                     isPresentingExportSheet = true
                 } label: {
@@ -889,7 +898,6 @@ struct AccountSettingsView: View {
             } footer: {
                 Text("Download a copy of your saved articles, highlights, and notes.")
             }
-
             if isSignedIn {
                 Section {
                     Button {
@@ -904,7 +912,6 @@ struct AccountSettingsView: View {
                     }
                     .disabled(isSigningOut || isDeletingAccount)
                 }
-
                 Section {
                     Button(role: .destructive) {
                         guard let lease = LiveServicesManager.productReadLease else { return }
@@ -967,9 +974,9 @@ struct AccountSettingsView: View {
             Text(confirmation.message)
         }
         .alert(
-            activeInfoAlert?.title ?? "",
+            visibleInfoAlert?.title ?? "",
             isPresented: isPresentingInfoAlert,
-            presenting: activeInfoAlert
+            presenting: visibleInfoAlert
         ) { alert in
             switch alert {
             case .invalidEmail:
@@ -996,14 +1003,22 @@ struct AccountSettingsView: View {
                 Button("Cancel", role: .cancel) {}
             case .message:
                 Button("OK", role: .cancel) {}
-            case .appleRevocationGuidance:
-                Button("Open Settings") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                    onAccountClosed()
+            case .deletionSuccess(let lease, let appleManual):
+                if appleManual {
+                    Button("Open Settings") {
+                        guard canPresentDeletionNotice(lease) else { return }
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        onAccountClosed()
+                    }
                 }
-                Button("Done", role: .cancel) { onAccountClosed() }
+                Button("Done", role: .cancel) { if canPresentDeletionNotice(lease) { onAccountClosed() } }
             }
         } message: { Text($0.message) }
+        .onChange(of: LiveServicesManager.currentUserID) { _, subject in
+            if case .deletionSuccess(let lease, _) = activeInfoAlert, let subject, subject != lease.subject {
+                activeInfoAlert = nil
+            }
+        }
         .background(
             Color.clear.alert("Change Email", isPresented: $isPresentingChangeEmailAlert) {
                 TextField("name@example.com", text: $pendingEmailInput)
@@ -1044,12 +1059,10 @@ struct AccountSettingsView: View {
             }
         )
     }
-
     private var identityHeader: some View {
         let borderWidth = contrast == .increased
             ? DesignTokens.Border.highContrast
             : DesignTokens.Border.hairline
-
         return VStack(spacing: DesignTokens.Spacing.sm) {
             ZStack {
                 Circle()
@@ -1071,14 +1084,12 @@ struct AccountSettingsView: View {
             }
             .frame(width: 64, height: 64)
             .accessibilityHidden(true)
-
             VStack(spacing: DesignTokens.Spacing.xs) {
                 Text(displayedEmail)
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-
                 if let authProviderCaption {
                     Text(authProviderCaption)
                         .font(DesignTokens.Typography.footnote)
@@ -1091,7 +1102,6 @@ struct AccountSettingsView: View {
         .padding(.vertical, DesignTokens.Spacing.sm)
         .accessibilityElement(children: .combine)
     }
-
     @MainActor
     private func waitForAlertTransitionIfNeeded(since startedAt: ContinuousClock.Instant) async {
         let elapsed = ContinuousClock.now - startedAt
@@ -1100,14 +1110,12 @@ struct AccountSettingsView: View {
             try? await Task.sleep(for: minimumDelay - elapsed)
         }
     }
-
     private func reopenChangeEmailAlert() {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             isPresentingChangeEmailAlert = true
         }
     }
-
     private func retryAccountMutation(_ target: AccountRetryTarget) {
         switch target {
         case .requestEmailChange(let email): requestEmailChange(to: email)
@@ -1177,16 +1185,8 @@ struct AccountSettingsView: View {
                     do {
                         let outcome = try await LiveServicesManager.deleteCurrentAccount(confirmedLease: confirmedLease)
                         if outcome.appleManualRevocationRequired { await waitForAlertTransitionIfNeeded(since: startedAt) }
-                        guard !Task.isCancelled, LiveServicesManager.currentUserID == nil
-                                || LiveServicesManager.productReadLease == confirmedLease else { return }
-                        if outcome.appleManualRevocationRequired {
-                            activeInfoAlert = .appleRevocationGuidance
-                        } else {
-                            activeInfoAlert = .message(
-                                title: "ReaderPod Account Deleted",
-                                message: "ReaderPod confirmed account and server data deletion. Data on this device has not been verified removed."
-                            )
-                        }
+                        guard !Task.isCancelled, canPresentDeletionNotice(confirmedLease) else { return }
+                        activeInfoAlert = .deletionSuccess(confirmedLease, appleManual: outcome.appleManualRevocationRequired)
                     } catch {
                         await waitForAlertTransitionIfNeeded(since: startedAt)
                         guard !Task.isCancelled, LiveServicesManager.productReadLease == confirmedLease else { return }
