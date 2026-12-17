@@ -179,7 +179,6 @@ jobs:
             -target ShareExtension \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$GITHUB_WORKSPACE/.ci-derived-data" \
             -clonedSourcePackagesDirPath .spm-cache \
             -showBuildSettings > "$TMP_EXT"
           grep -Fq 'APPLICATION_EXTENSION_API_ONLY = YES' "$TMP_EXT"
