@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import ReaderPodCore
 
@@ -11,6 +12,24 @@ private actor SwitchingAccount {
         if switchAccount { current = "bob-session-1" }
         throw FixtureTimeout()
     }
+    func acknowledgeFromTransport(_ key: String, switchAccount: Bool) -> ImportResponseDTO {
+        executed.append(key)
+        if switchAccount { current = "bob-session-1" }
+        let date = Date(timeIntervalSince1970: 1_765_000_000)
+        let article = ArticleSummaryDTO(
+            id: "article-a", sourceType: .web, canonicalURL: "https://fixture.example/same",
+            sourceDomain: "fixture.example", title: "Synthetic receipt", authors: ["Author"],
+            publishedAt: date, detectedLanguage: "en", accessState: .publicFull,
+            fallbackReason: nil, wordCount: 500, durationSeconds: nil, contentVersion: 1
+        )
+        let item = LibraryItemDTO(
+            id: "remote-a", articleID: article.id, state: .queue, queueOrder: 1024,
+            isPinned: false, isFavorite: false, tags: [], note: "", progressLocatorID: nil,
+            progressRatio: 0, savedVia: .manual, importStatus: .ready, savedAt: date, article: article
+        )
+        return ImportResponseDTO(deduplicated: false, importJobID: "synthetic-job", libraryItem: item)
+    }
+
     func keys() -> [String] { executed }
 }
 private struct FixtureTimeout: Error {}
@@ -51,4 +70,40 @@ struct SignedOfflineInFlightTests {
             #expect(await accounts.keys() == ["alice-intent-01", "alice-intent-01"])
         }
     }
+}
+
+@Test("A successful but late response cannot remove A's durable key or overwrite B's same-URL work")
+func lateSuccessCannotCrossOrdinaryAccount() async throws {
+    let db = try ReaderPodDatabase.inMemory()
+    let queue = OwnedOrdinaryImportOutbox(database: db)
+    let alice = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/alice"))
+    let bob = try #require(OwnedOrdinaryImportOutbox.Owner(accountNamespace: "synthetic/bob"))
+    let a = PendingImportRecord(idempotencyKey: "alice-intent-01", submittedURL: "https://fixture.example/same")
+    let b = PendingImportRecord(idempotencyKey: "bob-intent-01", submittedURL: a.submittedURL, note: "Bob note")
+    try queue.enqueue(a, owner: alice)
+    try queue.enqueue(b, owner: bob)
+    let accounts = SwitchingAccount()
+    let old = LeaseBoundOfflineImport(
+        lease: "alice-session-1", current: { await accounts.lease() },
+        submitPinned: { _, key in await accounts.acknowledgeFromTransport(key, switchAccount: true) }
+    )
+    let payload = ImportContentRequest(url: a.submittedURL, savedVia: .manual)
+    await #expect(throws: LeaseBoundOfflineImport<String>.StaleLease.self) {
+        try await old.submit(payload, idempotencyKey: a.idempotencyKey)
+    }
+    #expect(try queue.pending(owner: alice) == [a])
+    #expect(try queue.pending(owner: bob) == [b])
+    #expect(try queue.receiptItemIDs(owner: bob).isEmpty)
+    await accounts.switchTo("alice-session-2")
+    let resumed = LeaseBoundOfflineImport(
+        lease: "alice-session-2", current: { await accounts.lease() },
+        submitPinned: { _, key in await accounts.acknowledgeFromTransport(key, switchAccount: false) }
+    )
+    let recovered = try #require(queue.pending(owner: alice).first)
+    let receipt = try await resumed.submit(payload, idempotencyKey: recovered.idempotencyKey)
+    #expect(try queue.recordReceipt(receipt.libraryItem.id, for: recovered.idempotencyKey, owner: alice))
+    #expect(try queue.pending(owner: alice).isEmpty)
+    #expect(try queue.receiptItemIDs(owner: alice) == ["remote-a"])
+    #expect(try queue.pending(owner: bob) == [b])
+    #expect(await accounts.keys() == ["alice-intent-01", "alice-intent-01"])
 }
