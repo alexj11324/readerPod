@@ -734,15 +734,6 @@ public enum LiveServicesManager {
         let recent_auth_token: String
     }
 
-    private struct AccountErasureReceiptDTO: Decodable, Sendable {
-        let receipt_id: String?
-        let status: String?
-        let clerk_deleted: Bool?
-        let r2_verified_empty: Bool?
-        let apple_token_revoked: Bool?
-        let apple_manual_revocation_required: Bool?
-    }
-
     private struct PersonalAPITokenSummary: Decodable, Sendable {
         let id: String
     }
@@ -774,13 +765,12 @@ public enum LiveServicesManager {
         try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
         let receipt = try await requestBackendAccountErasure(bearerToken: bearerToken)
 
-        let clerkDeletedServerSide = receipt.clerk_deleted == true
-        if clerkDeletedServerSide {
-            // Backend already deleted the Clerk account via Clerk Backend API; clear local SDK session cleanly.
-            try? await Clerk.shared.auth.signOut()
-        } else {
-            _ = try await user.delete()
+        // A different signed-in owner must never receive this account's cleanup.
+        if let activeUserID = Clerk.shared.user?.id, activeUserID != user.id {
+            throw AccountActionError.notSignedIn
         }
+        // Only the verified completed receipt allows SDK/local state cleanup.
+        try? await Clerk.shared.auth.signOut()
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
@@ -790,9 +780,9 @@ public enum LiveServicesManager {
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
 
-        let appleRevoked = receipt.apple_token_revoked == true
+        let appleRevoked = receipt.appleTokenRevoked
         return AccountDeletionOutcome(
-            receiptID: receipt.receipt_id,
+            receiptID: receipt.receiptID.uuidString,
             clerkDeleted: true,
             signedInWithApple: signedInWithApple,
             appleTokenRevoked: appleRevoked,
@@ -800,7 +790,7 @@ public enum LiveServicesManager {
         )
     }
 
-    private static func requestBackendAccountErasure(bearerToken: String) async throws -> AccountErasureReceiptDTO {
+    private static func requestBackendAccountErasure(bearerToken: String) async throws -> VerifiedAccountErasureReceipt {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -826,18 +816,10 @@ public enum LiveServicesManager {
         guard let http = response as? HTTPURLResponse else {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
-        if (200...299).contains(http.statusCode) {
-            if let decoded = try? JSONDecoder().decode(AccountErasureReceiptDTO.self, from: data) {
-                return decoded
-            }
-            return AccountErasureReceiptDTO(
-                receipt_id: nil,
-                status: "completed",
-                clerk_deleted: false,
-                r2_verified_empty: true,
-                apple_token_revoked: false,
-                apple_manual_revocation_required: true
-            )
+        if let receipt = try? VerifiedAccountErasureReceipt.validate(
+            statusCode: http.statusCode, body: data
+        ) {
+            return receipt
         }
         logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
         if http.statusCode == 401 || http.statusCode == 403 {
@@ -861,9 +843,6 @@ public enum LiveServicesManager {
         guard let http = response as? HTTPURLResponse else {
             throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
         }
-        if http.statusCode == 404 {
-            return
-        }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw AccountActionError.notSignedIn
         }
@@ -878,7 +857,7 @@ public enum LiveServicesManager {
         } else if let direct = try? JSONDecoder().decode([PersonalAPITokenSummary].self, from: data) {
             tokens = direct
         } else {
-            tokens = []
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: http.statusCode)
         }
         guard !tokens.isEmpty else { return }
 
