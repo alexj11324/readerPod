@@ -760,11 +760,11 @@ while (1) {
 }
 exit 75 if $stopped;
 
-if ($status == 0 && (run_stamp($run, $scratch_id, $$) // "") eq $stamp &&
+if (can_reclaim() && $status == 0 && (run_stamp($run, $scratch_id, $$) // "") eq $stamp &&
     marker($run, $closed, $stamp)) {
     # A successful waitpid is not proof that the child process group drained.
     local $! = 0;
-    if (!kill(0, -$child) && $! == ESRCH && marker($run, $drained, $stamp)) {
+    if (!kill(0, -$child) && $! == ESRCH && can_reclaim() && marker($run, $drained, $stamp)) {
         reclaim_current_disposable($run, $scratch_id, $$);
     }
 }
