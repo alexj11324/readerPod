@@ -105,17 +105,21 @@ public enum BodyCompletenessPolicy {
         return .empty
     }
 
-    /// Decides what `ArticleReaderView` should render on open (Issue #49 Reader Open Contract).
+    /// Decides what `ArticleReaderView` should render on open (Issue #49 & Issue #7 Reader Open Contract).
     public static func decideReaderOpenAction(
         accessState: AccessState,
         bodyCompleteness: BodyCompleteness,
         importStatus: String,
         proseBlockCount: Int,
         isTranscriptOrMedia: Bool,
-        isFromVerifiedFullFeed: Bool = false
+        isFromVerifiedFullFeed: Bool = false,
+        transcriptSegmentCount: Int = 0
     ) -> ReaderOpenAction {
         if isTranscriptOrMedia {
-            return proseBlockCount > 0 ? .renderCachedFull : .showSkeletonAndFetchFull
+            let hasReusableContent =
+                TranscriptReusePolicy.hasCompletedTranscript(segmentCount: transcriptSegmentCount)
+                || proseBlockCount > 0
+            return hasReusableContent ? .renderCachedFull : .showSkeletonAndFetchFull
         }
         if accessState == .paywallPreview {
             return .showPaywallHandoff

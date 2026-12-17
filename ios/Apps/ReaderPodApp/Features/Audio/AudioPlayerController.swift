@@ -1157,7 +1157,11 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func generateTranscriptForActiveItem() {
-        guard !isGeneratingTranscript, let targetItem = activeItem else { return }
+        guard let targetItem = activeItem,
+              TranscriptReusePolicy.canStartTranscription(
+                  existingSegmentCount: targetItem.transcriptSegments.count,
+                  isTranscribing: isGeneratingTranscript
+              ) else { return }
         transcriptGenerationError = nil
         isActiveItemUntranscribable = false
         activeTranscriptTask?.cancel()
@@ -1169,6 +1173,9 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func performTranscriptGeneration(for item: LibraryItemViewModel) async {
+        guard !TranscriptReusePolicy.shouldPreserveExistingTranscript(
+            existingSegmentCount: item.transcriptSegments.count
+        ) else { return }
         let rawURLString = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsedURL = URL(string: rawURLString),
               let scheme = parsedURL.scheme?.lowercased(),
@@ -1344,6 +1351,13 @@ public final class AudioPlayerController: NSObject {
         metadata: TranscriptMetadata,
         for itemID: String
     ) {
+        if let store = ReaderPodAppStore.current,
+           let idx = store.items.firstIndex(where: { $0.id == itemID }),
+           TranscriptReusePolicy.shouldPreserveExistingTranscript(
+               existingSegmentCount: store.items[idx].transcriptSegments.count
+           ) {
+            return
+        }
         if activeItem?.id == itemID {
             activeItem?.transcriptSegments = segments
             activeItem?.transcriptMetadata = metadata
