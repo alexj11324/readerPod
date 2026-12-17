@@ -8,18 +8,16 @@ import secrets
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
-import boto3
-from botocore.exceptions import ClientError
-from bs4 import BeautifulSoup
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.auth import active_product_profile
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -63,6 +61,8 @@ class DocumentBinaryStore:
         )
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -86,6 +86,8 @@ class DocumentBinaryStore:
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read()
@@ -108,6 +110,19 @@ class DocumentBinaryStore:
             )
         op = "put" if method == "put_object" else "get"
         return f"https://r2.readerpod.example/{quote(key)}?op={op}&expires_in={expires_in}"
+
+    def list_local_prefix(self, prefix: str) -> list[str]:
+        if self._r2_enabled():
+            return []
+        return sorted(k for k in self._memory if k.startswith(prefix))
+
+    def delete_local_prefix(self, prefix: str) -> int:
+        if self._r2_enabled():
+            return 0
+        keys = [k for k in self._memory if k.startswith(prefix)]
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
 
     def clear_memory(self) -> None:
         self._memory.clear()
@@ -135,6 +150,53 @@ def _normalize_tags(tags: list[str]) -> list[str]:
 # 1. Newsletter Alias & Inbound Cloudflare Email Routing Webhook
 # ---------------------------------------------------------------------------
 
+_FORWARDING_LOCAL_PART_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+
+
+class ForwardingInboxAccessError(PermissionError):
+    """Raised when a forwarded newsletter inbox read is denied before touching private bodies."""
+
+    def __init__(self, *, code: str, message: str, status_code: int = 403) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def get_newsletter_domain() -> str:
+    configured = getattr(settings, "READERPOD_NEWSLETTER_DOMAIN", None)
+    if configured is None:
+        configured = os.environ.get("READERPOD_NEWSLETTER_DOMAIN", NEWSLETTER_DOMAIN)
+    return str(configured).strip().lower() or "mail.readerpod.example"
+
+
+def normalize_newsletter_alias_query(raw: str) -> tuple[str, str | None] | None:
+    """Parse a caller-supplied alias local_part or full email address without guessing or prefix-stripping."""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 254:
+        return None
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
+    lowered = cleaned.lower()
+    domain: str | None = None
+    if "@" in lowered:
+        local_raw, domain_raw = lowered.split("@", 1)
+        if (
+            "@" in domain_raw
+            or not domain_raw
+            or "/" in domain_raw
+            or "\\" in domain_raw
+            or any(ch.isspace() for ch in domain_raw)
+        ):
+            return None
+        domain = domain_raw.strip()
+    else:
+        local_raw = lowered
+    local_part = local_raw.split("+", 1)[0].strip()
+    if not _FORWARDING_LOCAL_PART_RE.match(local_part):
+        return None
+    return local_part, domain
+
 
 def _generate_local_part() -> str:
     return f"rp-{secrets.token_hex(5)}"
@@ -148,12 +210,41 @@ def get_or_provision_newsletter_alias(user: UserProfile) -> NewsletterAlias:
     )
     if active is not None:
         return active
+    disabled = (
+        NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.DISABLED)
+        .order_by("-created_at")
+        .first()
+    )
+    if disabled is not None:
+        return disabled
     return NewsletterAlias.objects.create(
         user=user,
         local_part=_generate_local_part(),
-        domain=NEWSLETTER_DOMAIN,
+        domain=get_newsletter_domain(),
         status=NewsletterAlias.Status.ACTIVE,
     )
+
+
+def disable_newsletter_alias(user: UserProfile) -> NewsletterAlias | None:
+    now = timezone.now()
+    with transaction.atomic():
+        active = (
+            NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE)
+            .order_by("-created_at")
+            .first()
+        )
+        if active is None:
+            return (
+                NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.DISABLED)
+                .order_by("-created_at")
+                .first()
+            )
+        NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE).update(
+            status=NewsletterAlias.Status.DISABLED,
+            rotated_at=now,
+        )
+        active.refresh_from_db()
+        return active
 
 
 def rotate_newsletter_alias(user: UserProfile) -> NewsletterAlias:
@@ -173,11 +264,81 @@ def rotate_newsletter_alias(user: UserProfile) -> NewsletterAlias:
         return NewsletterAlias.objects.create(
             user=user,
             local_part=_generate_local_part(),
-            domain=NEWSLETTER_DOMAIN,
+            domain=get_newsletter_domain(),
             status=NewsletterAlias.Status.ACTIVE,
             blocked_senders=inherited_blocked,
             forward_confirmations=inherited_forward,
         )
+
+
+def resolve_owned_forwarding_alias(
+    *,
+    user: UserProfile,
+    requested_alias: str | None = None,
+) -> NewsletterAlias:
+    """Resolve the signed-in owner's active NewsletterAlias strictly without provisioning or body reads."""
+    if requested_alias is not None and requested_alias.strip():
+        parsed = normalize_newsletter_alias_query(requested_alias)
+        if parsed is None:
+            raise ForwardingInboxAccessError(
+                code="INVALID_FORWARDING_TOKEN",
+                message="A valid ReaderPod forwarding token is required.",
+                status_code=400,
+            )
+        local_part, requested_domain = parsed
+        alias = (
+            NewsletterAlias.objects.filter(user=user, local_part=local_part)
+            .order_by("-created_at")
+            .first()
+        )
+        if alias is None:
+            # Uniform denial for both different-account and unowned legacy aliases;
+            # never assign historical aliases/mail to the requesting account.
+            raise ForwardingInboxAccessError(
+                code="FORWARDING_ALIAS_FORBIDDEN",
+                message="This forwarding inbox is not available for the signed-in account.",
+                status_code=403,
+            )
+        if requested_domain is not None and requested_domain != alias.domain.strip().lower():
+            raise ForwardingInboxAccessError(
+                code="FORWARDING_ALIAS_FORBIDDEN",
+                message="This forwarding inbox is not available for the signed-in account.",
+                status_code=403,
+            )
+        if alias.status == NewsletterAlias.Status.DISABLED:
+            raise ForwardingInboxAccessError(
+                code="FORWARDING_ALIAS_DISABLED",
+                message="This forwarding address is disabled.",
+                status_code=403,
+            )
+        if alias.status != NewsletterAlias.Status.ACTIVE:
+            raise ForwardingInboxAccessError(
+                code="FORWARDING_ALIAS_INACTIVE",
+                message="This forwarding address is no longer active.",
+                status_code=403,
+            )
+        return alias
+
+    active = (
+        NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE)
+        .order_by("-created_at")
+        .first()
+    )
+    if active is not None:
+        return active
+
+    if NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.DISABLED).exists():
+        raise ForwardingInboxAccessError(
+            code="FORWARDING_ALIAS_DISABLED",
+            message="This forwarding address is disabled.",
+            status_code=403,
+        )
+
+    raise ForwardingInboxAccessError(
+        code="FORWARDING_ALIAS_INACTIVE",
+        message="No active forwarding address is configured for this account.",
+        status_code=403,
+    )
 
 
 def update_blocked_newsletter_senders(
@@ -225,11 +386,27 @@ def _extract_newsletter_blocks(html_body: str | None, text_body: str | None) -> 
     return []
 
 
+def _coerce_received_at(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return timezone.make_aware(raw) if timezone.is_naive(raw) else raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return timezone.make_aware(parsed) if timezone.is_naive(parsed) else parsed
+        except ValueError:
+            pass
+    return timezone.now()
+
+
 def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
     """Parse Cloudflare Email Routing inbound webhook into a Zone C private newsletter item."""
     from apps.library.storage import article_content_repo
 
-    local_part = str(payload["recipient_local_part"]).strip().lower()
+    parsed_recipient = normalize_newsletter_alias_query(str(payload.get("recipient_local_part") or ""))
+    if parsed_recipient is None:
+        return {"status": "rejected_blocked_sender", "job_id": None}
+    local_part, _ = parsed_recipient
+
     sender_email = str(payload["sender_email"]).strip().lower()
     message_id = str(payload["message_id"]).strip()
     subject = str(payload.get("subject") or "Untitled Newsletter").strip()
@@ -258,30 +435,103 @@ def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
     if existing is not None:
         return {"status": "ignored_duplicate", "job_id": None}
 
-    blocks = _extract_newsletter_blocks(payload.get("html_body"), payload.get("text_body"))
-    word_count = sum(len(b["plain_text"].split()) for b in blocks)
+    supplied_markdown = payload.get("markdown_body")
+    supplied_sidecar = payload.get("sidecar")
+    supplied_blocks = payload.get("blocks")
+    fallback_blocks: list[dict[str, Any]] | None = None
+    if isinstance(supplied_markdown, str) and supplied_markdown.strip():
+        write_kwargs: dict[str, Any] = {
+            "markdown_body": supplied_markdown,
+            "sidecar": supplied_sidecar if isinstance(supplied_sidecar, dict) else None,
+        }
+    elif isinstance(supplied_blocks, list) and supplied_blocks:
+        write_kwargs = {"blocks": supplied_blocks}
+    else:
+        fallback_blocks = _extract_newsletter_blocks(
+            payload.get("html_body"), payload.get("text_body")
+        )
+        write_kwargs = {"blocks": fallback_blocks}
+
     sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "newsletter.local"
-    author_name = str(payload.get("sender_name") or sender_email)
+    author_name = str(payload.get("sender_name") or sender_email).strip() or sender_email
+    received_dt = _coerce_received_at(payload.get("received_at"))
+    list_id_raw = payload.get("list_id")
+    list_id = str(list_id_raw).strip() if isinstance(list_id_raw, str) and list_id_raw.strip() else None
 
     with transaction.atomic():
         article = CanonicalArticle.objects.create(
             source_type="newsletter",
             canonical_url=f"newsletter://{sender_domain}/{quote(message_id)}",
             url_hash=url_hash,
+            external_media_id=message_id[:128] or None,
             visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
             owner_user=user,
             source_domain=sender_domain,
             title=subject,
             authors=[author_name],
+            published_at=received_dt,
             detected_language="en",
             access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
-            word_count=word_count,
+            word_count=0,
         )
-        article_content_repo.write_article_content(
+        written = article_content_repo.write_article_content(
             article,
-            blocks=blocks,
             detected_language="en",
-            save_article=True,
+            save_article=False,
+            **write_kwargs,
+        )
+        canonical_blocks = list(written.get("blocks") or fallback_blocks or [])
+        plain_parts = [
+            str(b.get("plain_text") or "").strip()
+            for b in canonical_blocks
+            if b.get("block_type") != "image" and str(b.get("plain_text") or "").strip()
+        ]
+        word_count = sum(len(part.split()) for part in plain_parts)
+        snippet_raw = payload.get("snippet")
+        snippet = (
+            str(snippet_raw).strip()[:240]
+            if isinstance(snippet_raw, str) and snippet_raw.strip()
+            else _normalize_text(" ".join(plain_parts))[:240]
+        )
+        hero_raw = payload.get("hero_image_url")
+        hero_image_url = (
+            str(hero_raw).strip() if isinstance(hero_raw, str) and hero_raw.strip() else None
+        )
+        if not hero_image_url:
+            for block in canonical_blocks:
+                if block.get("block_type") == "image" and block.get("media_ref"):
+                    hero_image_url = str(block["media_ref"])
+                    break
+
+        newsletter_metadata = {
+            "alias_id": str(alias.id),
+            "alias_local_part": alias.local_part,
+            "sender_email": sender_email,
+            "sender_name": author_name,
+            "list_id": list_id,
+            "thread_id": message_id,
+            "snippet": snippet,
+            "hero_image_url": hero_image_url,
+            "received_at": received_dt.isoformat(),
+            "source": "forwarding",
+        }
+        v1_payload = dict(article.content_json or written.get("v1_payload") or {})
+        v1_payload["newsletter_metadata"] = newsletter_metadata
+        article.content_json = v1_payload
+        article.word_count = word_count
+        if article.r2_content_key:
+            content_store.put_json(article.r2_content_key, v1_payload)
+        article.save(
+            update_fields=[
+                "r2_content_key",
+                "content_json",
+                "content_format",
+                "r2_markdown_key",
+                "r2_sidecar_key",
+                "content_sha256",
+                "word_count",
+                "updated_at",
+            ]
         )
         LibraryItem.objects.create(
             user=user,
@@ -292,6 +542,104 @@ def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     return {"status": "queued", "job_id": article.id}
+
+
+def list_owned_forwarded_newsletters(
+    *,
+    user: UserProfile,
+    requested_alias: str | None = None,
+    limit: int = 25,
+) -> dict[str, Any]:
+    """Return ONLY the signed-in owner's forwarded newsletters after active alias authorization."""
+    from apps.library.storage import article_content_repo
+
+    # Authorize ownership & active lifecycle BEFORE touching any private articles or R2 bodies.
+    alias = resolve_owned_forwarding_alias(user=user, requested_alias=requested_alias)
+
+    safe_limit = min(max(int(limit), 1), 50)
+    library_items = list(
+        LibraryItem.objects.select_related("article")
+        .filter(
+            user=user,
+            saved_via="newsletter_forwarding",
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+            article__owner_user=user,
+            article__source_type="newsletter",
+        )
+        .order_by("-article__published_at", "-saved_at")[:safe_limit]
+    )
+
+    items: list[dict[str, Any]] = []
+    for lib_item in library_items:
+        article = lib_item.article
+        doc = article_content_repo.read_article_content(article, requesting_user_id=user.id)
+        blocks = list((doc or {}).get("blocks") or [])
+        meta: dict[str, Any] = {}
+        if isinstance(article.content_json, dict) and isinstance(
+            article.content_json.get("newsletter_metadata"), dict
+        ):
+            meta = article.content_json["newsletter_metadata"]
+
+        plain_text = "\n\n".join(
+            str(b.get("plain_text") or "").strip()
+            for b in blocks
+            if b.get("block_type") != "image" and str(b.get("plain_text") or "").strip()
+        )
+        snippet = str(meta.get("snippet") or "").strip() or _normalize_text(plain_text)[:240]
+        hero_image_url = meta.get("hero_image_url")
+        if not hero_image_url:
+            for block in blocks:
+                if block.get("block_type") == "image" and block.get("media_ref"):
+                    hero_image_url = str(block["media_ref"])
+                    break
+
+        fallback_author = (
+            article.authors[0]
+            if isinstance(article.authors, list) and article.authors
+            else ""
+        )
+        sender_name = str(
+            meta.get("sender_name") or fallback_author or article.source_domain or "Newsletter"
+        )
+        sender_email = str(meta.get("sender_email") or "")
+        received_dt = article.published_at or lib_item.saved_at
+        received_at = str(meta.get("received_at") or received_dt.isoformat())
+        word_count = int(article.word_count or len(plain_text.split()))
+        estimated_read_minutes = max(1, (word_count + 219) // 220) if word_count > 0 else 1
+
+        items.append(
+            {
+                "id": str(article.id),
+                "thread_id": meta.get("thread_id") or article.external_media_id,
+                "title": article.title,
+                "sender_name": sender_name,
+                "sender_email": sender_email,
+                "list_id": meta.get("list_id"),
+                "received_at": received_at,
+                "snippet": snippet,
+                "html_content": None,
+                "plain_text": plain_text,
+                "blocks": blocks,
+                "markdown_body": (doc or {}).get("markdown_body"),
+                "content_format": (doc or {}).get("content_format"),
+                "content_sha256": (doc or {}).get("content_sha256"),
+                "sidecar": (doc or {}).get("sidecar"),
+                "hero_image_url": hero_image_url,
+                "word_count": word_count,
+                "estimated_read_minutes": estimated_read_minutes,
+                "source": "forwarding",
+                "url": article.canonical_url,
+            }
+        )
+
+    return {
+        "ok": True,
+        "token": alias.local_part,
+        "forwarding_address": alias.address,
+        "count": len(items),
+        "items": items,
+    }
+
 
 
 # ---------------------------------------------------------------------------
@@ -382,9 +730,12 @@ def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
     )
     if token_obj is None:
         return None
+    owner = active_product_profile(token_obj.user.clerk_user_id)
+    if owner is None:
+        return None
     token_obj.last_used_at = timezone.now()
     token_obj.save(update_fields=["last_used_at"])
-    return token_obj.user
+    return owner
 
 
 def import_from_browser_extension(
@@ -588,6 +939,8 @@ def _parse_epub_bytes(raw_bytes: bytes) -> dict[str, Any]:
         toc: list[dict[str, Any]] = []
         global_pos = 0
 
+        from bs4 import BeautifulSoup
+
         for spine_idx, href in enumerate(spine_hrefs):
             if href not in zf.namelist():
                 continue
@@ -709,6 +1062,23 @@ def _parse_pdf_bytes(raw_bytes: bytes, fallback_title: str) -> dict[str, Any]:
     }
 
 
+def document_upload_key(document: ExtendedDocument) -> str:
+    """Temporary intake only; the original key is never put-signed."""
+    return f"private/{document.user_id}/document-uploads/{document.id}.{document.asset_kind}"
+
+
+def _document_upload_session(document: ExtendedDocument) -> dict[str, Any]:
+    if document.article_id is not None or document.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+        return {"document_id": document.id, "upload_url": None, "expires_at": None}
+    return {
+        "document_id": document.id,
+        "upload_url": document_binary_store.build_signed_url(
+            document_upload_key(document), method="put_object"
+        ),
+        "expires_at": timezone.now() + timedelta(minutes=15),
+    }
+
+
 def create_document_upload(
     *,
     user: UserProfile,
@@ -727,13 +1097,7 @@ def create_document_upload(
 
     existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
     if existing is not None:
-        return {
-            "document_id": existing.id,
-            "upload_url": document_binary_store.build_signed_url(
-                existing.r2_binary_key, method="put_object"
-            ),
-            "expires_at": timezone.now() + timedelta(minutes=15),
-        }
+        return _document_upload_session(existing)
 
     doc_id = uuid4()
     folder = "pdfs" if asset_kind == "pdf" else "epubs"
@@ -751,24 +1115,36 @@ def create_document_upload(
         tags=_normalize_tags(tags or []),
         idempotency_key=idempotency_key,
     )
-    return {
-        "document_id": doc.id,
-        "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
-        "expires_at": timezone.now() + timedelta(minutes=15),
-    }
+    return _document_upload_session(doc)
 
 
+@transaction.atomic
 def complete_document_upload(
-    *, user: UserProfile, document_id: UUID, raw_bytes: bytes | None = None
+    *, user: UserProfile, document_id: UUID
 ) -> ExtendedDocument | None:
-    doc = ExtendedDocument.objects.filter(id=document_id, user=user).first()
+    doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
     if doc is None:
         return None
+    if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+        return doc
+    if doc.article_id is not None and doc.status in {
+        ExtendedDocument.Status.READY,
+        ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+    }:
+        return doc
 
-    data = raw_bytes if raw_bytes is not None else document_binary_store.get_bytes(doc.r2_binary_key)
+    upload_key = document_upload_key(doc)
+    data = document_binary_store.get_bytes(upload_key)
     if data is None:
         doc.status = ExtendedDocument.Status.FAILED
         doc.error_code = "binary_not_uploaded"
+        doc.save(update_fields=["status", "error_code", "updated_at"])
+        return doc
+
+    if len(data) != doc.file_size_bytes or hashlib.sha256(data).hexdigest() != doc.sha256:
+        document_binary_store.delete_object(upload_key)
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = "binary_integrity_mismatch"
         doc.save(update_fields=["status", "error_code", "updated_at"])
         return doc
 
@@ -779,7 +1155,7 @@ def complete_document_upload(
         else:
             parsed = _parse_pdf_bytes(data, fallback_title=base_title)
     except DrmRejectedError:
-        document_binary_store.delete_object(doc.r2_binary_key)
+        document_binary_store.delete_object(upload_key)
         doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
         doc.status = ExtendedDocument.Status.FAILED
         doc.error_code = "drm_encrypted_rejected"
@@ -790,6 +1166,15 @@ def complete_document_upload(
         doc.error_code = "document_parse_failed"
         doc.save(update_fields=["status", "error_code", "updated_at"])
         return doc
+
+    if doc.asset_kind == ExtendedDocument.AssetKind.EPUB and not parsed["has_text_layer"]:
+        document_binary_store.delete_object(upload_key)
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = "epub_no_readable_text"
+        doc.save(update_fields=["status", "error_code", "updated_at"])
+        return doc
+
+    document_binary_store.put_bytes(doc.r2_binary_key, data)
 
     with transaction.atomic():
         article = CanonicalArticle.objects.create(
@@ -865,6 +1250,7 @@ def complete_document_upload(
         )
         doc.save()
 
+    transaction.on_commit(lambda: document_binary_store.delete_object(upload_key), robust=True)
     return doc
 
 
@@ -895,7 +1281,7 @@ def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 4. Pluggable Export Formatters (Markdown, Obsidian, Notion, Readwise, Quote Card, Kindle)
+# 4. Pluggable Export Formatters (Markdown, Obsidian, Readwise, Quote Card)
 # ---------------------------------------------------------------------------
 
 
@@ -960,48 +1346,6 @@ def format_obsidian_export(bundle: dict[str, Any]) -> dict[str, Any]:
     return {"format": "obsidian", "content": "\n".join(lines).strip() + "\n"}
 
 
-def format_notion_export(bundle: dict[str, Any], database_id: str = "") -> dict[str, Any]:
-    children: list[dict[str, Any]] = [
-        {
-            "object": "block",
-            "type": "heading_2",
-            "heading_2": {
-                "rich_text": [{"type": "text", "text": {"content": "Highlights & Notes"}}]
-            },
-        }
-    ]
-    for hl in bundle.get("highlights", []):
-        children.append(
-            {
-                "object": "block",
-                "type": "quote",
-                "quote": {
-                    "rich_text": [{"type": "text", "text": {"content": hl["quoted_text"]}}]
-                },
-            }
-        )
-    for n in bundle.get("notes", []):
-        children.append(
-            {
-                "object": "block",
-                "type": "paragraph",
-                "paragraph": {
-                    "rich_text": [{"type": "text", "text": {"content": n["body"]}}]
-                },
-            }
-        )
-    return {
-        "format": "notion",
-        "parent": {"database_id": database_id},
-        "properties": {
-            "Title": {"title": [{"text": {"content": bundle["title"]}}]},
-            "URL": {"url": bundle["url"]},
-            "Tags": {"multi_select": [{"name": t} for t in bundle.get("tags", [])]},
-        },
-        "children": children,
-    }
-
-
 def format_readwise_export(bundle: dict[str, Any]) -> dict[str, Any]:
     authors = ", ".join(bundle.get("authors", [])) or None
     payload_highlights = []
@@ -1042,33 +1386,11 @@ def format_quote_card_export(
     }
 
 
-def format_kindle_export(bundle: dict[str, Any], kindle_email: str = "") -> dict[str, Any]:
-    safe_slug = re.sub(r"[^a-z0-9]+", "-", bundle["title"].lower()).strip("-")[:50] or "article"
-    body_paragraphs = "".join(
-        f"<p>{hl['quoted_text']}</p>" for hl in bundle.get("highlights", [])
-    ) or f"<p>{bundle['title']}</p>"
-    html_doc = (
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        f"<title>{bundle['title']}</title></head>"
-        f"<body><h1>{bundle['title']}</h1>{body_paragraphs}</body></html>"
-    )
-    return {
-        "format": "kindle",
-        "to_email": kindle_email,
-        "subject": f"ReaderPod: {bundle['title']}",
-        "filename": f"{safe_slug}.html",
-        "content_type": "text/html",
-        "html_document": html_doc,
-    }
-
-
 EXPORT_FORMATTERS: dict[str, Callable[..., dict[str, Any]]] = {
     "markdown": format_markdown_export,
     "obsidian": format_obsidian_export,
-    "notion": format_notion_export,
     "readwise": format_readwise_export,
     "quote_card": format_quote_card_export,
-    "kindle": format_kindle_export,
 }
 
 
@@ -1077,6 +1399,15 @@ def format_export_payload(provider: str, bundle: dict[str, Any], **kwargs: Any) 
     if formatter is None:
         raise ValueError(f"Unsupported export formatter: {provider}")
     return formatter(bundle, **kwargs)
+
+
+# Preserve historical saved choices for erasure; only retained connectors execute.
+ACTIVE_EXPORT_PROVIDERS = frozenset({"readwise", "obsidian"})
+
+
+def _require_export_provider(provider: str) -> None:
+    if provider not in ACTIVE_EXPORT_PROVIDERS:
+        raise ValueError("Export integration unavailable.")
 
 
 def configure_export_integration(
@@ -1088,6 +1419,7 @@ def configure_export_integration(
     auto_sync_enabled: bool | None = None,
     config: dict[str, Any] | None = None,
 ) -> ExportIntegration:
+    _require_export_provider(provider)
     cred_source = oauth_code or api_token
     defaults: dict[str, Any] = {
         "status": ExportIntegration.Status.ACTIVE,
@@ -1109,6 +1441,7 @@ def configure_export_integration(
 
 
 def disconnect_export_integration(*, user: UserProfile, provider: str) -> None:
+    _require_export_provider(provider)
     integration = ExportIntegration.objects.filter(user=user, provider=provider).first()
     if integration is not None:
         integration.encrypted_credentials = None
@@ -1120,6 +1453,7 @@ def disconnect_export_integration(*, user: UserProfile, provider: str) -> None:
 def trigger_export_sync(
     *, user: UserProfile, provider: str, library_item_ids: list[UUID] | None = None
 ) -> dict[str, Any]:
+    _require_export_provider(provider)
     integration = ExportIntegration.objects.filter(
         user=user, provider=provider, status=ExportIntegration.Status.ACTIVE
     ).first()
@@ -1141,12 +1475,7 @@ def trigger_export_sync(
             "highlights": [],
             "notes": [{"body": item.note}] if item.note else [],
         }
-        kwargs: dict[str, Any] = {}
-        if provider == "notion":
-            kwargs["database_id"] = str((integration.config_json or {}).get("database_id", ""))
-        elif provider == "kindle":
-            kwargs["kindle_email"] = str((integration.config_json or {}).get("email", ""))
-        formatted = format_export_payload(provider, bundle, **kwargs)
+        formatted = format_export_payload(provider, bundle)
         content_hash = hashlib.sha256(
             json.dumps(formatted, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()

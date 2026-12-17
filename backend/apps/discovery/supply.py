@@ -1,10 +1,10 @@
 """Discover V2 Free-First Daily Content Supply Pipeline (Issue #11, 2026-12-09).
 
 Key invariants enforced in code:
-1. Every active, commercially/publicly licensed Discover source runs AT MOST ONCE per 24h UTC day
+1. Every operationally active Discover source runs AT MOST ONCE per 24h UTC day
    (`DiscoverDailyRunLedger` idempotency by `run_date`).
-2. Sources with `license_status in {unverified, restricted}` (including XWorkMind until written
-   commercial permission is obtained) or `is_active=False` / `is_withdrawn=True` are strictly skipped.
+2. Collection is controlled only by operational `is_active` / `is_withdrawn` flags; there is no
+   license gate or license metadata in Discover supply.
 3. Free-first collectors: RSS/Atom (with conditional ETag / Last-Modified -> 304), Kagi Small Web,
    Hacker News official Firebase API, Lobsters, Techmeme, Longreads, Arts & Letters Daily, and
    Apple Podcasts Top Episodes JSON (episode-level only; zero audio download/STT/TTS).
@@ -25,24 +25,32 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import feedparser
 import httpx
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from apps.discovery.jev.client import JevDecisionClient
+from apps.discovery.metadata_policy import discover_owner_paywall_held, source_polling_disposition
+
+if TYPE_CHECKING:
+    from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
     CatalogItem,
     DiscoverDailyRunLedger,
     DiscoverySource,
     ExternalTrendSignal,
 )
+from apps.discovery.public_metadata import directory_feed_key
 from apps.discovery.registry import normalize_domain
+from apps.discovery.source_capture_review import (
+    discover_polling_source_rows,
+    preserve_source_reviews,
+)
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
@@ -84,10 +92,8 @@ class DiscoverV2SeedSource:
     source_kind: str
     source_category: str
     topics: tuple[str, ...]
-    license_status: str
     is_active: bool = True
     display_scope: str = DiscoverySource.DisplayScope.METADATA_AND_EXCERPT
-    license_evidence_url: str = ""
     daily_candidate_budget: int = 35
     language_hint: str = "en"
 
@@ -101,8 +107,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.KAGI_SMALLWEB,
         source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
         topics=("tech", "culture", "science"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://help.kagi.com/kagi/api/smallweb.html",
         daily_candidate_budget=120,
     ),
     DiscoverV2SeedSource(
@@ -113,8 +117,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED,
         topics=("culture", "history", "classic-longform"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://longreads.com/picks/",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -125,8 +127,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED,
         topics=("philosophy", "culture", "history"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://www.aldaily.com/",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -137,8 +137,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("tech", "ai", "business"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://www.techmeme.com/feed.xml",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -149,8 +147,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.LOBSTERS_RSS,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("software-engineering", "tech"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://lobste.rs/about",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -161,8 +157,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.HN_API,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("tech", "software-engineering", "ai"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://github.com/HackerNews/API",
         daily_candidate_budget=30,
     ),
     DiscoverV2SeedSource(
@@ -173,9 +167,7 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.PODCAST_CHART,
         source_category=DiscoverySource.SourceCategory.PODCAST_EPISODES,
         topics=("culture", "tech", "science"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
-        license_evidence_url="https://rss.marketingtools.apple.com/",
         daily_candidate_budget=50,
     ),
     DiscoverV2SeedSource(
@@ -186,10 +178,8 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.X_RANKING_FEED,
         source_category=DiscoverySource.SourceCategory.X_ARTICLES,
         topics=("ai", "tech", "business"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         is_active=True,
         display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
-        license_evidence_url="https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
         daily_candidate_budget=100,
     ),
 )
@@ -467,10 +457,10 @@ def default_conditional_fetch(
 
 
 def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
-    """Idempotently register Discover V2 multi-category sources (including restricted XWorkMind as disabled)."""
+    """Create defaults once; only restrictions may be applied to existing sources."""
     seeded: list[DiscoverySource] = []
     for spec in DISCOVER_V2_MULTI_CATEGORY_SOURCES:
-        src, _ = DiscoverySource.objects.update_or_create(
+        src, created = DiscoverySource.objects.get_or_create(
             feed_url=spec.feed_url,
             defaults={
                 "source_kind": spec.source_kind,
@@ -480,13 +470,27 @@ def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
                 "default_topics": list(spec.topics),
                 "language_hint": spec.language_hint,
                 "is_active": spec.is_active,
-                "license_status": spec.license_status,
-                "license_evidence_url": spec.license_evidence_url,
                 "display_scope": spec.display_scope,
                 "daily_candidate_budget": spec.daily_candidate_budget,
                 "poll_interval_minutes": 1440,
             },
         )
+        if not created:
+            # A built-in may introduce a new restriction, never a new grant.
+            # Exact feed identity, enrollment, operator holds and extraction
+            # scope are not reset by a rerun of this old management command.
+            tightened: list[str] = []
+            if not spec.is_active and src.is_active:
+                src.is_active = False
+                tightened.append("is_active")
+            if (
+                spec.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+                and src.display_scope != DiscoverySource.DisplayScope.METADATA_ONLY
+            ):
+                src.display_scope = DiscoverySource.DisplayScope.METADATA_ONLY
+                tightened.append("display_scope")
+            if tightened:
+                src.save(update_fields=[*tightened, "updated_at"])
         seeded.append(src)
     return seeded
 
@@ -515,6 +519,8 @@ def _unwrap_techmeme_link(link: str, raw_desc: str) -> str | None:
 
 def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) -> list[RawCandidateItem]:
     """Parse RSS/Atom XML into honest RawCandidateItems (missing pubDate -> None, never now())."""
+    import feedparser
+
     parsed = feedparser.parse(raw_xml)
     candidates: list[RawCandidateItem] = []
     for idx, entry in enumerate((parsed.entries or [])[:max_items], start=1):
@@ -863,18 +869,24 @@ def _upsert_v2_candidate(
 
     domain = normalize_domain(urlsplit(canonical_url).hostname or source.site_domain)
     policy = evaluate_extraction_policy(domain)
-    if policy.decision == "blocklisted":
+    if (
+        policy.is_blocklisted
+        or any(
+            discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
+            for value in (source.site_domain, source.feed_url, canonical_url)
+        )
+    ):
         return None, False
 
-    # Non-allowlisted paywalled publishers are allowed strictly as Zone A `metadata_only` links (never scraped!)
-    if policy.decision == "paywall_handoff":
+    # RSS is metadata. No generic personal allowlist is a public full-body grant.
+    if policy.is_known_paywalled:
         access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
         rights_state = CatalogItem.RightsState.METADATA_ONLY
-        license_basis = "public_rss_metadata_only"
+        rights_basis = "public_rss_metadata_only"
     elif candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = CatalogItem.RightsState.METADATA_ONLY
-        license_basis = "official_podcast_metadata_passthrough"
+        rights_basis = "official_podcast_metadata_passthrough"
     else:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = (
@@ -882,7 +894,7 @@ def _upsert_v2_candidate(
             if source.display_scope == DiscoverySource.DisplayScope.PUBLIC_FULL_AUTHORIZED
             else CatalogItem.RightsState.METADATA_ONLY
         )
-        license_basis = source.license_status
+        rights_basis = "public_feed"
 
     # Episode GUID / X identity dedup before URL lookup
     existing_by_guid: CatalogItem | None = None
@@ -937,7 +949,7 @@ def _upsert_v2_candidate(
                     "quality_score_source": "",
                     "content_kind": candidate.content_kind,
                     "rights_state": rights_state,
-                    "license_basis": license_basis,
+                    "rights_basis": rights_basis,
                     "content_hash": url_hash,
                     "external_guid": candidate.external_guid,
                     "audio_enclosure_url": candidate.audio_enclosure_url,
@@ -970,6 +982,10 @@ def _upsert_v2_candidate(
     return item, created
 
 
+def _edge_source_settled(metrics: dict[str, Any]) -> bool:
+    return (metrics.get("edge_snapshot") or {}).get("source_capture") is not None
+
+
 def run_daily_discover_pipeline(
     *,
     run_date: str | None = None,
@@ -983,7 +999,8 @@ def run_daily_discover_pipeline(
     """Execute one idempotent 24h Discover V2 daily run with zero background generative AI."""
     target_date = run_date or timezone.now().strftime("%Y-%m-%d")
     existing_ledger = DiscoverDailyRunLedger.objects.filter(run_date=target_date).first()
-    if existing_ledger is not None and not force:
+    if existing_ledger is not None and (not force or _edge_source_settled(existing_ledger.per_source_metrics or {})):
+        # Force can rerun the legacy job, not an already settled Edge run.
         return existing_ledger
 
     if existing_ledger is not None:
@@ -993,12 +1010,21 @@ def run_daily_discover_pipeline(
     else:
         ledger = DiscoverDailyRunLedger.objects.create(run_date=target_date, status="running")
 
-    all_sources = list(sources) if sources is not None else list(DiscoverySource.objects.all())
-    client = jev_client or JevDecisionClient()
+    all_sources = [
+        src
+        for src in (list(sources) if sources is not None else list(DiscoverySource.objects.all()))
+        if src.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    ]
+    if jev_client is not None:
+        client = jev_client
+    else:
+        from apps.discovery.jev.client import JevDecisionClient
+
+        client = JevDecisionClient()
 
     sources_eligible = 0
     sources_synced = 0
-    sources_skipped_license = 0
+    sources_skipped_inactive = 0
     sources_not_modified = 0
     sources_failed = 0
     raw_candidates = 0
@@ -1012,10 +1038,51 @@ def run_daily_discover_pipeline(
     per_source_metrics: dict[str, dict[str, Any]] = {}
     new_items: list[CatalogItem] = []
 
+    inactive_alias_keys: set[str] = set()
+    withdrawn_alias_keys: set[str] = set()
+    for alias_url, alias_active, alias_withdrawn in (
+        discover_polling_source_rows()
+        .filter(Q(is_active=False) | Q(is_withdrawn=True))
+        .values_list("feed_url", "is_active", "is_withdrawn")
+    ):
+        key = directory_feed_key(alias_url)
+        if not key:
+            continue
+        if alias_withdrawn:
+            withdrawn_alias_keys.add(key)
+        if not alias_active:
+            inactive_alias_keys.add(key)
     for src in all_sources:
-        if not src.is_collection_permitted:
-            sources_skipped_license += 1
-            per_source_metrics[src.name] = {"status": "skipped_license", "license_status": src.license_status}
+        key = directory_feed_key(src.feed_url)
+        if not key:
+            continue
+        if src.is_withdrawn:
+            withdrawn_alias_keys.add(key)
+        if not src.is_active:
+            inactive_alias_keys.add(key)
+
+    for src in all_sources:
+        feed_key = directory_feed_key(src.feed_url)
+        effective_withdrawn = src.is_withdrawn or (bool(feed_key) and feed_key in withdrawn_alias_keys)
+        effective_active = src.is_active and not (bool(feed_key) and feed_key in inactive_alias_keys)
+        disposition = source_polling_disposition(
+            site_domain=src.site_domain,
+            feed_url=src.feed_url,
+            is_active=effective_active,
+            is_withdrawn=effective_withdrawn,
+        )
+        if disposition in {"paused", "withdrawn"}:
+            sources_skipped_inactive += 1
+            per_source_metrics[src.name] = {"status": "skipped_inactive", "disposition": disposition}
+            continue
+        if disposition == "policy_hold" or any(
+            evaluate_extraction_policy(value).is_blocklisted for value in (src.site_domain, src.feed_url)
+        ):
+            sources_skipped_inactive += 1
+            per_source_metrics[src.name] = {
+                "status": "policy_hold" if disposition == "policy_hold" else "skipped_policy",
+                "disposition": disposition,
+            }
             continue
         sources_eligible += 1
         max_items = max(1, min(src.daily_candidate_budget or 35, 200))
@@ -1109,7 +1176,7 @@ def run_daily_discover_pipeline(
     ledger.status = "completed"
     ledger.sources_eligible = sources_eligible
     ledger.sources_synced = sources_synced
-    ledger.sources_skipped_license = sources_skipped_license
+    ledger.sources_skipped_inactive = sources_skipped_inactive
     ledger.sources_not_modified = sources_not_modified
     ledger.sources_failed = sources_failed
     ledger.raw_candidates = raw_candidates
@@ -1129,7 +1196,14 @@ def run_daily_discover_pipeline(
     ledger.google_ranking_calls = 0
     ledger.paid_search_calls = 0
     ledger.paid_x_api_calls = 0
-    ledger.per_source_metrics = per_source_metrics
     ledger.completed_at = timezone.now()
-    ledger.save()
+    with transaction.atomic():
+        current = DiscoverDailyRunLedger.objects.select_for_update().get(pk=ledger.pk)
+        current_metrics = current.per_source_metrics or {}
+        # Once the Edge-owned run has settled, the legacy collector cannot
+        # overwrite the same day's authoritative receipt or its counters.
+        if _edge_source_settled(current_metrics):
+            return current
+        ledger.per_source_metrics = preserve_source_reviews(per_source_metrics, current_metrics)
+        ledger.save()
     return ledger

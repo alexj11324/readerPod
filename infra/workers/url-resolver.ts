@@ -1,12 +1,26 @@
+import { readBoundedBytes } from "./bounded-body";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { parseCanonicalFeed } from "./feed-parser";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import {
+  firecrawlFetchJson,
+  resolveFirecrawlTransport,
+  type FirecrawlEnv,
+} from "./author-firecrawl";
+import {
+  admitEdgeExtractionFallback,
+  reconcileEdgeAdmission,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
+import { validateSafePublicHttpUrl } from "./url-safety";
+import { decodeGoogleNewsTargetFromHtml } from "./google-news";
+export { isPrivateOrBlockedHost, validateSafePublicHttpUrl } from "./url-safety";
 
 export const URL_RESOLVER_MAX_HOPS = 6;
 export const URL_RESOLVER_HOP_TIMEOUT_MS = 8_000;
 export const URL_RESOLVER_TOTAL_TIMEOUT_MS = 12_000;
-export const URL_RESOLVER_MAX_HTML_BYTES = 512 * 1024;
+export const URL_RESOLVER_MAX_HTML_BYTES = 768 * 1024;
 export const URL_RESOLVER_POSITIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const URL_RESOLVER_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -28,6 +42,7 @@ export type UrlResolutionProvider =
   | "html_rewriter"
   | "domain_adapter_apple_news"
   | "domain_adapter_techmeme"
+  | "domain_adapter_google_news"
   | "firecrawl_fallback"
   | "none";
 
@@ -72,7 +87,7 @@ export interface UrlResolutionResult {
   firecrawlScrapeData?: FirecrawlScrapePayload;
 }
 
-export interface UrlResolverEnv extends PostHogEnv {
+export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv, CostGuardEnv {
   CONTENT_BUCKET?: R2Bucket;
   FIRECRAWL_API_KEY?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -81,8 +96,14 @@ export interface UrlResolverEnv extends PostHogEnv {
 export interface ResolveUrlOptions {
   forceRefresh?: boolean;
   context?: "discover" | "reader" | "import";
+  /** Additional publisher restrictions for scheduled metadata. Never grants access. */
+  allowUrl?: (url: string) => boolean;
   /** Optional custom fetch function for deterministic tests. */
   fetchFn?: typeof fetch;
+  /** Lower HTML capture ceiling for metadata-only callers; defaults to the full resolver cap. */
+  maxHtmlBytes?: number;
+  /** Total resolution deadline including response-body streaming; defaults to 12s. */
+  totalTimeoutMs?: number;
 }
 
 export interface AdapterMatch {
@@ -99,7 +120,7 @@ export interface UrlResolverAdapter {
   /** Optional pre-fetch resolution (e.g. Techmeme RSS feed lookup). */
   resolveBeforeFetch?(url: URL, fetchFn: typeof fetch): Promise<AdapterMatch | null>;
   /** Deterministic extraction from HTTP 200 interstitial HTML (no script execution, no title guessing). */
-  extractFromHtml?(html: string, url: URL): Promise<AdapterMatch | null>;
+  extractFromHtml?(html: string, url: URL, fetchFn?: typeof fetch): Promise<AdapterMatch | null>;
 }
 
 interface CachedUrlResolution {
@@ -117,152 +138,6 @@ interface CachedUrlResolution {
 }
 
 const HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
-// ---------------------------------------------------------------------------
-// Security & SSRF Guards (IPv4, IPv6, obfuscated literals, internal hosts)
-// ---------------------------------------------------------------------------
-
-function parseIpv4Octets(host: string): [number, number, number, number] | null {
-  // Standard dotted quad
-  const quad = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (quad) {
-    const nums = [Number(quad[1]), Number(quad[2]), Number(quad[3]), Number(quad[4])];
-    if (nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      return [nums[0], nums[1], nums[2], nums[3]];
-    }
-    return null;
-  }
-
-  // Single 32-bit decimal or hex integer (e.g. 2130706433 or 0x7f000001)
-  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
-    const val = host.startsWith("0x") || host.startsWith("0X") ? Number.parseInt(host, 16) : Number(host);
-    if (Number.isInteger(val) && val >= 0 && val <= 0xffffffff) {
-      return [(val >>> 24) & 255, (val >>> 16) & 255, (val >>> 8) & 255, val & 255];
-    }
-  }
-
-  // Octal/hex dotted quad (e.g. 0177.0.0.1)
-  const parts = host.split(".");
-  if (parts.length === 4 && parts.every((p) => /^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(p))) {
-    const nums = parts.map((p) => {
-      if (/^0x/i.test(p)) return Number.parseInt(p, 16);
-      if (p.length > 1 && p.startsWith("0")) return Number.parseInt(p, 8);
-      return Number(p);
-    });
-    if (nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      return [nums[0], nums[1], nums[2], nums[3]];
-    }
-  }
-
-  return null;
-}
-
-function isDisallowedIpv4(octets: [number, number, number, number]): boolean {
-  const [a, b] = octets;
-  if (a === 0) return true; // 0.0.0.0/8 (this network)
-  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
-  if (a === 192 && b === 0) return true; // 192.0.0.0/24 & 192.0.2.0/24
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
-  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
-  return false;
-}
-
-function isDisallowedIpv6(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host.includes(":")) return false;
-  if (host === "::" || host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "0:0:0:0:0:0:0:0") {
-    return true;
-  }
-  // Strip zone index if present (e.g. fe80::1%eth0)
-  const noZone = host.split("%")[0];
-  // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1)
-  const v4MappedDotted = noZone.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
-  if (v4MappedDotted) {
-    const octets = parseIpv4Octets(v4MappedDotted[1]);
-    return octets ? isDisallowedIpv4(octets) : true;
-  }
-  // IPv4-mapped IPv6 in hex form (::ffff:7f00:1 or ::ffff:a9fe:a9fe)
-  const v4MappedHex = noZone.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-  if (v4MappedHex) {
-    const hi = Number.parseInt(v4MappedHex[1], 16);
-    const lo = Number.parseInt(v4MappedHex[2], 16);
-    const octets: [number, number, number, number] = [
-      (hi >>> 8) & 255,
-      hi & 255,
-      (lo >>> 8) & 255,
-      lo & 255,
-    ];
-    return isDisallowedIpv4(octets);
-  }
-  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
-  const firstGroup = noZone.split(":")[0];
-  if (firstGroup) {
-    const val = Number.parseInt(firstGroup, 16);
-    if (!Number.isNaN(val)) {
-      if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7
-      if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10
-      if ((val & 0xff00) === 0xff00) return true; // ff00::/8
-    }
-  }
-  return false;
-}
-
-export function isPrivateOrBlockedHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!host) return true;
-  if (
-    host === "localhost" ||
-    host === "localhost.localdomain" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host === "metadata.google.internal" ||
-    host === "metadata.goog" ||
-    host === "metadata" ||
-    host === "instance-data"
-  ) {
-    return true;
-  }
-  if (isDisallowedIpv6(host)) {
-    return true;
-  }
-  const octets = parseIpv4Octets(host);
-  if (octets && isDisallowedIpv4(octets)) {
-    return true;
-  }
-  return false;
-}
-
-export function validateSafePublicHttpUrl(
-  rawUrl: string,
-  baseUrl?: string
-): { ok: true; url: URL } | { ok: false; reason: string } {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { ok: false, reason: "empty_url" };
-  }
-  let parsed: URL;
-  try {
-    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
-  } catch {
-    return { ok: false, reason: "invalid_url" };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, reason: `disallowed_scheme_${parsed.protocol.replace(/:$/, "")}` };
-  }
-  if (parsed.username || parsed.password) {
-    return { ok: false, reason: "embedded_credentials_disallowed" };
-  }
-  if (isPrivateOrBlockedHost(parsed.hostname)) {
-    return { ok: false, reason: "private_or_blocked_host" };
-  }
-  return { ok: true, url: parsed };
-}
 
 export function normalizeUrlForResolverCache(rawUrl: string): string {
   try {
@@ -784,14 +659,32 @@ export const techmemeAdapter: UrlResolverAdapter = {
   },
 };
 
+
+export const googleNewsAdapter: UrlResolverAdapter = {
+  name: "google_news",
+  providerLabel: "domain_adapter_google_news",
+
+  matches(url: URL): boolean {
+    const host = url.hostname.toLowerCase();
+    return host === "news.google.com" && /^\/(?:rss\/)?(?:articles|read)\/[^/]+/i.test(url.pathname);
+  },
+
+  async extractFromHtml(html: string, url: URL, fetchFn: typeof fetch = globalThis.fetch): Promise<AdapterMatch | null> {
+    const decoded = await decodeGoogleNewsTargetFromHtml(html, url.toString(), fetchFn);
+    if (!decoded.targetUrl) {
+      return { targetUrl: null, interstitialDetected: true, reason: decoded.reason || "google_news_decode_failed" };
+    }
+    return { targetUrl: decoded.targetUrl, interstitialDetected: true };
+  },
+};
+
 /**
  * Extensible registry of URL Resolver domain adapters.
- * Future adapters (Google News, URL shorteners, newsletter trackers) register here
- * once verified with real response fixtures.
  */
 export const URL_RESOLVER_ADAPTERS: readonly UrlResolverAdapter[] = [
   appleNewsAdapter,
   techmemeAdapter,
+  googleNewsAdapter,
 ];
 
 export function matchUrlResolverAdapter(url: URL): UrlResolverAdapter | null {
@@ -832,37 +725,8 @@ async function fetchHopSafe(
   }
 }
 
-async function readBoundedHtml(resp: Response, maxBytes: number): Promise<string> {
-  if (!resp.body) {
-    const text = await resp.text();
-    return text.slice(0, maxBytes);
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      const remaining = maxBytes - total;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.cancel().catch(() => {});
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+export async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
+  return new TextDecoder().decode(await readBoundedBytes(resp, maxBytes, timeoutMs));
 }
 
 // ---------------------------------------------------------------------------
@@ -872,40 +736,39 @@ async function readBoundedHtml(resp: Response, maxBytes: number): Promise<string
 async function resolveUrlViaFirecrawlFallback(
   sourceUrl: string,
   sourceHost: string,
-  apiKey: string,
-  fetchFn: typeof fetch
+  env: UrlResolverEnv | undefined,
+  fetchFn: typeof fetch,
+  timeoutMs: number = FIRECRAWL_RESOLVE_TIMEOUT_MS
 ): Promise<{
   targetUrl: string | null;
   scrapeData?: FirecrawlScrapePayload;
   reason?: string;
 }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FIRECRAWL_RESOLVE_TIMEOUT_MS);
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") {
+    return { targetUrl: null, reason: "firecrawl_unconfigured" };
+  }
   try {
-    const resp = await fetchFn("https://api.firecrawl.dev/v1/scrape", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const response = await firecrawlFetchJson(transport, "/scrape", {
+      timeoutMs,
+      fetchFn,
+      body: {
         url: sourceUrl,
         formats: ["markdown", "html"],
         onlyMainContent: true,
-      }),
+      },
     });
-    if (!resp.ok) {
-      return { targetUrl: null, reason: `firecrawl_http_${resp.status}` };
+    if (!response.ok) {
+      return { targetUrl: null, reason: response.status ? `firecrawl_http_${response.status}` : "firecrawl_error" };
     }
-    const payload = (await resp.json()) as {
+    const payload = response.data as {
       success?: boolean;
       data?: {
         html?: string;
         markdown?: string;
         metadata?: Record<string, unknown>;
       };
-    };
+    } | null;
     const data = payload?.data;
     if (!data) {
       return { targetUrl: null, reason: "firecrawl_empty_data" };
@@ -933,8 +796,6 @@ async function resolveUrlViaFirecrawlFallback(
   } catch (err) {
     const msg = err instanceof Error ? err.name : "firecrawl_error";
     return { targetUrl: null, reason: msg === "AbortError" ? "firecrawl_timeout" : "firecrawl_error" };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1078,8 +939,9 @@ export async function resolveCanonicalUrl(
   let fallbackReason: string | null = null;
   let creditsUsed = 0;
   let firecrawlScrapeData: FirecrawlScrapePayload | undefined;
+  const maxHtmlBytes = Math.max(16 * 1024, Math.min(options?.maxHtmlBytes ?? URL_RESOLVER_MAX_HTML_BYTES, URL_RESOLVER_MAX_HTML_BYTES));
 
-  const deadline = startedAt + URL_RESOLVER_TOTAL_TIMEOUT_MS;
+  const deadline = startedAt + Math.max(50, options?.totalTimeoutMs ?? URL_RESOLVER_TOTAL_TIMEOUT_MS);
 
   // 2. Optional adapter pre-fetch resolution (e.g. Techmeme RSS lookup)
   if (activeAdapter?.resolveBeforeFetch) {
@@ -1139,6 +1001,11 @@ export async function resolveCanonicalUrl(
       break;
     }
 
+    if (options?.allowUrl && !options.allowUrl(currentUrl.toString())) {
+      status = "blocked";
+      fallbackReason = "publisher_restricted";
+      break;
+    }
     const hopAdapter = matchUrlResolverAdapter(currentUrl);
     if (hopAdapter && !activeAdapter) {
       activeAdapter = hopAdapter;
@@ -1214,7 +1081,13 @@ export async function resolveCanonicalUrl(
       contentType.includes("text/markdown") || contentType.includes("text/x-markdown");
 
     if (isMarkdown) {
-      prefetchedHtml = await readBoundedHtml(resp, URL_RESOLVER_MAX_HTML_BYTES);
+      try {
+        prefetchedHtml = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
+      } catch {
+        status = "failed";
+        fallbackReason = "body_timeout";
+        break;
+      }
       prefetchedContentType = contentType;
       status = hops.length > 0 ? "resolved" : "direct";
       break;
@@ -1226,11 +1099,18 @@ export async function resolveCanonicalUrl(
       break;
     }
 
-    const html = await readBoundedHtml(resp, URL_RESOLVER_MAX_HTML_BYTES);
+    let html: string;
+    try {
+      html = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
+    } catch {
+      status = "failed";
+      fallbackReason = "body_timeout";
+      break;
+    }
 
     // 3a. Domain adapter deterministic extraction (e.g. Apple News 200 interstitial)
     if (hopAdapter?.extractFromHtml) {
-      const match = await hopAdapter.extractFromHtml(html, currentUrl);
+      const match = await hopAdapter.extractFromHtml(html, currentUrl, fetchFn);
       if (match) {
         interstitialDetected = interstitialDetected || match.interstitialDetected;
         if (match.wrapperMeta) {
@@ -1309,40 +1189,78 @@ export async function resolveCanonicalUrl(
 
   // 4. Paid Firecrawl Fallback — ONLY when free resolution failed/unresolved on an adapter/interstitial URL
   //    AND budget/policy gate explicitly allows paid fallback.
-  const shouldTryFirecrawlFallback =
+  const allowPaidFallback =
+    (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true";
+  const firecrawlTransport = resolveFirecrawlTransport(env);
+  const firecrawlEndpoint = firecrawlTransport.baseUrl
+    ? `${firecrawlTransport.baseUrl}/scrape`
+    : undefined;
+  const firecrawlFallbackEligible =
     (status === "unresolved" || status === "failed") &&
     Boolean(activeAdapter) &&
     !isDiscoverContext &&
-    (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true" &&
-    Boolean((env?.FIRECRAWL_API_KEY || "").trim());
+    allowPaidFallback;
+  const firecrawlGate =
+    firecrawlFallbackEligible && firecrawlTransport.mode !== "unconfigured"
+      ? admitEdgeExtractionFallback(env, {
+          skuId: "firecrawl:cloud",
+          isDiscoverContext,
+          allowPaidExtractionFallback: allowPaidFallback,
+          endpoint: firecrawlEndpoint,
+        })
+      : { allowed: false as const, handle: undefined };
+  const firecrawlRemainingMs = deadline - Date.now();
+  const shouldTryFirecrawlFallback = firecrawlFallbackEligible && firecrawlGate.allowed;
 
   if (shouldTryFirecrawlFallback) {
-    const fc = await resolveUrlViaFirecrawlFallback(
-      sourceUrl,
-      initialValidation.url.hostname,
-      (env!.FIRECRAWL_API_KEY || "").trim(),
-      fetchFn
-    );
-    creditsUsed = 1;
-    if (fc.targetUrl) {
-      const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
-      if (nextValidation.ok) {
-        hops.push({
-          url: nextValidation.url.toString(),
-          status: 200,
-          kind: "firecrawl_metadata",
-        });
-        currentUrl = nextValidation.url;
-        providerUsed = "firecrawl_fallback";
-        status = "resolved";
-        fallbackReason = null;
-        firecrawlScrapeData = fc.scrapeData;
-      } else {
-        status = "blocked";
-        fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
-      }
+    if (firecrawlRemainingMs <= 200) {
+      reconcileEdgeAdmission(firecrawlGate.handle, {
+        succeeded: false,
+        cancelled: true,
+        reason: "resolver_timeout_before_firecrawl",
+      });
+      status = "failed";
+      fallbackReason = "resolver_timeout";
     } else {
-      fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
+      let fcSucceeded = false;
+      try {
+        const fc = await resolveUrlViaFirecrawlFallback(
+          sourceUrl,
+          initialValidation.url.hostname,
+          env,
+          fetchFn,
+          Math.min(FIRECRAWL_RESOLVE_TIMEOUT_MS, firecrawlRemainingMs)
+        );
+        creditsUsed = 1;
+        fcSucceeded = true;
+        if (fc.targetUrl) {
+          const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
+          if (nextValidation.ok) {
+            hops.push({
+              url: nextValidation.url.toString(),
+              status: 200,
+              kind: "firecrawl_metadata",
+            });
+            currentUrl = nextValidation.url;
+            providerUsed = "firecrawl_fallback";
+            status = "resolved";
+            fallbackReason = null;
+            firecrawlScrapeData = fc.scrapeData;
+          } else {
+            status = "blocked";
+            fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
+          }
+        } else {
+          fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
+        }
+      } finally {
+        reconcileEdgeAdmission(firecrawlGate.handle, {
+          actualUnits: fcSucceeded ? 1 : undefined,
+          succeeded: fcSucceeded,
+          cancelled: !fcSucceeded,
+          reason: fcSucceeded ? "firecrawl_url_resolve_ok" : "firecrawl_url_resolve_failed",
+        });
+      }
     }
   }
 

@@ -4,12 +4,60 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { DjangoBackendContainer } from "../index.ts";
+import worker, { DjangoBackendContainer, setContainerFetchForTests } from "../index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INFRA_DIR = path.resolve(__dirname, "../..");
 
 describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
+  it("DjangoBackendContainer probes Django's /v1/health route on port readiness instead of 404 root", () => {
+    const container = new DjangoBackendContainer({}, {});
+    assert.equal(container.defaultPort, 8000);
+    assert.equal(container.pingEndpoint, "localhost/v1/health");
+  });
+
+  it("worker.fetch forwards the exact same X-Request-Id to Django that it returns to the client", async () => {
+    const seenForwardIds = [];
+    setContainerFetchForTests(async (req) => {
+      seenForwardIds.push(req.headers.get("X-Request-Id"));
+      return Response.json({ status: "ok", service: "readerpod-backend", version: "0.7.0" });
+    });
+    try {
+      const env = { DJANGO_BACKEND: {} };
+      const ctx = { waitUntil() {} };
+
+      // 1. Missing X-Request-Id: generated UUID must match between Worker response and Django forward
+      const generatedResp = await worker.fetch(new Request("https://api.readerpod.app/v1/health"), env, ctx);
+      assert.equal(generatedResp.status, 200);
+      const generatedClientId = generatedResp.headers.get("X-Request-Id");
+      assert.match(generatedClientId ?? "", /^[0-9a-f-]{36}$/i);
+      assert.equal(seenForwardIds[0], generatedClientId);
+
+      // 2. Valid incoming X-Request-Id: preserved identically across both hops
+      const explicitResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/health", { headers: { "X-Request-Id": "req-hop-trace-001" } }),
+        env,
+        ctx
+      );
+      assert.equal(explicitResp.headers.get("X-Request-Id"), "req-hop-trace-001");
+      assert.equal(seenForwardIds[1], "req-hop-trace-001");
+
+      // 3. Unsafe incoming X-Request-Id: sanitized once into one shared UUID across both hops
+      const unsafeResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/health", {
+          headers: { "X-Request-Id": "eyJhbGciOiJIUzI1NiJ9.payload.sig" },
+        }),
+        env,
+        ctx
+      );
+      const sanitizedClientId = unsafeResp.headers.get("X-Request-Id");
+      assert.match(sanitizedClientId ?? "", /^[0-9a-f-]{36}$/i);
+      assert.equal(seenForwardIds[2], sanitizedClientId);
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("wrangler.jsonc declares CLOUDFLARE_R2_ENDPOINT matching CF_ACCOUNT_ID", () => {
     const wranglerRaw = fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8");
     const parsed = JSON.parse(wranglerRaw);
@@ -48,6 +96,34 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
       "postgres://user:pass@gcp-us-east4-1.pg.psdb.cloud/postgres?sslmode=require"
     );
     assert.equal(container.envVars.DJANGO_AUTO_MIGRATE, "false");
+    assert.equal(container.envVars.DJANGO_DEBUG, "false");
+  });
+
+  it("DjangoBackendContainer fails closed with DEBUG false unless explicitly overridden", () => {
+    const container = new DjangoBackendContainer({}, {});
+    assert.equal(container.envVars.DJANGO_DEBUG, "false");
+    const debugContainer = new DjangoBackendContainer({}, { DJANGO_DEBUG: "true" });
+    assert.equal(debugContainer.envVars.DJANGO_DEBUG, "true");
+  });
+
+  it("DjangoBackendContainer forwards DJANGO_SECRET_KEY when configured", () => {
+    const container = new DjangoBackendContainer({}, { DJANGO_SECRET_KEY: "test-django-secret" });
+    assert.equal(container.envVars.DJANGO_SECRET_KEY, "test-django-secret");
+  });
+
+  it("DjangoBackendContainer forwards EMAIL_WORKER_SECRET and READERPOD_NEWSLETTER_DOMAIN when configured", () => {
+    const container = new DjangoBackendContainer(
+      {},
+      {
+        EMAIL_WORKER_SECRET: "synthetic-email-secret",
+        READERPOD_NEWSLETTER_DOMAIN: "mail.getreaderpod.app",
+      }
+    );
+    assert.equal(container.envVars.EMAIL_WORKER_SECRET, "synthetic-email-secret");
+    assert.equal(container.envVars.READERPOD_NEWSLETTER_DOMAIN, "mail.getreaderpod.app");
+
+    const wranglerText = fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8");
+    assert.match(wranglerText, /"READERPOD_NEWSLETTER_DOMAIN"\s*:\s*"mail\.getreaderpod\.app"/);
   });
 
   it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
@@ -92,12 +168,22 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
   });
 
-  it("deploy-cloudflare.yml retries /v1/health/deep across container cold start and fails closed", () => {
-    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
-    const workflow = fs.readFileSync(workflowPath, "utf8");
-    assert.match(workflow, /MAX_ATTEMPTS=6/);
-    assert.match(workflow, /--max-time 45/);
-    assert.match(workflow, /sleep 10/);
-    assert.match(workflow, /if \[ "\$\{DEEP_STATUS\}" != "200" \]; then/);
+  it("publishes with existing Cloudflare secrets and no database or secret writes", () => {
+    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "backend-ci.yml"), "utf8");
+    const publish = workflow.split("\n  publish-backend:")[1];
+    assert.match(publish, /^    environment: production$/m);
+    assert.match(publish, /CLOUDFLARE_API_TOKEN:\s+\$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
+    assert.doesNotMatch(publish, /SECRET_KEY|secrets? put|--keep-vars|manage\.py|ensure_db_migrations|\/v1\/health/);
+    const vars = JSON.parse(fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8")).vars;
+    assert.notEqual(vars.DJANGO_DEBUG, "true");
+    assert.notEqual(vars.DJANGO_AUTO_MIGRATE, "true");
+  });
+
+  it("pending migrations stay outside the ordinary publish lane across later merges", () => {
+    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "backend-ci.yml"), "utf8");
+    assert.match(workflow, /APPLIED_MIGRATION_SOURCE: [a-f0-9]{40}/);
+    assert.match(workflow, /git diff --quiet "\$APPLIED_MIGRATION_SOURCE" "\$GITHUB_SHA" -- ':\(glob\)backend\/\*\*\/migrations\/\*\*'/);
+    assert.match(workflow, /needs\.changes\.outputs\.should_publish == 'true'/);
+    assert.doesNotMatch(workflow.split("\n  publish-backend:")[1], /PROD_DATABASE_URL|manage\.py migrate/);
   });
 });

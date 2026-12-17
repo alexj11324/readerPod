@@ -1,0 +1,19 @@
+# Verification Plan: Protected Worker Arrival
+
+**Traceability**: [spec.md](spec.md) · [plan.md](plan.md) · [tasks.md](tasks.md)
+
+| Contract | Test or evidence |
+| --- | --- |
+| FR-001/002: opt-in Worker-only marker and unchanged ordinary behavior | Run the existing Worker release-readiness tests via Backend CI. Verify exact UUID only on the established HTTPS operator host/path/method and opt-in headers; ordinary response, wrong host, malformed marker and wrong method are not treated as evidence. |
+| FR-003: actual candidate precedes ticket | `python -B scripts/readerpod-prelaunch-direct-smoke.py`: old at +14.699 seconds then candidate at +17.699, same fixed wall clock, candidate then owned-position check then a single ticket. Missing, stale, cache-hit, duplicate, wrong version, redirect, and exhausted first-attempt reserve produce no ticket. |
+| FR-003: hard wall limits | Exact simulated blocked opener disregards socket timing and is interrupted by the real inner alarm; a healthy inner exit restores the original absolute outer alarm. No extension of the 100-second wall limit. |
+| FR-004: no bypass or false pairing | Direct smoke: replay 49831556478 through the controller, fresh nonce/ticket and full paired verification. Confirm no extra activation, no third probe on a second 404 or timeout, no second ticket on ownership drift or an exhausted reserve. Generic 404s remain terminal; custody checks are unchanged. |
+| FR-005: exact native HTTP readiness, not application attestation | Replay cold startup with the same primary reporting running before the port listens, one protected readiness ticket, delayed native HTTP and no SDK-healthy-state dependency. Reject purpose swap, stale identity, actual HTTP failure, elapsed budget and drift. No mounted assignment or final release success without the separate signed proof. Keep the full protected receipt and rollback gates. |
+| Prelaunch direct: exact Worker and Durable Object code | Replay 49871123225: the observed W1 outer request still reached W0 for `nativeReleaseFetch`, yielding HTTP 503. The existing pinned Wrangler applies [Cloudflare’s single-deployment immediate Durable Object strategy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/) only for the approved full cut and its owned rollback, not ordinary/bridge operations. Simulate deferred object version independently of the Worker and verify the exact CLI arguments. Cloudflare does not return this write-only setting: production evidence is the same request's DO version matching the active Worker plus the existing signed and R2 proof. |
+| Production | Exact required canonical checks plus one separately authorized protected run; report exact source, artifact, Worker sole 100%, running Django digest, database/migration result, and signed pair receipt. If forward is held, record verified rollback and keep the issue open. |
+
+Run the synthetic scenarios without production calls, models or user data. A test pass and an observed health marker each stop short of verifying a production deployment.
+
+## Retirement boundary (#409)
+
+These tests document the retained protected paired replacement and its rollback, not ordinary release admission. Normal backend releases still use the protected `main` push in [Backend CI](../../.github/workflows/backend-ci.yml); their deployed versions and business effects are checked afterwards, never by a second observer or preflight gate. The old release-eligibility observer described a proposed manual custody scheduler and is retired. The one-time native R2 and FT Worker resume dispatch used historical pinned versions and manifests; the continued paired rollback reads only the retained incumbent proof helpers. The currently serving native Worker does not automatically have older paired-manifest custody. Do not use a Worker-only restore to imply the Django Container, schema or data was restored.

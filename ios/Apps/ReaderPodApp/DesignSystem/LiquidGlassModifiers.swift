@@ -48,13 +48,6 @@ public extension View {
             self
         }
     }
-
-    /// Flat matte capsule for the borderless tab bar's floating resting selection pill
-    /// (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill),
-    /// with high-contrast border reinforcement when Increased Contrast or Reduce Transparency is active.
-    func readerPodTabPillGlass(restingTint: Color) -> some View {
-        modifier(ReaderPodTabPillModifier(restingTint: restingTint))
-    }
 }
 
 // MARK: - Accessibility-Aware Liquid Glass Modifiers
@@ -238,26 +231,6 @@ private struct ReaderPodGlassRoundedRectModifier: ViewModifier {
                     )
                 )
         }
-    }
-}
-
-private struct ReaderPodTabPillModifier: ViewModifier {
-    let restingTint: Color
-
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        content
-            .background(reduceTransparency ? GlassFallbackSurface.opaqueFill : restingTint, in: Capsule())
-            .overlay {
-                if reduceTransparency || contrast == .increased {
-                    Capsule().strokeBorder(
-                        GlassFallbackSurface.borderColor(for: contrast, opaque: reduceTransparency),
-                        lineWidth: contrast == .increased ? 1.0 : 0.5
-                    )
-                }
-            }
     }
 }
 

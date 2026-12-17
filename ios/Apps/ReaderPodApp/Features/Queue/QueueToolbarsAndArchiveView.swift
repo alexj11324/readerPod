@@ -269,10 +269,11 @@ public struct ArchiveListView: View {
     }
 
     public var body: some View {
+        let items = archivedItems
         ZStack {
             surfaceBackground.ignoresSafeArea()
 
-            if archivedItems.isEmpty {
+            if items.isEmpty {
                 ContentUnavailableView(
                     "No Archived Articles",
                     systemImage: "archivebox",
@@ -280,10 +281,8 @@ public struct ArchiveListView: View {
                 )
             } else {
                 List {
-                    ForEach(archivedItems) { item in
-                        let highlightCount = store.annotations.filter {
-                            $0.itemID == item.id || $0.articleID == item.articleID
-                        }.count
+                    ForEach(items) { item in
+                        let highlightCount = store.annotationCount(for: item.id)
                         let isRead = item.progressRatio >= 0.95
                         let artworkRev = store.artworkRevision
                         Group {

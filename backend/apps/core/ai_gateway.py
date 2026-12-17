@@ -53,6 +53,16 @@ class ChatCompletionResult:
     raw_response: dict[str, Any] = field(default_factory=dict)
 
 
+def cloudflare_ai_gateway_metadata(
+    *, action: str, trigger: str, extra: dict[str, str] | None = None
+) -> str:
+    """Build Cloudflare AI Gateway attribution metadata without exposing user-private content."""
+    payload = {"action": action, "trigger": trigger, "surface": "django_backend"}
+    if extra:
+        payload.update(extra)
+    return json.dumps(payload, separators=(",", ":"))
+
+
 class CloudflareAIGatewayClient:
     """Unified OpenAI-compatible client routing through Cloudflare AI Gateway /compat.
 

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import OSLog
 import ReaderPodCore
@@ -118,17 +117,6 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
 
 public enum LiveWebArticleExtractor {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveWebArticleExtractor")
-    /// Dedicated non-retrying HTTP client for Edge `/v1/extract` so deterministic upstream publisher
-    /// blocks (HTTP 403/404 -> 502) fail over immediately to on-device extraction without amplifying
-    /// 3x retries or impacting `ResilientHTTPClient.shared`.
-    private static let edgeExtractHTTPClient = ResilientHTTPClient(
-        configuration: ResilientHTTPClientConfiguration(
-            defaultTimeout: 20,
-            maxRetries: 0,
-            circuitBreakerFailureThreshold: 10,
-            circuitBreakerCooldownSeconds: 15
-        )
-    )
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -177,36 +165,114 @@ public enum LiveWebArticleExtractor {
         return lower
     }
 
+    /// Single source of truth for sanctioned paywall-compliance publisher display names
+    /// (paired 1:1 with Edge `PUBLISHER_DISPLAY_NAMES`).
+    private static let knownPublisherDisplayNames: [(domain: String, name: String)] = [
+        ("wsj.com", "The Wall Street Journal"),
+        ("washingtonpost.com", "The Washington Post"),
+        ("ft.com", "Financial Times"),
+        ("economist.com", "The Economist"),
+        ("bloomberg.com", "Bloomberg"),
+        ("barrons.com", "Barron's"),
+        ("theathletic.com", "The Athletic"),
+        ("theinformation.com", "The Information"),
+        ("hbr.org", "Harvard Business Review"),
+        ("stratechery.com", "Stratechery"),
+        ("scmp.com", "South China Morning Post"),
+        ("nikkei.com", "Nikkei Asia"),
+        ("asia.nikkei.com", "Nikkei Asia"),
+        ("caixin.com", "Caixin"),
+        ("caixinglobal.com", "Caixin Global"),
+        ("nytimes.com", "The New York Times"),
+        ("newyorker.com", "The New Yorker"),
+        ("theatlantic.com", "The Atlantic"),
+        ("wired.com", "WIRED")
+    ]
+
+    /// True when `rawHost` is a link aggregator/wrapper (e.g. `apple.news`) rather than the
+    /// underlying publisher's own domain.
+    public static func isAggregatorWrapperHost(_ rawHost: String) -> Bool {
+        let host = cleanPublisherHost(for: rawHost)
+        return host == "apple.news" || host.hasSuffix(".apple.news")
+    }
+
+    /// True when `url` points at a known wrapper app-icon placeholder rather than an editorial cover photo.
+    public static func isWrapperAppIconURL(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        return lower.contains("apple.news/images/")
+            || lower.contains("appicon_v")
+            || lower.contains("apple-touch-icon")
+            || lower.contains("/images/favicon.ico")
+    }
+
+    /// True when `text` is a wrapper interstitial shell line or legacy paywall boilerplate rather than
+    /// authentic publisher prose.
+    public static func isInterstitialOrPaywallBoilerplate(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if lower == "apple news"
+            || lower.hasPrefix("opening story")
+            || lower.contains("if the story doesn’t open")
+            || lower.contains("if the story doesn't open")
+            || lower.contains("learn more about apple news")
+            || lower.hasPrefix("subscriber-only article on ")
+            || lower.contains("requires a publisher subscription")
+            || lower.contains("continue in safari with your subscription")
+            || lower.hasPrefix("queued for extraction from ")
+            || lower.hasPrefix("unable to resolve the original publisher article") {
+            return true
+        }
+        return false
+    }
+
+    /// True when a title appears to be an uncleaned URL slug ending in a publisher hash (e.g. `... 7Ae7665B`).
+    public static func hasOpaqueTrailingSlugHash(_ title: String) -> Bool {
+        let tokens = title.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 3, let tail = tokens.last else { return false }
+        let s = String(tail)
+        let isHexHash = (6...16).contains(s.count)
+            && s.allSatisfy({ $0.isHexDigit })
+            && s.contains(where: \.isNumber)
+            && s.contains(where: \.isLetter)
+        let isLongNumber = s.count >= 6 && s.allSatisfy(\.isNumber)
+        return isHexHash || isLongNumber
+    }
+
     public static func publisherDisplayName(for rawHost: String) -> String {
         let host = cleanPublisherHost(for: rawHost)
         if let discovered = EditorialBrandMetadataCache.siteName(for: host), !discovered.isEmpty {
             return discovered
         }
-        let knownNames: [String: String] = [
-            "wsj.com": "The Wall Street Journal",
-            "washingtonpost.com": "The Washington Post",
-            "ft.com": "Financial Times",
-            "economist.com": "The Economist",
-            "bloomberg.com": "Bloomberg",
-            "barrons.com": "Barron's",
-            "theathletic.com": "The Athletic",
-            "theinformation.com": "The Information",
-            "hbr.org": "Harvard Business Review",
-            "stratechery.com": "Stratechery",
-            "scmp.com": "South China Morning Post",
-            "nikkei.com": "Nikkei Asia",
-            "asia.nikkei.com": "Nikkei Asia",
-            "caixin.com": "Caixin",
-            "caixinglobal.com": "Caixin Global",
-            "nytimes.com": "The New York Times"
-        ]
-        if let exact = knownNames[host] {
-            return exact
+        for entry in knownPublisherDisplayNames where host == entry.domain {
+            return entry.name
         }
-        for (domain, name) in knownNames where host.hasSuffix(".\(domain)") {
-            return name
+        for entry in knownPublisherDisplayNames where host.hasSuffix(".\(entry.domain)") {
+            return entry.name
         }
         return host.isEmpty ? "Publisher" : host
+    }
+
+    /// Inverse lookup from a verified publication display name (e.g. `"The Wall Street Journal"`
+    /// extracted from an Apple News wrapper) back to its canonical publisher domain (`"wsj.com"`).
+    public static func canonicalPublisherDomain(forDisplayName rawName: String) -> String? {
+        let normalized = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty, normalized != "apple news" else { return nil }
+        let strippedLeadingThe = normalized.hasPrefix("the ")
+            ? String(normalized.dropFirst(4))
+            : normalized
+        for entry in knownPublisherDisplayNames {
+            let entryLower = entry.name.lowercased()
+            let entryStripped = entryLower.hasPrefix("the ")
+                ? String(entryLower.dropFirst(4))
+                : entryLower
+            if normalized == entryLower || strippedLeadingThe == entryStripped {
+                return entry.domain
+            }
+        }
+        return nil
     }
 
     /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
@@ -221,6 +287,24 @@ public enum LiveWebArticleExtractor {
             return .failure(.invalidURL)
         }
 
+        do {
+            let lease = try await LiveServicesManager.requireProductAdmission()
+            let result = try await ReaderPodProductRequest.withCurrentAdmission({
+                await LiveServicesManager.hasProductAdmission(lease)
+            }) {
+                try await fetchAndExtractForAdmittedSession(url: url, lease: lease)
+            }
+            return result
+        } catch let error as URLError where error.code == .userAuthenticationRequired {
+            return .failure(.httpStatus(401))
+        } catch {
+            return .failure(.networkFailure(error.localizedDescription))
+        }
+    }
+
+    private static func fetchAndExtractForAdmittedSession(
+        url: URL, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> Result<ExtractedWebArticle, ExtractionError> {
         // 1. Direct audio file URLs (.mp3, .m4a, .wav, .aac) — avoid downloading full media payload.
         if isDirectAudioURL(url) {
             return .success(makeDirectAudioArticle(url: url))
@@ -248,28 +332,9 @@ public enum LiveWebArticleExtractor {
             return .success(xArticle)
         }
 
-        // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared this webpage directly from Safari, keep the capture intact until extraction finishes
-        // (only deleting in `defer`) so Edge `/v1/extract` and local fallback can both read it.
-        let capturedSafariHTML = readCapturedSafariHTML(for: url)
-        defer {
-            if capturedSafariHTML != nil {
-                deleteCapturedSafariHTML(for: url)
-            }
-        }
-        if let capturedHTML = capturedSafariHTML {
-            if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
-                return .success(edgeFromCapture)
-            }
-            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-               fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
-                return .success(fromCapture)
-            }
-        }
-
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
         // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
-        if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
+        if let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease) {
             return .success(edgeExtracted)
         }
 
@@ -284,7 +349,7 @@ public enum LiveWebArticleExtractor {
                 ExtractedWebArticle(
                     title: fallbackTitle,
                     authors: [publisher],
-                    summary: "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription.",
+                    summary: "",
                     heroImageURL: nil,
                     blocks: [],
                     estimatedReadingMinutes: 1,
@@ -300,6 +365,7 @@ public enum LiveWebArticleExtractor {
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
+        guard await LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -354,12 +420,13 @@ public enum LiveWebArticleExtractor {
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
     /// Returns `nil` on network error, non-HTML content (e.g. RSS/audio 422), or empty blocks so callers fall back locally.
-    private static func extractViaEdgeWorker(url: URL, html: String?) async -> ExtractedWebArticle? {
+    private static func extractViaEdgeWorker(
+        url: URL, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> ExtractedWebArticle? {
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extract")
 
         struct EdgeExtractRequest: Encodable {
             let url: String
-            let html: String?
         }
 
         struct EdgeExtractBlock: Decodable {
@@ -389,6 +456,7 @@ public enum LiveWebArticleExtractor {
             let author_avatar_url: String?
             let author_profile_url: String?
             let summary: String?
+            let lead_excerpt: String?
             let hero_image_url: String?
             let hero_video_url: String?
             let hero_video_embed_url: String?
@@ -415,14 +483,13 @@ public enum LiveWebArticleExtractor {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let bearerToken = try? await ClerkAuthTokenProvider().bearerToken(), !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
             request.httpBody = try JSONEncoder().encode(
-                EdgeExtractRequest(url: url.absoluteString, html: html)
+                EdgeExtractRequest(url: url.absoluteString)
             )
 
-            let (data, response) = try await edgeExtractHTTPClient.data(for: request)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .extract, expectedLease: lease
+            )
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -554,13 +621,72 @@ public enum LiveWebArticleExtractor {
                 }
             }
 
+            let heroImageURL: URL? = {
+                guard let raw = heroImageString ?? heroVideoPosterString,
+                      let parsed = URL(string: raw),
+                      !isWrapperAppIconURL(parsed) else {
+                    return nil
+                }
+                return parsed
+            }()
+
+            let cleanedLeadExcerpt: String? = {
+                for candidate in [decoded.lead_excerpt, decoded.summary] {
+                    guard let trimmed = trimmedNonEmpty(candidate),
+                          !isInterstitialOrPaywallBoilerplate(trimmed) else {
+                        continue
+                    }
+                    return trimmed
+                }
+                return nil
+            }()
+
             let blocks: [ContentBlock]
             if isPaywallHandoff {
-                if rawAccessState == "paywall_direct" {
-                    blocks = []
-                } else {
-                    blocks = Array(rawBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.prefix(2))
+                var paywallBlocks: [ContentBlock] = []
+                if let heroImageURL {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: "blk_paywall_cover",
+                            position: 0,
+                            blockType: "cover",
+                            plainText: "",
+                            mediaRef: heroImageURL.absoluteString
+                        )
+                    )
                 }
+                let cleanPreviewTextBlocks = rawBlocks.filter { block in
+                    block.blockType != "image"
+                        && block.blockType != "video"
+                        && block.blockType != "cover"
+                        && !isInterstitialOrPaywallBoilerplate(block.plainText)
+                }.prefix(2)
+
+                if !cleanPreviewTextBlocks.isEmpty {
+                    for preview in cleanPreviewTextBlocks {
+                        paywallBlocks.append(
+                            ContentBlock(
+                                locatorID: preview.locatorID,
+                                position: paywallBlocks.count,
+                                blockType: preview.blockType,
+                                level: preview.level,
+                                plainText: preview.plainText,
+                                mediaRef: preview.mediaRef,
+                                richSpans: preview.richSpans
+                            )
+                        )
+                    }
+                } else if let lead = cleanedLeadExcerpt {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: "blk_paywall_preview_0",
+                            position: paywallBlocks.count,
+                            blockType: "paragraph",
+                            plainText: lead
+                        )
+                    )
+                }
+                blocks = paywallBlocks
             } else if isFetchFailed {
                 blocks = []
             } else if isPartialExtraction {
@@ -572,9 +698,16 @@ public enum LiveWebArticleExtractor {
                 blocks = rawBlocks
             }
 
-            let resolvedTitle = decoded.title?
+            let rawDecodedTitle = decoded.title?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: effectiveTargetURL)
+            let resolvedTitle: String? = {
+                guard let raw = rawDecodedTitle, !raw.isEmpty else { return nil }
+                if hasOpaqueTrailingSlugHash(raw) {
+                    return cleanFallbackTitle(for: effectiveTargetURL)
+                }
+                return raw
+            }()
+            let finalTitle = resolvedTitle ?? cleanFallbackTitle(for: effectiveTargetURL)
             var authors = (decoded.authors ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -583,12 +716,14 @@ public enum LiveWebArticleExtractor {
             }
             let summary = decoded.summary?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalSummary = (summary?.isEmpty == false ? summary : nil)
-                ?? firstParagraphSummary(in: blocks)
-                ?? finalTitle
-
-            let heroImageURL = (heroImageString ?? heroVideoPosterString)
-                .flatMap { URL(string: $0) }
+            let finalSummary: String
+            if isPaywallHandoff {
+                finalSummary = cleanedLeadExcerpt ?? ""
+            } else {
+                finalSummary = (summary?.isEmpty == false && !isInterstitialOrPaywallBoilerplate(summary ?? "") ? summary : nil)
+                    ?? firstParagraphSummary(in: blocks)
+                    ?? finalTitle
+            }
             if let host = effectiveTargetURL.host {
                 EditorialBrandMetadataCache.record(
                     domain: host,
@@ -648,6 +783,10 @@ public enum LiveWebArticleExtractor {
                 projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
                 projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .userAuthenticationRequired || error.code == .cancelled {
+            throw error
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
@@ -716,10 +855,21 @@ public enum LiveWebArticleExtractor {
         if lower.isEmpty || lower == "index" || lower == "default" || lower == "home" || lower == "podcast" {
             return cleanHost
         }
-        let spaced = strippedExtension
+        var tokens = strippedExtension
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "_", with: " ")
             .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        if tokens.count >= 3, let tail = tokens.last {
+            let isOpaqueHexId = (6...16).contains(tail.count)
+                && tail.allSatisfy(\.isHexDigit)
+                && tail.contains(where: \.isNumber)
+            let isLongNumericId = tail.count >= 6 && tail.allSatisfy(\.isNumber)
+            if isOpaqueHexId || isLongNumericId {
+                tokens.removeLast()
+            }
+        }
+        let spaced = tokens
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spaced.isEmpty else { return cleanHost }
@@ -731,8 +881,17 @@ public enum LiveWebArticleExtractor {
     /// exact Draft.js paragraph/heading/list/code splits, and inline images + MP4 videos.
     private static func extractXPostOrArticle(url: URL) async -> ExtractedWebArticle? {
         let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        guard let statusIndex = components.firstIndex(where: { $0.lowercased() == "status" || $0.lowercased() == "statuses" }),
+        let explicitStatusIndex = components.firstIndex(where: {
+            let lower = $0.lowercased()
+            return lower == "status" || lower == "statuses"
+        })
+        let articleIndex = components.firstIndex(where: { $0.lowercased() == "article" })
+        guard let statusIndex = explicitStatusIndex ?? articleIndex,
               statusIndex + 1 < components.count else {
+            return nil
+        }
+        let marker = components[statusIndex].lowercased()
+        if marker == "article", statusIndex == 0 || components[statusIndex - 1].lowercased() == "i" {
             return nil
         }
         let statusID = components[statusIndex + 1]
@@ -1961,97 +2120,6 @@ public enum LiveWebArticleExtractor {
         return noMillis
     }
 
-    /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
-    /// streams the direct audio URL through `CloudSTTClient` (`/v1/reader-audio/audio/transcribe` -> Fish Audio `transcribe-2-pro`)
-    /// and returns clean timestamped `[MM:SS]` / `[H:MM:SS]` blocks.
-    public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
-        let endpoint = LiveServicesManager.apiBaseURL
-            .appendingPathComponent("reader-audio/audio/transcribe")
-        let result = await CloudSTTClient.transcribeStream(
-            endpointURL: endpoint,
-            audioURL: audioURL,
-            verbatim: false,
-            bearerToken: bearerToken
-        )
-
-        switch result {
-        case .failure(let error):
-            logger.error("Auto Cloud STT fallback failed: \(String(describing: error), privacy: .public)")
-            return []
-
-        case .success(let decoded):
-            if !decoded.segments.isEmpty {
-                var blocks: [ContentBlock] = []
-                var groupStartMS = decoded.segments[0].startMS
-                var groupSpeaker = decoded.segments[0].speaker
-                var groupTexts: [String] = []
-                var groupChars = 0
-
-                func formatTimestampMS(_ ms: Int) -> String {
-                    let totalSec = max(0, ms / 1000)
-                    if totalSec >= 3600 {
-                        return String(format: "%d:%02d:%02d", totalSec / 3600, (totalSec % 3600) / 60, totalSec % 60)
-                    }
-                    return String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
-                }
-
-                func emit() {
-                    let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !body.isEmpty else { return }
-                    let ts = formatTimestampMS(groupStartMS)
-                    let speakerPrefix = groupSpeaker.flatMap { $0.isEmpty ? nil : "\($0): " } ?? ""
-                    let formatted = "[\(ts)]  \(speakerPrefix)\(body)"
-                    let idx = blocks.count
-                    blocks.append(
-                        ContentBlock(
-                            locatorID: LocatorBuilder.blockLocator(position: idx, plainText: formatted),
-                            position: idx,
-                            blockType: "paragraph",
-                            plainText: formatted
-                        )
-                    )
-                    groupTexts.removeAll()
-                    groupChars = 0
-                }
-
-                for seg in decoded.segments {
-                    let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !t.isEmpty else { continue }
-                    if !groupTexts.isEmpty && seg.speaker != groupSpeaker {
-                        emit()
-                    }
-                    if groupTexts.isEmpty {
-                        groupStartMS = seg.startMS
-                        groupSpeaker = seg.speaker
-                    }
-                    groupTexts.append(t)
-                    groupChars += t.count
-                    if groupTexts.count >= 4 || groupChars >= 420 { emit() }
-                }
-                emit()
-                if !blocks.isEmpty { return blocks }
-            }
-
-            let trimmedText = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedText.isEmpty {
-                return trimmedText
-                    .components(separatedBy: CharacterSet.newlines)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .enumerated()
-                    .map { idx, para in
-                        ContentBlock(
-                            locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
-                            position: idx,
-                            blockType: "paragraph",
-                            plainText: para
-                        )
-                    }
-            }
-            return []
-        }
-    }
-
     public static func isDirectAudioURL(_ url: URL) -> Bool {
         directAudioExtensions.contains(url.pathExtension.lowercased())
     }
@@ -2563,58 +2631,6 @@ public enum LiveWebArticleExtractor {
     }
 
     // MARK: - HTML Extraction
-
-    private static func safariCaptureFileURLs(for url: URL) -> [URL] {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.app.readerpod.shared"
-        ) else { return [] }
-        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        var keys: [String] = [
-            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ]
-        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            comps.query = nil
-            comps.fragment = nil
-            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !keys.contains(canonical) {
-                keys.append(canonical)
-            }
-        }
-        return keys.map { key in
-            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            return capturesDir.appending(path: "\(digest).html")
-        }
-    }
-
-    public static func hasCapturedSafariHTML(for url: URL) -> Bool {
-        safariCaptureFileURLs(for: url).contains { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    private static func readCapturedSafariHTML(for url: URL) -> String? {
-        for fileURL in safariCaptureFileURLs(for: url) {
-            if let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty {
-                return html
-            }
-        }
-        return nil
-    }
-
-    private static func deleteCapturedSafariHTML(for url: URL) {
-        for fileURL in safariCaptureFileURLs(for: url) where FileManager.default.fileExists(atPath: fileURL.path) {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-    }
-
-    /// Extracts a Safari Share Extension DOM capture for the given URL if present, deleting it only on success.
-    public static func consumeAndExtractCapturedSafariHTML(for url: URL) -> ExtractedWebArticle? {
-        guard let html = readCapturedSafariHTML(for: url),
-              let extracted = extractHTML(html: html, baseURL: url),
-              extracted.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 else {
-            return nil
-        }
-        deleteCapturedSafariHTML(for: url)
-        return extracted
-    }
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
     public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {

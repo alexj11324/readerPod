@@ -31,20 +31,22 @@ CI_MODE=0
 JSON_REPORT=""
 REQUIRED_TOOLS=()
 REQUIRED_XCRESULTS=()
+REQUIRED_RUNTIME_LOGS=()
 
 usage() {
   cat <<'EOF'
 Usage: scripts/verify-apple-gates.sh [options]
 
 Options:
-  --validate-only            Validate Apple diagnostics registry, Test Plans, project.yml, fixtures & CI wiring
-  --ci-mode                  Strict CI mode: runs validation + enforces --require-tool and --require-xcresult
-  --self-test                Run live validation + 10 isolated negative-mutation failure proofs
-  --require-tool <name>      Fail closed if tool is missing from PATH (repeatable; enforced in --ci-mode)
-  --require-xcresult <path>  Fail closed if .xcresult bundle is missing/empty (repeatable; enforced in --ci-mode)
-  --repo-root <path>         Override repo root directory
-  --json-report <path>       Write structured JSON verification report to <path>
-  -h, --help                 Show this help message
+  --validate-only                  Validate Apple diagnostics registry, Test Plans, project.yml, fixtures & CI wiring
+  --ci-mode                        Strict CI mode: runs validation + enforces --require-tool, --require-xcresult, and --require-clean-runtime-log
+  --self-test                      Run live validation + 14 isolated negative-mutation failure proofs
+  --require-tool <name>            Fail closed if tool is missing from PATH (repeatable; enforced in --ci-mode)
+  --require-xcresult <path>        Fail closed if .xcresult bundle is missing/empty (repeatable; enforced in --ci-mode)
+  --require-clean-runtime-log <p>  Fail closed if captured xcodebuild log is missing or contains MTC/TPC/sanitizer faults (repeatable; enforced in --ci-mode)
+  --repo-root <path>               Override repo root directory
+  --json-report <path>             Write structured JSON verification report to <path>
+  -h, --help                       Show this help message
 EOF
 }
 
@@ -70,6 +72,11 @@ while [[ $# -gt 0 ]]; do
     --require-xcresult)
       [[ $# -ge 2 ]] || { echo "ERROR: --require-xcresult requires an argument" >&2; exit 2; }
       REQUIRED_XCRESULTS+=("$2")
+      shift 2
+      ;;
+    --require-clean-runtime-log)
+      [[ $# -ge 2 ]] || { echo "ERROR: --require-clean-runtime-log requires an argument" >&2; exit 2; }
+      REQUIRED_RUNTIME_LOGS+=("$2")
       shift 2
       ;;
     --repo-root)
@@ -109,6 +116,7 @@ run_validation() {
 
   local tools_csv=""
   local xcresults_csv=""
+  local runtime_logs_csv=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --tool)
@@ -119,13 +127,17 @@ run_validation() {
         xcresults_csv="${xcresults_csv:+${xcresults_csv},}$2"
         shift 2
         ;;
+      --runtime-log)
+        runtime_logs_csv="${runtime_logs_csv:+${runtime_logs_csv},}$2"
+        shift 2
+        ;;
       *)
         shift
         ;;
     esac
   done
 
-  python3 - "$target_root" "$report_path" "$ci_flag" "$tools_csv" "$xcresults_csv" <<'PYEOF'
+  python3 - "$target_root" "$report_path" "$ci_flag" "$tools_csv" "$xcresults_csv" "$runtime_logs_csv" <<'PYEOF'
 import datetime
 import json
 import os
@@ -135,10 +147,11 @@ import shutil
 import subprocess
 import sys
 
-repo_root, report_path, ci_flag, tools_csv, xcresults_csv = sys.argv[1:6]
+repo_root, report_path, ci_flag, tools_csv, xcresults_csv, runtime_logs_csv = sys.argv[1:7]
 ci_mode = ci_flag == "1"
 required_tools = [t for t in tools_csv.split(",") if t]
 required_xcresults = [p for p in xcresults_csv.split(",") if p]
+required_runtime_logs = [p for p in runtime_logs_csv.split(",") if p]
 
 errors = []
 checks = []
@@ -424,11 +437,19 @@ if "FastCore.xctestplan" in loaded_plans:
 
 if "RuntimeAPI.xctestplan" in loaded_plans:
     o = loaded_plans["RuntimeAPI.xctestplan"]["defaultOptions"]
-    targets = {t.get("target", {}).get("name") for t in loaded_plans["RuntimeAPI.xctestplan"].get("testTargets", [])}
+    test_targets_list = loaded_plans["RuntimeAPI.xctestplan"].get("testTargets", [])
+    targets = {t.get("target", {}).get("name") for t in test_targets_list}
+    env_entries = o.get("environmentVariableEntries") or []
+    env_map = {e.get("key"): str(e.get("value", "")) for e in env_entries if isinstance(e, dict)}
+    ui_target = next((t for t in test_targets_list if (t.get("target") or {}).get("name") == "ReaderPodUITests"), {})
+    ui_skipped = set(ui_target.get("skippedTests") or [])
     _require_plan_opt("RuntimeAPI.xctestplan", (o.get("mainThreadCheckerDetectionPolicy") or {}).get("severity") == "failure", "mainThreadCheckerDetectionPolicy.severity must be 'failure'")
+    _require_plan_opt("RuntimeAPI.xctestplan", o.get("mainThreadCheckerEnabled") is True, "mainThreadCheckerEnabled must be true")
+    _require_plan_opt("RuntimeAPI.xctestplan", env_map.get("MTC_CRASH_ON_REPORT") == "1", "environmentVariableEntries must set MTC_CRASH_ON_REPORT=1 so libMainThreadChecker aborts non-zero on off-main UIKit calls")
     _require_plan_opt("RuntimeAPI.xctestplan", (o.get("threadPerformanceCheckerRuntimeIssueDetection") or {}).get("severity") == "failure", "threadPerformanceCheckerRuntimeIssueDetection.severity must be 'failure'")
     _require_plan_opt("RuntimeAPI.xctestplan", (o.get("runtimeIssueDetection") or {}).get("severity") == "failure", "runtimeIssueDetection.severity must be 'failure'")
     _require_plan_opt("RuntimeAPI.xctestplan", {"ReaderPodAppTests", "ReaderPodUITests"}.issubset(targets), f"RuntimeAPI must include ReaderPodAppTests & ReaderPodUITests (got {sorted(targets)})")
+    _require_plan_opt("RuntimeAPI.xctestplan", "ReaderPodPerformanceUITests" in ui_skipped, "RuntimeAPI ReaderPodUITests target must skip noisy Simulator ReaderPodPerformanceUITests (belongs exclusively in ReleasePerformance.xctestplan)")
 
 if "ASan.xctestplan" in loaded_plans:
     o = loaded_plans["ASan.xctestplan"]["defaultOptions"]
@@ -613,13 +634,36 @@ else:
     if "-testPlan RuntimeAPI" not in raw_ios_ci:
         ci_ok = False
         errors.append("[ci_wiring] .github/workflows/ios-ci.yml ios-ui-tests must run with -testPlan RuntimeAPI")
-    if "-retry-tests-on-failure" in raw_ios_ci:
+    if "-only-testing:ReaderPodAppTests" not in raw_ios_ci:
         ci_ok = False
-        errors.append("[ci_wiring] .github/workflows/ios-ci.yml must not mask runtime faults with -retry-tests-on-failure")
-    gate_name = ((ios_ci_doc.get("jobs") or {}).get("ios-ci-gate") or {}).get("name")
+        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodAppTests under RuntimeAPI with zero retries")
+    if "-only-testing:ReaderPodUITests" not in raw_ios_ci:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodUITests under RuntimeAPI")
+    # Ensure ReaderPodAppTests step NEVER uses -retry-tests-on-failure
+    ui_job = (ios_ci_doc.get("jobs") or {}).get("ios-ui-tests") or {}
+    for st in (ui_job.get("steps") or []):
+        run_cmd = str((st or {}).get("run", ""))
+        if "-only-testing:ReaderPodAppTests" in run_cmd and "-retry-tests-on-failure" in run_cmd:
+            ci_ok = False
+            errors.append("[ci_wiring] ReaderPodAppTests RuntimeAPI step must NEVER enable -retry-tests-on-failure")
+    gate_job = (ios_ci_doc.get("jobs") or {}).get("ios-ci-gate") or {}
+    gate_name = gate_job.get("name")
     if gate_name != "iOS Core & Build Gate":
         ci_ok = False
         errors.append(f"[ci_wiring] Required check job name mutated: expected 'iOS Core & Build Gate', got '{gate_name}'")
+    gate_needs = gate_job.get("needs") or []
+    if isinstance(gate_needs, str):
+        gate_needs = [gate_needs]
+    if "ios-ui-tests" not in gate_needs:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ci-gate ('iOS Core & Build Gate') must depend on 'ios-ui-tests' so RuntimeAPI tests gate merge")
+    if "needs.ios-ui-tests.result" not in raw_ios_ci:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ci-gate must enforce needs.ios-ui-tests.result == 'success'")
+    if raw_ios_ci.count("--require-clean-runtime-log") < 2:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ui-tests must audit BOTH ReaderPodAppTests and ReaderPodUITests logs with --require-clean-runtime-log so MTC/TPC/sanitizer faults can never be masked across retries")
 
 nightly_doc, nightly_err = load_yaml_via_ruby(nightly_ci_path)
 if nightly_err:
@@ -646,7 +690,7 @@ for wf_name, wf_doc in (("ios-ci.yml", ios_ci_doc), ("ios-diagnostics-nightly.ym
 record_check("ci_workflow_wiring", ci_ok, "ios-ci.yml and ios-diagnostics-nightly.yml verified")
 
 # ----------------------------------------------------------------------------
-# 6. CI-Mode Fail-Closed Tool & .xcresult Artifact Enforcement
+# 6. CI-Mode Fail-Closed Tool, .xcresult & Runtime Diagnostic Log Enforcement
 # ----------------------------------------------------------------------------
 if ci_mode:
     tools_ok = True
@@ -669,6 +713,30 @@ if ci_mode:
                 xc_ok = False
                 errors.append(f"[ci_invalid_xcresult] Directory '{xc_rel}' does not appear to be a valid .xcresult bundle (entries={sorted(entries)})")
     record_check("ci_required_xcresults", xc_ok, f"Checked {len(required_xcresults)} .xcresult bundle(s)")
+
+    runtime_log_ok = True
+    runtime_fault_patterns = [
+        ("MAIN_THREAD_CHECKER", re.compile(r"Main Thread Checker:|must be used from main thread only|libMainThreadChecker\.dylib.*(?:error|warning|violation|abort)", re.I)),
+        ("THREAD_PERFORMANCE_CHECKER", re.compile(r"Thread Performance Checker:|Thread running at QOS_CLASS_.*waiting on a lower QoS thread|This method should not be called on the main thread as it may lead to UI unresponsiveness", re.I)),
+        ("ADDRESS_SANITIZER", re.compile(r"ERROR:\s*AddressSanitizer:|heap-buffer-overflow|stack-use-after-return|use-after-free", re.I)),
+        ("THREAD_SANITIZER", re.compile(r"WARNING:\s*ThreadSanitizer:|SUMMARY:\s*ThreadSanitizer:\s*data race", re.I)),
+        ("UNDEFINED_BEHAVIOR_SANITIZER", re.compile(r"runtime error:.*undefined behavior|UndefinedBehaviorSanitizer", re.I)),
+        ("ZOMBIE_OR_MEMORY_CRASH", re.compile(r"message sent to deallocated instance|EXC_BAD_ACCESS|SIGABRT", re.I)),
+    ]
+    for log_rel in required_runtime_logs:
+        log_full = log_rel if os.path.isabs(log_rel) else os.path.join(repo_root, log_rel)
+        if not os.path.isfile(log_full):
+            runtime_log_ok = False
+            errors.append(f"[ci_missing_runtime_log] Required runtime diagnostic log not found: '{log_rel}' (fail-closed)")
+            continue
+        log_text = open(log_full, encoding="utf-8", errors="replace").read()
+        for lno, line in enumerate(log_text.splitlines(), 1):
+            for fault_kind, rx in runtime_fault_patterns:
+                if rx.search(line):
+                    runtime_log_ok = False
+                    errors.append(f"[ci_runtime_fault:{fault_kind}] {log_rel}:{lno}: {line.strip()[:200]}")
+                    break
+    record_check("ci_clean_runtime_logs", runtime_log_ok, f"Audited {len(required_runtime_logs)} runtime diagnostic log(s)")
 
 # Optional JSON report
 git_sha = "unknown"
@@ -709,7 +777,7 @@ PYEOF
 }
 
 run_self_test() {
-  echo "=== [Self-Test 0/11] Live repository baseline MUST PASS ==="
+  echo "=== [Self-Test 0/14] Live repository baseline MUST PASS ==="
   run_validation "$REPO_ROOT" "" "0"
 
   local sandbox
@@ -748,13 +816,13 @@ run_self_test() {
   local s1="$sandbox/case1"
   copy_sandbox "$s1"
   printf '{ broken json' > "$s1/docs/governance/apple-diagnostics-gate-registry.json"
-  expect_fail "1/11 malformed registry JSON" "$s1" "0"
+  expect_fail "1/14 malformed registry JSON" "$s1" "0"
 
   # 2. Missing Test Plan referenced by registry & project.yml
   local s2="$sandbox/case2"
   copy_sandbox "$s2"
   rm -f "$s2/ios/TestPlans/TSan.xctestplan"
-  expect_fail "2/11 missing TSan.xctestplan" "$s2" "0"
+  expect_fail "2/14 missing TSan.xctestplan" "$s2" "0"
 
   # 3. Downgraded Main Thread Checker severity in RuntimeAPI.xctestplan
   local s3="$sandbox/case3"
@@ -766,7 +834,7 @@ d = json.load(open(p))
 d["defaultOptions"]["mainThreadCheckerDetectionPolicy"] = {"severity": "warning"}
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "3/11 disabled/warning MTC in RuntimeAPI.xctestplan" "$s3" "0"
+  expect_fail "3/14 disabled/warning MTC in RuntimeAPI.xctestplan" "$s3" "0"
 
   # 4. Retry masking enabled in RuntimeAPI.xctestplan
   local s4="$sandbox/case4"
@@ -778,7 +846,7 @@ d = json.load(open(p))
 d["defaultOptions"]["testRepetitionMode"] = "retryOnFailure"
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "4/11 retryOnFailure masking in RuntimeAPI.xctestplan" "$s4" "0"
+  expect_fail "4/14 retryOnFailure masking in RuntimeAPI.xctestplan" "$s4" "0"
 
   # 5. ASan + TSan enabled simultaneously
   local s5="$sandbox/case5"
@@ -790,7 +858,7 @@ d = json.load(open(p))
 d["defaultOptions"]["threadSanitizerEnabled"] = True
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "5/11 simultaneous ASan+TSan mutex violation" "$s5" "0"
+  expect_fail "5/14 simultaneous ASan+TSan mutex violation" "$s5" "0"
 
   # 6. Sanitizer enabled inside ReleasePerformance.xctestplan
   local s6="$sandbox/case6"
@@ -802,7 +870,7 @@ d = json.load(open(p))
 d["defaultOptions"]["addressSanitizer"] = {"enabled": True}
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "6/11 sanitizer enabled in ReleasePerformance.xctestplan" "$s6" "0"
+  expect_fail "6/14 sanitizer enabled in ReleasePerformance.xctestplan" "$s6" "0"
 
   # 7. Expired exception + wildcard suppression in registry
   local s7="$sandbox/case7"
@@ -820,7 +888,7 @@ d["rules"][0]["exception_policy"]["active_exceptions"] = [{
 }]
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "7/11 expired exception & wildcard scope in registry" "$s7" "0"
+  expect_fail "7/14 expired exception & wildcard scope in registry" "$s7" "0"
 
   # 8. Weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml
   local s8="$sandbox/case8"
@@ -831,17 +899,17 @@ p = sys.argv[1]
 txt = open(p, encoding="utf-8").read().replace("SWIFT_STRICT_CONCURRENCY: complete", "SWIFT_STRICT_CONCURRENCY: minimal")
 open(p, "w", encoding="utf-8").write(txt)
 PY
-  expect_fail "8/11 weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml" "$s8" "0"
+  expect_fail "8/14 weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml" "$s8" "0"
 
   # 9. Missing .xcresult bundle in --ci-mode
   local s9="$sandbox/case9"
   copy_sandbox "$s9"
-  expect_fail "9/11 missing .xcresult artifact in --ci-mode" "$s9" "1" --xcresult "build/DoesNotExist.xcresult"
+  expect_fail "9/14 missing .xcresult artifact in --ci-mode" "$s9" "1" --xcresult "build/DoesNotExist.xcresult"
 
   # 10. Missing required tool in --ci-mode
   local s10="$sandbox/case10"
   copy_sandbox "$s10"
-  expect_fail "10/11 missing required tool in --ci-mode" "$s10" "1" --tool "nonexistent_apple_xcodebuild_tool_xyz"
+  expect_fail "10/14 missing required tool in --ci-mode" "$s10" "1" --tool "nonexistent_apple_xcodebuild_tool_xyz"
 
   # 11. Invalid matrix.* reference inside job-level if: in ios-diagnostics-nightly.yml
   local s11="$sandbox/case11"
@@ -855,9 +923,48 @@ txt = open(p, encoding="utf-8").read().replace(
 )
 open(p, "w", encoding="utf-8").write(txt)
 PY
-  expect_fail "11/11 invalid matrix.* inside job-level if: in ios-diagnostics-nightly.yml" "$s11" "0"
+  expect_fail "11/14 invalid matrix.* inside job-level if: in ios-diagnostics-nightly.yml" "$s11" "0"
 
-  echo "PASS: All 11 fail-closed negative self-tests exited non-zero and live repository passed."
+  # 12. Missing MTC_CRASH_ON_REPORT=1 in RuntimeAPI.xctestplan
+  local s12="$sandbox/case12"
+  copy_sandbox "$s12"
+  python3 - "$s12/ios/TestPlans/RuntimeAPI.xctestplan" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["defaultOptions"]["environmentVariableEntries"] = []
+json.dump(d, open(p, "w"), indent=2)
+PY
+  expect_fail "12/14 missing MTC_CRASH_ON_REPORT=1 in RuntimeAPI.xctestplan" "$s12" "0"
+
+  # 13. Dropped ios-ui-tests from ios-ci-gate.needs in ios-ci.yml
+  local s13="$sandbox/case13"
+  copy_sandbox "$s13"
+  python3 - "$s13/.github/workflows/ios-ci.yml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read().replace(
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-ui-tests]",
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build]",
+)
+open(p, "w", encoding="utf-8").write(txt)
+PY
+  expect_fail "13/14 dropped ios-ui-tests from ios-ci-gate.needs" "$s13" "0"
+
+  # 14. Clean DYLD_INSERT_LIBRARIES=.../libMainThreadChecker.dylib passes, while Main Thread Checker violation fails closed
+  local s14="$sandbox/case14"
+  copy_sandbox "$s14"
+  mkdir -p "$s14/build"
+  printf 'DYLD_INSERT_LIBRARIES=/Applications/Xcode.app/Contents/Developer/usr/lib/libMainThreadChecker.dylib\nTest Suite All tests passed.\n' > "$s14/build/clean-runtime.log"
+  if ! run_validation "$s14" "" "1" --runtime-log "build/clean-runtime.log" >/dev/null 2>&1; then
+    echo "FAIL: Self-test '14a/14 clean DYLD_INSERT_LIBRARIES runtime log' unexpectedly failed!" >&2
+    exit 1
+  fi
+  echo "PASS: Self-test '14a/14 clean DYLD_INSERT_LIBRARIES runtime log' passed cleanly (no false positive)."
+  printf 'Main Thread Checker: UI API called on a background thread: -[UIView setNeedsLayout]\n' > "$s14/build/runtime.log"
+  expect_fail "14/14 runtime log containing Main Thread Checker violation fails closed" "$s14" "1" --runtime-log "build/runtime.log"
+
+  echo "PASS: All 14 fail-closed negative self-tests exited non-zero and live repository passed."
 }
 
 if [[ "$SELF_TEST" -eq 1 ]]; then
@@ -871,6 +978,9 @@ for t in "${REQUIRED_TOOLS[@]}"; do
 done
 for x in "${REQUIRED_XCRESULTS[@]}"; do
   EXTRA_ARGS+=(--xcresult "$x")
+done
+for l in "${REQUIRED_RUNTIME_LOGS[@]}"; do
+  EXTRA_ARGS+=(--runtime-log "$l")
 done
 
 run_validation "$REPO_ROOT" "$JSON_REPORT" "$CI_MODE" "${EXTRA_ARGS[@]}"

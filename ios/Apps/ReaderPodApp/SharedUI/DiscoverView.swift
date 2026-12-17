@@ -310,6 +310,8 @@ public struct DiscoverView: View {
                 .lineLimit(2)
                 .accessibilityAddTraits(.isHeader)
 
+            // Rows are already bounded to the section's visible card budget. A second lazy layout
+            // inside the feed's outer LazyVStack can continuously invalidate placements while scrolling.
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
                 ForEach(rows) { row in
                     switch row {
@@ -640,14 +642,31 @@ private struct SimilarArticleTileButton: View {
                             authorName: card.primaryAuthor,
                             domain: card.sourceDomain
                         )
-                    SourceFaviconView(
-                        domain: card.sourceDomain,
-                        fallbackTitle: card.primaryAuthor,
-                        artworkURL: resolvedTileAvatarURL,
-                        size: 16,
-                        cornerRadius: 4,
-                        isCircular: resolvedTileAvatarURL != nil
-                    )
+                    let isPublisherBrandByline = AuthorIdentityMatcher.authorMatchesSiteDomain(
+                        authorName: card.primaryAuthor,
+                        domain: card.sourceDomain
+                    ) && resolvedTileAvatarURL == nil
+                    if isPublisherBrandByline {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: card.primaryAuthor,
+                            artworkURL: nil,
+                            size: 16,
+                            cornerRadius: 4,
+                            isCircular: false,
+                            preferSiteIconOnly: true
+                        )
+                    } else {
+                        AuthorPortraitAvatarView(
+                            authorName: card.primaryAuthor,
+                            domain: card.sourceDomain,
+                            avatarURL: resolvedTileAvatarURL,
+                            authorID: card.primaryAuthorID,
+                            size: 16,
+                            cornerRadius: 8,
+                            isCircular: true
+                        )
+                    }
                     Text("\(card.primaryAuthor) · \(max(1, card.readingTimeMinutes)) min")
                         .font(.caption)
                         .foregroundStyle(.secondary)

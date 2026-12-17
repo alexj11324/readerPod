@@ -55,6 +55,7 @@ class ImportJob(models.Model):
     provider_used = models.CharField(max_length=64, blank=True, default="")
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
     retry_count = models.PositiveIntegerField(default=0)
+    processing_started_at = models.DateTimeField(null=True, blank=True)
     error_category = models.CharField(max_length=64, blank=True, default="")
     latency_ms = models.PositiveIntegerField(null=True, blank=True)
     cost_units = models.FloatField(default=0.0)

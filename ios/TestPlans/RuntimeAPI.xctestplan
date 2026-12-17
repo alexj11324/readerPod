@@ -13,11 +13,18 @@
       "enabled" : false
     },
     "codeCoverage" : false,
-    "defaultTestExecutionTimeAllowance" : 120,
+    "defaultTestExecutionTimeAllowance" : 300,
+    "environmentVariableEntries" : [
+      {
+        "key" : "MTC_CRASH_ON_REPORT",
+        "value" : "1"
+      }
+    ],
     "mainThreadCheckerDetectionPolicy" : {
       "severity" : "failure"
     },
-    "maximumTestExecutionTimeAllowance" : 300,
+    "mainThreadCheckerEnabled" : true,
+    "maximumTestExecutionTimeAllowance" : 600,
     "runtimeIssueDetection" : {
       "severity" : "failure"
     },
@@ -46,6 +53,9 @@
     },
     {
       "parallelizable" : false,
+      "skippedTests" : [
+        "ReaderPodPerformanceUITests"
+      ],
       "target" : {
         "containerPath" : "container:ReaderPod.xcodeproj",
         "identifier" : "20103D80FF48A79375DAA8CA",

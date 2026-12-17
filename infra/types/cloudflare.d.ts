@@ -21,14 +21,26 @@ interface R2HTTPMetadata {
   cacheExpiry?: Date;
 }
 
+interface R2Conditional {
+  etagMatches?: string;
+  etagDoesNotMatch?: string;
+  uploadedBefore?: Date;
+  uploadedAfter?: Date;
+  secondsGranularity?: boolean;
+}
+
 interface R2PutOptions {
+  onlyIf?: R2Conditional | Headers;
   httpMetadata?: R2HTTPMetadata;
   customMetadata?: Record<string, string>;
 }
 
-interface R2ObjectBody {
+interface R2ObjectBody extends R2Object {
+  readonly uploaded: Date;
   readonly key: string;
   readonly size: number;
+  readonly etag?: string;
+  readonly httpEtag?: string;
   readonly body: ReadableStream | null;
   readonly httpMetadata?: R2HTTPMetadata;
   readonly customMetadata?: Record<string, string>;
@@ -37,10 +49,39 @@ interface R2ObjectBody {
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
+interface R2Object {
+  // Metadata also returned on an unmet conditional get. Keep optional
+  // metadata optional for projections that don't return full object facts.
+  readonly version?: string;
+  readonly etag?: string;
+  readonly httpEtag?: string;
+  readonly size?: number;
+  readonly range?: { offset?: number; length?: number; suffix?: number };
+  customMetadata?: Record<string, string>;
+  uploaded: Date;
+  key: string;
+}
+
+interface R2Objects {
+  objects: R2Object[];
+  truncated: boolean;
+  cursor?: string;
+}
+
+interface R2ListOptions {
+  include?: ("customMetadata" | "httpMetadata")[];
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 interface R2Bucket {
+  head(key: string): Promise<R2Object | null>;
   get(key: string): Promise<R2ObjectBody | null>;
+  get(key: string, options: { onlyIf: R2Conditional | Headers }): Promise<R2ObjectBody | R2Object | null>;
   put(key: string, value: unknown, options?: R2PutOptions): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
+  list(options?: R2ListOptions): Promise<R2Objects>;
 }
 
 interface QueueSendOptions {

@@ -4,7 +4,18 @@ import path from "node:path";
 import { beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import worker, { resetEdgeRateLimitStoreForTests } from "../index.ts";
+import worker, { resetEdgeRateLimitStoreForTests, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+
+function signedBrandReader(t) {
+  const token = "fixture-signed-brand-reader";
+  const headers = {Authorization:"Bearer " + token};
+  setClerkJwtVerifierForTests(async value => ({ok:value===token,sub:"fixture-brand-reader"}));
+  setContainerFetchForTests(async request =>
+    existingOwnerReceipt(request,headers.Authorization) ?? assert.fail("Unexpected brand backend work"));
+  t.after(() => {setClerkJwtVerifierForTests(null);setContainerFetchForTests(null);});
+  return headers;
+}
 import {
   PUBLISHER_ASSET_CACHE_CONTROL,
   PUBLISHER_SVG_CSP,
@@ -90,6 +101,7 @@ RGB: 255, 255, 255
 
 function createMemoryR2() {
   const store = new Map();
+  let sequence = 0;
   return {
     store,
     async get(key) {
@@ -97,6 +109,7 @@ function createMemoryR2() {
       if (!entry) return null;
       return {
         key,
+        etag: entry.etag,
         size: entry.bytes.byteLength,
         body: null,
         httpMetadata: entry.httpMetadata,
@@ -116,6 +129,10 @@ function createMemoryR2() {
       };
     },
     async put(key, value, options = {}) {
+      const current = store.get(key);
+      if (options.onlyIf?.etagMatches && options.onlyIf.etagMatches !== current?.etag) return null;
+      if (options.onlyIf?.etagDoesNotMatch === "*" && current) return null;
+      const etag = String(++sequence);
       let bytes;
       if (typeof value === "string") {
         bytes = new TextEncoder().encode(value);
@@ -127,10 +144,12 @@ function createMemoryR2() {
         bytes = new TextEncoder().encode(String(value));
       }
       store.set(key, {
+        etag,
         bytes,
         httpMetadata: options.httpMetadata || {},
         customMetadata: options.customMetadata || {},
       });
+      return { etag };
     },
     async delete(key) {
       store.delete(key);
@@ -419,7 +438,8 @@ RGB: 226, 18, 33
   });
 
   // 4. Layer 2 CF AI Gateway BYOK + Permanent R2 Hit on 2nd request (ZERO outbound fetches!) + Django Sync
-  it("Layer 2 calls Firecrawl via CF AI Gateway BYOK, persists permanently in R2, syncs to Django, and serves 2nd GET as pure R2 HIT with zero outbound fetches", async () => {
+  it("Layer 2 calls Firecrawl via CF AI Gateway BYOK, persists permanently in R2, syncs to Django, and serves 2nd GET as pure R2 HIT with zero outbound fetches", async t => {
+    const auth = signedBrandReader(t);
     const bucket = createMemoryR2();
     const ctx = createWaitUntilCtx();
     const outboundCalls = [];
@@ -440,6 +460,11 @@ RGB: 226, 18, 33
         const hdrs = new Headers(init?.headers);
         assert.equal(hdrs.get("cf-aig-authorization"), "Bearer test-aig-token");
         assert.equal(hdrs.get("Authorization"), null, "BYOK must omit Authorization header");
+        assert.deepEqual(JSON.parse(hdrs.get("cf-aig-metadata") || "{}"), {
+          action: "publishers:firecrawl_brandfetch_scrape",
+          trigger: "system_publisher_brand_enrichment",
+          surface: "edge_worker",
+        });
         const reqBody = JSON.parse(String(init?.body || "{}"));
         assert.equal(reqBody.url, "https://brandfetch.com/theverge.com");
         assert.deepEqual(reqBody.formats, ["markdown"]);
@@ -475,7 +500,7 @@ RGB: 226, 18, 33
     try {
       // 1st request -> MISS -> Layer 1 + Layer 2 Firecrawl BYOK -> permanent R2 save
       const firstResp = await worker.fetch(
-        new Request("https://api.readerpod.app/v1/publishers/brand?domain=www.theverge.com"),
+        new Request("https://api.readerpod.app/v1/publishers/brand?domain=www.theverge.com", {headers:auth}),
         env,
         ctx
       );
@@ -507,7 +532,7 @@ RGB: 226, 18, 33
       // 2nd request -> PURE R2 HIT with ZERO outbound Brandfetch/Firecrawl fetches!
       outboundCalls.length = 0;
       const secondResp = await worker.fetch(
-        new Request("https://api.readerpod.app/v1/publishers/brand?domain=theverge.com"),
+        new Request("https://api.readerpod.app/v1/publishers/brand?domain=theverge.com", {headers:auth}),
         env,
         ctx
       );
@@ -768,7 +793,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.95,
             typicalReadMinutes: 12,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
           {
@@ -780,7 +804,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.95,
             typicalReadMinutes: 12,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
           {
@@ -792,7 +815,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.5,
             typicalReadMinutes: 2,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
         ],
@@ -962,7 +984,8 @@ RGB: 226, 18, 33
   });
 
   // 7. GET/HEAD /v1/publishers/asset/:key immutable caching, SVG sandbox CSP, path traversal rejection
-  it("GET/HEAD /v1/publishers/asset/:key serves PNG and SVG with immutable caching & SVG sandbox CSP and rejects path traversal", async () => {
+  it("GET/HEAD /v1/publishers/asset/:key serves PNG and SVG with immutable caching & SVG sandbox CSP and rejects path traversal", async t => {
+    const auth = signedBrandReader(t);
     const bucket = createMemoryR2();
     const pngKey = `${"1".repeat(64)}.png`;
     const svgKey = `${"2".repeat(64)}.svg`;
@@ -976,13 +999,14 @@ RGB: 226, 18, 33
 
     // PNG GET
     const pngResp = await worker.fetch(
-      new Request(`https://api.readerpod.app/v1/publishers/asset/${pngKey}`),
+      new Request(`https://api.readerpod.app/v1/publishers/asset/${pngKey}`, {headers:auth}),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()
     );
     assert.equal(pngResp.status, 200);
     assert.equal(pngResp.headers.get("Content-Type"), "image/png");
-    assert.equal(pngResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL);
+    assert.equal(pngResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL.replace("public","private"));
+    assert.equal(pngResp.headers.get("Vary"), "Authorization");
     assert.equal(pngResp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.equal(pngResp.headers.get("Content-Security-Policy"), null);
     const pngOut = new Uint8Array(await pngResp.arrayBuffer());
@@ -990,18 +1014,19 @@ RGB: 226, 18, 33
 
     // SVG GET + HEAD with mandatory sandbox CSP
     const svgResp = await worker.fetch(
-      new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`),
+      new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`, {headers:auth}),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()
     );
     assert.equal(svgResp.status, 200);
     assert.equal(svgResp.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
-    assert.equal(svgResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL);
+    assert.equal(svgResp.headers.get("Cache-Control"), PUBLISHER_ASSET_CACHE_CONTROL.replace("public","private"));
+    assert.equal(svgResp.headers.get("Vary"), "Authorization");
     assert.equal(svgResp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.equal(svgResp.headers.get("Content-Security-Policy"), PUBLISHER_SVG_CSP);
 
     const svgHeadResp = await worker.fetch(
-      new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`, { method: "HEAD" }),
+      new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`, { method: "HEAD", headers: auth }),
       { CONTENT_BUCKET: bucket },
       createWaitUntilCtx()
     );

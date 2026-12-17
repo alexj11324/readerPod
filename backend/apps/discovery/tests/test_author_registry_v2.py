@@ -25,10 +25,13 @@ from apps.discovery.author_enrichment import (
     match_rsshub_radar_route,
 )
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    ArticleDiscoveryEvidence,
     AuthorArticle,
     AuthorEnrichmentJob,
     AuthorIdentity,
     AuthorProfile,
+    CatalogItem,
     DiscoverySource,
     EditorialPick,
     PublisherProfile,
@@ -49,6 +52,7 @@ from apps.discovery.service import (
     get_related_catalog_items,
     ingest_editorial_seed,
 )
+from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
 
@@ -94,7 +98,13 @@ def author_api_client(monkeypatch, db):
     test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_author_registry_v2_api")
     test_api.add_router("/authors", authors_router)
     test_api.add_router("/discover", discovery_router)
-    return TestClient(test_api)
+    class SignedProductReads(TestClient):
+        def get(self, path, *args, **kwargs):
+            if not path.startswith("/authors/cold-start/"):
+                kwargs.setdefault("headers", {"Authorization": "Bearer tok-alice"})
+            return super().get(path, *args, **kwargs)
+
+    return SignedProductReads(test_api)
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +328,8 @@ def test_author_article_unique_constraint_and_catalog_linking():
         acquisition_layer="rsshub",
     )
     assert len(coauthor_saved) == 1
+    catalog_item.refresh_from_db()
+    assert {a["name"] for a in catalog_item.authors} == {"Elena Rostova", "Marcus Vance"}
 
     # Duplicate (author, url_hash) at raw DB level raises IntegrityError
     with pytest.raises(IntegrityError):
@@ -328,6 +340,375 @@ def test_author_article_unique_constraint_and_catalog_linking():
             title="Duplicate",
             source_domain="indie-essays.example",
         )
+
+
+def test_author_bibliography_preserves_distinct_unicode_coauthors():
+    a1 = resolve_or_upsert_author(display_name="王芳", primary_domain="cn-essays.example").author
+    a2 = resolve_or_upsert_author(display_name="李娜", primary_domain="cn-essays.example").author
+    entry = {"title": "共同署名文章", "url": "https://cn-essays.example/posts/shared"}
+
+    upsert_author_articles(a1, [entry])
+    upsert_author_articles(a2, [entry])
+
+    item = CatalogItem.objects.get(canonical_url="https://cn-essays.example/posts/shared")
+    assert item.authors == [
+        {"name": "王芳", "slug": "王芳"},
+        {"name": "李娜", "slug": "李娜"},
+    ]
+
+
+def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
+    published = timezone.now() - timedelta(days=800)
+    author = resolve_or_upsert_author(
+        display_name="Mira Chen",
+        primary_domain="letters.example",
+        feed_url="https://letters.example/feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [
+            {
+                "title": "An Old Systems Essay",
+                "url": "https://letters.example/posts/old-systems-essay",
+                "summary": "A durable essay discovered from the author archive.",
+                "published_at": published,
+                "cover_image_url": "https://letters.example/images/old-systems.jpg",
+                "reading_time_minutes": 14,
+            }
+        ],
+        acquisition_layer="native_rss",
+    )
+
+    assert len(saved) == 1
+    item = CatalogItem.objects.get(url_hash=saved[0].url_hash)
+    assert saved[0].catalog_item_id == item.id
+    assert saved[0].canonical_article_id == item.article_id
+    assert item.article.access_state == "metadata_only"
+    assert item.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert item.rights_basis == "author_feed_or_archive_metadata_only"
+    assert item.quality_score is None
+    assert item.published_at == published
+    assert item.source is not None
+    assert item.source.discovery_method == AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=item,
+        source=item.source,
+        evidence_url="https://letters.example/feed.xml",
+    ).exists()
+
+    # The bounded author first-page/cache may rotate, but the long-term catalog row must remain.
+    saved[0].delete()
+    assert CatalogItem.objects.filter(id=item.id).exists()
+
+
+def test_author_bibliography_uses_per_entry_feed_evidence_for_mixed_feeds():
+    author = resolve_or_upsert_author(
+        display_name="Mixed Feed Writer",
+        primary_domain="mixed.example",
+        feed_url="https://mixed.example/primary-feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [
+            {
+                "title": "Primary Feed Essay",
+                "url": "https://mixed.example/posts/primary",
+                "evidence_url": "https://mixed.example/primary-feed.xml",
+            },
+            {
+                "title": "Secondary Feed Essay",
+                "url": "https://mixed.example/posts/secondary",
+                "evidence_url": "https://mixed.example/secondary-feed.xml",
+            },
+        ],
+    )
+
+    assert len(saved) == 2
+    evidence_by_title = {
+        evidence.catalog_item.title: evidence.evidence_url
+        for evidence in ArticleDiscoveryEvidence.objects.filter(catalog_item__url_hash__in=[row.url_hash for row in saved])
+    }
+    assert evidence_by_title == {
+        "Primary Feed Essay": "https://mixed.example/primary-feed.xml",
+        "Secondary Feed Essay": "https://mixed.example/secondary-feed.xml",
+    }
+    assert DiscoverySource.objects.filter(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).count() == 2
+
+
+def test_author_bibliography_preserves_original_curated_source_and_adds_evidence():
+    from apps.extraction.security import canonicalize_url
+
+    curated_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        name="Curated Essay Index",
+        feed_url="https://shared.example/feed.xml",
+        site_domain="curated.example",
+    )
+    canonical_url, url_hash = canonicalize_url("https://shared.example/posts/shared-essay")
+    article = CanonicalArticle.objects.create(
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        canonical_url=canonical_url,
+        source_domain="shared.example",
+        title="Shared Essay",
+        authors=[],
+        detected_language="und",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = CatalogItem.objects.create(
+        article=article,
+        source=curated_source,
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        title="Shared Essay",
+        authors=[],
+        source_name="Curated Essay Index",
+        source_domain="shared.example",
+        detected_language="und",
+        rights_state=CatalogItem.RightsState.METADATA_ONLY,
+    )
+    author = resolve_or_upsert_author(
+        display_name="Shared Writer",
+        primary_domain="shared.example",
+        feed_url="https://shared.example/feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [{"title": "Shared Essay", "url": "https://shared.example/posts/shared-essay"}],
+    )
+
+    item.refresh_from_db()
+    assert len(saved) == 1
+    assert saved[0].catalog_item_id == item.id
+    assert item.source_id == curated_source.id
+    assert any(a.get("name") == "Shared Writer" for a in item.authors)
+    author_source = DiscoverySource.objects.get(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
+    assert author_source.id != curated_source.id
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=item,
+        source=author_source,
+        evidence_url="https://shared.example/feed.xml",
+    ).exists()
+
+
+def test_author_bibliography_sources_do_not_consume_daily_supply_budget():
+    from apps.discovery.supply import HttpConditionalResponse, run_daily_discover_pipeline
+
+    author = resolve_or_upsert_author(
+        display_name="Budgeted Writer",
+        primary_domain="budgeted.example",
+        feed_url="https://budgeted.example/feed.xml",
+    ).author
+    upsert_author_articles(
+        author,
+        [{"title": "Archive Essay", "url": "https://budgeted.example/posts/archive-essay"}],
+    )
+    bibliography_source = DiscoverySource.objects.get(
+        discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    )
+    normal_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Normal Daily Supply",
+        feed_url="https://daily.example/feed.xml",
+        site_domain="daily.example",
+    )
+
+    fetch_log: list[str] = []
+
+    def fake_fetcher(url: str, etag: str | None, last_modified: str | None, timeout: float):
+        fetch_log.append(url)
+        return HttpConditionalResponse(
+            status_code=200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+            <item><title>Daily Essay</title><link>https://daily.example/posts/one</link></item>
+            </channel></rss>""",
+        )
+
+    class DisabledJev:
+        is_configured = False
+
+    ledger = run_daily_discover_pipeline(
+        run_date="2026-12-11",
+        fetcher=fake_fetcher,
+        jev_client=DisabledJev(),
+    )
+
+    assert bibliography_source.feed_url not in fetch_log
+    assert normal_source.feed_url in fetch_log
+    assert ledger.sources_eligible == 1
+
+
+def test_author_catalog_backfill_migration_links_preexisting_rows():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    author = resolve_or_upsert_author(
+        display_name="Legacy Writer",
+        primary_domain="legacy.example",
+        feed_url="https://legacy.example/feed.xml",
+    ).author
+    curated_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Legacy Curated Feed",
+        feed_url="https://legacy.example/feed.xml",
+        site_domain="legacy.example",
+    )
+    _, legacy_hash = canonicalize_url("https://legacy.example/posts/preexisting")
+    row = AuthorArticle.objects.create(
+        author=author,
+        canonical_url="https://legacy.example/posts/preexisting",
+        url_hash=legacy_hash,
+        title="Preexisting Archive Essay",
+        source_domain="legacy.example",
+        summary="Already approved author bibliography metadata.",
+    )
+    stale_url = "https://legacy.example/posts/stale-unicode-author"
+    _, stale_hash = canonicalize_url(stale_url)
+    stale_article = CanonicalArticle.objects.create(
+        url_hash=stale_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        canonical_url=stale_url,
+        source_domain="legacy.example",
+        title="Stale Unicode Author Essay",
+        authors=["王芳"],
+        detected_language="und",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    stale_item = CatalogItem.objects.create(
+        article=stale_article,
+        source=curated_source,
+        canonical_url=stale_url,
+        url_hash=stale_hash,
+        title="Stale Unicode Author Essay",
+        authors=[{"name": "王芳", "slug": "unknown"}],
+        source_name="Legacy Curated Feed",
+        source_domain="legacy.example",
+        detected_language="und",
+    )
+
+    migration.backfill_author_catalog(django_apps, None)
+
+    stale_item.refresh_from_db()
+    assert stale_item.authors == [{"name": "王芳", "slug": "王芳"}]
+    row.refresh_from_db()
+    assert row.catalog_item is not None
+    assert row.canonical_article is not None
+    assert row.catalog_item.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert row.catalog_item.source is not None
+    assert row.catalog_item.source.id != curated_source.id
+    assert row.catalog_item.source.feed_url.startswith("urn:readerpod:author-bibliography:")
+    assert row.catalog_item.source.discovery_method == AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=row.catalog_item,
+        daily_run_date="author_backfill",
+        evidence_url="https://legacy.example/feed.xml",
+    ).exists()
+
+
+def test_author_catalog_backfill_migration_merges_coauthors_in_batches():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    assert migration.Migration.atomic is False
+    first = resolve_or_upsert_author(
+        display_name="First Writer",
+        primary_domain="first.example",
+        feed_url="https://first.example/feed.xml",
+    ).author
+    second = resolve_or_upsert_author(
+        display_name="Second Writer",
+        primary_domain="second.example",
+        feed_url="https://second.example/feed.xml",
+    ).author
+    url = "https://shared.example/posts/coauthored"
+    _, url_hash = canonicalize_url(url)
+    first_row = AuthorArticle.objects.create(
+        author=first,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Coauthored Essay",
+        source_domain="shared.example",
+    )
+    second_row = AuthorArticle.objects.create(
+        author=second,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Coauthored Essay",
+        source_domain="shared.example",
+    )
+
+    migration.backfill_author_catalog(django_apps, None)
+
+    first_row.refresh_from_db()
+    second_row.refresh_from_db()
+    assert first_row.catalog_item_id == second_row.catalog_item_id
+    assert first_row.canonical_article_id == second_row.canonical_article_id
+    first_row.catalog_item.refresh_from_db()
+    first_row.canonical_article.refresh_from_db()
+    assert sorted(first_row.catalog_item.authors, key=lambda entry: entry["name"]) == [
+        {"name": "First Writer", "slug": "first-writer"},
+        {"name": "Second Writer", "slug": "second-writer"},
+    ]
+    assert sorted(first_row.canonical_article.authors) == ["First Writer", "Second Writer"]
+    evidence_sources = list(
+        ArticleDiscoveryEvidence.objects.filter(catalog_item=first_row.catalog_item).values_list(
+            "evidence_url", flat=True
+        )
+    )
+    assert sorted(evidence_sources) == [
+        "https://first.example/feed.xml",
+        "https://second.example/feed.xml",
+    ]
+
+
+def test_author_catalog_straggler_migration_restores_interrupted_provenance():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration_0013 = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    migration_0015 = importlib.import_module(
+        "apps.discovery.migrations.0015_reconcile_author_catalog_provenance"
+    )
+    author = resolve_or_upsert_author(
+        display_name="Interrupted Writer",
+        primary_domain="interrupted.example",
+        feed_url="https://interrupted.example/feed.xml",
+    ).author
+    url = "https://interrupted.example/posts/linked-before-evidence"
+    _, url_hash = canonicalize_url(url)
+    row = AuthorArticle.objects.create(
+        author=author,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Linked Before Evidence",
+        source_domain="interrupted.example",
+    )
+
+    migration_0013.backfill_author_catalog(django_apps, None)
+    row.refresh_from_db()
+    ArticleDiscoveryEvidence.objects.filter(catalog_item=row.catalog_item).delete()
+
+    migration_0015.reconcile_author_catalog_provenance(django_apps, None)
+
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=row.catalog_item,
+        daily_run_date="author_backfill",
+        evidence_url="https://interrupted.example/feed.xml",
+    ).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +846,28 @@ def test_lookup_priority_and_personal_site_stale_while_revalidate():
     assert payload is not None
     assert payload["is_personal_site"] is True
     assert payload["stale_while_revalidate"] is True
+
+
+def test_untrusted_same_as_target_does_not_overwrite_same_named_profile():
+    victim = resolve_or_upsert_author(
+        display_name="Scott Alexander",
+        primary_domain="astralcodexten.com",
+        personal_website="https://www.astralcodexten.com/",
+    ).author
+
+    result = resolve_or_upsert_author(
+        display_name="Scott Alexander",
+        primary_domain="slatestarcodex.com",
+        personal_website="https://slatestarcodex.com/",
+        same_as_urls=["https://slatestarcodex.com/", "https://www.astralcodexten.com/"],
+    )
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 2
+    assert result.author.id != victim.id
+    victim.refresh_from_db()
+    assert victim.primary_domain == "astralcodexten.com"
+    assert "https://slatestarcodex.com" not in victim.same_as_urls
 
 
 def test_signal_driven_multi_author_cardinality_flip():
@@ -679,6 +1082,59 @@ def test_layer1_native_rss_personal_blog_and_multi_author_feed_filtering():
     assert len(payload["articles"]) == 3
 
 
+def test_layer1_redirected_feed_resolves_relative_enclosures_against_final_url():
+    personal_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Alice Chen</title>
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml" />
+        <script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"Person","name":"Alice Chen","image":"https://writer.example/portrait.jpg"}
+        </script>
+      </head>
+      <body><h1>Alice Chen</h1></body>
+    </html>
+    """
+    entries = []
+    for index in range(1, 4):
+        entries.append(
+            f"""<item><title>Capitalism Essay {index}</title><link>https://writer.example/2026/01/0{index}/capitalism-essay-{index}</link><pubDate>Thu, 0{index} Jan 2026 00:00:00 GMT</pubDate></item>"""
+        )
+    entries.append(
+        """<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="/audio/book-talk-capitalism" type="audio/mpeg"/></item>"""
+    )
+    redirected_rss = (
+        """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Alice Chen</title>"""
+        + "".join(entries)
+        + """</channel></rss>"""
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://writer.example/":
+            return httpx.Response(200, text=personal_html, headers={"Content-Type": "text/html"})
+        if url_str == "https://writer.example/feed.xml":
+            return httpx.Response(302, headers={"Location": "https://cdn-feeds.writer.example/feed.xml"})
+        if url_str == "https://cdn-feeds.writer.example/feed.xml":
+            return httpx.Response(200, text=redirected_rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    job, payload = enrich_author(
+        author_name="Alice Chen",
+        domain="writer.example",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=FirecrawlCloudAuthorClient(api_key="", http_client=mock_client),
+    )
+
+    assert job.status == AuthorEnrichmentJob.Status.COMPLETED
+    assert payload is not None
+    recording = next(a for a in payload["articles"] if a["title"].startswith("Book Talk:"))
+    assert recording["content_kind"] == "podcast"
+    assert recording["audio_url"] == "https://cdn-feeds.writer.example/audio/book-talk-capitalism"
+
+
 def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
     """When Layer 1 has no RSS/avatar, Layer 2 Firecrawl Cloud runs Search -> Scrape -> Map -> Batch Scrape -> Crawl -> Monitor."""
     recorded_calls: list[tuple[str, str, dict]] = []
@@ -852,7 +1308,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         domain="essay-house.example",
     )
     assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v2/scrape"
-    assert "changeTracking" in monitor_meta["formats"]
+    assert monitor_meta["formats"][0] == "markdown"
+    assert monitor_meta["formats"][1]["type"] == "changeTracking"
 
 
 def test_layer2_fail_closed_when_firecrawl_key_unset():
@@ -1070,7 +1527,24 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
             "avatar_source": "json_ld_author_image",
             "avatar_license": "first_party",
             "feed_url": "https://news-hub.example/profile/hannah-wohl/rss",
-            "same_as": ["https://x.com/hannahwohl"],
+            "same_as": [
+                "https://www.wikidata.org/wiki/Q123456",
+                "https://en.wikipedia.org/wiki/Hannah_Wohl",
+                "https://x.com/hannahwohl",
+                "https://hannahwohl.example/",
+            ],
+            "source_feeds": [
+                {
+                    "source_url": "https://x.com/hannahwohl",
+                    "feed_url": "https://rsshub.test/twitter/user/hannahwohl",
+                    "rsshub_route": "/twitter/user/hannahwohl",
+                    "rsshub_route_source_url": "https://x.com/hannahwohl",
+                },
+                {
+                    "source_url": "https://substack.com/@hannahwohl",
+                    "feed_url": "https://hannahwohl.substack.com/feed",
+                },
+            ],
             "enrichment_layer": "rsshub",
             "enrichment_status": "ready",
             "articles": [
@@ -1090,6 +1564,17 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert upserted["is_personal_site"] is False
     assert upserted["article_count"] == 1
     assert upserted["articles"][0]["title"] == "Creative Vision in Art Worlds"
+    x_identity = AuthorIdentity.objects.get(author_id=deterministic_id, domain="x.com", platform="x")
+    assert x_identity.profile_url == "https://x.com/hannahwohl"
+    assert x_identity.profile_slug == "hannahwohl"
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="wikidata.org", platform="wikidata").exists()
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="en.wikipedia.org", platform="wikipedia").exists()
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="hannahwohl.example", platform="web").exists()
+    assert x_identity.feed_url == "https://rsshub.test/twitter/user/hannahwohl"
+    assert x_identity.rsshub_route == "/twitter/user/hannahwohl"
+    substack_identity = AuthorIdentity.objects.get(author_id=deterministic_id, domain="substack.com", platform="substack")
+    assert substack_identity.profile_url == "https://substack.com/@hannahwohl"
+    assert substack_identity.feed_url == "https://hannahwohl.substack.com/feed"
 
     # 3. GET /authors/{author_id} (O(1) Registry read, anonymous allowed)
     by_id_resp = author_api_client.get(f"/authors/{deterministic_id}")
@@ -1126,6 +1611,247 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     # Validation errors on missing identifiers or bad UUID
     assert author_api_client.get("/authors/resolve").status_code == 400
     assert author_api_client.get("/authors/resolve?author_id=not-a-uuid").status_code == 400
+
+
+def test_authors_api_worker_snapshot_reconciles_stale_articles_and_identities(author_api_client):
+    author_id = uuid.uuid4()
+    base_payload = {
+        "author_id": str(author_id),
+        "display_name": "Sven Beckert",
+        "domain": "theatlantic.com",
+        "is_personal_site": False,
+        "is_multi_author": True,
+        "profile_url": "https://www.theatlantic.com/author/sven-beckert/",
+        "profile_slug": "sven-beckert",
+        "feed_url": "https://rsshub.test/twitter/user/Sven_Beckert",
+        "same_as": [
+            "https://www.wikidata.org/wiki/Q7651945",
+            "https://x.com/Sven_Beckert",
+            "https://substack.com/@wrong-author",
+        ],
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {
+                "title": "Wrong Author Noise",
+                "url": "https://reason.example/wrong-author",
+                "acquisition_layer": "edge_sync",
+            },
+            {
+                "title": "Empire of Cotton",
+                "url": "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+                "acquisition_layer": "edge_sync",
+            },
+        ],
+    }
+    dirty = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=base_payload,
+    )
+    assert dirty.status_code == 200
+    assert dirty.json()["article_count"] == 2
+    assert AuthorArticle.objects.filter(author_id=author_id, title="Wrong Author Noise").exists()
+    assert AuthorIdentity.objects.filter(author_id=author_id, profile_url="https://substack.com/@wrong-author").exists()
+    assert AuthorProfile.objects.get(id=author_id).feed_url == "https://rsshub.test/twitter/user/Sven_Beckert"
+
+    cleaned_payload = dict(base_payload)
+    cleaned_payload.update(
+        {
+            "feed_url": "https://www.theatlantic.com/author/sven-beckert/rss.xml",
+            "same_as": [
+                "https://www.wikidata.org/wiki/Q7651945",
+                "https://x.com/Sven_Beckert",
+            ],
+            "articles": [
+                {
+                    "title": "Empire of Cotton",
+                    "url": "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+                    "acquisition_layer": "edge_sync",
+                }
+            ],
+        }
+    )
+    cleaned = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=cleaned_payload,
+    )
+    assert cleaned.status_code == 200
+    data = cleaned.json()
+    assert data["article_count"] == 1
+    assert [article["title"] for article in data["articles"]] == ["Empire of Cotton"]
+    assert not AuthorArticle.objects.filter(author_id=author_id, title="Wrong Author Noise").exists()
+    assert not AuthorIdentity.objects.filter(author_id=author_id, profile_url="https://substack.com/@wrong-author").exists()
+
+    author = AuthorProfile.objects.get(id=author_id)
+    assert author.feed_url == "https://www.theatlantic.com/author/sven-beckert/rss.xml"
+    assert author.same_as_urls == [
+        "https://www.wikidata.org/wiki/Q7651945",
+        "https://x.com/Sven_Beckert",
+    ]
+    atlantic_identity = AuthorIdentity.objects.get(
+        author_id=author_id,
+        profile_url="https://theatlantic.com/author/sven-beckert",
+    )
+    assert atlantic_identity.feed_url == "https://www.theatlantic.com/author/sven-beckert/rss.xml"
+
+    no_feed_payload = dict(cleaned_payload)
+    no_feed_payload.update({"feed_url": "", "articles": []})
+    emptied = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=no_feed_payload,
+    )
+    assert emptied.status_code == 200
+    assert emptied.json()["article_count"] == 0
+    atlantic_identity.refresh_from_db()
+    assert atlantic_identity.feed_url == ""
+    assert not AuthorArticle.objects.filter(author_id=author_id).exists()
+
+
+def test_authors_api_snapshot_reconcile_heals_stale_bibliography_catalog_items(author_api_client):
+    author_id = uuid.uuid4()
+    noise_url = "https://slatestarcodex.example/2018/12"
+    work_url = "https://slatestarcodex.example/2018/12/real-essay"
+    payload = {
+        "author_id": str(author_id),
+        "display_name": "Scott Archive",
+        "domain": "slatestarcodex.example",
+        "is_personal_site": True,
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {"title": "December 2018", "url": noise_url, "acquisition_layer": "wordpress_api"},
+            {"title": "A Real Essay", "url": work_url, "acquisition_layer": "wordpress_api"},
+        ],
+    }
+    dirty = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=payload,
+    )
+    assert dirty.status_code == 200
+    assert CatalogItem.objects.filter(canonical_url=noise_url).exists()
+    noise_article_id = CatalogItem.objects.get(canonical_url=noise_url).article_id
+    work_item_id = CatalogItem.objects.get(canonical_url=work_url).pk
+
+    cleaned_payload = dict(payload)
+    cleaned_payload["articles"] = [
+        {"title": "A Real Essay", "url": work_url, "acquisition_layer": "wordpress_api"},
+    ]
+    cleaned = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=cleaned_payload,
+    )
+    assert cleaned.status_code == 200
+    assert cleaned.json()["article_count"] == 1
+
+    # Metadata-only catalog rows created solely by the author-bibliography backfill are
+    # reproducible projections of the registry snapshot; superseded noise must not survive.
+    assert not CatalogItem.objects.filter(canonical_url=noise_url).exists()
+    assert not CanonicalArticle.objects.filter(pk=noise_article_id).exists()
+    assert CatalogItem.objects.filter(pk=work_item_id).exists()
+
+
+def test_authors_api_snapshot_reconcile_preserves_corroborated_catalog_items(author_api_client):
+    author_id = uuid.uuid4()
+    shared_url = "https://shared.example/essay"
+    payload = {
+        "author_id": str(author_id),
+        "display_name": "Casey Writer",
+        "domain": "shared.example",
+        "is_personal_site": True,
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {"title": "Shared Essay", "url": shared_url, "acquisition_layer": "wordpress_api"},
+        ],
+    }
+    first = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=payload,
+    )
+    assert first.status_code == 200
+    item = CatalogItem.objects.get(canonical_url=shared_url)
+
+    # Corroborate the same canonical row through an independent daily-feed evidence channel.
+    feed_source = DiscoverySource.objects.create(
+        feed_url="https://shared.example/feed.xml",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Shared Example Feed",
+        site_domain="shared.example",
+        discovery_method="daily_feed",
+    )
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=item,
+        source=feed_source,
+        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
+        evidence_url="https://shared.example/feed.xml",
+    )
+
+    emptied_payload = dict(payload)
+    emptied_payload["articles"] = []
+    emptied = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=emptied_payload,
+    )
+    assert emptied.status_code == 200
+
+    # The snapshot owns its bibliography link, but cannot retract the byline
+    # of a work independently corroborated by a daily feed.
+    item.refresh_from_db()
+    assert item.authors == [{"name": "Casey Writer", "slug": "casey-writer"}]
+    assert item.article.authors == ["Casey Writer"]
+    assert item.discovery_evidence.filter(source=feed_source).exists()
+    assert not AuthorArticle.objects.filter(author_id=author_id).exists()
+
+
+def test_author_identity_conflict_does_not_block_bibliography_sync(author_api_client):
+    owner_id = uuid.uuid4()
+    owner = AuthorProfile.objects.create(
+        id=owner_id,
+        display_name="Hannah Wohl",
+        normalized_name="hannah wohl",
+        primary_domain="news-hub.example",
+    )
+    upsert_author_identity(
+        author=owner,
+        domain="x.com",
+        profile_url="https://x.com/hannahwohl",
+        profile_slug="hannahwohl",
+        platform="x",
+    )
+
+    incoming_id = uuid.uuid4()
+    resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(incoming_id),
+            "display_name": "Hannah Wohl",
+            "domain": "other-outlet.example",
+            "same_as": ["https://x.com/hannahwohl"],
+            "articles": [
+                {
+                    "title": "Independent Essay",
+                    "url": "https://other-outlet.example/independent-essay",
+                }
+            ],
+        },
+    )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["author_id"] == str(incoming_id)
+    assert data["article_count"] == 1
+    assert data["identity_conflict"] is True
+    assert AuthorArticle.objects.filter(author_id=incoming_id, title="Independent Essay").exists()
+    assert AuthorIdentity.objects.get(domain="x.com", profile_slug="hannahwohl").author_id == owner_id
 
 
 def test_authors_api_enrich_endpoint_with_clerk_auth_and_idempotency(author_api_client, monkeypatch):
@@ -1228,6 +1954,146 @@ def test_openapi_schema_exposes_author_registry_v2_routes_and_discover_card_fiel
     assert REQUIRED_AUTHOR_WIRE_KEYS.issubset(set(reg_schema_props.keys()))
 
 
+def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_api_client):
+    from apps.extraction.security import canonicalize_url
+
+    longreads = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Longreads",
+        feed_url="https://longreads.com/feed/",
+        site_domain="longreads.com",
+    )
+    medium = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.MEDIUM_CURATED,
+        source_category=DiscoverySource.SourceCategory.MEDIUM,
+        name="Medium Technology",
+        feed_url="https://medium.com/feed/tag/technology",
+        site_domain="medium.com",
+    )
+    traditional = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        source_category=DiscoverySource.SourceCategory.TRADITIONAL_MEDIA,
+        name="Traditional Review",
+        feed_url="https://traditional.example/feed.xml",
+        site_domain="traditional.example",
+    )
+
+    def add_item(url, title, author_names, source, content_kind=CatalogItem.ContentKind.ARTICLE):
+        canonical_url, url_hash = canonicalize_url(url)
+        article = CanonicalArticle.objects.create(
+            url_hash=url_hash,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            canonical_url=canonical_url,
+            source_domain=url.split("/")[2],
+            title=title,
+            authors=[],
+            detected_language="en",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        return CatalogItem.objects.create(
+            article=article,
+            source=source,
+            canonical_url=canonical_url,
+            url_hash=url_hash,
+            title=title,
+            authors=[{"name": name, "slug": name.lower().replace(" ", "-")} for name in author_names],
+            source_name=source.name,
+            source_domain=url.split("/")[2],
+            detected_language="en",
+            published_at=timezone.now() - timedelta(days=2),
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            content_kind=content_kind,
+        )
+
+    essay_one = add_item(
+        "https://essays.example/posts/one",
+        "Essay One",
+        ["Ada Writer"],
+        longreads,
+    )
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=essay_one,
+        source=traditional,
+        daily_run_date="2026-12-10",
+        source_rank=1,
+        evidence_url="https://traditional.example/reviews/essay-one",
+    )
+    add_item(
+        "https://essays.example/posts/two",
+        "Essay Two",
+        ["Ada Writer"],
+        medium,
+    )
+    add_item(
+        "https://essays.example/posts/org",
+        "Organization Post",
+        ["Longreads"],
+        longreads,
+    )
+    add_item(
+        "https://essays.example/posts/podcast",
+        "Podcast Appearance",
+        ["Ada Writer"],
+        longreads,
+        content_kind=CatalogItem.ContentKind.PODCAST_EPISODE,
+    )
+
+    unauth = author_api_client.get("/authors/cold-start/catalog-candidates")
+    assert unauth.status_code == 401
+
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["candidate_count"] == 1
+    candidate = body["candidates"][0]
+    assert candidate["author_name"] == "Ada Writer"
+    assert candidate["primary_domain"] == "essays.example"
+    assert candidate["seed_key"] == "catalog:essays.example:ada-writer"
+    assert candidate["distinct_article_count"] == 2
+    assert candidate["independent_source_count"] == 3
+    assert sorted(candidate["categories"]) == ["independent_blog", "medium", "traditional_media"]
+    assert len(candidate["evidence"]) == 2
+    assert {row["title"] for row in candidate["evidence"]} == {"Essay One", "Essay Two"}
+    assert all(row["canonical_url"].startswith("https://essays.example/") for row in candidate["evidence"])
+    assert {row["source_feed_url"] for row in candidate["evidence"]} == {
+        "https://longreads.com/feed/",
+        "https://medium.com/feed/tag/technology",
+    }
+    assert body["category_counts"] == {"independent_blog": 1, "medium": 1, "traditional_media": 1}
+    assert body["source_category_by_domain"]["longreads.com"] == "independent_blog"
+    assert body["source_category_by_domain"]["medium.com"] == "medium"
+    assert body["source_category_by_domain"]["traditional.example"] == "traditional_media"
+
+    for index, name in enumerate(["Ben Writer", "Carla Writer", "Dana Writer"], start=1):
+        add_item(
+            f"https://multi.example/posts/{index}",
+            f"Multi Essay {index}",
+            [name],
+            longreads,
+        )
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    multi_candidates = [row for row in body["candidates"] if row["primary_domain"] == "multi.example"]
+    assert len(multi_candidates) == 3
+    assert all("traditional_media" in row["categories"] for row in multi_candidates)
+
+    preview = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    ).json()
+    assert len(preview["candidates"]) == 1
+    assert preview["candidate_count"] == 4
+    assert preview["category_counts"] == {"independent_blog": 4, "medium": 1, "traditional_media": 4}
+
+
 # ---------------------------------------------------------------------------
 # 5. Discover Card Hydration (author_id + avatar_url + primary_author_id + author_avatar_url)
 # ---------------------------------------------------------------------------
@@ -1297,8 +2163,8 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
         ],
     )
 
-    # 1. Service-level build_discover_feed
-    feed = build_discover_feed(user=None, now=now)
+    # Author hydration uses active current recommendations, not Django's historical editorial shelf.
+    feed = build_discover_feed(user=None, now=now, query_topics=["policy"])
     cards_by_title = {
         card["title"]: card
         for section in feed["sections"]
@@ -1317,15 +2183,8 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
     assert oliver_card["authors"][0]["author_id"] == oliver.id
     assert oliver_card["authors"][0]["avatar_url"] == "https://cdn.global-review.example/avatars/oliver.jpg"
 
-    # Unenriched writer on the SAME domain MUST NOT inherit Hannah or Oliver's author_id/avatar!
-    unenriched_card = cards_by_title["Unenriched Writer Report"]
-    assert unenriched_card["primary_author_id"] is None
-    assert unenriched_card["author_avatar_url"] is None
-    assert unenriched_card["authors"][0]["author_id"] is None
-    assert unenriched_card["authors"][0]["avatar_url"] is None
-
     # 2. HTTP /discover/feed wire JSON
-    http_feed = author_api_client.get("/discover/feed")
+    http_feed = author_api_client.get("/discover/feed?topics=policy")
     assert http_feed.status_code == 200
     http_cards = {
         c["title"]: c
@@ -1340,10 +2199,20 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
     assert http_cards["Offshore Finance Networks"]["primary_author_id"] == str(oliver.id)
 
     # 3. Section detail pagination & related cards also hydrate authors
-    sec_page = get_discover_section_page(section_key="top_picks", user=None, now=now)
-    sec_by_title = {c["title"]: c for c in sec_page["cards"]}
+    scope = {"section_key": "for_you", "user": None, "now": now, "query_topics": ["policy"]}
+    sec_page = get_discover_section_page(**scope)
+    assert sec_page["next_cursor"] is not None
+    next_page = get_discover_section_page(**scope, cursor=sec_page["next_cursor"])
+    sec_by_title = {c["title"]: c for c in sec_page["cards"] + next_page["cards"]}
     assert sec_by_title["Art Market Institutions"]["primary_author_id"] == hannah.id
     assert sec_by_title["Offshore Finance Networks"]["primary_author_id"] == oliver.id
+
+    # An unenriched writer on the SAME domain cannot inherit another person's identity.
+    unenriched_card = sec_by_title["Unenriched Writer Report"]
+    assert unenriched_card["primary_author_id"] is None
+    assert unenriched_card["author_avatar_url"] is None
+    assert unenriched_card["authors"][0]["author_id"] is None
+    assert unenriched_card["authors"][0]["avatar_url"] is None
 
     related = get_related_catalog_items(anchor_item=picks[0].catalog_item, user=None, now=now)
     rel_by_title = {c["title"]: c for c in related}
@@ -1357,6 +2226,66 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
 # ---------------------------------------------------------------------------
 # 6. First-Page 20 Articles, Cursor Pagination, Content Kinds & Dedup Ledger
 # ---------------------------------------------------------------------------
+
+
+def test_academic_book_chapter_rows_remain_articles_in_kind_filter(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Chapter Author",
+        normalized_name="chapter author",
+        primary_domain="academic.example.edu",
+        article_count=1,
+    )
+    canonical_url = "https://academic.example.edu/book/4463/chapter/123456"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Capitalism and the Countryside",
+        source_domain="academic.example.edu",
+        content_kind="article",
+    )
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["articles"][0]["content_kind"] == "article"
+    assert article_page["articles"][0]["url"] == canonical_url
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    assert book_resp.json()["articles"] == []
+
+
+def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Sven Beckert",
+        normalized_name="sven beckert",
+        primary_domain="aeon.co",
+        article_count=1,
+    )
+    canonical_url = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Empire of Cotton",
+        source_domain="penguinrandomhouse.com",
+        content_kind="article",  # legacy pre-classification stored kind
+    )
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    book_page = book_resp.json()
+    assert book_page["returned_count"] == 1
+    assert book_page["articles"][0]["url"] == canonical_url
+    assert book_page["articles"][0]["content_kind"] == "book"
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["returned_count"] == 0
+    assert article_page["articles"] == []
+
 
 
 def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_api_client):
@@ -1583,3 +2512,368 @@ def test_author_upsert_accepts_edge_worker_nullable_fields(author_api_client):
     assert data["article_count"] == 1
     assert data["articles"][0]["source_domain"] == "nullsafe.example"
     assert data["articles"][0]["content_kind"] == "article"
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_merges_feed_base_evidence():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    stale = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.substack.com",
+        feed_url="https://gwern.substack.com/feed",
+        same_as_urls=[],
+        article_count=17,
+    )
+    AuthorArticle.objects.create(
+        author=stale,
+        canonical_url="https://gwern.substack.com/p/example",
+        url_hash="stalehash1",
+        source_domain="gwern.substack.com",
+        title="Cross-post",
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.net",
+        same_as_urls=["https://gwern.net/index", "https://gwern.substack.com/"],
+        article_count=105,
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == [stale.id]
+    assert not AuthorProfile.objects.filter(id=stale.id).exists()
+    assert AuthorArticle.objects.filter(author=winner, url_hash="stalehash1").exists()
+    winner.refresh_from_db()
+    assert winner.article_count == 1
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_never_merges_namesakes():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    namesake = AuthorProfile.objects.create(
+        display_name="John Smith",
+        normalized_name="john smith",
+        primary_domain="johnsmith.example.com",
+        feed_url="https://johnsmith.example.com/feed",
+        same_as_urls=["https://johnsmith.example.com/"],
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="John Smith",
+        normalized_name="john smith",
+        primary_domain="smith-writer.substack.com",
+        same_as_urls=["https://smith-writer.substack.com/", "https://x.com/johnsmithwriter"],
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == []
+    assert AuthorProfile.objects.filter(id=namesake.id).exists()
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_dedupes_shared_articles():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    stale = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.substack.com",
+        personal_website="https://gwern.substack.com/",
+        same_as_urls=[],
+    )
+    AuthorArticle.objects.create(
+        author=stale, canonical_url="https://gwern.net/dup", url_hash="duphash", title="Dup", source_domain="gwern.net"
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.net",
+        same_as_urls=["https://gwern.substack.com/"],
+    )
+    AuthorArticle.objects.create(
+        author=winner, canonical_url="https://gwern.net/dup", url_hash="duphash", title="Dup", source_domain="gwern.net"
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == [stale.id]
+    assert AuthorArticle.objects.filter(url_hash="duphash").count() == 1
+
+
+def test_multi_author_host_namesakes_never_merge_without_person_level_evidence():
+    """Alex review gate: same name + same multi-author host is NOT the same person.
+
+    Two namesakes sharing a host but carrying different personal pages must both
+    survive with their own ids/works; only person-level verifiable evidence
+    (matching stable identity / overlapping verified cross-platform links) may merge.
+    """
+    host = "multiwrtier-outlet.example"
+    # Make the host a multi-author domain: two distinct authors already on it.
+    resolve_or_upsert_author(display_name="Writer One", primary_domain=host)
+    resolve_or_upsert_author(display_name="Writer Two", primary_domain=host)
+    assert is_domain_multi_author(host)
+
+    # First namesake: personal page A.
+    first = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+        same_as_urls=["https://x.com/jordansmitha"],
+    ).author
+
+    # Second namesake: SAME host, different personal page, no shared identity links.
+    second_result = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-b.example",
+    )
+
+    # They MUST stay two people.
+    assert second_result.author.id != first.id
+    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() == 2
+
+    # Each keeps its own works.
+    upsert_author_articles(
+        first,
+        [{"title": "First Essay", "url": f"https://{host}/posts/first-essay"}],
+        acquisition_layer="native_rss",
+    )
+    upsert_author_articles(
+        second_result.author,
+        [{"title": "Second Essay", "url": f"https://{host}/posts/second-essay"}],
+        acquisition_layer="native_rss",
+    )
+    first.refresh_from_db()
+    second_result.author.refresh_from_db()
+    assert first.article_count == 1
+    assert second_result.author.article_count == 1
+    first_urls = {a.canonical_url for a in AuthorArticle.objects.filter(author=first)}
+    second_urls = {a.canonical_url for a in AuthorArticle.objects.filter(author=second_result.author)}
+    assert first_urls.isdisjoint(second_urls)
+
+    # Positive control: same person re-enriched WITH a matching stable identity merges.
+    upsert_author_identity(
+        author=first,
+        domain=host,
+        profile_url=f"https://{host}/authors/jordan-smith-a",
+        profile_slug="jordan-smith-a",
+    )
+    rematch = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+        profile_url=f"https://{host}/authors/jordan-smith-a",
+        profile_slug="jordan-smith-a",
+    )
+    assert rematch.author.id == first.id
+    assert rematch.created is False
+
+    # An already stored cross-platform identity selects the correct namesake.
+    third_merge = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+        same_as_urls=["https://x.com/jordansmitha"],
+    )
+    assert third_merge.author.id == first.id
+    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() == 2
+
+
+def test_multi_author_host_conflicting_personal_pages_keep_both_even_with_slug_absent():
+    """Conflicting personal pages keep two people even when no slug evidence exists at all."""
+    host = "another-multi.example"
+    resolve_or_upsert_author(display_name="Alpha Writer", primary_domain=host)
+    resolve_or_upsert_author(display_name="Beta Writer", primary_domain=host)
+
+    first = resolve_or_upsert_author(
+        display_name="Sam Lee",
+        primary_domain=host,
+        personal_website="https://sam-lee-one.example",
+    ).author
+    second = resolve_or_upsert_author(
+        display_name="Sam Lee",
+        primary_domain=host,
+        personal_website="https://sam-lee-two.example",
+    ).author
+    assert first.id != second.id
+
+
+def test_cold_start_catalog_candidates_bounded_with_many_irrelevant_rows(author_api_client):
+    """Alex review gate: budget before I/O — a limit=1 preview must not scan the whole
+    catalog plus every source record. With many irrelevant rows the response still
+    shortlists correctly and evidence queries touch only shortlisted urls.
+    """
+    feed_source = DiscoverySource.objects.create(
+        feed_url="https://busy-feed.example/feed.xml",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Busy Feed",
+        site_domain="busy-feed.example",
+        discovery_method="daily_feed",
+    )
+    # Many irrelevant rows: generic organization bylines that never become candidates.
+    import hashlib as _hl
+
+    def _make_item(url, title, authors):
+        article = CanonicalArticle.objects.create(
+            url_hash=_hl.sha256(url.encode()).hexdigest()[:64],
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            canonical_url=url,
+            source_domain="busy-feed.example",
+            title=title,
+            authors=[],
+            detected_language="und",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        return CatalogItem(
+            article=article,
+            url_hash=article.url_hash,
+            canonical_url=url,
+            title=title,
+            authors=authors,
+            content_kind=CatalogItem.ContentKind.ARTICLE,
+            source=feed_source,
+            source_name="Busy Feed",
+            source_domain="busy-feed.example",
+        )
+
+    irrelevant_items = []
+    for i in range(300):
+        irrelevant_items.append(
+            _make_item(
+                f"https://busy-feed.example/posts/noise-{i}",
+                f"Noise {i}",
+                [{"name": "Staff Writer", "slug": "staff-writer"}],
+            )
+        )
+    # A few real person-bylined rows: the actual candidates.
+    for i in range(5):
+        irrelevant_items.append(
+            _make_item(
+                f"https://busy-feed.example/posts/real-{i}",
+                f"Real {i}",
+                [{"name": "Dana Reyes", "slug": "dana-reyes"}],
+            )
+        )
+    CatalogItem.objects.bulk_create(irrelevant_items)
+
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["candidates"]) <= 1
+    names = [c["author_name"] for c in data["candidates"]]
+    assert "Staff Writer" not in names
+    if data["candidates"]:
+        assert data["candidates"][0]["author_name"] == "Dana Reyes"
+        assert data["candidates"][0]["distinct_article_count"] == 5
+
+    # Evidence rows belonging ONLY to non-shortlisted urls never affect the response.
+    noise_item = CatalogItem.objects.get(canonical_url="https://busy-feed.example/posts/noise-0")
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=noise_item,
+        source=feed_source,
+        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
+        evidence_url="https://busy-feed.example/feed.xml",
+    )
+    resp2 = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp2.status_code == 200
+    assert len(resp2.json()["candidates"]) <= 1
+
+
+@pytest.mark.parametrize("domain", ["writer.substack.com", "newsletter.example"])
+def test_substack_refresh_keeps_saved_pages_without_reopening_history(author_api_client, domain):
+    author_id = uuid.uuid4()
+    base = f"https://{domain}"
+    payload = {
+        "author_id": str(author_id),
+        "domain": domain,
+        "display_name": "Lee Writer",
+        "feed_url": base + "/feed",
+        "platform": "substack" if domain == "newsletter.example" else "web",
+    }
+
+    def sync(articles):
+        response = author_api_client.post(
+            "/authors/upsert",
+            headers={"X-Worker-Secret": "test-worker-secret-42"},
+            json={**payload, "articles": articles},
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    old = f"https://www.{domain}/p/older-essay"
+    latest = base + "/p/new-essay"
+    other = "https://other.example/removed"
+    sync([{"url": old, "title": "Older Essay"}, {"url": other, "title": "Removed Essay"}])
+    AuthorProfile.objects.filter(pk=author_id).update(next_archive_urls=[base + "/archive?page=2"])
+    assert sync([{"url": latest, "title": "New Essay"}])["article_count"] == 2
+    empty = sync([])
+    assert empty["article_count"] == 2
+    assert not empty["has_more"] and empty["next_cursor"] is None
+    assert CatalogItem.objects.filter(canonical_url=old).exists()
+    assert not CatalogItem.objects.filter(canonical_url=other).exists()
+    author = AuthorProfile.objects.get(pk=author_id)
+    from apps.discovery.registry import get_author_articles_page
+
+    first = get_author_articles_page(author, cursor=0, limit=1)
+    last = get_author_articles_page(author, cursor=1, limit=1)
+    assert first["next_cursor"] == "1" and last["next_cursor"] is None
+    assert {first["articles"][0]["url"], last["articles"][0]["url"]} == {old, latest}
+    author.next_archive_urls = ["https://other.example/archive?page=2"]
+    assert get_author_articles_page(author, cursor=1, limit=1)["has_more"]
+
+
+@pytest.mark.parametrize("domain", ["writer.substack.com", "newsletter.example", "legacy.example"])
+def test_substack_enrichment_reads_only_current_feed_and_requires_byline(domain):
+    from apps.discovery.author_enrichment import fetch_next_author_archive_pages_via_firecrawl
+
+    base = f"https://{domain}"
+    seen = []
+    if domain == "legacy.example":
+        AuthorProfile.objects.create(
+            display_name="Lee Writer", normalized_name="lee writer", primary_domain=domain,
+            next_archive_urls=[base + "/archive?page=3", base + "/api/v1/archive?offset=20"],
+        )
+    if domain == "newsletter.example":
+        author = AuthorProfile.objects.create(
+            display_name="Lee Writer", normalized_name="lee writer", primary_domain=domain
+        )
+        AuthorIdentity.objects.create(author=author, domain=domain, platform="substack")
+
+    def handler(request):
+        seen.append(str(request.url))
+        items = "".join(
+            f"<item><title>Writing about science {index}</title><link>{base}/p/work-{index}</link>"
+            f"{byline}</item>"
+            for index, byline in enumerate(
+                ["<dc:creator>Lee Writer</dc:creator>", "<dc:creator>Guest Author</dc:creator>", ""]
+            )
+        )
+        return httpx.Response(
+            200,
+            text='<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'<channel><title>Essays</title>{items}</channel></rss>',
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        job, result = enrich_author(
+            author_name="Lee Writer", domain=domain, article_url=base + "/p/old",
+            profile_url=base + "/archive", rsshub_base_url="https://rsshub.example",
+            force_refresh=True, http_client=client, firecrawl_client=object(),
+        )
+    assert seen == [base + "/feed"]
+    assert not job.firecrawl_endpoints_used
+    assert [article["url"] for article in result["articles"]] == [base + "/p/work-0"]
+
+    class PaidClient:
+        is_configured = True
+
+    page = fetch_next_author_archive_pages_via_firecrawl(
+        [base + "/archive?page=3", base + "/api/v1/archive?offset=20", "https://writer.substack.com/archive?page=2"],
+        firecrawl_client=PaidClient(),
+    )
+    assert not page["used_firecrawl"]

@@ -12,9 +12,7 @@ import UIKit
 
 private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
     func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
-        Task { @MainActor in
-            LiveServicesManager.captureReliabilityEvent(event, properties: properties)
-        }
+        LiveServicesManager.enqueuePostHogCapture(event: event, properties: properties)
     }
 }
 
@@ -22,10 +20,26 @@ private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
 /// Calling `PostHogSDK.shared.reloadFeatureFlags(_:)` directly inside a `@MainActor` type causes Swift 6 to infer
 /// `@MainActor` isolation on the callback closure and trap with `_dispatch_assert_queue_fail` (`SIGTRAP`).
 private enum PostHogBackgroundCallbackBridge {
-    nonisolated static func reloadFeatureFlags(_ onLoaded: @escaping @MainActor @Sendable () -> Void) {
-        PostHogSDK.shared.reloadFeatureFlags {
-            Task { @MainActor in
-                onLoaded()
+    nonisolated static func reloadFeatureFlags(
+        on queue: DispatchQueue,
+        afterReload: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            PostHogSDK.shared.reloadFeatureFlags {
+                afterReload()
+            }
+        }
+    }
+
+    nonisolated static func identifyAndReloadFeatureFlags(
+        userID: String,
+        on queue: DispatchQueue,
+        afterReload: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            PostHogSDK.shared.identify(userID)
+            PostHogSDK.shared.reloadFeatureFlags {
+                afterReload()
             }
         }
     }
@@ -40,8 +54,21 @@ public enum LiveServicesManager {
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static var featureFlagPayloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
+    private static var cachedPostHogFeatureFlags: [String: FeatureFlagValue] = [:]
+    private static var cachedPostHogFeatureFlagPayloads: [String: Data] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
+
+    /// Thread-safe gate + serial `.default`-QoS queue so `PostHogSDK.shared.capture` NEVER runs
+    /// synchronously on `@MainActor` (User-interactive QoS) and cannot trigger QoS priority inversions
+    /// against PostHog's internal `.default`-QoS storage/flush queues.
+    private nonisolated static let postHogCaptureGate = OSAllocatedUnfairLock<(configured: Bool, enabled: Bool)>(
+        initialState: (false, true)
+    )
+    private nonisolated static let postHogDispatchQueue = DispatchQueue(
+        label: "app.readerpod.telemetry.posthog",
+        qos: .default
+    )
 
     /// Privacy-safe, bounded, monotonic-clock reliability telemetry emitter reusing the existing PostHog SDK.
     /// High-frequency image events use a lower 25% deterministic sample rate and isolated 40/min bucket
@@ -60,17 +87,20 @@ public enum LiveServicesManager {
         )
     )
 
-    static func captureReliabilityEvent(
-        _ event: String,
+    nonisolated static func enqueuePostHogCapture(
+        event: String,
         properties: [String: ReliabilityPropertyValue]
     ) {
-        guard isPostHogConfigured, isTelemetryEnabled else { return }
-        var bridged: [String: Any] = [:]
-        bridged.reserveCapacity(properties.count)
-        for (key, value) in properties {
-            bridged[key] = value.rawFoundationValue
+        postHogDispatchQueue.async {
+            let allowed = postHogCaptureGate.withLock { $0.configured && $0.enabled }
+            guard allowed else { return }
+            var bridged: [String: Any] = [:]
+            bridged.reserveCapacity(properties.count)
+            for (key, value) in properties {
+                bridged[key] = value.rawFoundationValue
+            }
+            PostHogSDK.shared.capture(event, properties: bridged)
         }
-        PostHogSDK.shared.capture(event, properties: bridged)
     }
 
     public enum ProPurchaseError: LocalizedError {
@@ -151,6 +181,116 @@ public enum LiveServicesManager {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
+    struct ProductReadLease: Equatable, Sendable {
+        let subject: String
+        let session: String
+        let generation: UInt64
+    }
+
+    private static var productGeneration: UInt64 = 0
+    private static var productSigningOut = false
+
+    // Pin the SDK-owned user and active session before and after token retrieval.
+    // This is the same first-party lease boundary used by the protected native client.
+    static var productReadLease: ProductReadLease? {
+        guard !productSigningOut, isClerkConfigured, let session = Clerk.shared.session, session.status == .active,
+              session.expireAt > Date(), let user = Clerk.shared.user,
+              session.user?.id == user.id, !user.id.isEmpty, !session.id.isEmpty else { return nil }
+        return .init(subject: user.id, session: session.id, generation: productGeneration)
+    }
+
+    nonisolated static func isFirstPartyAPILocation(_ url: URL) -> Bool {
+        ReaderPodProductRequest(baseURL: apiBaseURL).isAPILocation(url)
+    }
+
+    private static var preparedProductLease: ProductReadLease?
+    private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
+
+    fileprivate static func preparedProductToken() async throws -> String? {
+        guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
+              !token.isEmpty, productReadLease == lease, !Task.isCancelled else { return nil }
+        if preparedProductLease != lease {
+            let task: Task<Void, Error>
+            let id: UUID
+            if let current = productSetup, current.lease == lease {
+                task = current.task
+                id = current.id
+            } else {
+                productSetup?.task.cancel()
+                let client = ReaderPodAPIClient(baseURL: apiBaseURL,
+                    tokenProvider: StaticAuthTokenProvider(token: token), transport: ReaderPodURLSessions.api)
+                id = UUID()
+                task = Task { try await client.initializeProductAccount() }
+                productSetup = (lease, id, task)
+            }
+            defer { if productSetup?.id == id { productSetup = nil } }
+            try await task.value
+            guard productReadLease == lease, !Task.isCancelled else { return nil }
+            preparedProductLease = lease
+        }
+        return token
+    }
+
+    static let productHTTP = ResilientHTTPClient(
+        configuration: .init(maxRetries: 0),
+        transport: ReaderPodURLSessions.api,
+        streamingSession: ReaderPodURLSessions.api
+    )
+
+    static func hasProductAdmission(_ lease: ProductReadLease) -> Bool {
+        productReadLease == lease && preparedProductLease == lease
+    }
+
+    static func requireProductAdmission() async throws -> ProductReadLease {
+        guard let lease = productReadLease else { throw URLError(.userAuthenticationRequired) }
+        if !hasProductAdmission(lease) {
+            do {
+                guard try await preparedProductToken() != nil else { throw URLError(.userAuthenticationRequired) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw URLError(.userAuthenticationRequired)
+            }
+        }
+        guard hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
+        return lease
+    }
+
+    static func signedProductRequest(
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
+    ) async throws -> (URLRequest, ProductReadLease) {
+        let boundary = ReaderPodProductRequest(baseURL: apiBaseURL)
+        guard let lease = productReadLease, expectedLease == nil || expectedLease == lease,
+              boundary.permits(original, purpose: purpose) else { throw URLError(.userAuthenticationRequired) }
+        let token: String?
+        do {
+            token = try await ClerkAuthTokenProvider().bearerToken()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // An initialization/identity refusal is not a product transport error.
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let token, hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
+        return (try boundary.authorize(original, purpose: purpose, with: token), lease)
+    }
+
+    static func dataForProductRead(
+        _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
+    ) async throws -> (Data, URLResponse) {
+        let (request, lease) = try await signedProductRequest(original, purpose: purpose, expectedLease: expectedLease)
+        let result = try await productHTTP.data(for: request)
+        guard hasProductAdmission(lease), result.1.url == request.url, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        if let http = result.1 as? HTTPURLResponse,
+           ReaderPodProductRequest.admissionUnavailable(http, data: result.0) {
+            if preparedProductLease == lease { preparedProductLease = nil }
+            throw URLError(.userAuthenticationRequired)
+        }
+        return result
+    }
+
     public static var isTelemetryEnabled: Bool {
         !UserDefaults.standard.bool(forKey: telemetryOptOutDefaultsKey)
     }
@@ -158,11 +298,16 @@ public enum LiveServicesManager {
     public static func setTelemetryEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(!enabled, forKey: telemetryOptOutDefaultsKey)
         reliabilityTelemetry.setEnabled(enabled)
+        postHogDispatchQueue.async {
+            postHogCaptureGate.withLock { $0.enabled = enabled }
+        }
         guard isPostHogConfigured else { return }
-        if enabled {
-            PostHogSDK.shared.optIn()
-        } else {
-            PostHogSDK.shared.optOut()
+        postHogDispatchQueue.async {
+            if enabled {
+                PostHogSDK.shared.optIn()
+            } else {
+                PostHogSDK.shared.optOut()
+            }
         }
     }
 
@@ -210,6 +355,9 @@ public enum LiveServicesManager {
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
+        postHogDispatchQueue.async {
+            postHogCaptureGate.withLock { $0.enabled = telemetryEnabled }
+        }
 
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
            !clerkKey.isEmpty
@@ -231,6 +379,9 @@ public enum LiveServicesManager {
                 .flatMap { $0.isEmpty ? nil : $0 } ?? "https://us.i.posthog.com"
             let config = PostHogConfig(projectToken: phToken, host: phHost)
             config.errorTrackingConfig.autoCapture = true
+            // Explicit controlled-enum telemetry only (Issue #30): disable swizzled UIViewController
+            // screen autocapture to prevent raw hosting controller names and MainActor PostHog lock waits.
+            config.captureScreenViews = false
             // Session replay stays disabled by default for private reading, newsletters, and Folio (Issue #30).
             #if os(iOS)
             config.sessionReplay = false
@@ -238,25 +389,61 @@ public enum LiveServicesManager {
             config.optOut = !telemetryEnabled
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
+            postHogDispatchQueue.async {
+                postHogCaptureGate.withLock { $0.configured = true }
+            }
+            _ = PostHogSDK.shared.onFeatureFlags { _ in
+                refreshPostHogFeatureFlagCache()
+            }
+            refreshPostHogFeatureFlagCache()
         }
     }
 
     // MARK: - Feature Flags & Remote Kill-Switches
 
     private struct PostHogFeatureFlagProvider: FeatureFlagRemoteProvider {
+        let cachedValues: [String: FeatureFlagValue]
+        let cachedPayloads: [String: Data]
+
         func rawFlagValue(forKey key: String) -> FeatureFlagValue? {
-            FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(key))
+            cachedValues[key]
         }
 
         func rawPayloadData(forKey key: String) -> Data? {
-            let payload = PostHogSDK.shared.getFeatureFlagResult(key, sendFeatureFlagEvent: false)?.payload
-            return FeatureFlagEvaluator.serializePayloadObject(payload)
+            cachedPayloads[key]
+        }
+    }
+
+    /// Refreshes the MainActor feature-flag & payload snapshot on PostHog's serial `.default` queue.
+    /// `PostHogSDK.shared.getFeatureFlag` must never be called synchronously from `@MainActor`:
+    /// it can wait on PostHog's lower-QoS internal state and trip Thread Performance Checker.
+    private nonisolated static func refreshPostHogFeatureFlagCache(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
+        postHogDispatchQueue.async {
+            var resolvedValues: [String: FeatureFlagValue] = [:]
+            var resolvedPayloads: [String: Data] = [:]
+            for flag in ReaderPodFeatureFlag.allCases {
+                if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: false)) {
+                    resolvedValues[flag.rawValue] = value
+                }
+                let payload = PostHogSDK.shared.getFeatureFlagResult(flag.rawValue, sendFeatureFlagEvent: false)?.payload
+                if let data = FeatureFlagEvaluator.serializePayloadObject(payload) {
+                    resolvedPayloads[flag.rawValue] = data
+                }
+            }
+            Task { @MainActor in
+                cachedPostHogFeatureFlags = resolvedValues
+                cachedPostHogFeatureFlagPayloads = resolvedPayloads
+                onLoaded?()
+            }
         }
     }
 
     private static func makeFeatureFlagEvaluator() -> FeatureFlagEvaluator {
         let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
-            ? PostHogFeatureFlagProvider()
+            ? PostHogFeatureFlagProvider(
+                cachedValues: cachedPostHogFeatureFlags,
+                cachedPayloads: cachedPostHogFeatureFlagPayloads
+            )
             : nil
         return FeatureFlagEvaluator(
             provider: provider,
@@ -266,9 +453,18 @@ public enum LiveServicesManager {
     }
 
     /// Evaluates a remote PostHog feature flag / kill-switch with fail-safe local defaults.
-    /// Honors local QA overrides first, then PostHog remote value when configured, then `flag.defaultValue`.
+    /// Honors local QA overrides first, then the latest asynchronously refreshed PostHog snapshot,
+    /// then `flag.defaultValue` while PostHog is unconfigured/offline or its first snapshot is pending.
     public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
-        makeFeatureFlagEvaluator().isEnabled(flag)
+        let enabled = makeFeatureFlagEvaluator().isEnabled(flag)
+        if isPostHogConfigured, cachedPostHogFeatureFlags[flag.rawValue] != nil {
+            postHogDispatchQueue.async {
+                // Preserve PostHog's real usage analytics without synchronously touching its
+                // lower-QoS state from MainActor; the SDK dedupes repeated `$feature_flag_called` events.
+                _ = PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: true)
+            }
+        }
+        return enabled
     }
 
     /// Decodes a remote PostHog JSON feature-flag payload into a strongly typed config model.
@@ -321,17 +517,49 @@ public enum LiveServicesManager {
             onLoaded?()
             return
         }
-        if let onLoaded {
-            PostHogBackgroundCallbackBridge.reloadFeatureFlags(onLoaded)
-        } else {
-            PostHogSDK.shared.reloadFeatureFlags()
+        PostHogBackgroundCallbackBridge.reloadFeatureFlags(on: postHogDispatchQueue) {
+            refreshPostHogFeatureFlagCache(onLoaded: onLoaded)
         }
     }
 
-    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
+    private static let forbiddenLegacyTelemetryKeys: Set<String> = [
+        "url", "raw_url", "canonical_url", "feed_url", "image_url", "avatar_url",
+        "title", "article_title", "body", "content", "markdown", "html",
+        "summary", "excerpt", "quote", "quoted_text", "selection",
+        "note", "note_body", "prompt", "folio_prompt",
+        "email", "sender", "sender_email", "author", "author_name",
+        "token", "authorization", "cookie", "api_key", "password",
+        "error", "error_message", "raw_error", "stack", "stack_trace",
+        "path", "file_path", "query_string"
+    ]
+
+    /// Captures structured privacy-sanitized telemetry into PostHog off MainActor.
+    /// Rejects forbidden keys and raw URLs/emails/tokens/stack traces even on legacy call sites.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
         guard isPostHogConfigured, isTelemetryEnabled else { return }
-        PostHogSDK.shared.capture(event, properties: properties)
+        var sanitized: [String: ReliabilityPropertyValue] = [:]
+        sanitized.reserveCapacity(properties.count)
+        for (key, value) in properties {
+            let lowerKey = key.lowercased()
+            if forbiddenLegacyTelemetryKeys.contains(lowerKey) {
+                continue
+            }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if lowerKey == "reason" || lowerKey == "termination_reason" {
+                    sanitized[key] = .string(ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary(trimmed))
+                } else if ReliabilityPrivacySanitizer.isSafeStringValue(trimmed) {
+                    sanitized[key] = .string(trimmed)
+                }
+            } else if let num = value as? Int {
+                sanitized[key] = .int(num)
+            } else if let dbl = value as? Double, dbl.isFinite {
+                sanitized[key] = .double(dbl)
+            } else if let flag = value as? Bool {
+                sanitized[key] = .bool(flag)
+            }
+        }
+        enqueuePostHogCapture(event: event, properties: sanitized)
     }
 
     /// Captures privacy-sanitized author feed/profile resolution failures into PostHog without leaking raw error text or PII.
@@ -361,8 +589,12 @@ public enum LiveServicesManager {
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
-            PostHogSDK.shared.identify(userID)
-            PostHogSDK.shared.reloadFeatureFlags()
+            PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(
+                userID: userID,
+                on: postHogDispatchQueue
+            ) {
+                refreshPostHogFeatureFlagCache()
+            }
         }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logIn(userID)
@@ -634,6 +866,12 @@ public enum LiveServicesManager {
     }
 
     public static func signOut() async {
+        productSigningOut = true
+        productGeneration &+= 1
+        defer { productSigningOut = false }
+        productSetup?.task.cancel()
+        productSetup = nil
+        preparedProductLease = nil
         configureIfNeeded()
         if isClerkConfigured {
             try? await Clerk.shared.auth.signOut()
@@ -641,7 +879,9 @@ public enum LiveServicesManager {
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
-        PostHogSDK.shared.reset()
+        postHogDispatchQueue.async {
+            PostHogSDK.shared.reset()
+        }
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
@@ -678,7 +918,9 @@ public enum LiveServicesManager {
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
-        PostHogSDK.shared.reset()
+        postHogDispatchQueue.async {
+            PostHogSDK.shared.reset()
+        }
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
@@ -880,6 +1122,6 @@ public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
     public init() {}
 
     public func bearerToken() async throws -> String? {
-        try await Clerk.shared.auth.getToken()
+        try await LiveServicesManager.preparedProductToken()
     }
 }

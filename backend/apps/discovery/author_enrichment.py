@@ -29,27 +29,31 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 from uuid import UUID
 
-import feedparser
 import httpx
-from bs4 import BeautifulSoup
 from django.conf import settings
 from django.db import IntegrityError
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from bs4 import BeautifulSoup
 
 from apps.discovery.models import AuthorEnrichmentJob, AuthorIdentity, PublisherProfile
 from apps.discovery.registry import (
     get_author_registry_payload,
     is_domain_multi_author,
+    is_substack_archive,
+    is_substack_host,
     lookup_author_profile,
     normalize_author_name,
     normalize_domain,
     normalize_identity_url,
     normalize_profile_slug,
     resolve_or_upsert_author,
+    substack_archive_domains,
     upsert_author_articles,
     upsert_author_identity,
 )
@@ -67,6 +71,8 @@ FIRECRAWL_TRIGGER_MIN_ARTICLES = 5
 TARGET_INITIAL_ARTICLES = 20
 MAX_FIRECRAWL_SEARCH_LIMIT = 10
 MAX_ARTICLES_PER_AUTHOR = 40
+# Bound raw feed scanning while allowing filtered noise not to consume eligible work slots.
+MAX_FEED_RAW_ITEMS_SCANNED = 200
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
 MAX_HTML_BYTES = 750_000
 USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)"
@@ -107,6 +113,10 @@ _AUDIO_EXT_RE = re.compile(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", re.IGNORECASE
 _RETAIL_SEARCH_PATH_RE = re.compile(r"(?:^|/)s(?:/ref=[^/]*)?/?$", re.IGNORECASE)
 _RETAIL_SEARCH_QUERY_PARAMS = frozenset({"rh", "k", "field-keywords"})
 _RETAIL_PRODUCT_PATH_RE = re.compile(r"(?:^|/)(?:dp|gp/product)/[^/?#]+", re.IGNORECASE)
+_BOOK_METADATA_CATALOG_PATH_RE = re.compile(r"(?:^|/)(?:book/show|work/editions|works/editions)(?:/|$)", re.IGNORECASE)
+_BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
+_EVENT_NOTICE_TITLE_RE = re.compile(r"^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]", re.IGNORECASE)
+_GENERIC_INFO_OR_EDITIONS_TITLE_RE = re.compile(r"^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$", re.IGNORECASE)
 _PUBLISHER_AUDIO_PATH_RE = re.compile(r"(?:^|/)audio/[^/]+", re.IGNORECASE)
 _PODCAST_SLUG_SUFFIX_RE = re.compile(r"-podcast/?$", re.IGNORECASE)
 _PODCAST_TITLE_SUFFIX_RE = re.compile(r"[-–—|]\s*podcast\s*$", re.IGNORECASE)
@@ -537,6 +547,7 @@ class AuthorAcquisitionResult:
     same_as: list[str] = field(default_factory=list)
     articles: list[dict[str, Any]] = field(default_factory=list)
     is_multi_author_signal: bool = False
+    substack_rss_only: bool = False
     layer_used: str = ""
     firecrawl_endpoints_used: list[str] = field(default_factory=list)
     fetched_page_urls: list[str] = field(default_factory=list)
@@ -549,14 +560,18 @@ class AuthorAcquisitionResult:
         return bool(self.avatar_url.strip())
 
     @property
+    def textual_articles_count(self) -> int:
+        return _count_textual_author_articles(self.articles)
+
+    @property
     def is_sufficient(self) -> bool:
-        return self.has_avatar and len(self.articles) >= MIN_SUFFICIENT_ARTICLES
+        return self.has_avatar and self.textual_articles_count >= MIN_SUFFICIENT_ARTICLES
 
     @property
     def needs_firecrawl_fallback(self) -> bool:
-        return should_trigger_firecrawl_fallback(
+        return not self.substack_rss_only and not is_substack_host(self.domain) and should_trigger_firecrawl_fallback(
             avatar_url=self.avatar_url,
-            articles_count=len(self.articles),
+            articles_count=_count_textual_author_articles(self.articles),
         )
 
 
@@ -815,6 +830,8 @@ def _extract_html_signals(
     requested_author: str = "",
 ) -> dict[str, Any]:
     """Extract JSON-LD, IndieWeb rel='me', author profile URL, avatar hints, and native RSS/Atom links."""
+    from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(html[:MAX_HTML_BYTES], "html.parser")
     norm_requested = normalize_author_name(requested_author)
 
@@ -1019,6 +1036,80 @@ def _extract_entry_cover_image(entry: Any) -> str:
     return str(entry.get("image") or "").strip()
 
 
+def _extract_entry_audio_url(entry: Any, *, feed_url: str) -> str:
+    """Extract a recording enclosure/media attachment from an RSS or Atom entry."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", href, re.IGNORECASE)):
+            return urljoin(feed_url, href)
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("audio/") or medium == "audio"):
+                return urljoin(feed_url, url)
+    return ""
+
+
+def _extract_json_feed_audio_url(item: dict[str, Any], *, feed_url: str) -> str:
+    """Extract a JSON Feed audio attachment without treating event pages as non-media notices."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return ""
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", url, re.IGNORECASE)):
+            return urljoin(feed_url, url)
+    return ""
+
+
+def _entry_has_video_attachment(entry: Any) -> bool:
+    """Detect video enclosures/media attachments in RSS or Atom entries."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", href, re.IGNORECASE)):
+            return True
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("video/") or medium == "video"):
+                return True
+    return False
+
+
+def _json_feed_has_video_attachment(item: dict[str, Any]) -> bool:
+    """Detect JSON Feed video attachments; audio remains the primary podcast signal."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return False
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", url, re.IGNORECASE)):
+            return True
+    return False
+
+
 def _clean_summary_text(raw: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw or "")
     return re.sub(r"\s+", " ", text).strip()[:400]
@@ -1030,6 +1121,7 @@ def parse_feed_payload(
     feed_url: str,
     requested_author: str = "",
     is_author_scoped_feed: bool = False,
+    require_byline: bool = False,
     acquisition_layer: str = "native_rss",
 ) -> dict[str, Any]:
     """Parse RSS 2.0, Atom, or JSON Feed 1.0/1.1 into author metadata + filtered articles."""
@@ -1046,28 +1138,53 @@ def parse_feed_payload(
             feed_authors = data.get("authors") or ([data["author"]] if isinstance(data.get("author"), dict) else [])
             distinct_authors: set[str] = set()
             parsed_articles: list[dict[str, Any]] = []
-            for item in data["items"][:MAX_ARTICLES_PER_AUTHOR]:
+            for item in data["items"][:MAX_FEED_RAW_ITEMS_SCANNED]:
+                if len(parsed_articles) >= MAX_ARTICLES_PER_AUTHOR:
+                    break
                 if not isinstance(item, dict):
                     continue
                 item_url = str(item.get("url") or item.get("external_url") or "").strip()
                 item_title = str(item.get("title") or "").strip()
                 if not item_url or not item_title:
                     continue
+                item_published_at = _parse_feed_datetime(item)
+                item_summary = _clean_summary_text(str(item.get("summary") or item.get("content_text") or ""))
+                absolute_item_url = urljoin(feed_url, item_url)
+                item_audio_url = _extract_json_feed_audio_url(item, feed_url=feed_url)
+                item_kind = classify_firecrawl_content_kind(
+                    absolute_item_url,
+                    title=item_title,
+                    summary=item_summary,
+                    audio_url=item_audio_url,
+                )
+                if not item_audio_url and _json_feed_has_video_attachment(item):
+                    item_kind = "video"
+                if (
+                    _is_retail_bookstore_catalog_url(absolute_item_url)
+                    or _is_chrome_or_boilerplate_title(item_title, url=absolute_item_url, published_at=item_published_at)
+                    or _is_non_media_event_notice(item_title, item_kind)
+                ):
+                    continue
                 item_authors: list[str] = []
                 for a in item.get("authors") or ([item["author"]] if isinstance(item.get("author"), dict) else []):
                     if isinstance(a, dict) and a.get("name"):
                         item_authors.append(normalize_author_name(str(a["name"])))
                 distinct_authors.update(a for a in item_authors if a)
+                if require_byline and (not norm_requested or norm_requested not in item_authors):
+                    continue
                 if norm_requested and not is_author_scoped_feed and item_authors and norm_requested not in item_authors:
                     continue
                 parsed_articles.append(
                     {
                         "title": item_title,
                         "url": urljoin(feed_url, item_url),
-                        "summary": _clean_summary_text(str(item.get("summary") or item.get("content_text") or "")),
-                        "published_at": _parse_feed_datetime(item),
+                        "summary": item_summary,
+                        "published_at": item_published_at,
                         "cover_image_url": str(item.get("image") or item.get("banner_image") or "").strip(),
+                        "content_kind": item_kind,
+                        "audio_url": item_audio_url,
                         "acquisition_layer": acquisition_layer,
+                        "evidence_url": feed_url,
                     }
                 )
             multi_author_feed = len(distinct_authors) >= 2 and not is_author_scoped_feed
@@ -1089,6 +1206,8 @@ def parse_feed_payload(
             }
 
     # RSS / Atom via feedparser
+    import feedparser
+
     parsed = feedparser.parse(raw_body)
     feed_meta = parsed.get("feed") or {}
     entries = parsed.get("entries") or []
@@ -1107,36 +1226,58 @@ def parse_feed_payload(
     multi_author_feed = len(entry_author_names) >= 2 and not is_author_scoped_feed
 
     articles: list[dict[str, Any]] = []
-    for entry in entries:
+    for entry in entries[:MAX_FEED_RAW_ITEMS_SCANNED]:
         if len(articles) >= MAX_ARTICLES_PER_AUTHOR:
             break
         link = str(entry.get("link") or "").strip()
         title = str(entry.get("title") or "").strip()
         if not link or not title:
             continue
+        published_at = _parse_feed_datetime(entry)
+        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
+        absolute_link = urljoin(feed_url, link)
+        entry_audio_url = _extract_entry_audio_url(entry, feed_url=feed_url)
+        entry_kind = classify_firecrawl_content_kind(
+            absolute_link,
+            title=title,
+            summary=summary,
+            audio_url=entry_audio_url,
+        )
+        if not entry_audio_url and _entry_has_video_attachment(entry):
+            entry_kind = "video"
+        if (
+            _is_retail_bookstore_catalog_url(absolute_link)
+            or _is_chrome_or_boilerplate_title(title, url=absolute_link, published_at=published_at)
+            or _is_non_media_event_notice(title, entry_kind)
+        ):
+            continue
 
         # Multi-author feed isolation: never attribute another writer's article to requested_author!
-        if norm_requested and not is_author_scoped_feed:
+        if require_byline or (norm_requested and not is_author_scoped_feed):
             e_authors: set[str] = set()
             if entry.get("author"):
                 e_authors.add(normalize_author_name(str(entry.get("author"))))
             for a in entry.get("authors") or []:
                 if isinstance(a, dict) and a.get("name"):
                     e_authors.add(normalize_author_name(str(a["name"])))
+            if require_byline and (not norm_requested or norm_requested not in e_authors):
+                continue
             if e_authors and norm_requested not in e_authors:
                 continue
             if multi_author_feed and not e_authors:
                 continue
 
-        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
         articles.append(
             {
                 "title": title,
-                "url": urljoin(feed_url, link),
+                "url": absolute_link,
                 "summary": summary,
-                "published_at": _parse_feed_datetime(entry),
+                "published_at": published_at,
                 "cover_image_url": _extract_entry_cover_image(entry),
+                "content_kind": entry_kind,
+                "audio_url": entry_audio_url,
                 "acquisition_layer": acquisition_layer,
+                "evidence_url": feed_url,
             }
         )
 
@@ -1179,6 +1320,28 @@ def _dedupe_article_dicts(articles: list[dict[str, Any]]) -> list[dict[str, Any]
     return deduped
 
 
+def _read_substack_feed(client: httpx.Client, result: AuthorAcquisitionResult) -> AuthorAcquisitionResult:
+    """Read one publication feed, never a profile, archive, or pagination link."""
+    result.substack_rss_only = True
+    result.layer_used = "native_rss"
+    if result.domain == "substack.com":  # A platform profile is not a publication.
+        return result
+    result.feed_url = f"https://{result.domain}/feed"
+    response = _safe_http_get(client, result.feed_url)
+    if response is None:
+        return result
+    feed = parse_feed_payload(
+        response.text, feed_url=str(response.url), requested_author=result.display_name, require_byline=True
+    )
+    result.articles = _dedupe_article_dicts(feed["articles"])
+    result.is_multi_author_signal |= feed["is_multi_author_feed"]
+    if not result.is_multi_author_signal:
+        result.avatar_url = feed["avatar_url"]
+        result.avatar_source = feed["avatar_source"]
+        result.bio = feed["bio"]
+    return result
+
+
 def run_layer1_rsshub_and_native(
     *,
     author_name: str = "",
@@ -1188,6 +1351,7 @@ def run_layer1_rsshub_and_native(
     rsshub_base_url: str | None = None,
     radar_rules: dict[str, Any] | None = None,
     http_client: httpx.Client | None = None,
+    substack_rss_only: bool = False,
 ) -> AuthorAcquisitionResult:
     """Layer 1: RSSHub + RSSHub Radar + Native RSS/Atom/JSON Feed discovery."""
     norm_domain = normalize_domain(domain or profile_url or article_url)
@@ -1209,12 +1373,18 @@ def run_layer1_rsshub_and_native(
     client = http_client or httpx.Client(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
 
     try:
+        if substack_rss_only or is_substack_host(norm_domain) or AuthorIdentity.objects.filter(
+            domain=norm_domain, platform="substack"
+        ).exists():
+            return _read_substack_feed(client, result)
         discovered_feeds: list[tuple[str, bool, str]] = []  # (feed_url, is_author_scoped, layer)
 
         # 1A. Extract HTML signals from article_url / profile_url / personal-site homepage
-        if article_url:
+        if article_url and not is_substack_host(article_url):
             resp = _safe_http_get(client, article_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
@@ -1236,9 +1406,11 @@ def run_layer1_rsshub_and_native(
                     discovered_feeds.append((f_url, not result.is_multi_author_signal, "native_rss"))
 
         # Fetch author profile page when discovered or supplied
-        if result.profile_url:
+        if result.profile_url and not is_substack_host(result.profile_url):
             resp = _safe_http_get(client, result.profile_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
@@ -1265,6 +1437,8 @@ def run_layer1_rsshub_and_native(
             homepage_url = f"https://{norm_domain}/"
             resp = _safe_http_get(client, homepage_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["is_multi_author"]:
                     result.is_multi_author_signal = True
@@ -1347,9 +1521,10 @@ def run_layer1_rsshub_and_native(
             resp = _safe_http_get(client, f_url, allow_configured_base=is_rsshub)
             if resp is None or not resp.text.strip():
                 continue
+            final_feed_url = str(resp.url)
             parsed_feed = parse_feed_payload(
                 resp.text,
-                feed_url=f_url,
+                feed_url=final_feed_url,
                 requested_author=result.display_name or author_name,
                 is_author_scoped_feed=is_scoped,
                 acquisition_layer=layer_label,
@@ -1447,9 +1622,13 @@ def classify_firecrawl_content_kind(
     if _PODCAST_TITLE_SUFFIX_RE.search((title or "").strip()):
         return "podcast"
 
-    combined = f"{title} {summary}"
-    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", combined, re.IGNORECASE):
+    # Episode wording is strong evidence only in the title. Summaries often mention an
+    # adjacent podcast episode while linking an ordinary written essay.
+    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", title or "", re.IGNORECASE):
         return "podcast"
+
+    if _is_publisher_book_product_url(url):
+        return "book"
 
     return "article"
 
@@ -1470,7 +1649,8 @@ def _sort_archive_pagination_urls(urls: list[str]) -> list[str]:
         p = _extract_page_num_from_url(u)
         return (0, p) if p is not None else (1, 0)
 
-    return sorted(urls, key=sort_key)
+    retired = substack_archive_domains(urls)
+    return sorted((url for url in urls if normalize_domain(url) not in retired), key=sort_key)
 
 
 def _extract_date_from_url_or_text(url: str, text: str) -> str | None:
@@ -1619,12 +1799,46 @@ def _is_static_asset_or_document_url(url: str) -> bool:
     return bool(decoded_path and _STATIC_ASSET_EXT_RE.search(decoded_path))
 
 
+def _is_book_metadata_catalog_url(url: str) -> bool:
+    """Reject bibliographic metadata/edition/scanned-object pages as editorial works."""
+    parsed = urlsplit(url)
+    path = (parsed.path or "").strip().rstrip("/")
+    if not path:
+        return False
+    if _BOOK_METADATA_CATALOG_PATH_RE.search(path):
+        return True
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    return (host == "archive.org" or host.endswith(".archive.org")) and bool(re.match(r"^/details/[^/]+", path, re.IGNORECASE))
+
+
+def _is_publisher_book_product_url(url: str) -> bool:
+    """Identify canonical publisher book-product pages without treating chapters as books."""
+    segments = [segment for segment in (urlsplit(url).path or "").split("/") if segment]
+    for index in range(len(segments) - 1):
+        if not re.fullmatch(r"books?", segments[index], re.IGNORECASE):
+            continue
+        if not re.fullmatch(r"\d{5,}", segments[index + 1]):
+            continue
+        remainder = segments[index + 2 :]
+        if not remainder:
+            return True
+        # Canonical publisher product pages usually have exactly one title slug after the numeric id.
+        # Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+        # fail conservative rather than excluding real textual works from the article target.
+        if len(remainder) > 1:
+            return False
+        return remainder[0].lower() not in _BOOK_EDITORIAL_CONTINUATION_SEGMENTS
+    return False
+
+
 def _is_retail_bookstore_catalog_url(url: str) -> bool:
     """Reject retail bookstore search/product catalog URLs via URL structure (ZERO domain lists)."""
     parsed = urlsplit(url)
     path = (parsed.path or "").strip()
     if not path:
         return False
+    if _is_book_metadata_catalog_url(url):
+        return True
     if _RETAIL_PRODUCT_PATH_RE.search(path):
         return True
     if _RETAIL_SEARCH_PATH_RE.search(path):
@@ -1698,6 +1912,7 @@ def _is_chrome_or_boilerplate_title(
     lower = normalized.lower()
     if (
         lower in _NON_ARTICLE_TITLES
+        or bool(_GENERIC_INFO_OR_EDITIONS_TITLE_RE.match(normalized))
         or "| contributor" in lower
         or bool(re.search(r"\bcontributors?\s+index\b", lower))
         or bool(_PAGINATION_LABEL_RE.match(normalized))
@@ -1781,6 +1996,46 @@ def _is_taxonomy_or_category_title(title: str) -> bool:
     return False
 
 
+def _is_non_media_event_notice(title: str, content_kind: str) -> bool:
+    """Event announcements are notices, not readable author works; recordings remain media works."""
+    return content_kind not in {"book", "podcast", "video", "x_article"} and bool(_EVENT_NOTICE_TITLE_RE.search(title or ""))
+
+
+def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
+    textual_count = 0
+    for article in articles:
+        title = str(article.get("title") or "")
+        url = str(article.get("url") or "")
+        published_at = str(article.get("published_at") or "") or None
+        raw_kind = str(article.get("content_kind") or "").strip().lower()
+        if raw_kind in {"book", "podcast", "video"}:
+            continue
+        if raw_kind in {"newsletter", "x_article"}:
+            kind = raw_kind
+        else:
+            kind = classify_firecrawl_content_kind(
+                str(article.get("url") or ""),
+                title=str(article.get("title") or ""),
+                summary=str(article.get("summary") or ""),
+                audio_url=str(article.get("audio_url") or ""),
+            )
+        if kind == "x_article":
+            parsed = urlsplit(str(article.get("url") or ""))
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            structural_x_article = host in {"x.com", "twitter.com"} and bool(re.match(r"^/[^/]+/article/", parsed.path or "", re.IGNORECASE))
+            if article.get("x_article_verified") is not True and not structural_x_article:
+                continue
+        if kind in {"article", "newsletter", "x_article"}:
+            if (
+                _is_retail_bookstore_catalog_url(url)
+                or _is_chrome_or_boilerplate_title(title, url=url, published_at=published_at)
+                or _is_non_media_event_notice(title, kind)
+            ):
+                continue
+            textual_count += 1
+    return textual_count
+
+
 def _has_genuine_article_work_signal(
     *,
     url: str,
@@ -1792,7 +2047,7 @@ def _has_genuine_article_work_signal(
     """Require at least one genuine article/work signal on scraped multi-author archive pages."""
     if published_at:
         return True
-    if content_kind in {"podcast", "video", "x_article"}:
+    if content_kind in {"book", "podcast", "video", "x_article"}:
         return True
 
     has_dated_path = _has_dated_article_url(url)
@@ -2053,6 +2308,8 @@ def parse_firecrawl_archive_markdown_and_links(
 
         audio_url = abs_href if _AUDIO_EXT_RE.search(abs_href) else ""
         content_kind = classify_firecrawl_content_kind(abs_href, title=title, audio_url=audio_url)
+        if _is_non_media_event_notice(title, content_kind):
+            continue
         if content_kind not in {"podcast", "video", "x_article"} and (
             _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path)
             or _is_undated_department_research_area_url(abs_href, published_at=published_at)
@@ -2164,6 +2421,8 @@ class FirecrawlCloudAuthorClient:
             raise ValueError(
                 "FirecrawlCloudAuthorClient strictly requires https://api.firecrawl.dev/v2 or Cloudflare AI Gateway (Firecrawl Local prohibited)."
             )
+        if host == "api.firecrawl.dev" and not parsed.path.rstrip("/").startswith("/v2"):
+            raise ValueError("Firecrawl Cloud base URL must use /v2; Firecrawl v1 returns HTTP 410 after shutdown.")
         self.api_key = _get_firecrawl_api_key(api_key)
         self.cf_aig_token = _get_cf_aig_setting(
             cf_aig_token,
@@ -2232,17 +2491,19 @@ class FirecrawlCloudAuthorClient:
             "User-Agent": USER_AGENT,
         }
 
-    def _request_json(
+    def _request_json_details(
         self,
         method: str,
         path: str,
         *,
         payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any] | None, int, str | None]:
         if not self.is_configured:
-            return None
+            return None, 0, "unconfigured"
+        effective_timeout = timeout or self.timeout
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.timeout)
+        client = self._client or httpx.Client(timeout=effective_timeout)
         try:
             url = f"{self.base_url}/{path.lstrip('/')}"
             resp = client.request(
@@ -2250,19 +2511,51 @@ class FirecrawlCloudAuthorClient:
                 url,
                 headers=self._headers(),
                 json=payload,
-                timeout=self.timeout,
+                timeout=effective_timeout,
             )
             if 200 <= resp.status_code < 300:
                 data = resp.json()
-                return data if isinstance(data, dict) else None
+                if isinstance(data, dict):
+                    return data, resp.status_code, None
+                return None, resp.status_code, "invalid_json_response"
             logger.warning("Firecrawl Cloud v2 %s %s returned HTTP %s", method, path, resp.status_code)
-            return None
+            return None, resp.status_code, f"http_{resp.status_code}"
+        except httpx.TimeoutException as exc:
+            logger.warning("Firecrawl Cloud v2 %s %s timed out: %s", method, path, exc)
+            return None, 0, "timeout"
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Firecrawl Cloud v2 %s %s failed: %s", method, path, exc)
-            return None
+            return None, 0, "request_failed"
         finally:
             if owns_client:
                 client.close()
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        data, _status, _error = self._request_json_details(method, path, payload=payload)
+        return data
+
+    def scrape(
+        self,
+        url: str,
+        *,
+        formats: list[Any] | None = None,
+        only_main_content: bool = True,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any] | None, int, str | None]:
+        """Generic Firecrawl Cloud `/v2/scrape` call shared by non-author extraction fallbacks."""
+        safe_url = assert_safe_public_url(url)
+        body: dict[str, Any] = {
+            "url": safe_url,
+            "formats": formats or ["markdown", "html"],
+            "onlyMainContent": only_main_content,
+        }
+        return self._request_json_details("POST", "/scrape", payload=body, timeout=timeout)
 
     def search(
         self,
@@ -2360,18 +2653,19 @@ class FirecrawlCloudAuthorClient:
                 }
             )
         if include_change_tracking:
-            formats.append("changeTracking")
+            formats.append(
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    **({"tag": monitor_tag} if monitor_tag else {}),
+                }
+            )
 
         body: dict[str, Any] = {
             "url": safe_url,
             "formats": formats,
             "onlyMainContent": True,
         }
-        if include_change_tracking:
-            body["changeTrackingOptions"] = {
-                "modes": ["git-diff", "json"],
-                **({"tag": monitor_tag} if monitor_tag else {}),
-            }
         return self._request_json("POST", "/scrape", payload=body)
 
     def map_urls(
@@ -2530,11 +2824,14 @@ class FirecrawlCloudAuthorClient:
             "provider": "firecrawl_cloud_monitor",
             "endpoint": f"{FIRECRAWL_CLOUD_API_BASE}/scrape",
             "url": target_url,
-            "formats": ["markdown", "changeTracking"],
-            "changeTrackingOptions": {
-                "modes": ["git-diff", "json"],
-                "tag": tag[:128],
-            },
+            "formats": [
+                "markdown",
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    "tag": tag[:128],
+                },
+            ],
             "schedule_hint": "daily",
         }
         if webhook_url.strip():
@@ -2658,6 +2955,7 @@ def _merge_firecrawl_structured(
         if (
             url.startswith(("http://", "https://"))
             and title
+            and not is_substack_host(url)
             and not _is_chrome_or_helpdesk_host(url)
             and not _is_static_asset_or_document_url(url)
             and not _is_retail_bookstore_catalog_url(url)
@@ -2673,6 +2971,8 @@ def _merge_firecrawl_structured(
                 summary=str(raw_art.get("summary") or ""),
                 audio_url=audio_url,
             )
+            if _is_non_media_event_notice(title, content_kind):
+                continue
             art_path = urlsplit(url).path.rstrip("/")
             if content_kind not in {"podcast", "video", "x_article"} and (
                 not art_path
@@ -2736,7 +3036,10 @@ def fetch_next_author_archive_pages_via_firecrawl(
     unseen_targets: list[str] = []
     seen_targets: set[str] = set()
     skipped = 0
+    retired = substack_archive_domains(archive_urls)
     for raw_u in archive_urls:
+        if normalize_domain(raw_u) in retired:
+            continue
         canon = canonicalize_firecrawl_url(raw_u)
         if not canon or canon in seen_targets:
             continue
@@ -2786,7 +3089,7 @@ def fetch_next_author_archive_pages_via_firecrawl(
             if not isinstance(art, dict):
                 continue
             c_art = canonicalize_firecrawl_url(str(art.get("url") or ""))
-            if not c_art or c_art in seen_articles:
+            if not c_art or is_substack_host(c_art) or c_art in seen_articles:
                 continue
             seen_articles.add(c_art)
             new_articles.append(art)
@@ -2818,6 +3121,8 @@ def run_layer2_firecrawl(
     firecrawl_client: FirecrawlCloudAuthorClient | None = None,
 ) -> AuthorAcquisitionResult:
     """Layer 2: Firecrawl Cloud v2 Strategy A fallback invoked ONLY when avatar missing OR < 5 works."""
+    if layer1.substack_rss_only or is_substack_host(layer1.domain or domain):
+        return layer1
     client = firecrawl_client or FirecrawlCloudAuthorClient()
     fetched_ledger = {
         canonicalize_firecrawl_url(u)
@@ -2882,7 +3187,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if initial_scrape_target:
+    if initial_scrape_target and not is_substack_archive(initial_scrape_target):
         c_init = canonicalize_firecrawl_url(initial_scrape_target)
         if c_init and c_init not in fetched_ledger:
             scrape_resp = client.scrape_author(
@@ -2912,7 +3217,7 @@ def run_layer2_firecrawl(
     if (
         not skip_cross_web_search
         and effective_name
-        and (not merged.avatar_url or len(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
+        and (not merged.avatar_url or _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
     ):
         search_resp = client.search(
             query=f'"{effective_name}"',
@@ -2938,7 +3243,8 @@ def run_layer2_firecrawl(
                 if not r_url.startswith(("http://", "https://")):
                     continue
                 if (
-                    _is_chrome_or_helpdesk_host(r_url)
+                    is_substack_host(r_url)
+                    or _is_chrome_or_helpdesk_host(r_url)
                     or _is_static_asset_or_document_url(r_url)
                     or _is_retail_bookstore_catalog_url(r_url)
                 ):
@@ -2974,6 +3280,8 @@ def run_layer2_firecrawl(
                     summary=r_summary,
                     audio_url=audio_url,
                 )
+                if _is_non_media_event_notice(r_title, content_kind):
+                    continue
                 if content_kind not in {"podcast", "video", "x_article"} and (
                     _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path)
                     or _is_undated_department_research_area_url(r_url, published_at=r_published)
@@ -3040,7 +3348,7 @@ def run_layer2_firecrawl(
                     merged.profile_slug = best_profile_slug
 
     # 2C. Scrape newly discovered profile_url FIRST via 1-credit `/v2/scrape` (`markdown`+`links`)
-    if merged.profile_url:
+    if merged.profile_url and not is_substack_archive(merged.profile_url):
         c_prof = canonicalize_firecrawl_url(merged.profile_url)
         if c_prof and c_prof not in fetched_ledger:
             scrape_resp = client.scrape_author(
@@ -3072,7 +3380,7 @@ def run_layer2_firecrawl(
 
     # Supplement with cross-web search results (filtering out unattributed same-domain mentions
     # on domains whose authoritative profile page was already scraped)
-    if buffered_search_articles and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if buffered_search_articles and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         norm_target = normalize_author_name(effective_name)
         filtered_cross_web: list[dict[str, Any]] = []
         for art in buffered_search_articles:
@@ -3091,7 +3399,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if map_base and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if map_base and not is_substack_archive(map_base) and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         if not merged.next_archive_urls:
             mapped_urls = client.map_urls(map_base, search=effective_name, limit=15)
             endpoints_used.append("map")
@@ -3255,6 +3563,8 @@ def enrich_author(
             rsshub_base_url=rsshub_base_url,
             radar_rules=radar_rules,
             http_client=http_client,
+            substack_rss_only=existing_author is not None
+            and norm_domain in substack_archive_domains(existing_author.next_archive_urls or []),
         )
 
         # Layer 2: Firecrawl Cloud v2 fallback ONLY when Layer 1 has missing avatar OR < 5 works
@@ -3286,7 +3596,7 @@ def enrich_author(
         elif final_result.has_avatar or final_result.articles or final_result.bio or final_result.feed_url:
             job_status = (
                 AuthorEnrichmentJob.Status.PARTIAL
-                if fc_unconfigured or len(final_result.articles) < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
+                if fc_unconfigured or final_result.textual_articles_count < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
                 else AuthorEnrichmentJob.Status.COMPLETED
             )
             profile_status = "partial" if job_status == AuthorEnrichmentJob.Status.PARTIAL else "ready"
@@ -3307,6 +3617,7 @@ def enrich_author(
             personal_website=final_result.personal_website,
             profile_url=final_result.profile_url,
             profile_slug=final_result.profile_slug,
+            platform="substack" if final_result.substack_rss_only else "web",
             rsshub_route=final_result.rsshub_route,
             same_as_urls=final_result.same_as,
             bio=final_result.bio,
@@ -3328,6 +3639,7 @@ def enrich_author(
                     domain=norm_domain,
                     profile_url=final_result.profile_url,
                     profile_slug=final_result.profile_slug,
+                    platform="substack" if final_result.substack_rss_only else "web",
                     rsshub_route=final_result.rsshub_route,
                     feed_url=final_result.feed_url,
                     verified_at=completed_ts,
@@ -3339,6 +3651,7 @@ def enrich_author(
             author,
             final_result.articles,
             acquisition_layer="firecrawl" if "firecrawl" in (final_result.layer_used or "") else (final_result.layer_used or "rsshub"),
+            reconcile_snapshot=False,
         )
 
         job.author = author

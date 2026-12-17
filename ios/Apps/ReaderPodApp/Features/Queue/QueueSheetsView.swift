@@ -143,9 +143,8 @@ struct ImportLibrarySheet: View {
                         }
                     }
                     do {
-                        let entries = try await FileImportService.importFileAsync(at: url)
+                        let summary = try await store.importSelectedFile(at: url)
                         guard !Task.isCancelled else { return }
-                        let summary = store.importParsedEntries(entries)
                         if summary.totalAdded == 0 {
                             importAlertTitle = "Nothing Imported"
                             importAlertMessage = "No new articles, highlights, or feeds were found in this file."

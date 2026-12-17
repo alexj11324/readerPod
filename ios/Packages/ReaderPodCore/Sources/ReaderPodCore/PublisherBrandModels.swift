@@ -286,6 +286,8 @@ public enum EditorialMastheadPolicy {
                 return "x.com"
             case .youtube:
                 return "youtube.com"
+            case .pdf, .epub:
+                return ""
             case .podcast, .web:
                 break
             }
@@ -316,7 +318,7 @@ public enum EditorialMastheadPolicy {
     ) -> Bool {
         if let sourceType {
             switch sourceType {
-            case .xPost, .xArticle:
+            case .xPost, .xArticle, .pdf, .epub:
                 return true
             case .podcast:
                 let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
@@ -329,7 +331,11 @@ public enum EditorialMastheadPolicy {
         }
         let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !host.isEmpty else { return true }
-        if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
+        if host == "podcasts.apple.com"
+            || host == "open.spotify.com"
+            || host == "podcasts.beehiiv.com"
+            || host == "apple.news"
+            || host.hasSuffix(".apple.news") {
             return true
         }
         for root in rollupUnsafeSubdomainRoots where host.hasSuffix(".\(root)") {

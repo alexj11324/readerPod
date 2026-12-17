@@ -5,8 +5,8 @@ info:
   description: >
     Django Ninja OpenAPI 3.1 contract for feature 002-discover-and-cold-start.
     Authenticated via Clerk Bearer JWTs (ADR 0003), with optional anonymous access
-    to the Zone A cold-start feed. Backed by PlanetScale for Postgres (pgvector)
-    and Cloudflare Containers/Workers/KV. Enforces Section-based Editorial Layout,
+    to the Zone A cold-start feed. Backed by PlanetScale for Postgres bounded SQL
+    indexes and Cloudflare Containers/Workers/KV. Enforces Section-based Editorial Layout,
     truthful recommendation reason labels, privacy-respecting trending aggregation,
     "Not Interested" suppression, and personalization reset controls.
 servers:
@@ -29,6 +29,16 @@ paths:
         - clerkBearerAuth: []
         - {}
       parameters:
+        - name: X-ReaderPod-Discover-Scan
+          in: header
+          required: false
+          description: >
+            For authenticated readers, send start to opt in, then echo the previous
+            opaque next_cursor under identical filters to inspect one more preview
+            cohort. Never perform additional synchronous calls to fill the initial page.
+          schema:
+            type: string
+            pattern: '^(start|home\.1\.[0-9a-f]{24}\.[1-9][0-9]{0,14})$'
         - name: preferred_lang
           in: query
           required: false
@@ -44,6 +54,13 @@ paths:
             minimum: 4
             maximum: 20
             default: 10
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Populated Discover sections with truthful recommendation reasons
@@ -51,8 +68,65 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverFeedResponse'
+        '400':
+          description: Invalid or changed selection. Discard the cursor and explicitly refresh.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, message]
+                properties:
+                  code:
+                    const: invalid_cursor
+                  message:
+                    type: string
+        '503':
+          description: Selection cannot be confirmed. Do not treat as an empty edition or reuse an older response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code:
+                    const: discover_selection_unavailable
         '500':
           description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+
+  /discover/catalog/upsert-batch:
+    post:
+      operationId: upsertDiscoverCatalogBatch
+      summary: Authenticated Edge Worker -> PostgreSQL idempotent catalog replication batch
+      description: >
+        Internal service-to-service endpoint used by the Cloudflare Discover pipeline.
+        PostgreSQL is the authoritative long-term searchable Zone A catalog while the
+        Edge R2 catalog is only a bounded serving snapshot. Batches are idempotently
+        keyed by canonical URL hash, limited to 100 items, preserve historical rows,
+        and never erase previously recovered truthful metadata with sparse incomplete snapshots.
+      security:
+        - workerSecretAuth: []
+        - clerkBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverCatalogSyncBatch'
+      responses:
+        '200':
+          description: Catalog batch upserted idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverCatalogSyncResponse'
+        '400':
+          description: Invalid or oversized batch
           content:
             application/json:
               schema:
@@ -89,6 +163,13 @@ paths:
             minimum: 1
             maximum: 50
             default: 20
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Paginated cards for the requested section
@@ -96,12 +177,69 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverSectionPageResponse'
+        '400':
+          description: Invalid or changed selection. Discard the cursor and explicitly refresh.
+        '401':
+          description: Invalid authentication. Do not display another selection.
+        '403':
+          description: Access denied. Do not display another selection.
+        '503':
+          description: Cannot verify this selection. Do not advance, reset to guest or report success.
         '404':
           description: Unknown or unavailable section key
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+
+  /discover/related:
+    get:
+      operationId: getDiscoverRelated
+      summary: Fetch long-term-catalog "More Like This" recommendations for a public anchor article
+      description: >
+        Returns related Zone A catalog cards using bounded SQL recall plus PostgreSQL/TIN BM25
+        lexical recall across the authoritative long-term catalog. Canonical URL anchors are the
+        stable client-facing form used by the Edge hybrid path; database UUID anchors remain
+        supported for internal callers.
+      security:
+        - clerkBearerAuth: []
+        - {}
+      parameters:
+        - name: article_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: url
+          in: query
+          required: false
+          description: Canonical/public article URL used to resolve the anchor by URL hash
+          schema:
+            type: string
+            format: uri
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 6
+      responses:
+        '200':
+          description: Related cards from the authoritative PostgreSQL catalog, or an empty result when the anchor is unknown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverRelatedResponse'
+        '401':
+          description: Invalid authentication. Do not use unverified substitutes.
+        '403':
+          description: Access denied. Do not use unverified substitutes.
+        '503':
+          description: Selection unavailable because permission or private read status is unknown.
 
   /discover/feedback:
     post:
@@ -190,7 +328,7 @@ paths:
   /discover/preferences/reset:
     post:
       operationId: resetDiscoverPersonalization
-      summary: Clear personalization history, interest embedding, and/or "Not Interested" dismissals
+      summary: Clear personalization history and/or "Not Interested" dismissals
       parameters:
         - name: Idempotency-Key
           in: header
@@ -223,6 +361,114 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/signals:
+    post:
+      operationId: recordDiscoverUrlSignal
+      summary: Replicate an Edge Discover open/save/feedback interaction by canonical URL
+      description: >
+        Authenticated user interaction replication endpoint used by the Cloudflare Edge gateway.
+        The Edge serving layer stores low-latency interaction state in R2, while PostgreSQL remains
+        the authoritative long-term personalization store. The backend resolves item_url to the
+        canonical Zone A catalog item, records positive open/save/thumbs_up activity as deduplicated
+        engagement evidence, records thumbs_down/dismiss as immediate article suppression, and undo_not_interested as idempotent article restoration.
+        user_id in the payload is ignored; the authenticated Bearer/worker-forwarded identity is authoritative.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverUrlSignalRequest'
+      responses:
+        '202':
+          description: Signal accepted or ignored idempotently when the canonical catalog item is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverUrlSignalResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/reading-events:
+    post:
+      operationId: recordPublishedReadingEvent
+      summary: Record measured reading of a currently authorized, unsaved public article
+      description: >
+        Never infer completion from an open, glimpse, layout or seek. Require foreground reading
+        and evidence of completion before using completion. A visible card id is not a database key.
+        Saved work uses the separate revisioned library status contract. This command does not save a story.
+        The server verifies the current review, rights, and a fresh, same-address, full public body.
+        Missing, partial or revoked proof cannot certify an event; permission to show metadata
+        is not permission to display article text. This receipt contains no body or display grant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [item_url, event_type, dwell_seconds]
+              dependentRequired:
+                session_id: [occurred_at]
+                occurred_at: [session_id]
+              properties:
+                item_url:
+                  type: string
+                  format: uri
+                  maxLength: 2048
+                  description: Exact canonical URL emitted on the live card. Not fetched externally.
+                event_type:
+                  type: string
+                  enum: [valid_read, completion]
+                dwell_seconds:
+                  type: integer
+                  minimum: 15
+                  maximum: 86400
+                session_id:
+                  type: string
+                  format: uuid
+                  pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+                  description: Fresh lowercase v4 UUID per measured visit; reuse only for an exact retry.
+                occurred_at:
+                  type: string
+                  format: date-time
+                  pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$'
+                  description: UTC observation time, never future or retry time. Legacy omitted pairs are not history.
+      responses:
+        '202':
+          description: >
+            Confirmed or already recorded for this account and event type. For a measured
+            visit require the matching session_id in addition to accepted and event_type.
+            A legacy receipt without it cannot acknowledge a pending visit.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [accepted, event_type]
+                properties:
+                  accepted:
+                    type: boolean
+                    enum: [true]
+                  event_type:
+                    type: string
+                    enum: [valid_read, completion]
+                  session_id:
+                    type: string
+                    format: uuid
+                    description: Echoed only after durable private acknowledgement of the exact session.
+        '401':
+          description: Authentication required
+        '409':
+          description: Event not accepted. Reconcile current access and saved state. Do not blindly retry.
+        '422':
+          description: Invalid measurement
+        '503':
+          description: Current proof or positive acknowledgement is unavailable
 
   /discover/events:
     post:
@@ -273,6 +519,11 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Clerk-issued JWT verified via Clerk JWKS (ADR 0003)
+    workerSecretAuth:
+      type: apiKey
+      in: header
+      name: X-Worker-Secret
+      description: Cloudflare Worker service-to-service shared secret for internal replication endpoints
 
   schemas:
     DiscoverSectionKey:
@@ -289,6 +540,29 @@ components:
       type: object
       required: [personalization_state, generated_at, sections]
       properties:
+        home_scan:
+          description: >
+            Returned only for an authenticated opt-in. The page is a preview, not a
+            complete listing. More means an additional cohort remains unexamined,
+            not that it contains eligible unread cards. Do not persist this token.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [state, next_cursor]
+              properties:
+                state:
+                  const: more
+                next_cursor:
+                  type: string
+                  pattern: '^home\.1\.[0-9a-f]{24}\.[1-9][0-9]{0,14}$'
+            - type: object
+              additionalProperties: false
+              required: [state, next_cursor]
+              properties:
+                state:
+                  const: end
+                next_cursor:
+                  type: 'null'
         personalization_state:
           type: string
           enum: [personalized, cold_start_anonymous, cold_start_new_user, personalization_disabled]
@@ -299,6 +573,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DiscoverSection'
+        dismissed_article_urls:
+          type: array
+          description: Canonical URLs hidden by the authenticated reader, used by hybrid Edge serving to suppress stale R2 browsing-section cards.
+          items:
+            type: string
+            format: uri
 
     DiscoverSection:
       type: object
@@ -321,10 +601,46 @@ components:
           items:
             $ref: '#/components/schemas/DiscoverCard'
 
+
+    DiscoverRelatedResponse:
+      type: object
+      required: [cards, items]
+      properties:
+        anchor_article_id:
+          type: string
+          format: uuid
+          nullable: true
+        ranking_engine:
+          type: string
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+
     DiscoverSectionPageResponse:
       type: object
       required: [section_key, title, cards, next_cursor]
       properties:
+        continuation_state:
+          type: string
+          enum: [ready, scan, end]
+          description: >
+            On authenticated detail routes, ready means another page in the
+            current verified cohort. Scan means pass next_cursor back to check
+            another candidate window even when cards is empty; it does not promise
+            visible stories. End means no further candidates in this selection.
+            Never reuse a cursor after changing reader, language or filters.
+        total_count:
+          type: integer
+          minimum: 0
+          description: Present only when the whole visible count is known.
+        has_more:
+          type: boolean
+          description: Omitted when the next candidates still need checking.
         section_key:
           $ref: '#/components/schemas/DiscoverSectionKey'
         title:
@@ -427,6 +743,7 @@ components:
             - because_you_read
             - favorite_author
             - topic_match
+            - lexical_interest_match
             - timeless_classic
         label:
           type: string
@@ -438,6 +755,43 @@ components:
           format: uuid
           nullable: true
           description: Set when reason_type is because_you_read
+
+    DiscoverUrlSignalRequest:
+      type: object
+      required: [item_url, signal]
+      properties:
+        item_url:
+          type: string
+          format: uri
+        signal:
+          type: string
+          enum: [open, save, thumbs_up, thumbs_down, dismiss, undo_not_interested]
+        section:
+          type: string
+          nullable: true
+        topics:
+          type: array
+          nullable: true
+          items:
+            type: string
+        source_domain:
+          type: string
+          nullable: true
+        user_id:
+          type: string
+          nullable: true
+          description: Legacy Edge payload field; ignored in favor of the authenticated identity.
+        timestamp:
+          type: string
+          format: date-time
+          nullable: true
+
+    DiscoverUrlSignalResponse:
+      type: object
+      required: [accepted]
+      properties:
+        accepted:
+          type: boolean
 
     DiscoverFeedbackRequest:
       type: object
@@ -507,6 +861,138 @@ components:
           maxItems: 20
           items:
             type: string
+
+
+    DiscoverCatalogSyncBatch:
+      type: object
+      required: [run_date, sync_key, sources, items]
+      properties:
+        run_date:
+          type: string
+          format: date
+        sync_key:
+          type: string
+          maxLength: 255
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCatalogSyncSource'
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/DiscoverCatalogSyncItem'
+
+    DiscoverCatalogSyncSource:
+      type: object
+      required: [slug, name, domain, feed_url]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        domain:
+          type: string
+        feed_url:
+          type: string
+          format: uri
+        adapter:
+          type: string
+        source_category:
+          type: string
+        topics:
+          type: array
+          items:
+            type: string
+        daily_candidate_budget:
+          type: integer
+          minimum: 1
+
+    DiscoverCatalogSyncItem:
+      type: object
+      required: [canonical_url, title, source_slug, source_name, source_domain]
+      properties:
+        canonical_url:
+          type: string
+          format: uri
+        title:
+          type: string
+        summary:
+          type: string
+        author_name:
+          type: string
+        source_slug:
+          type: string
+        source_name:
+          type: string
+        source_domain:
+          type: string
+        cover_image_url:
+          type: string
+          format: uri
+          nullable: true
+        detected_language:
+          type: string
+        topics:
+          type: array
+          items:
+            type: string
+        reading_time_minutes:
+          type: integer
+          minimum: 1
+        word_count:
+          type: integer
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Original publisher publication time; null when unknown.
+        curation_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Discovery/curator observation time evidence; never substitutes for published_at.
+        discovered_at:
+          type: string
+          format: date-time
+          nullable: true
+        content_kind:
+          type: string
+        external_guid:
+          type: string
+          nullable: true
+        audio_enclosure_url:
+          type: string
+        duration_seconds:
+          type: integer
+          nullable: true
+        metadata_enrichment_state:
+          type: string
+          nullable: true
+        metadata_failure_reason:
+          type: string
+          nullable: true
+
+    DiscoverCatalogSyncResponse:
+      type: object
+      required: [ok, run_date, sync_key, sources_upserted, items_upserted, skipped_items]
+      properties:
+        ok:
+          type: boolean
+        run_date:
+          type: string
+        sync_key:
+          type: string
+        sources_upserted:
+          type: integer
+          minimum: 0
+        items_upserted:
+          type: integer
+          minimum: 0
+        skipped_items:
+          type: integer
+          minimum: 0
 
     ErrorResponse:
       type: object

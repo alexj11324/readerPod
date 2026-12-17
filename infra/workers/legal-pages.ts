@@ -79,18 +79,20 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
-      `<p class="muted">Last updated: December 7, 2026</p>
+      `<p class="muted">Last updated: December 16, 2026</p>
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Data We Collect</h2>
        <ul>
-         <li><strong>Account Information:</strong> Email address or Sign in with Apple identifier when you create an account.</li>
+         <li><strong>Account Information:</strong> We use Clerk to authenticate your account. Depending on your sign-in method, Clerk processes your email address or Sign in with Apple identifier. If you choose Sign in with Google, Clerk receives your Google account identifier, email address, and any basic profile information Google provides, such as your name or profile picture. We use this information to sign you in, identify your ReaderPod account, and manage your session. Signing in with Google does not grant ReaderPod access to your Gmail messages; connecting Gmail is a separate opt-in.</li>
          <li><strong>Library &amp; Reading State:</strong> Articles, highlights, notes, and reading preferences you explicitly save to your private library.</li>
          <li><strong>Subscriptions:</strong> Purchase and entitlement status verified via Apple StoreKit and RevenueCat.</li>
        </ul>
        <h2>2. Private Content Isolation</h2>
        <p>Your private library items, highlights, and uploaded files are never published to public discovery feeds or shared with other users.</p>
-       <h2>3. Account Deletion &amp; Data Export</h2>
-       <p>You can export your highlights/library or permanently delete your account and all associated data at any time directly inside the ReaderPod app (Profile → Account → Delete Account), or by emailing <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>`
+       <h2>3. Translation &amp; Data Retention</h2>
+       <p>When you request cloud translation, the article text needed for translation is sent through Cloudflare AI Gateway to the configured translation provider, such as Google Vertex AI. Permission to translate is not permission to publish the article or a promise that third-party providers retain nothing. Saved private translations can remain with your private library so you can reopen them until deleted.</p>
+       <h2>4. Account Deletion &amp; Data Export</h2>
+       <p>You can export your highlights and library in the app. The app reports honestly when it cannot confirm end-to-end account deletion. If you need help with a privacy request, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>`
     );
   }
 

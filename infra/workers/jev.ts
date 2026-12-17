@@ -1,3 +1,4 @@
+import editorial from "../../backend/apps/discovery/editorial_topics.json" with { type: "json" };
 /**
  * TypeSafe Jev (System One API) Edge Client for Discover V2 (Issue #11, ADR-0011).
  *
@@ -21,8 +22,11 @@
 import {
   admitEdgeJevCall,
   MICROUSD_PER_USD,
+  reconcileEdgeAdmission,
   type CostGuardEnv,
 } from "./cost-budget-guard";
+import { edgeAIGatewayMetadataFields, type EdgeAIGatewayTrigger } from "./ai/gateway-metadata";
+import { sha256Hex } from "./r2-cache";
 
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -31,7 +35,7 @@ export const DEFAULT_JEV_MODEL = "jev-1.14.0";
 export const JEV_INPUT_PRICE_PER_MILLION_USD = 0.042;
 export const DEFAULT_JEV_MONTHLY_BUDGET_USD = 5.0;
 export const DEFAULT_JEV_TIMEOUT_MS = 10_000;
-export const JEV_ARTICLE_INTEL_VERSION = "article_intel_v2";
+export const JEV_ARTICLE_INTEL_VERSION = editorial.version;
 export const JEV_RERANK_VERSION = "rerank_v2";
 export const DEFAULT_JEV_ARTICLE_BATCH_SIZE = 10;
 export const DEFAULT_JEV_BATCH_CONCURRENCY = 8;
@@ -40,7 +44,7 @@ export interface AiBindingLike {
   run: (
     model: string,
     inputs: Record<string, unknown>,
-    options?: { gateway?: { id: string } }
+    options?: { gateway?: { id: string; metadata?: Record<string, string> } }
   ) => Promise<unknown>;
 }
 
@@ -120,6 +124,7 @@ export interface JevBudgetLedger {
   estimated_cost_usd: number;
   calls: number;
   updated_at: string;
+  write_ids: string[];
 }
 
 export type JevRouteMode = "cloudflare_ai_binding" | "direct" | "unconfigured";
@@ -230,36 +235,71 @@ function budgetLedgerKey(month: string): string {
   return `discover/jev-budget/v1/${month}.json`;
 }
 
-export async function readJevBudgetLedger(
-  env?: JevEnv,
-  now: Date = new Date()
-): Promise<JevBudgetLedger> {
-  const month = currentBudgetMonth(now);
-  const empty: JevBudgetLedger = {
+function emptyJevBudgetLedger(month: string, now: Date): JevBudgetLedger {
+  return {
     month,
     input_tokens: 0,
     output_tokens: 0,
     estimated_cost_usd: 0,
     calls: 0,
     updated_at: now.toISOString(),
+    write_ids: [],
   };
-  if (!env?.CONTENT_BUCKET) return empty;
-  try {
-    const obj = await env.CONTENT_BUCKET.get(budgetLedgerKey(month));
-    if (!obj) return empty;
-    const parsed = (await obj.json()) as Partial<JevBudgetLedger>;
-    return {
-      month,
-      input_tokens: typeof parsed.input_tokens === "number" ? parsed.input_tokens : 0,
-      output_tokens: typeof parsed.output_tokens === "number" ? parsed.output_tokens : 0,
-      estimated_cost_usd:
-        typeof parsed.estimated_cost_usd === "number" ? parsed.estimated_cost_usd : 0,
-      calls: typeof parsed.calls === "number" ? parsed.calls : 0,
-      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
-    };
-  } catch {
-    return empty;
+}
+
+function normalizeJevBudgetLedger(
+  parsed: Partial<JevBudgetLedger>,
+  month: string,
+  now: Date
+): JevBudgetLedger {
+  return {
+    month,
+    input_tokens: typeof parsed.input_tokens === "number" ? parsed.input_tokens : 0,
+    output_tokens: typeof parsed.output_tokens === "number" ? parsed.output_tokens : 0,
+    estimated_cost_usd:
+      typeof parsed.estimated_cost_usd === "number" ? parsed.estimated_cost_usd : 0,
+    calls: typeof parsed.calls === "number" ? parsed.calls : 0,
+    updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
+    write_ids: Array.isArray(parsed.write_ids)
+      ? parsed.write_ids.filter((id): id is string => typeof id === "string").slice(-5_000)
+      : [],
+  };
+}
+
+async function readJevBudgetLedgerObject(
+  bucket: R2Bucket,
+  month: string,
+  now: Date
+): Promise<{ object: R2ObjectBody | null; ledger: JevBudgetLedger }> {
+  const object = await bucket.get(budgetLedgerKey(month));
+  if (!object) return { object: null, ledger: emptyJevBudgetLedger(month, now) };
+  const parsed = (await object.json().catch(() => null)) as Partial<JevBudgetLedger> | null;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("jev_budget_ledger_corrupt");
   }
+  return { object, ledger: normalizeJevBudgetLedger(parsed, month, now) };
+}
+
+export async function readJevBudgetLedger(
+  env?: JevEnv,
+  now: Date = new Date()
+): Promise<JevBudgetLedger> {
+  const month = currentBudgetMonth(now);
+  if (!env?.CONTENT_BUCKET) return emptyJevBudgetLedger(month, now);
+  const { ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+  return ledger;
+}
+
+function budgetLedgerConditionalWriteOptions(object: R2ObjectBody | null): R2PutOptions {
+  const etag = object?.etag || object?.httpEtag?.replace(/^W\//, "");
+  return {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    // R2 is strongly consistent and conditional writes are atomic compare-and-swap primitives:
+    // If-Match protects existing ledger updates and If-None-Match:* protects first creation.
+    // Test doubles without ETags fall back to an unconditional write, matching the rest of the
+    // worker test harness; production R2 always exposes an ETag.
+    onlyIf: etag ? { etagMatches: etag } : object ? undefined : new Headers({ "if-none-match": "*" }),
+  };
 }
 
 export async function recordJevUsageBatch(
@@ -281,21 +321,55 @@ export async function recordJevUsageBatch(
   totalCost = Number(totalCost.toFixed(8));
   if (!env?.CONTENT_BUCKET) return totalCost;
 
-  // Single per-request R2 read-modify-write (NEVER use module-global Promise chains in Cloudflare Workers —
-  // cross-request Promises trigger Error 1101 under `handle_cross_request_promise_resolution`).
-  const ledger = await readJevBudgetLedger(env, now);
-  const updated: JevBudgetLedger = {
-    month: ledger.month,
-    input_tokens: ledger.input_tokens + totalInput,
-    output_tokens: ledger.output_tokens + totalOutput,
-    estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
-    calls: ledger.calls + usages.length,
-    updated_at: now.toISOString(),
-  };
-  await env.CONTENT_BUCKET.put(budgetLedgerKey(ledger.month), JSON.stringify(updated), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-  }).catch(() => {});
-  return totalCost;
+  const month = currentBudgetMonth(now);
+  const key = budgetLedgerKey(month);
+  const writeId = crypto.randomUUID();
+  try {
+    let lastStorageError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const { object, ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+        // A lost acknowledgement can occur after R2 committed the prior conditional write.
+        // The stable per-call write id makes retrying this exact mutation idempotent, while
+        // independently identical batches still receive distinct ids and remain separate usage.
+        if (ledger.write_ids.includes(writeId)) return totalCost;
+        const updated: JevBudgetLedger = {
+          month: ledger.month,
+          input_tokens: ledger.input_tokens + totalInput,
+          output_tokens: ledger.output_tokens + totalOutput,
+          estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
+          calls: ledger.calls + usages.length,
+          updated_at: now.toISOString(),
+          write_ids: [...ledger.write_ids, writeId].slice(-5_000),
+        };
+        const result = await env.CONTENT_BUCKET.put(
+          key,
+          JSON.stringify(updated),
+          budgetLedgerConditionalWriteOptions(object)
+        );
+        // Conditional R2 writes return null only when another writer won the race. Re-read and retry;
+        // persistent write failure throws so the caller cannot mistake an unrecorded paid call for
+        // successful budget accounting.
+        if (result !== null) return totalCost;
+      } catch (error) {
+        if (isJevBudgetLedgerError(error)) throw error;
+        lastStorageError = error;
+        if (attempt < 4) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(600, 75 * 2 ** attempt)));
+        }
+      }
+    }
+    if (lastStorageError) throw lastStorageError;
+    throw new Error("jev_budget_ledger_cas_contention");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("jev_budget_ledger_")) throw error;
+    throw new Error(`jev_budget_ledger_write_failed: ${message.slice(0, 200)}`);
+  }
+}
+
+function isJevBudgetLedgerError(error: unknown): error is Error {
+  return error instanceof Error && error.message.startsWith("jev_budget_ledger_");
 }
 
 async function recordJevUsage(
@@ -338,6 +412,14 @@ function unwrapBindingResponse(raw: unknown): JevSystemOneResponse | null {
   };
 }
 
+function meteredJevUsage(usage: JevUsage, estimatedInputTokens: number): JevUsage {
+  if (usage.input_tokens > 0) return usage;
+  return {
+    input_tokens: Math.max(1, Math.round(estimatedInputTokens)),
+    output_tokens: Math.max(0, usage.output_tokens || 0),
+  };
+}
+
 export async function callJevSystemOne(
   env: JevEnv | undefined,
   state: string | Record<string, unknown> | unknown[],
@@ -350,6 +432,8 @@ export async function callJevSystemOne(
     now?: Date;
     preloadedLedger?: JevBudgetLedger;
     skipBudgetWrite?: boolean;
+    action?: string;
+    trigger?: EdgeAIGatewayTrigger;
   }
 ): Promise<JevCallOutcome> {
   const transport = resolveJevTransport(env);
@@ -376,13 +460,22 @@ export async function callJevSystemOne(
   const ledger = options?.preloadedLedger ?? (await readJevBudgetLedger(env, now));
   const estInputTokens = options?.estimatedInputTokens ?? 1_200;
   const projectedCost = estimateJevCostUsd(estInputTokens);
+  if (ledger.estimated_cost_usd + projectedCost > capUsd) {
+    return {
+      ok: false,
+      routeMode: transport.mode,
+      estimatedCostUsd: 0,
+      errorDetail: "budget_exceeded",
+      unavailableReason: "budget_exceeded",
+    };
+  }
   const jevAdmission = admitEdgeJevCall(env, {
     estimatedInputTokens: estInputTokens,
     currentMonthSpendMicroUsd: Math.round(ledger.estimated_cost_usd * MICROUSD_PER_USD),
     monthlyCapMicroUsd: Math.round(capUsd * MICROUSD_PER_USD),
     nowMs: now.getTime(),
   });
-  if (!jevAdmission.allowed || ledger.estimated_cost_usd + projectedCost > capUsd) {
+  if (!jevAdmission.allowed) {
     return {
       ok: false,
       routeMode: transport.mode,
@@ -394,139 +487,180 @@ export async function callJevSystemOne(
 
   const rawModel = (options?.model || env?.JEV_MODEL || DEFAULT_JEV_MODEL).trim();
   const maxRetries = Math.max(0, Math.min(2, options?.maxRetries ?? 1));
+  let meteredInputTokens: number | null = null;
 
-  // Native Cloudflare Workers AI Binding (`env.AI.run("typesafe/jev-1.14.0", { state, questions }, { gateway })`)
-  if (transport.mode === "cloudflare_ai_binding" && env?.AI) {
-    const bindingModel = rawModel.includes("/") ? rawModel : `typesafe/${rawModel}`;
-    let lastErrorDetail = "binding_error";
-    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      try {
-        const raw = await env.AI.run(
-          bindingModel,
-          { state, questions },
-          { gateway: { id: transport.gatewayId } }
-        );
-        const parsed = unwrapBindingResponse(raw);
-        if (!parsed) {
+  try {
+    // Native Cloudflare Workers AI Binding (`env.AI.run("typesafe/jev-1.14.0", { state, questions }, { gateway })`)
+    if (transport.mode === "cloudflare_ai_binding" && env?.AI) {
+      const bindingModel = rawModel.includes("/") ? rawModel : `typesafe/${rawModel}`;
+      let lastErrorDetail = "binding_error";
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        try {
+          const raw = await env.AI.run(
+            bindingModel,
+            { state, questions },
+            {
+              gateway: {
+                id: transport.gatewayId,
+                metadata: edgeAIGatewayMetadataFields(
+                  options?.action || "discover:jev_system_one",
+                  options?.trigger || "system_discover_jev"
+                ),
+              },
+            }
+          );
+          const parsed = unwrapBindingResponse(raw);
+          if (!parsed) {
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: 502,
+              errorDetail: "missing_answers_in_binding_response",
+              unavailableReason: "upstream_error",
+            };
+          }
+          const usage = meteredJevUsage(parsed.usage, estInputTokens);
+          const cost = options?.skipBudgetWrite
+            ? estimateJevCostUsd(usage.input_tokens)
+            : await recordJevUsage(env, usage, now);
+          meteredInputTokens = usage.input_tokens;
           return {
-            ok: false,
+            ok: true,
             routeMode: "cloudflare_ai_binding",
-            estimatedCostUsd: 0,
-            httpStatus: 502,
-            errorDetail: "missing_answers_in_binding_response",
-            unavailableReason: "upstream_error",
+            httpStatus: 200,
+            response: { ...parsed, usage },
+            estimatedCostUsd: cost,
           };
-        }
-        const cost = options?.skipBudgetWrite
-          ? estimateJevCostUsd(parsed.usage.input_tokens)
-          : await recordJevUsage(env, parsed.usage, now);
-        return {
-          ok: true,
-          routeMode: "cloudflare_ai_binding",
-          httpStatus: 200,
-          response: parsed,
-          estimatedCostUsd: cost,
-        };
-      } catch (err) {
-        lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
-        const lowerErr = lastErrorDetail.toLowerCase();
-        const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
-        const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
-        if (isRateLimit || isOverloaded) {
+        } catch (err) {
+          lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
+          if (isJevBudgetLedgerError(err)) {
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: 502,
+              errorDetail: lastErrorDetail,
+              unavailableReason: "upstream_error",
+            };
+          }
+          const lowerErr = lastErrorDetail.toLowerCase();
+          const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
+          const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
+          if (isRateLimit || isOverloaded) {
+            if (attempt < maxRetries) {
+              await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+              continue;
+            }
+            return {
+              ok: false,
+              routeMode: "cloudflare_ai_binding",
+              estimatedCostUsd: 0,
+              httpStatus: isOverloaded ? 529 : 429,
+              errorDetail: lastErrorDetail,
+              unavailableReason: isOverloaded ? "overloaded" : "rate_limited",
+            };
+          }
           if (attempt < maxRetries) {
-            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+            await new Promise((resolve) => setTimeout(resolve, 350));
             continue;
           }
-          return {
-            ok: false,
-            routeMode: "cloudflare_ai_binding",
-            estimatedCostUsd: 0,
-            httpStatus: isOverloaded ? 529 : 429,
-            errorDetail: lastErrorDetail,
-            unavailableReason: isOverloaded ? "overloaded" : "rate_limited",
-          };
-        }
-        if (attempt < maxRetries) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          continue;
         }
       }
+      return {
+        ok: false,
+        routeMode: "cloudflare_ai_binding",
+        estimatedCostUsd: 0,
+        httpStatus: 502,
+        errorDetail: lastErrorDetail,
+        unavailableReason: "upstream_error",
+      };
     }
-    return {
-      ok: false,
-      routeMode: "cloudflare_ai_binding",
-      estimatedCostUsd: 0,
-      httpStatus: 502,
-      errorDetail: lastErrorDetail,
-      unavailableReason: "upstream_error",
-    };
-  }
 
-  // Direct TypeSafe HTTP fallback (standalone dev / tests)
-  const model = rawModel.replace(/^typesafe\//, "");
-  const timeoutMs = Math.max(500, Math.min(20_000, options?.timeoutMs ?? DEFAULT_JEV_TIMEOUT_MS));
-  const payload = JSON.stringify({ model, state, questions });
+    // Direct TypeSafe HTTP fallback (standalone dev / tests)
+    const model = rawModel.replace(/^typesafe\//, "");
+    const timeoutMs = Math.max(500, Math.min(20_000, options?.timeoutMs ?? DEFAULT_JEV_TIMEOUT_MS));
+    const payload = JSON.stringify({ model, state, questions });
 
-  let lastReason: JevCallOutcome["unavailableReason"] = "upstream_error";
-  let lastHttpStatus: number | undefined;
-  let lastErrorDetail: string | undefined;
+    let lastReason: JevCallOutcome["unavailableReason"] = "upstream_error";
+    let lastHttpStatus: number | undefined;
+    let lastErrorDetail: string | undefined;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(transport.endpoint, {
-        method: "POST",
-        signal: controller.signal,
-        headers: transport.headers,
-        body: payload,
-      });
-      lastHttpStatus = resp.status;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(transport.endpoint, {
+          method: "POST",
+          signal: controller.signal,
+          headers: transport.headers,
+          body: payload,
+        });
+        lastHttpStatus = resp.status;
 
-      if (resp.ok) {
-        const data = (await resp.json()) as JevSystemOneResponse;
-        if (!data || typeof data !== "object" || !data.answers || typeof data.answers !== "object") {
+        if (resp.ok) {
+          const data = (await resp.json()) as JevSystemOneResponse;
+          if (!data || typeof data !== "object" || !data.answers || typeof data.answers !== "object") {
+            return {
+              ok: false,
+              routeMode: transport.mode,
+              estimatedCostUsd: 0,
+              httpStatus: resp.status,
+              unavailableReason: "upstream_error",
+              errorDetail: "missing_answers_object",
+            };
+          }
+          const usage = meteredJevUsage(
+            {
+              input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
+              output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
+            },
+            estInputTokens
+          );
+          const cost = options?.skipBudgetWrite
+            ? estimateJevCostUsd(usage.input_tokens)
+            : await recordJevUsage(env, usage, now);
+          meteredInputTokens = usage.input_tokens;
+          return {
+            ok: true,
+            routeMode: transport.mode,
+            httpStatus: resp.status,
+            response: {
+              model: data.model || model,
+              answers: data.answers,
+              usage,
+            },
+            estimatedCostUsd: cost,
+          };
+        }
+
+        const rawErr = await resp.text().catch(() => "");
+        lastErrorDetail = rawErr.slice(0, 240);
+
+        if (resp.status === 429 || resp.status === 529) {
+          const isOverloaded = resp.status === 529;
+          lastReason = isOverloaded ? "overloaded" : "rate_limited";
+          if (attempt < maxRetries) {
+            const retryAfter = resp.headers.get("Retry-After");
+            const delayMs = retryAfter
+              ? parseRetryAfterMs(retryAfter)
+              : Math.min(3_000, 600 * (attempt + 1));
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          }
           return {
             ok: false,
             routeMode: transport.mode,
             estimatedCostUsd: 0,
             httpStatus: resp.status,
-            unavailableReason: "upstream_error",
-            errorDetail: "missing_answers_object",
+            errorDetail: lastErrorDetail,
+            unavailableReason: lastReason,
           };
         }
-        const usage: JevUsage = {
-          input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
-          output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
-        };
-        const cost = options?.skipBudgetWrite
-          ? estimateJevCostUsd(usage.input_tokens)
-          : await recordJevUsage(env, usage, now);
-        return {
-          ok: true,
-          routeMode: transport.mode,
-          httpStatus: resp.status,
-          response: {
-            model: data.model || model,
-            answers: data.answers,
-            usage,
-          },
-          estimatedCostUsd: cost,
-        };
-      }
 
-      const rawErr = await resp.text().catch(() => "");
-      lastErrorDetail = rawErr.slice(0, 240);
-
-      if (resp.status === 429 || resp.status === 529) {
-        const isOverloaded = resp.status === 529;
-        lastReason = isOverloaded ? "overloaded" : "rate_limited";
-        if (attempt < maxRetries) {
-          const retryAfter = resp.headers.get("Retry-After");
-          const delayMs = retryAfter
-            ? parseRetryAfterMs(retryAfter)
-            : Math.min(3_000, 600 * (attempt + 1));
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (resp.status >= 500 && attempt < maxRetries) {
+          lastReason = "upstream_error";
+          await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
           continue;
         }
         return {
@@ -535,45 +669,58 @@ export async function callJevSystemOne(
           estimatedCostUsd: 0,
           httpStatus: resp.status,
           errorDetail: lastErrorDetail,
-          unavailableReason: lastReason,
+          unavailableReason: "upstream_error",
         };
+      } catch (err) {
+        if (isJevBudgetLedgerError(err)) {
+          clearTimeout(timer);
+          return {
+            ok: false,
+            routeMode: transport.mode,
+            estimatedCostUsd: 0,
+            httpStatus: lastHttpStatus,
+            errorDetail: err.message.slice(0, 240),
+            unavailableReason: "upstream_error",
+          };
+        }
+        const isTimeout =
+          err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+        lastReason = isTimeout ? "timeout" : "upstream_error";
+        lastErrorDetail = err instanceof Error ? err.message.slice(0, 200) : "fetch_error";
+        if (attempt < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          continue;
+        }
+      } finally {
+        clearTimeout(timer);
       }
+    }
 
-      if (resp.status >= 500 && attempt < maxRetries) {
-        lastReason = "upstream_error";
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
-        continue;
-      }
-      return {
-        ok: false,
-        routeMode: transport.mode,
-        estimatedCostUsd: 0,
-        httpStatus: resp.status,
-        errorDetail: lastErrorDetail,
-        unavailableReason: "upstream_error",
-      };
-    } catch (err) {
-      const isTimeout =
-        err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
-      lastReason = isTimeout ? "timeout" : "upstream_error";
-      lastErrorDetail = err instanceof Error ? err.message.slice(0, 200) : "fetch_error";
-      if (attempt < maxRetries) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        continue;
-      }
-    } finally {
-      clearTimeout(timer);
+    return {
+      ok: false,
+      routeMode: transport.mode,
+      estimatedCostUsd: 0,
+      httpStatus: lastHttpStatus,
+      errorDetail: lastErrorDetail,
+      unavailableReason: lastReason,
+    };
+  } finally {
+    if (meteredInputTokens !== null) {
+      reconcileEdgeAdmission(jevAdmission.handle, {
+        actualUnits: meteredInputTokens,
+        succeeded: true,
+        reason: "jev_system_one_ok",
+        nowMs: now.getTime(),
+      });
+    } else {
+      reconcileEdgeAdmission(jevAdmission.handle, {
+        succeeded: false,
+        cancelled: true,
+        reason: "jev_system_one_failed",
+        nowMs: now.getTime(),
+      });
     }
   }
-
-  return {
-    ok: false,
-    routeMode: transport.mode,
-    estimatedCostUsd: 0,
-    httpStatus: lastHttpStatus,
-    errorDetail: lastErrorDetail,
-    unavailableReason: lastReason,
-  };
 }
 
 export interface JevArticleIntelInput {
@@ -600,6 +747,8 @@ export type JevContentFormat =
   | "link_roundup_or_stub"
   | "promotional_or_ad";
 
+export type JevTimelinessType = "breaking_news" | "timely_discussion" | "evergreen_deep";
+
 export const NON_STANDALONE_JEV_FORMATS: ReadonlySet<JevContentFormat> = new Set<JevContentFormat>([
   "community_open_thread_or_ama",
   "classifieds_or_job_board",
@@ -614,6 +763,7 @@ export interface JevArticleIntelDecision {
   intelVersion: string;
   contentFormat?: JevContentFormat;
   standaloneProbability?: number;
+  timelinessType?: JevTimelinessType;
   primaryTopic?: string;
   secondaryTopics: string[];
   compositeScore?: number;
@@ -623,6 +773,49 @@ export interface JevArticleIntelDecision {
   estimatedCostUsd: number;
   httpStatus?: number;
   errorDetail?: string;
+  evidenceLevel?: "metadata_only" | "excerpt";
+  evidenceHash?: string;
+  answers?: Record<string, JevAnswer>;
+  requestCorrelationId?: string;
+  modelId?: string;
+}
+
+
+function canonicalEvidenceStateJson(state: Record<string, unknown>): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(state).sort(([left], [right]) => left.localeCompare(right))
+    )
+  );
+}
+
+async function evidenceStateHash(state: Record<string, unknown>): Promise<string> {
+  return sha256Hex(canonicalEvidenceStateJson(state));
+}
+
+// Keep the catalog fingerprint tied to the exact bounded inputs sent to Jev.
+// Individual classifications have historically used wider fields than batches.
+function articleEvidence(item: JevArticleIntelInput, batch: boolean) {
+  const summary = (item.summary || "").trim();
+  const evidenceLevel = summary.length >= 40 ? "excerpt" as const : "metadata_only" as const;
+  return {
+    title: item.title.slice(0, batch ? 240 : 280),
+    source: item.source_name.slice(0, batch ? 100 : 120),
+    domain: item.source_domain.slice(0, batch ? 100 : 120),
+    content_kind: item.content_kind || "article",
+    evidence_level: evidenceLevel,
+    ...(evidenceLevel === "excerpt" ? { excerpt: summary.slice(0, batch ? 420 : 650) } : {}),
+  };
+}
+
+export async function matchesCatalogJevEvidence(
+  item: JevArticleIntelInput,
+  assessment: { jev_evidence_level?: string | null; jev_evidence_hash?: string | null },
+) {
+  if (!assessment.jev_evidence_hash || !item.title?.trim() || !item.source_name?.trim() || !item.source_domain?.trim()) return false;
+  const evidence = articleEvidence(item, true);
+  return assessment.jev_evidence_level === evidence.evidence_level &&
+    assessment.jev_evidence_hash === await evidenceStateHash(evidence);
 }
 
 export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
@@ -641,19 +834,15 @@ export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
     "Advertising copy, product sales pitch, affiliate listicle, or sponsored landing page.",
 };
 
-export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
-  ai: "Artificial intelligence, LLMs, machine learning, AI agents, robotics, or AI policy.",
-  tech: "Consumer technology, hardware, platforms, semiconductors, cybersecurity, or internet infrastructure.",
-  engineering: "Programming, distributed systems, databases, software architecture, or developer tools.",
-  business: "Corporate strategy, startups, finance, markets, leadership, or industry analysis.",
-  economics: "Macroeconomics, trade, fiscal/monetary policy, labor markets, or economic research.",
-  science: "Physics, biology, medicine, climate, space, neuroscience, or empirical research.",
-  philosophy: "Ethics, epistemology, logic, political philosophy, or history of ideas.",
-  psychology: "Cognitive science, behavioral psychology, decision-making, or human behavior.",
-  history: "Historical narratives, biographies, or archival/societal history.",
-  culture: "Literature, media, arts, design, journalism, or cultural criticism.",
-  "classic-longform": "Enduring literary essays, investigative features, or timeless memoirs.",
+export const JEV_TIMELINESS_CRITERIA: Record<JevTimelinessType, string> = {
+  breaking_news: "Time-sensitive news item whose relevance decays within 24-48 hours.",
+  timely_discussion: "Tied to current industry/cultural developments relevant for days to weeks.",
+  evergreen_deep: "Enduring concepts, history, science, tutorials, or essays valuable months or years later.",
 };
+
+export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = Object.fromEntries(
+  editorial.topics.map(({ id, criteria }) => [id, criteria])
+);
 
 /**
  * Centralized TypeSafe Jev Article Intelligence v2 question definitions.
@@ -714,13 +903,18 @@ export function buildDiscoverArticleIntelQuestions(
       criteria: {
         true: "Clearly fits one or more canonical editorial topics.",
         false:
-          "Outside editorial scope (such as general housekeeping, open-ended community chatter, or sports waivers) or too vague to categorize.",
+          "Outside editorial scope (such as general housekeeping, open-ended community chatter, or advertising) or too vague to categorize.",
       },
     },
     primary_topic: {
       type: "choice",
       instructions: `Which single canonical topic best describes ${subjectRef}?`,
       criteria: JEV_DISCOVER_TOPIC_CRITERIA,
+    },
+    timeliness_type: {
+      type: "choice",
+      instructions: `How quickly does the value of ${subjectRef} decay over time?`,
+      criteria: JEV_TIMELINESS_CRITERIA,
     },
     substantive_depth_score: {
       type: "score",
@@ -745,6 +939,7 @@ export function evaluateDiscoverArticleJevAnswers(
 ): {
   contentFormat?: JevContentFormat;
   standaloneProbability: number;
+  timelinessType?: JevTimelinessType;
   primaryTopic?: string;
   secondaryTopics: string[];
   compositeScore: number;
@@ -782,18 +977,23 @@ export function evaluateDiscoverArticleJevAnswers(
     }
   }
 
+  let timelinessType: JevTimelinessType | undefined;
+  if (ans.timeliness_type?.type === "choice" && ans.timeliness_type.choice in JEV_TIMELINESS_CRITERIA) {
+    timelinessType = ans.timeliness_type.choice as JevTimelinessType;
+  }
+
   let primaryTopic: string | undefined;
   const secondaryTopics: string[] = [];
   if (pFits >= 0.55 && ans.primary_topic?.type === "choice") {
     const winner = ans.primary_topic.choice;
-    if (winner in JEV_DISCOVER_TOPIC_CRITERIA) {
+    if (Object.hasOwn(JEV_DISCOVER_TOPIC_CRITERIA, winner)) {
       primaryTopic = winner;
       for (const [k, prob] of Object.entries(ans.primary_topic.probabilities || {}).sort(
         (a, b) => b[1] - a[1]
       )) {
         if (
           k !== winner &&
-          k in JEV_DISCOVER_TOPIC_CRITERIA &&
+          Object.hasOwn(JEV_DISCOVER_TOPIC_CRITERIA, k) &&
           prob >= 0.22 &&
           secondaryTopics.length < 2
         ) {
@@ -850,6 +1050,7 @@ export function evaluateDiscoverArticleJevAnswers(
   return {
     contentFormat,
     standaloneProbability: Number(pStandalone.toFixed(4)),
+    timelinessType,
     primaryTopic,
     secondaryTopics,
     compositeScore,
@@ -870,26 +1071,21 @@ export async function classifyDiscoverArticleWithJev(
     skipBudgetWrite?: boolean;
   }
 ): Promise<JevArticleIntelDecision> {
-  const cleanSummary = item.summary.trim();
-  const hasSummary = cleanSummary.length >= 40;
-  const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
+  const evidenceState = articleEvidence(item, false);
+  const evidenceLevel = evidenceState.evidence_level;
+  const hasSummary = evidenceLevel === "excerpt";
+  const requestCorrelationId = crypto.randomUUID();
   const outcome = await callJevSystemOne(
     env,
-    {
-      title: item.title.slice(0, 280),
-      source: item.source_name.slice(0, 120),
-      domain: item.source_domain.slice(0, 120),
-      content_kind: item.content_kind || "article",
-      evidence_level: evidenceLevel,
-      ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
-    },
+    evidenceState,
     buildDiscoverArticleIntelQuestions(),
     {
       timeoutMs: 8_000,
       maxRetries: 1,
-      estimatedInputTokens: 1_050,
+      estimatedInputTokens: 1_600,
       preloadedLedger: options?.preloadedLedger,
       skipBudgetWrite: options?.skipBudgetWrite,
+      action: "discover:jev_article_intel",
     }
   );
 
@@ -916,6 +1112,7 @@ export async function classifyDiscoverArticleWithJev(
     intelVersion: JEV_ARTICLE_INTEL_VERSION,
     contentFormat: evaluated.contentFormat,
     standaloneProbability: evaluated.standaloneProbability,
+    timelinessType: evaluated.timelinessType,
     primaryTopic: evaluated.primaryTopic,
     secondaryTopics: evaluated.secondaryTopics,
     compositeScore: evaluated.compositeScore,
@@ -924,6 +1121,11 @@ export async function classifyDiscoverArticleWithJev(
     outputTokens: outcome.response.usage.output_tokens,
     estimatedCostUsd: outcome.estimatedCostUsd,
     httpStatus: outcome.httpStatus,
+    evidenceLevel,
+    evidenceHash: await evidenceStateHash(evidenceState),
+    answers: outcome.response.answers,
+    requestCorrelationId,
+    modelId: outcome.response.model,
   };
 }
 
@@ -944,6 +1146,7 @@ const ARTICLE_INTEL_QUESTION_KEYS = [
   "has_substantive_information",
   "fits_canonical_topic",
   "primary_topic",
+  "timeliness_type",
   "substantive_depth_score",
 ] as const;
 
@@ -951,7 +1154,7 @@ const ARTICLE_INTEL_QUESTION_KEYS = [
  * Multi-item batched Jev Article Intelligence v2 (`cookbooks/parallel_questions.md`,
  * `demos/content-audit.md`, `demos/airbnb-listing-search.md`).
  *
- * Packs up to 10 articles per single Jev System One call (`state.articles.a0..a9`, ~8K tokens —
+ * Packs up to 10 articles per single Jev System One call (`state.articles.a0..a9`, ~15K tokens —
  * well within Jev 1.14's 64k/32k context window) and runs chunks in parallel waves of up to 8 so
  * an entire 700+ item Discover catalog can be 100% audited in ~75 subrequests / ~2-3s / ~$0.026.
  *
@@ -1016,8 +1219,15 @@ export async function classifyDiscoverArticleBatchWithJev(
   const batchUsages: JevUsage[] = [];
 
   for (let waveStart = 0; waveStart < chunks.length; waveStart += concurrency) {
-    // Stop cleanly before starting a wave if the shared monthly budget cap is exhausted
-    if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(2_500) > capUsd) {
+    const wave = chunks.slice(waveStart, waveStart + concurrency);
+    // Stop cleanly before starting a wave if the shared monthly budget cap cannot cover the
+    // whole concurrent wave. Individual calls in the wave share one mutable in-memory ledger,
+    // so checking only one arbitrary chunk would undercount concurrent admissions.
+    const waveProjectedCostUsd = wave.reduce(
+      (sum, chunk) => sum + estimateJevCostUsd(400 + chunk.slice.length * 1_500),
+      0
+    );
+    if (preloadedLedger.estimated_cost_usd + waveProjectedCostUsd > capUsd) {
       lastError = "http_0:budget_exceeded";
       for (let k = waveStart; k < chunks.length; k += 1) {
         const ch = chunks[k];
@@ -1028,7 +1238,6 @@ export async function classifyDiscoverArticleBatchWithJev(
       break;
     }
 
-    const wave = chunks.slice(waveStart, waveStart + concurrency);
     const waveOutcomes = await Promise.all(
       wave.map(async (chunk) => {
         const articlesState: Record<string, Record<string, unknown>> = {};
@@ -1038,24 +1247,17 @@ export async function classifyDiscoverArticleBatchWithJev(
         for (let i = 0; i < chunk.slice.length; i += 1) {
           const item = chunk.slice[i];
           const key = `a${i}`;
-          const cleanSummary = item.summary.trim();
-          const hasSummary = cleanSummary.length >= 40;
-          hasSummaryFlags.push(hasSummary);
-          articlesState[key] = {
-            title: item.title.slice(0, 240),
-            source: item.source_name.slice(0, 100),
-            domain: item.source_domain.slice(0, 100),
-            content_kind: item.content_kind || "article",
-            evidence_level: hasSummary ? "excerpt" : "metadata_only",
-            ...(hasSummary ? { excerpt: cleanSummary.slice(0, 420) } : {}),
-          };
+          const evidence = articleEvidence(item, true);
+          hasSummaryFlags.push(evidence.evidence_level === "excerpt");
+          articlesState[key] = evidence;
           const perItemQuestions = buildDiscoverArticleIntelQuestions(`\`articles.${key}\``);
           for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
             questions[`${key}_${qKey}`] = perItemQuestions[qKey];
           }
         }
 
-        const estimatedInputTokens = 400 + chunk.slice.length * 850;
+        const estimatedInputTokens = 400 + chunk.slice.length * 1_500;
+        const requestCorrelationId = crypto.randomUUID();
         const outcome = await callJevSystemOne(
           env,
           { articles: articlesState },
@@ -1066,14 +1268,15 @@ export async function classifyDiscoverArticleBatchWithJev(
             estimatedInputTokens,
             preloadedLedger,
             skipBudgetWrite: true,
+            action: "discover:jev_article_intel_batch",
           }
         );
-        return { chunk, hasSummaryFlags, outcome };
+        return { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState };
       })
     );
 
     let waveAllHardFailed = true;
-    for (const { chunk, hasSummaryFlags, outcome } of waveOutcomes) {
+    for (const { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState } of waveOutcomes) {
       requestCount += 1;
       if (!outcome.ok || !outcome.response) {
         const errCode = `http_${outcome.httpStatus ?? 0}:${outcome.errorDetail || outcome.unavailableReason || "unavailable"}`;
@@ -1108,15 +1311,16 @@ export async function classifyDiscoverArticleBatchWithJev(
       for (let i = 0; i < chunk.slice.length; i += 1) {
         const key = `a${i}`;
         const itemAnswers: Record<string, JevAnswer> = {};
-        let foundAnyAnswer = false;
+        let foundAllAnswers = true;
         for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
           const ans = rawAnswers[`${key}_${qKey}`];
           if (ans) {
             itemAnswers[qKey] = ans;
-            foundAnyAnswer = true;
+          } else {
+            foundAllAnswers = false;
           }
         }
-        if (!foundAnyAnswer) {
+        if (!foundAllAnswers) {
           decisions[chunk.startIdx + i] = makeUnassessed(
             outcome.httpStatus,
             "missing_item_answers_in_batch"
@@ -1133,6 +1337,7 @@ export async function classifyDiscoverArticleBatchWithJev(
           intelVersion: JEV_ARTICLE_INTEL_VERSION,
           contentFormat: evaluated.contentFormat,
           standaloneProbability: evaluated.standaloneProbability,
+          timelinessType: evaluated.timelinessType,
           primaryTopic: evaluated.primaryTopic,
           secondaryTopics: evaluated.secondaryTopics,
           compositeScore: evaluated.compositeScore,
@@ -1141,6 +1346,11 @@ export async function classifyDiscoverArticleBatchWithJev(
           outputTokens: perItemOutputTokens,
           estimatedCostUsd: perItemCost,
           httpStatus: outcome.httpStatus,
+          evidenceLevel: hasSummaryFlags[i] ? "excerpt" : "metadata_only",
+          evidenceHash: await evidenceStateHash(articlesState[key]),
+          answers: itemAnswers,
+          requestCorrelationId,
+          modelId: outcome.response.model,
         };
       }
     }
@@ -1219,10 +1429,23 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const head = candidates.slice(0, Math.min(maxCandidates, 10));
   const tail = candidates.slice(head.length);
 
-  // Read monthly budget ledger ONCE per request.
+  // Read monthly budget ledger ONCE per request. Personalized reranking is optional:
+  // if accounting storage is unavailable/corrupt, degrade to the deterministic ranked candidates
+  // rather than failing the whole Discover feed.
   const now = new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
-  const preloadedLedger = await readJevBudgetLedger(env, now);
+  let preloadedLedger: JevBudgetLedger;
+  try {
+    preloadedLedger = await readJevBudgetLedger(env, now);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "jev_budget_ledger_read_failed",
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      })
+    );
+    return { ordered: candidates, usedJev: false, reason: "budget_ledger_unavailable" };
+  }
   const estimatedTokens = 350 + head.length * 140;
   if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(estimatedTokens) > capUsd) {
     return { ordered: candidates, usedJev: false, reason: "budget_exceeded" };
@@ -1275,6 +1498,7 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
       now,
       preloadedLedger,
       skipBudgetWrite: true,
+      action: "discover:jev_personalized_rerank",
     }
   );
 
@@ -1288,7 +1512,16 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
 
   if (outcome.response.usage.input_tokens > 0 || outcome.response.usage.output_tokens > 0) {
     if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(recordJevUsageBatch(env, [outcome.response.usage], now).catch(() => {}));
+      ctx.waitUntil(
+        recordJevUsageBatch(env, [outcome.response.usage], now).catch((error) => {
+          console.error(
+            JSON.stringify({
+              event: "jev_budget_ledger_write_failed",
+              error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+            })
+          );
+        })
+      );
     } else {
       await recordJevUsageBatch(env, [outcome.response.usage], now);
     }

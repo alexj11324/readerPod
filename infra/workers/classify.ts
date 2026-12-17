@@ -1,4 +1,5 @@
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 
 export const CANONICAL_TOPICS = [
   "ai",
@@ -324,6 +325,7 @@ export async function classifyArticleTopics(
       headers: {
         "Content-Type": "application/json",
         "cf-aig-authorization": `Bearer ${cfAigToken}`,
+        "cf-aig-metadata": edgeAIGatewayMetadata("classify:article", "system_library_backfill"),
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
@@ -384,69 +386,4 @@ export async function classifyArticleTopics(
       latency_ms: Math.max(0, Date.now() - startedAt),
     };
   }
-}
-
-export async function handleClassifyArticle(
-  request: Request,
-  env?: ClassifyEnv,
-  ctx?: Pick<ExecutionContext, "waitUntil">
-): Promise<Response> {
-  let body: {
-    title?: unknown;
-    content?: unknown;
-    summary?: unknown;
-    url?: unknown;
-    secondary_threshold?: unknown;
-    max_tags?: unknown;
-  };
-  try {
-    body = (await request.json()) as typeof body;
-  } catch {
-    return Response.json(
-      { code: "INVALID_JSON", message: "Request body must be valid JSON" },
-      { status: 400 }
-    );
-  }
-
-  const title = typeof body.title === "string" ? body.title.trim() : "";
-  const content = typeof body.content === "string" ? body.content.trim() : "";
-  const summary = typeof body.summary === "string" ? body.summary.trim() : "";
-  const url = typeof body.url === "string" ? body.url.trim() : undefined;
-
-  if (!title && !content && !summary) {
-    return Response.json(
-      {
-        code: "INVALID_REQUEST",
-        message: "At least one of title, content, or summary is required",
-      },
-      { status: 400 }
-    );
-  }
-
-  const secondaryThreshold =
-    typeof body.secondary_threshold === "number" && Number.isFinite(body.secondary_threshold)
-      ? body.secondary_threshold
-      : DEFAULT_SECONDARY_PROBABILITY_THRESHOLD;
-  const maxTags =
-    typeof body.max_tags === "number" && Number.isFinite(body.max_tags)
-      ? Math.max(1, Math.min(DEFAULT_MAX_TAGS, Math.floor(body.max_tags)))
-      : DEFAULT_MAX_TAGS;
-
-  const result = await classifyArticleTopics(
-    { title, content, summary, url },
-    env,
-    {
-      timeoutMs: 4000,
-      secondaryThreshold,
-      maxTags,
-    },
-    ctx
-  );
-
-  return Response.json(result, {
-    status: 200,
-    headers: {
-      "Cache-Control": "no-store",
-    },
-  });
 }

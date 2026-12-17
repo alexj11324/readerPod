@@ -29,6 +29,7 @@ public enum DiscoverReasonType: String, Codable, CaseIterable, Equatable, Hashab
     case becauseYouRead = "because_you_read"
     case favoriteAuthor = "favorite_author"
     case topicMatch = "topic_match"
+    case lexicalInterestMatch = "lexical_interest_match"
     case timelessClassic = "timeless_classic"
 }
 

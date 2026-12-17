@@ -53,7 +53,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .primary(let dest): return dest.title
         case .notebook: return "Notebook"
         case .archive: return "Archive"
-        case .subscriptions: return "Subscriptions"
+        case .subscriptions: return "Following"
         }
     }
 
@@ -212,6 +212,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var authorAvatarURL: String? = nil
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
+    public var bodyCompleteness: BodyCompleteness = .unknown
+    public var contentVersion: Int = 1
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -227,8 +229,75 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         return nil
     }
 
+    /// Resolves the true underlying publisher domain (e.g. `wsj.com` instead of `apple.news`)
+    /// so mastheads, brand icons, and handoff CTAs never stamp an aggregator wrapper onto a real publication.
+    public var effectivePublisherDomain: String {
+        let normalizedSource = LiveWebArticleExtractor.cleanPublisherHost(for: sourceDomain)
+        if !LiveWebArticleExtractor.isAggregatorWrapperHost(normalizedSource) {
+            return normalizedSource
+        }
+        if let canonicalHost = URL(string: canonicalURL)?.host {
+            let cleanCanonical = LiveWebArticleExtractor.cleanPublisherHost(for: canonicalHost)
+            if !cleanCanonical.isEmpty && !LiveWebArticleExtractor.isAggregatorWrapperHost(cleanCanonical) {
+                return cleanCanonical
+            }
+        }
+        for author in authors {
+            if let resolved = LiveWebArticleExtractor.canonicalPublisherDomain(forDisplayName: author) {
+                return resolved
+            }
+        }
+        return normalizedSource
+    }
+
+    /// Resolves the human-readable publication name (e.g. `"The Wall Street Journal"`),
+    /// preferring the verified underlying publisher over aggregator wrapper hosts like `apple.news`.
+    public var effectivePublisherDisplayName: String {
+        let domain = effectivePublisherDomain
+        if !LiveWebArticleExtractor.isAggregatorWrapperHost(domain) {
+            return LiveWebArticleExtractor.publisherDisplayName(for: domain)
+        }
+        if let firstAuthor = authors.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstAuthor.isEmpty,
+           firstAuthor.caseInsensitiveCompare("Apple News") != .orderedSame {
+            return firstAuthor
+        }
+        return LiveWebArticleExtractor.publisherDisplayName(for: domain)
+    }
+
     public var authorsDisplay: String {
         authors.isEmpty ? sourceDomain : authors.joined(separator: ", ")
+    }
+
+    /// Authentic user-facing author/publisher label across Queue, Inbox, Search, Collections,
+    /// and Reader headers — never falls back to raw wrapper hosts like `"apple.news"` or
+    /// `"Apple News"` when `authors` is empty or holds wrapper boilerplate.
+    public var effectiveBylineDisplay: String {
+        let cleanAuthors = authors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                !$0.isEmpty
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0)
+                    && !LiveWebArticleExtractor.isAggregatorWrapperHost($0)
+            }
+        if !cleanAuthors.isEmpty {
+            return cleanAuthors.joined(separator: ", ")
+        }
+        return effectivePublisherDisplayName
+    }
+
+    /// True when reading-time metadata should be displayed in list rows and accessibility labels.
+    /// Hidden on paywalled handoff items holding fewer than 3 authentic prose blocks so `"1 min"`
+    /// never misrepresents a full magazine or newspaper piece.
+    public var shouldDisplayReadingTime: Bool {
+        guard accessState == .paywallPreview else { return true }
+        let proseBlocks = blocks.filter {
+            $0.blockType != "image"
+                && $0.blockType != "video"
+                && $0.blockType != "cover"
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        return proseBlocks.count >= 3
     }
 
     public var toLocalRecord: LocalLibraryRecord {
@@ -254,6 +323,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             savedVia: savedVia.rawValue,
             importStatus: importStatus,
             wordCount: max(1, estimatedMinutes * 220),
+            contentVersion: max(1, contentVersion),
+            bodyCompleteness: bodyCompleteness.rawValue,
             publishedAt: publishedAt,
             savedAt: savedAt
         )
@@ -279,7 +350,9 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.transcriptSegments.count == rhs.transcriptSegments.count &&
             lhs.authorID == rhs.authorID &&
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
-            lhs.savedVia == rhs.savedVia
+            lhs.savedVia == rhs.savedVia &&
+            lhs.bodyCompleteness == rhs.bodyCompleteness &&
+            lhs.contentVersion == rhs.contentVersion
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -325,6 +398,19 @@ public extension LibraryItemViewModel {
             }
             return nil
         }()
+        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
+        let persistedCompleteness = BodyCompleteness(rawValue: record.bodyCompleteness)
+        let resolvedCompleteness: BodyCompleteness = {
+            if let persistedCompleteness, persistedCompleteness != .unknown {
+                return persistedCompleteness
+            }
+            return BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: resolvedAccessState,
+                importStatus: record.importStatus,
+                blocks: blocks,
+                savedVia: record.savedVia
+            )
+        }()
 
         self.init(
             id: record.id,
@@ -341,7 +427,7 @@ public extension LibraryItemViewModel {
             isFavorite: record.isFavorite,
             tags: record.tags,
             note: record.note,
-            accessState: AccessState(rawValue: record.accessState) ?? .publicFull,
+            accessState: resolvedAccessState,
             fallbackReason: record.fallbackReason,
             importStatus: record.importStatus,
             estimatedMinutes: record.estimatedMinutes,
@@ -352,7 +438,9 @@ public extension LibraryItemViewModel {
             blocks: blocks,
             transcriptMetadata: resolvedTranscriptMetadata,
             transcriptSegments: transcriptSegments,
-            savedVia: SavedVia(rawValue: record.savedVia) ?? .manual
+            savedVia: SavedVia(rawValue: record.savedVia) ?? .manual,
+            bodyCompleteness: resolvedCompleteness,
+            contentVersion: max(1, record.contentVersion)
         )
     }
 }
@@ -374,6 +462,10 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
     public var lastErrorCode: String?
     public var consecutiveFailures: Int
     public var unreadInboxCount: Int
+    public var sourceKind: FollowedSourceKind
+    public var authorID: String?
+    public var feedID: String
+    public var authorAvatarURL: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -383,7 +475,11 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         status: FeedSubscriptionStatus = .active,
         lastErrorCode: String? = nil,
         consecutiveFailures: Int = 0,
-        unreadInboxCount: Int = 0
+        unreadInboxCount: Int = 0,
+        sourceKind: FollowedSourceKind? = nil,
+        authorID: String? = nil,
+        feedID: String? = nil,
+        authorAvatarURL: String? = nil
     ) {
         self.id = id
         self.feedURL = feedURL
@@ -393,6 +489,19 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         self.lastErrorCode = lastErrorCode
         self.consecutiveFailures = consecutiveFailures
         self.unreadInboxCount = unreadInboxCount
+        let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
+        let cleanFeedID = feedID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.feedID = cleanFeedID.flatMap { $0.isEmpty ? nil : $0 }
+            ?? AuthorIdentityMatcher.canonicalFeedID(for: feedURL)
+        self.sourceKind = sourceKind ?? AuthorIdentityMatcher.inferSourceKind(
+            feedURL: feedURL,
+            siteDomain: siteDomain,
+            title: title,
+            authorID: self.authorID
+        )
+        let cleanAvatar = authorAvatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authorAvatarURL = (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil
     }
 }
 

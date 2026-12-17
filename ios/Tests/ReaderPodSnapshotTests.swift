@@ -410,8 +410,6 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ArticleAISummaryCache.shared.set(
             ArticleAISummaryCache.CachedSummary(
                 text: normalizedSummary,
-                entities: ["Roof Koreans", "城堡法", "洛杉矶"],
-                followUps: ["作者的核心论点是什么？", "「城堡法」在文中有何影响？"],
                 updatedAt: Date(timeIntervalSince1970: 1_735_689_600)
             ),
             for: item,
@@ -720,5 +718,433 @@ final class ReaderPodSnapshotTests: XCTestCase {
             idx += 4
         }
         return Double(diffPixels) / Double(totalPixels)
+    }
+
+    // MARK: - Table Block Skip & Indexed Annotation Count Regressions
+
+    func testTableBlocksAreSkippedByTTSAndTranslationAndLanguageDetection() {
+        let proseBlock = ContentBlock(
+            locatorID: "blk_prose_1",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Apple Silicon unified memory reduces copy overhead between CPU and GPU."
+        )
+        let tableBlock = ContentBlock(
+            locatorID: "blk_table_1",
+            position: 1,
+            blockType: "table",
+            plainText: "| 模型名称 | 吞吐性能 | 平均延迟 | 综合评分 |\n| --- | ---: | ---: | ---: |\n| 统一内存架构方案一 | 每秒处理两百个样本 | 十四毫秒 | 非常优秀 |\n| 统一内存架构方案二 | 每秒处理三百个样本 | 九毫秒 | 极其出色 |"
+        )
+        let blocks = [proseBlock, tableBlock]
+
+        // 1. TTS spokenBlocks must exclude table blocks so pipe markup is never read aloud.
+        let spoken = AudioPlayerController.filterSpokenBlocks(blocks)
+        XCTAssertEqual(spoken.map(\.locatorID), ["blk_prose_1"])
+
+        // 2. Translation eligibility & passthrough helpers must skip table blocks.
+        XCTAssertTrue(LiveTranslationCache.isTranslatableBlock(proseBlock))
+        XCTAssertFalse(LiveTranslationCache.isTranslatableBlock(tableBlock))
+        XCTAssertNil(LiveTranslationCache.shared.translatedText(for: tableBlock, targetLanguage: .zhHans))
+        XCTAssertNil(LiveTranslationCache.shared.committedTranslatedText(for: tableBlock, targetLanguage: .zhHans))
+        XCTAssertEqual(
+            ArticleTranslationHelper.translatedText(for: tableBlock, targetLanguage: .zhHans),
+            tableBlock.plainText
+        )
+
+        // 3. Offline language detection must ignore table blocks when sampling prose.
+        let detected = LanguagePreferences.detectArticleLanguage(
+            title: "",
+            blocks: [tableBlock, proseBlock]
+        )
+        XCTAssertEqual(detected, "en")
+    }
+
+    func testStoreAnnotationCountIndexMatchesItemAndArticleIDs() throws {
+        let item = makeSampleLibraryItem(
+            id: "item-indexed-count-1",
+            canonicalURL: "https://example.com/indexed-annotations",
+            sourceDomain: "example.com",
+            title: "Indexed Annotation Count Test",
+            authors: ["Alex"],
+            accessState: .publicFull,
+            blocks: [
+                ContentBlock(
+                    locatorID: "blk_1",
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: "Testing O(1) annotation counts for Queue and Archive rows."
+                )
+            ]
+        )
+        // Warm up UserDefaults seed version like an earlier test in the same process would,
+        // proving explicit `seedItems` are never silently dropped on subsequent in-memory stores.
+        _ = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let database = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(
+            database: database,
+            seedItems: [item],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        XCTAssertEqual(store.items.count, 1)
+        store.annotations = [
+            ReaderAnnotation(
+                id: "ann-by-item",
+                itemID: item.id,
+                articleID: item.articleID,
+                articleTitle: item.title,
+                sourceDomain: item.sourceDomain,
+                locatorID: "blk_1",
+                quotedText: "Testing O(1)"
+            ),
+            ReaderAnnotation(
+                id: "ann-by-article",
+                itemID: "legacy-other-item-id",
+                articleID: item.articleID,
+                articleTitle: item.title,
+                sourceDomain: item.sourceDomain,
+                locatorID: "blk_1",
+                quotedText: "Queue and Archive"
+            )
+        ]
+
+        XCTAssertEqual(store.annotationCount(for: item.id), 2)
+        XCTAssertEqual(store.annotationCount(for: "non-existent-item"), 0)
+    }
+
+    // MARK: - Paywall HIG, Publisher Identity & Preview Contract Regressions
+
+    func testAppleNewsWSJResolvesRealPublisherAndFiltersInterstitialBoilerplate() throws {
+        let legacyAppleNewsWSJ = LibraryItemViewModel(
+            id: "legacy-apple-news-wsj",
+            articleID: "article-legacy-apple-news-wsj",
+            sourceType: .web,
+            canonicalURL: "https://apple.news/A_wsj_test_story",
+            sourceDomain: "apple.news",
+            title: "Analysis | OpenAI and Anthropic Are Threatened by a Mass Shift to Cheap Chinese Models",
+            authors: ["The Wall Street Journal"],
+            summary: "Subscriber-only article on wsj.com. Continue in Safari with your subscription.",
+            state: .queue,
+            queueOrder: 1.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["ai"],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "paywall_allowlist_handoff",
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "blk_0", position: 0, blockType: "paragraph", plainText: "Apple News"),
+                ContentBlock(locatorID: "blk_1", position: 1, blockType: "paragraph", plainText: "Opening story...")
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+
+        XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDomain, "wsj.com")
+        XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDisplayName, "The Wall Street Journal")
+        XCTAssertEqual(legacyAppleNewsWSJ.effectiveBylineDisplay, "The Wall Street Journal")
+        XCTAssertFalse(legacyAppleNewsWSJ.shouldDisplayReadingTime)
+        XCTAssertEqual(ArticlePublicationMastheadView.resolvedTitle(for: legacyAppleNewsWSJ), "The Wall Street Journal")
+        XCTAssertEqual(ArticleEditorialMetadata.displayExcerpt(for: legacyAppleNewsWSJ), "")
+        XCTAssertTrue(LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate("Apple News"))
+        XCTAssertTrue(LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate("Opening story..."))
+        XCTAssertTrue(LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate("Subscriber-only article on wsj.com. Continue in Safari with your subscription."))
+
+        let emptyAuthorAppleNews = LibraryItemViewModel(
+            id: "empty-author-apple-news",
+            articleID: "article-empty-author-apple-news",
+            sourceType: .web,
+            canonicalURL: "https://www.wsj.com/tech/ai/test-story",
+            sourceDomain: "apple.news",
+            title: "Test Story",
+            authors: ["Apple News"],
+            summary: "",
+            state: .queue,
+            queueOrder: 1.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 1,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+        XCTAssertEqual(emptyAuthorAppleNews.effectiveBylineDisplay, "The Wall Street Journal")
+        XCTAssertFalse(emptyAuthorAppleNews.shouldDisplayReadingTime)
+
+        let wsjURL = try XCTUnwrap(URL(string: "https://www.wsj.com/tech/ai/openai-anthropic-china-ai-model-competition-7ae7665b"))
+        let fallbackTitle = LiveWebArticleExtractor.cleanFallbackTitle(for: wsjURL)
+        XCTAssertFalse(fallbackTitle.localizedCaseInsensitiveContains("7ae7665b"))
+        XCTAssertTrue(LiveWebArticleExtractor.hasOpaqueTrailingSlugHash("Openai Anthropic China Ai Model Competition 7Ae7665B"))
+        XCTAssertFalse(LiveWebArticleExtractor.hasOpaqueTrailingSlugHash("OpenAI and Anthropic Are Threatened"))
+    }
+
+    func testPublicationBylineKeepsSquareBrandBadgeWhilePersonalAuthorsStayCircular() {
+        let wsjWithoutHero = LibraryItemViewModel(
+            id: "wsj-no-hero",
+            articleID: "article-wsj-no-hero",
+            sourceType: .web,
+            canonicalURL: "https://www.wsj.com/tech/ai/enterprise-ai-shift",
+            sourceDomain: "wsj.com",
+            title: "Why Enterprise AI Budgets Are Shifting Toward Open-Weight Models",
+            authors: ["The Wall Street Journal"],
+            summary: "",
+            state: .queue,
+            queueOrder: 2.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["ai"],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "paywall_allowlist_handoff",
+            importStatus: "ready",
+            estimatedMinutes: 1,
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            authorAvatarURL: "https://s.wsj.net/media/wsj_square_logo.png"
+        )
+        let wsjArtwork = ArticleEditorialMetadata.rowArtwork(for: wsjWithoutHero)
+        XCTAssertNil(wsjArtwork.url, "Publication byline must fall through to square SourceFaviconView brand badge.")
+        XCTAssertFalse(wsjArtwork.isCircular, "Publication logo must never be clipped into a circular portrait.")
+
+        let personalWriter = LibraryItemViewModel(
+            id: "pg-essay",
+            articleID: "article-pg-essay",
+            sourceType: .web,
+            canonicalURL: "https://paulgraham.com/think.html",
+            sourceDomain: "paulgraham.com",
+            title: "How to Think for Yourself",
+            authors: ["Paul Graham"],
+            summary: "",
+            state: .queue,
+            queueOrder: 3.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 17,
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            authorAvatarURL: "https://upload.wikimedia.org/wikipedia/commons/e/e3/Paul_Graham_2014.jpg"
+        )
+        let pgArtwork = ArticleEditorialMetadata.rowArtwork(for: personalWriter)
+        XCTAssertNotNil(pgArtwork.url)
+        XCTAssertTrue(pgArtwork.isCircular, "Personal author portrait must remain circular.")
+    }
+}
+
+final class DiscoverBylineSemanticsTests: XCTestCase {
+    func testUnknownBylineDoesNotBecomeMutableAuthor() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-hn-1",
+            articleID: "article-hn-1",
+            canonicalURL: "https://www.bbc.com/news/articles/example",
+            title: "Recovered original article",
+            summary: "",
+            authors: [],
+            sourceName: "Hacker News",
+            sourceDomain: "bbc.com",
+            topics: ["tech"],
+            publishedAt: "2026-12-10T00:00:00Z"
+        )
+
+        let item = card.toDiscoverCardItem(index: 0)
+
+        XCTAssertTrue(item.authors.isEmpty, "unknown authorship must stay empty instead of using the discovery channel as a mutable author")
+        XCTAssertEqual(item.primaryAuthor, "Hacker News", "presentation may still use the source label as display fallback")
+    }
+
+    func testCompactSourceLabelKeepsPublisherVisibleBesideIndividualAuthor() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-pragmatic-1",
+            articleID: "article-pragmatic-1",
+            canonicalURL: "https://newsletter.pragmaticengineer.com/p/building-a-bare-metal-cloud-provider",
+            title: "Building a bare-metal cloud provider with 48 people",
+            summary: "",
+            authors: ["Gergely Orosz"],
+            sourceName: "The Pragmatic Engineer",
+            sourceDomain: "newsletter.pragmaticengineer.com",
+            publisherSiteName: "The Pragmatic Engineer"
+        ).toDiscoverCardItem(index: 0)
+
+        XCTAssertEqual(
+            DiscoverEditorialCardView.compactSourceLabel(for: card),
+            "The Pragmatic Engineer · Gergely Orosz"
+        )
+    }
+
+    func testCompactSourceLabelDoesNotDuplicateSourceFallbackWhenAuthorUnknown() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-hn-2",
+            articleID: "article-hn-2",
+            canonicalURL: "https://example.com/story",
+            title: "Unknown author story",
+            summary: "",
+            authors: [],
+            sourceName: "Hacker News",
+            sourceDomain: "example.com"
+        ).toDiscoverCardItem(index: 0)
+
+        XCTAssertEqual(DiscoverEditorialCardView.compactSourceLabel(for: card), "Hacker News")
+    }
+}
+
+@MainActor
+final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
+    func testTranslationGenerationRequiresExplicitApprovalEvenInTranslatedDisplayMode() {
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: false,
+                languageMode: .fullTranslation,
+                needsTranslation: true
+            ),
+            "Cache-displayed translation mode must never start network generation on open/refresh/sync."
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .original,
+                needsTranslation: true
+            )
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .bilingual,
+                needsTranslation: false
+            )
+        )
+        XCTAssertTrue(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .bilingual,
+                needsTranslation: true
+            ),
+            "After an explicit Translate action, lazy continuation in the same translation session remains allowed."
+        )
+    }
+
+    func testCacheOnlyTargetLanguageChangeFallsBackToOriginalWhenUncached() {
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: false
+            ),
+            .original,
+            "A preference/sync target-language change must not leave uncached original text inside translated layout."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .bilingual,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: true
+            ),
+            .bilingual,
+            "A complete saved translation may continue to be displayed after the target changes."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: false,
+                hasCompleteCachedTranslation: true
+            ),
+            .original
+        )
+    }
+
+    func testAutomaticTranslationModeRequiresCompleteCachedTitleAndEveryBlock() {
+        let blocks = [
+            ContentBlock(
+                locatorID: "blk_test_cached_1",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
+            ),
+            ContentBlock(
+                locatorID: "blk_test_cached_2",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to."
+            ),
+        ]
+
+        XCTAssertTrue(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-complete",
+                title: "How to Do Great Work",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "A fully cached/offline translation may be shown automatically without any network generation."
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-miss-title",
+                title: "A title with no cached translation",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "A missing title translation must keep automatic mode in original instead of triggering generation on open."
+        )
+    }
+
+    func testAutomaticTranslationModeRejectsAnyUncachedBodyBlock() {
+        let blocks = [
+            ContentBlock(
+                locatorID: "blk_test_cached_3",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
+            ),
+            ContentBlock(
+                locatorID: "blk_test_uncached_4",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "This paragraph has no authorized cached translation."
+            ),
+        ]
+
+        XCTAssertFalse(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-miss-block",
+                title: "How to Do Great Work",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "Even one uncached body block must prevent open-triggered automatic translation display."
+        )
     }
 }

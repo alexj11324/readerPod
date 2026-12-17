@@ -112,3 +112,19 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 - [x] T035 Wire `ReaderPodAppStore` (`ios/Apps/ReaderPodApp/SharedUI/LibraryViewModel.swift`) to live `ReaderPodDatabase` (`GRDB.swift` App Group WAL + FTS5), `ReaderPodAPIClient`, and `OfflineImportSyncEngine` so URL imports, Queue triage, and offline reading persist end-to-end per FR-001 / FR-009 / FR-010
 - [x] T036 Execute real iPhone & iPad simulator acceptance (`verification-plan.md`) including iPad `NavigationSplitView` screenshot, real English long-form article E2E import, and recorded local latency baselines in `specs/ACCEPTANCE_REPORT.md`
 - [ ] T037 Staging cloud verification gate (deferred until staging credentials are provisioned): wire live Clerk/PostHog/RevenueCat production keys + measure live Cloudflare Containers / PlanetScale cold-start & p95 baselines
+
+## Joined reading lifecycle
+
+- [x] Define the joined acceptance contract and add deterministic offline regression cases.
+- [ ] Prove save and note conflict handling and second-device status consistency in the joined gate.
+
+## Reuse of an existing readable save (#9)
+
+- [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
+- [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.
+
+## Confirm a readable article save (#354)
+
+- [x] Reproduce and correct false READY results in trusted and queued web imports; verify complete Library API and import-processing suites on isolated PostgreSQL 17.
+- [ ] Verify the exact protected backend PR on ordinary existing CI. Record production publication separately when it occurs; do not gate the merge on a production receipt.
+- [ ] Verify the actual signed Discover, Reader, and Share/paste journeys on an eligible native candidate: owner-only body reopen, no success on pending/denial/storage failure, and no new link-only fallback save on a failed full-text save. Preserve existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), and verify offline first-open caching only where already authorized.

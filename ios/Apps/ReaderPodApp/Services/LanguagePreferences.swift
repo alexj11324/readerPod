@@ -130,6 +130,7 @@ public final class LanguagePreferences {
 
         for block in blocks where proseCount < 6 && charBudget < maxSampleChars {
             guard block.blockType != "code",
+                  block.blockType != "table",
                   block.blockType != "formula",
                   block.blockType != "divider",
                   block.blockType != "image",

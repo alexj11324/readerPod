@@ -21,15 +21,13 @@ public struct InboxListView: View {
 
     private enum InboxActiveSheet: String, Identifiable {
         case filterPopover
-        case forwardNewsletters
-        case gmailSync
-        case manageGmailSync
 
         var id: String { rawValue }
     }
 
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: InboxActiveSheet? = nil
+    @State private var isPushingFollowing: Bool = false
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
@@ -279,6 +277,10 @@ public struct InboxListView: View {
                     .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
+        .navigationDestination(isPresented: $isPushingFollowing) {
+            SubscriptionsView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+                .toolbarVisibility(.hidden, for: .tabBar)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
                 VStack(spacing: 8) {
@@ -361,32 +363,28 @@ public struct InboxListView: View {
             } else {
                 if !isInboxLocked {
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        Menu {
-                            Button {
-                                activeSheet = gmailHealth == .disconnected ? .gmailSync : .manageGmailSync
-                            } label: {
-                                Label(gmailMenuLabel, systemImage: gmailMenuSystemImage)
-                            }
-
-                            Button {
-                                activeSheet = .forwardNewsletters
-                            } label: {
-                                Label("Forward via Email", systemImage: "arrowshape.turn.up.right")
-                            }
-                        } label: {
-                            Label("Add Newsletters", systemImage: "envelope.badge.plus")
-                        }
-
                         Button {
-                            store.isPresentingSubscriptions = true
+                            if usesSplitDetailSelection {
+                                store.selectedSidebarDestination = .subscriptions
+                            } else {
+                                isPushingFollowing = true
+                            }
                         } label: {
-                            Label("Following & Feeds", systemImage: "dot.radiowaves.up.forward")
+                            Label("Following", systemImage: "dot.radiowaves.up.forward")
                         }
+                        .accessibilityLabel("Following")
+                        .accessibilityIdentifier("inbox.toolbar.followingButton")
+
+                    Button {
+                        store.sourceAddCoordinator.presentAddSources(
+                            tab: .feedsAndWriters,
+                            from: .inboxToolbar
+                        )
                     } label: {
                         Label("Add Sources", systemImage: "plus")
                     }
-                    .accessibilityLabel("Add newsletters or manage feeds")
+                    .accessibilityLabel("Add Sources")
+                    .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
 
                     Menu {
                         Button {
@@ -420,6 +418,7 @@ public struct InboxListView: View {
                         Label("More", systemImage: "ellipsis")
                     }
                     .accessibilityLabel("Inbox filter and selection options")
+                    .accessibilityIdentifier("inbox.toolbar.moreButton")
                 }
 
                     if #available(iOS 26.0, *) {
@@ -449,12 +448,6 @@ public struct InboxListView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-            case .forwardNewsletters:
-                ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress, store: store)
-            case .gmailSync:
-                SyncNewslettersView(store: store)
-            case .manageGmailSync:
-                ManageGmailSyncView(store: store)
             }
         }
         .onAppear {
@@ -585,7 +578,7 @@ public struct InboxListView: View {
                 if !store.inboxFilter.isActive {
                     Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
                         .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
                 }
@@ -607,7 +600,10 @@ public struct InboxListView: View {
             } else {
                 VStack(spacing: DesignTokens.Spacing.sm) {
                     Button {
-                        store.isPresentingSubscriptions = true
+                        store.sourceAddCoordinator.presentAddSources(
+                            tab: .feedsAndWriters,
+                            from: .inboxEmptyState
+                        )
                     } label: {
                         Text("Add Feeds & Writers")
                             .font(.subheadline.weight(.semibold))
@@ -618,9 +614,17 @@ public struct InboxListView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("inbox.emptyState.addFeedsButton")
 
                     Button {
-                        activeSheet = gmailHealth == .disconnected ? .gmailSync : .manageGmailSync
+                        if gmailHealth == .sessionExpired {
+                            store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxEmptyState)
+                        } else {
+                            store.sourceAddCoordinator.presentAddSources(
+                                tab: .newsletters,
+                                from: .inboxEmptyState
+                            )
+                        }
                     } label: {
                         Text(gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Connect Newsletters")
                             .font(.subheadline.weight(.semibold))
@@ -631,6 +635,7 @@ public struct InboxListView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("inbox.emptyState.connectNewslettersButton")
                 }
             }
         }
@@ -716,22 +721,6 @@ public struct InboxListView: View {
         }
     }
 
-    private var gmailMenuLabel: String {
-        switch gmailHealth {
-        case .disconnected: return "Connect Gmail"
-        case .connected: return "Manage Gmail Sync"
-        case .sessionExpired: return "Reconnect Gmail"
-        }
-    }
-
-    private var gmailMenuSystemImage: String {
-        switch gmailHealth {
-        case .disconnected: return "envelope.fill"
-        case .connected: return "envelope.badge.fill"
-        case .sessionExpired: return "exclamationmark.triangle.fill"
-        }
-    }
-
     private var gmailSessionExpiredBanner: some View {
         HStack(spacing: DesignTokens.Spacing.md) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -751,7 +740,7 @@ public struct InboxListView: View {
             Spacer(minLength: DesignTokens.Spacing.xs)
 
             Button {
-                activeSheet = .manageGmailSync
+                store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxExpiredBanner)
             } label: {
                 Text("Reconnect")
                     .font(DesignTokens.Typography.captionSemibold)
@@ -784,6 +773,8 @@ public struct InboxListView: View {
         case .wechat: return "WeChat"
         case .youtube: return "YouTube"
         case .podcast: return "Podcasts"
+        case .pdf: return "PDFs"
+        case .epub: return "EPUBs"
         }
     }
 
@@ -925,7 +916,9 @@ public struct InboxListView: View {
             showStatusToast(
                 totalAdded > 0 ? "\(totalAdded) new added · Gmail session expired" : "Gmail session expired",
                 actionTitle: "Reconnect",
-                action: { activeSheet = .manageGmailSync }
+                action: {
+                    store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxExpiredBanner)
+                }
             )
         } else if totalAdded > 0 && !failureNotes.isEmpty {
             showStatusToast("\(totalAdded) new \(totalAdded == 1 ? "article" : "articles") added · \(failureNotes.joined(separator: ", "))")
@@ -981,13 +974,7 @@ private struct InboxArticleRowView: View {
     }
 
     private var publisherDisplay: String {
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAuthors.isEmpty {
-            return trimmedAuthors
-        }
-        return item.sourceDomain
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "www.", with: "")
+        item.effectiveBylineDisplay
     }
 
     private var readingTimeLabel: String {
@@ -1000,16 +987,13 @@ private struct InboxArticleRowView: View {
     }
 
     var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
         let excerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.sourceDomain,
-                fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: imageDescriptor,
                 size: 40,
-                cornerRadius: 8,
-                isCircular: artwork.isCircular
+                cornerRadius: 8
             )
             .padding(.top, 2)
 
@@ -1025,8 +1009,8 @@ private struct InboxArticleRowView: View {
                         Spacer(minLength: 4)
                         Image(systemName: "lock.fill")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("Preview only")
+                            .foregroundStyle(.tertiary)
+                            .accessibilityLabel("Subscription article")
                     }
                 }
 
@@ -1079,12 +1063,14 @@ private struct InboxArticleRowView: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                         .fixedSize()
-                    Text("·")
-                        .accessibilityHidden(true)
-                    Text(readingTimeLabel)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
+                    if item.shouldDisplayReadingTime {
+                        Text("·")
+                            .accessibilityHidden(true)
+                        Text(readingTimeLabel)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .fixedSize()
+                    }
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)

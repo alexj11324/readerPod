@@ -6,10 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import worker from "../index.ts";
 import {
-  DISCOVER_AI_PREWARM_ENABLED,
   drainLegacyPrewarmMessages,
-  enqueueDiscoverPrewarmUrls,
-  prewarmDiscoverArticle,
 } from "../discover-prewarm.ts";
 import {
   DISCOVER_ALLOWED_SKUS,
@@ -20,10 +17,13 @@ import {
   assertDiscoverCandidateBudget,
   assertDiscoverProviderAllowed,
   assertExplicitUserTriggerForAI,
+  admitEdgeVertexCall,
   buildPrivacyScopedEdgeCacheKey,
   effectiveEdgeTier,
   estimateEdgeCostMicroUsd,
+  getDefaultEdgeBudgetGuard,
   isCloudflareGatewayEndpoint,
+  resetDefaultEdgeBudgetGuard,
 } from "../cost-budget-guard.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +38,11 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     const backendRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
     assert.equal(backendRegistry.currency, "USD");
     assert.equal(backendRegistry.live_billing_status, "unknown_requires_readonly_billing_token");
+    assert.equal(
+      Object.keys(EDGE_SKU_REGISTRY).length,
+      Object.keys(backendRegistry.skus).length,
+      "EDGE_SKU_REGISTRY must project every SKU directly from provider_pricing_registry.json"
+    );
 
     for (const [skuId, edgeSpec] of Object.entries(EDGE_SKU_REGISTRY)) {
       const pySpec = backendRegistry.skus[skuId];
@@ -60,6 +65,11 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.equal(edgeSpec.promoExpiresAt, pySpec.promo_expires_at, `${skuId}: promo_expires_at drift`);
       assert.equal(edgeSpec.approvalStatus, pySpec.approval_status, `${skuId}: approval_status drift`);
       assert.equal(edgeSpec.gatewayRequired, pySpec.gateway_required, `${skuId}: gateway_required drift`);
+      assert.equal(
+        edgeSpec.maxConcurrency,
+        pySpec.limits?.max_concurrency ?? null,
+        `${skuId}: max_concurrency drift`
+      );
     }
   });
 
@@ -285,7 +295,6 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
   });
 
   it("Discover #11 Hard Contract: 420-700 candidate cap, Jev sole default paid model, 0 implicit AI & 0 prewarm spy calls", async () => {
-    assert.equal(DISCOVER_AI_PREWARM_ENABLED, false);
     assert.equal(DISCOVER_CONTRACT.dailyCandidateMin, 420);
     assert.equal(DISCOVER_CONTRACT.dailyCandidateMax, 700);
     assert.equal(DISCOVER_CONTRACT.soleDefaultPaidSku, "typesafe:jev-1.14.0");
@@ -334,33 +343,23 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     }
     assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_tap_translate", "translation"));
     assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_tap_folio", "folio"));
+    assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_request_entity_resolve", "translation"));
 
-    // Spy injection across prewarm helpers, HTTP endpoint, and legacy queue consumer
-    let spyInvocations = 0;
-    const spyHandler = async () => {
-      spyInvocations += 1;
-      return new Response("forbidden spy execution", { status: 500 });
-    };
-
-    const prewarmRes = await prewarmDiscoverArticle("https://example.com/long-essay", undefined, {
-      extract: spyHandler,
-      summarize: spyHandler,
-      translate: spyHandler,
-      synthesizeTts: spyHandler,
+    const entityAdmission = admitEdgeVertexCall(undefined, {
+      action: "entity:resolve_domain",
+      promptChars: 240,
+      endpoint: "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai/v1/projects/project/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
+      trigger: "user_request_entity_resolve",
+      nowMs: PRE_PROMO_MS,
     });
-    assert.equal(prewarmRes.status, "disabled_by_policy");
+    entityAdmission.guard.reconcile(entityAdmission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "test_cleanup",
+      nowMs: PRE_PROMO_MS,
+    });
 
-    const queueSpy = {
-      async send() {
-        spyInvocations += 1;
-      },
-    };
-    const enqRes = await enqueueDiscoverPrewarmUrls(
-      ["https://example.com/a", "https://example.com/b"],
-      { IMPORT_QUEUE: queueSpy }
-    );
-    assert.equal(enqRes.enqueued, 0);
-
+    // Legacy HTTP endpoint returns 410 Gone and legacy queue consumer drains without invoking outbound fetch
     const httpResp = await worker.fetch(
       new Request("https://api.getreaderpod.app/v1/ops/discover/prewarm", {
         method: "POST",
@@ -387,7 +386,6 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       },
     ]);
     assert.equal(acked, 1);
-    assert.equal(spyInvocations, 0);
   });
 
   it("Zone C private cache key fails closed when ownerUserId is missing and isolates distinct users", async () => {
@@ -428,9 +426,8 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     assert.ok(k2.includes("zone_c:user:user-bob"));
   });
 
-  it("Live Edge entrypoints (index.ts, folio-stream.ts, extract.ts, jev.ts) actively enforce COST_KILL_SWITCH with 0 outbound fetches", async () => {
+  it("Live Edge entrypoints (index.ts, extract.ts, jev.ts) actively enforce COST_KILL_SWITCH with 0 outbound fetches", async () => {
     const { handleLiveBlockTranslation, handleLiveCoReaderAsk } = await import("../index.ts");
-    const { handleFolioSseStream } = await import("../folio-stream.ts");
     const { handleWebExtract } = await import("../extract.ts");
     const { callJevSystemOne } = await import("../jev.ts");
 
@@ -484,20 +481,44 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       const folioJson = await folioResp.json();
       assert.equal(folioJson.code, "KILL_SWITCH_ACTIVE");
 
-      // 3. Live Folio SSE stream fails closed with HTTP 503 on kill-switch (unless serving 0-cost R2 cache hit)
-      const sseBlocked = await handleFolioSseStream({
-        env: { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
-        isSummaryMode: false,
-        systemInstruction: "sys",
-        userPrompt: "user",
-        enableGoogleSearch: false,
-        vertexModel: "gemini-3.8-flash",
-        blockTextById: new Map([["b1", "text"]]),
-        validIds: new Set(["b1"]),
-        extractInlineLocatorCitations: (md) => ({ cleanedMarkdown: md, citations: [] }),
-        extractSuggestedFollowUps: (md) => ({ cleanedMarkdown: md, followUps: [] }),
-      });
-      assert.equal(sseBlocked.status, 503);
+      // 2a. Vercel UI Message Stream Q&A negotiation also fails closed before any /compat outbound fetch
+      const folioUiResp = await handleLiveCoReaderAsk(
+        new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+          },
+          body: JSON.stringify({
+            article_title: "Test",
+            question: "What is the thesis?",
+            blocks: [{ locator_id: "b1", plain_text: "Thesis text." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        false
+      );
+      assert.equal(folioUiResp.status, 503);
+      const folioUiJson = await folioUiResp.json();
+      assert.equal(folioUiJson.code, "KILL_SWITCH_ACTIVE");
+
+      // 2b. AI SDK structured Folio Summary SSE also fails closed before any /compat outbound fetch
+      const summaryResp = await handleLiveCoReaderAsk(
+        new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          body: JSON.stringify({
+            article_title: "Test",
+            blocks: [{ locator_id: "b1", plain_text: "Thesis text." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        true
+      );
+      assert.equal(summaryResp.status, 503);
+      const summaryJson = await summaryResp.json();
+      assert.equal(summaryJson.code, "KILL_SWITCH_ACTIVE");
 
       // 4. Live extract Stage 3 paid fallback blocked by COST_KILL_SWITCH even with ALLOW_PAID_EXTRACTION_FALLBACK=true
       const extResp = await handleWebExtract(
@@ -518,7 +539,26 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.ok(extJson.skipped_providers.includes("exa_contents"));
       assert.ok(extJson.skipped_providers.includes("firecrawl"));
 
-      // 5. Live TypeSafe Jev call blocked by COST_KILL_SWITCH with 0 AI.run / fetch calls
+      // 5. Live TTS endpoint (fish_audio & xiaomi_mimo) blocked by COST_KILL_SWITCH with 0 outbound fetches
+      const { handleCachedTtsSynthesize } = await import("../index.ts");
+      for (const [provider, voiceId] of [
+        ["fish_audio", "fish_en_aria"],
+        ["xiaomi_mimo", "Chloe"],
+      ]) {
+        const ttsResp = await handleCachedTtsSynthesize(
+          new Request("https://api.getreaderpod.app/v1/reader-audio/audio/synthesize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: "Kill switch TTS verification.", provider, voice_id: voiceId }),
+          }),
+          { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true", EDGE_MIMO_TTS_APPROVED: "true" }
+        );
+        assert.equal(ttsResp.status, 503);
+        const ttsJson = await ttsResp.json();
+        assert.equal(ttsJson.code, "KILL_SWITCH_ACTIVE");
+      }
+
+      // 6. Live TypeSafe Jev call blocked by COST_KILL_SWITCH with 0 AI.run / fetch calls
       let aiBindingCalls = 0;
       const jevOut = await callJevSystemOne(
         {
@@ -542,6 +582,259 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.equal(fetchCalls, 0);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Concurrency cap, retry-after-refund idempotency, exception-safe reconcile, and bounded LRU eviction", () => {
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: {
+        perActionMicroUsd: 100_000,
+        globalMonthlyMicroUsd: 10_000_000,
+        perProviderMonthlyMicroUsd: 10_000_000,
+        maxConcurrency: 2,
+      },
+      maxAuditRecords: 40,
+      maxSettledCache: 3,
+      maxBucketEntries: 32,
+    });
+
+    // 1. Concurrency cap=2 admits 2 and rejects 3rd with 429 concurrency_limit_exceeded & 0 spend deducted
+    const c1 = guard.reserve({
+      skuId: "firecrawl:cloud",
+      action: "extract:conc",
+      userId: "u1",
+      estimatedUnits: 1,
+      allowPaidFallback: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    const c2 = guard.reserve({
+      skuId: "firecrawl:cloud",
+      action: "extract:conc",
+      userId: "u2",
+      estimatedUnits: 1,
+      allowPaidFallback: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.throws(
+      () =>
+        guard.reserve({
+          skuId: "firecrawl:cloud",
+          action: "extract:conc",
+          userId: "u3",
+          estimatedUnits: 1,
+          allowPaidFallback: true,
+          nowMs: PRE_PROMO_MS,
+        }),
+      (err) =>
+        err instanceof EdgeBudgetAdmissionError &&
+        err.reason === "concurrency_limit_exceeded" &&
+        err.httpStatus === 429
+    );
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 2);
+
+    // 2. Invalid reconcile inputs throw WITHOUT destroying or releasing the active reservation
+    assert.throws(() => guard.reconcile(c1.reservationId, { actualUnits: -1, succeeded: true }));
+    assert.throws(() => guard.reconcile(c1.reservationId, { actualGrossMicroUsd: -5, succeeded: true }));
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 2);
+
+    // Release both slots via success + cancel refund
+    guard.reconcile(c1.reservationId, { actualUnits: 1, succeeded: true, nowMs: PRE_PROMO_MS });
+    guard.reconcile(c2.reservationId, { succeeded: false, cancelled: true, nowMs: PRE_PROMO_MS });
+    assert.equal(guard.getActiveConcurrency("firecrawl:cloud"), 0);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 1000);
+
+    // 3. Retry-safe idempotency: in-flight dedup, retry after refund re-meters, replay after success never double-charges
+    const r1 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    const r1Dup = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(r1Dup.reservationId, r1.reservationId);
+    assert.equal(guard.getActiveConcurrency("google_vertex_ai:gemini-3.8-flash"), 1);
+
+    const rec1 = guard.reconcile(r1.reservationId, { succeeded: false, cancelled: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec1.outcome, "refunded");
+
+    // Retry with same idempotencyKey after refund gets a fresh metered reservation
+    const r2 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      retryCount: 1,
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.notEqual(r2.reservationId, r1.reservationId);
+    const rec2 = guard.reconcile(r2.reservationId, { actualUnits: 8_000, succeeded: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec2.outcome, "reconciled");
+    assert.equal(rec2.grossMicroUsd, 1200);
+
+    // Replay after success returns settled reservation with ZERO double-charge
+    const r3 = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:retry",
+      userId: "u-retry",
+      estimatedUnits: 10_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      idempotencyKey: "edge-idem-1",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(r3.reservationId, r2.reservationId);
+    const rec3 = guard.reconcile(r3.reservationId, { actualUnits: 8_000, succeeded: true, nowMs: PRE_PROMO_MS });
+    assert.equal(rec3.auditId, rec2.auditId);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 2200);
+
+    // 4. Bounded LRU eviction never leaks memory or crashes reconcile
+    for (let i = 0; i < 60; i += 1) {
+      const r = guard.reserve({
+        skuId: "firecrawl:cloud",
+        action: `extract:lru-${i}`,
+        userId: `u-${i}`,
+        estimatedUnits: 1,
+        allowPaidFallback: true,
+        nowMs: PRE_PROMO_MS,
+      });
+      guard.reconcile(r.reservationId, { actualUnits: 1, succeeded: true, nowMs: PRE_PROMO_MS });
+    }
+    assert.equal(guard.getAuditTrail().length, 40);
+    assert.equal(guard.getSpendSummary().activeReservationCount, 0);
+  });
+
+  it("Authorized cache hits bill $0 under kill-switch and $0 free-tier stays exempt after paid overshoot", () => {
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: { perActionMicroUsd: 10_000, perUserDailyMicroUsd: 1_000 },
+    });
+    const rPaid = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:overshoot",
+      userId: "u-overshoot",
+      estimatedUnits: 5_000,
+      allowPaidFallback: true,
+      trigger: "user_tap_translate",
+      nowMs: PRE_PROMO_MS,
+    });
+    guard.reconcile(rPaid.reservationId, { actualGrossMicroUsd: 1_500, succeeded: true, nowMs: PRE_PROMO_MS });
+
+    // Free $0 SKU still succeeds after paid cap overshoot
+    const rFree = guard.reserve({
+      skuId: "edge_tts:neural",
+      action: "tts:free",
+      userId: "u-overshoot",
+      estimatedUnits: 2_000,
+      trigger: "user_tap_tts",
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(rFree.reservedGrossMicroUsd, 0);
+    guard.reconcile(rFree.reservationId, { actualUnits: 2_000, succeeded: true, nowMs: PRE_PROMO_MS });
+
+    // Cache hit succeeds at $0 even while kill-switch is active
+    guard.setKillSwitch("global", true);
+    const rHit = guard.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      action: "translate:hit",
+      userId: "u-overshoot",
+      estimatedUnits: 5_000,
+      allowPaidFallback: false,
+      trigger: "user_tap_translate",
+      cacheHit: true,
+      nowMs: PRE_PROMO_MS,
+    });
+    assert.equal(rHit.cacheHit, true);
+    assert.equal(rHit.reservedGrossMicroUsd, 0);
+    assert.equal(guard.getSpendSummary().grossSettledMicroUsd, 1_500);
+
+    // Exact BigInt ceiling avoids FP rounding drift (e.g. 1000 * 150000 / 1000000 === 150, never 151)
+    assert.equal(estimateEdgeCostMicroUsd("google_vertex_ai:gemini-3.8-flash", 1_000, PRE_PROMO_MS), 150);
+    assert.equal(estimateEdgeCostMicroUsd("google_vertex_ai:gemini-3.8-flash", 1, PRE_PROMO_MS), 1);
+  });
+
+  it("Live Edge concurrent Jev admission prevents isolate oversell and cancelled summary streams refund cleanly", async () => {
+    const { callJevSystemOne } = await import("../jev.ts");
+    const { handleAISummarySseStream } = await import("../ai/summary.ts");
+
+    resetDefaultEdgeBudgetGuard();
+    try {
+      // 1. Two concurrent Jev calls race for a $0.0001 monthly cap where each call estimates 2,000 tokens ($0.000084):
+      //    EXACTLY 1 call must enter env.AI.run; the 2nd must fail closed on isolate inflight budget!
+      let releaseFirst = () => {};
+      const firstStarted = new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+      let finishFirst = () => {};
+      const allowFirstFinish = new Promise((resolve) => {
+        finishFirst = resolve;
+      });
+      let aiCalls = 0;
+
+      const env = {
+        JEV_MONTHLY_BUDGET_USD: "0.0001",
+        AI: {
+          async run() {
+            aiCalls += 1;
+            releaseFirst();
+            await allowFirstFinish;
+            return {
+              model: "jev-1.14.0",
+              usage: { input_tokens: 2_000, output_tokens: 0 },
+              answers: { keep: { type: "noul", noul: 0.9 } },
+            };
+          },
+        },
+      };
+
+      const p1 = callJevSystemOne(
+        env,
+        { title: "Article 1" },
+        { keep: { type: "noul", instructions: "Keep?" } },
+        { estimatedInputTokens: 2_000, skipBudgetWrite: true, maxRetries: 0 }
+      );
+      await firstStarted;
+      const p2 = callJevSystemOne(
+        env,
+        { title: "Article 2" },
+        { keep: { type: "noul", instructions: "Keep?" } },
+        { estimatedInputTokens: 2_000, skipBudgetWrite: true, maxRetries: 0 }
+      );
+      const out2 = await p2;
+      finishFirst();
+      const out1 = await p1;
+
+      assert.equal(aiCalls, 1);
+      assert.equal(out1.ok, true);
+      assert.equal(out2.ok, false);
+      assert.equal(out2.unavailableReason, "budget_exceeded");
+      assert.equal(out2.errorDetail, "provider_monthly_budget_exceeded");
+      assert.equal(getDefaultEdgeBudgetGuard().getActiveConcurrency("typesafe:jev-1.14.0"), 0);
+
+      // 2. Cancelling a pre-admitted summary SSE stream before upstream fetch MUST refund and leave 0 active reservations
+      const resp = handleAISummarySseStream({
+        env: {}, // Missing CF_AIG_TOKEN -> stream errors before fetch runs
+        systemInstruction: "Summarize",
+        userPrompt: "Article text",
+      });
+      await resp.text();
+      assert.equal(getDefaultEdgeBudgetGuard().getSpendSummary().activeReservationCount, 0);
+    } finally {
+      resetDefaultEdgeBudgetGuard();
     }
   });
 });

@@ -60,7 +60,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
            │  Layer 2: Unified Fallback — Firecrawl Cloud             │
            │  • Primary: CF AI Gateway Custom Provider BYOK           │
            │    (custom-firecrawl on readerpod-ai-gateway)            │
-           │  • Fallback: direct https://api.firecrawl.dev/v1/        │
+           │  • Fallback: direct https://api.firecrawl.dev/v2/        │
            │  • Search, Scrape (JSON Mode), Map, Batch Scrape,        │
            │    Crawl, and Monitor change-tracking metadata           │
            │  • Fail-closed cleanly when neither path is configured   │
@@ -81,10 +81,10 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
   - Invoked **exclusively** when Layer 1 is unsupported or returns insufficient data (specifically: `avatar_url` is missing OR fewer than 3 deduplicated articles were discovered). This permanently eliminates the legacy `if (articles.length === 0)` deadlock.
   - Uses **Firecrawl Cloud** as the single unified fallback provider with strict **Cloudflare AI Gateway BYOK primary routing**:
     - **Primary (CF AI Gateway Custom Provider BYOK)**: When `CF_AIG_TOKEN` and `CF_AIG_FIRECRAWL_PROVIDER` (slug `custom-firecrawl` on `readerpod-ai-gateway`, upstream base URL `https://api.firecrawl.dev`, BYOK key alias `default`) are set, requests route to `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/{provider}/v1/{endpointPath}` with `cf-aig-authorization: Bearer <CF_AIG_TOKEN>` (and optional `cf-aig-byok-alias`) — **strictly omitting the `Authorization` header** so Cloudflare AI Gateway injects the stored BYOK Firecrawl key centrally (consistent with ReaderPod's `custom-fish-audio` gateway pattern).
-    - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v1/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
+    - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v2/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
     - **Six Structured Capabilities**:
     1. **Search (`POST /v1/search`)**: Domain/time/news/image filtering with optional inline `scrapeOptions` to locate author profile pages and recent bylines.
-    2. **Scrape + JSON Mode (`POST /v1/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
+    2. **Scrape + JSON Mode (`POST /v2/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
     3. **Map (`POST /v1/map`)**: Discovers author profile subpaths and archive pagination URLs.
     4. **Batch Scrape (`POST /v1/batch/scrape`)**: Extracts paginated author archive pages in a bounded batch.
     5. **Crawl (`POST /v1/crawl`)**: Crawls multi-page author archives when Map indicates paginated archive structure.
@@ -103,6 +103,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
 - **PostgreSQL SSOT (`backend/apps/discovery/migrations/0005_author_registry_v2.py`)**:
   - Extends `PublisherProfile` (`is_multi_author`, `rsshub_namespace`) and `AuthorProfile` (`enrichment_layer`, `enrichment_status`, `last_enriched_at`, `article_count`).
   - Adds `AuthorIdentity` (`UNIQUE(domain, profile_url_hash)` when non-empty), `AuthorArticle` (`UNIQUE(author_id, url_hash)`), and `AuthorEnrichmentJob` (`UNIQUE(idempotency_key)`).
+  - **2026-12-10 long-term catalog amendment**: approved `AuthorArticle` metadata is also upserted into the authoritative Zone A PostgreSQL `CatalogItem` index by canonical URL. The author bibliography channel uses `discovery_method = "author_bibliography_backfill"` provenance, is excluded from the daily 420–700 Discover recommendation/Jev candidate budget, performs no additional network fetch or AI inference during catalog synchronization, merges coauthor attribution onto the shared catalog item, records `ArticleDiscoveryEvidence`, and survives bounded author first-page/cache rotation. This does not force Jev inference or bypass ordinary recommendation scoring/suppression; recommendation eligibility and Jev assessment remain independent and budget-capped.
 - **Cloudflare R2 Read-Through Index & Avatar Mirror/CDN (`infra/workers/author-registry.ts`)**:
   - `authors/by-id/<author_id>.json` and `authors/by-key/<domain>::<normalized_name>.json` serve `< 100ms` reads.
   - `authors/avatars/<sha256>.<ext>` mirrors license-permitted portraits (`ADR-0012`), validating image magic bytes, `Content-Type`, and `<= 2 MB` size limit, served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
@@ -121,7 +122,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
 | Cancelled / Excluded Item | Binding Rule |
 | :--- | :--- |
 | **Exa Dependency (Author Module)** | Permanently cancelled and removed from Author Registry enrichment (`EXA_API_KEY` unused by Author module). |
-| **Firecrawl Local** | Excluded from Author Registry V2; Layer 2 is strictly **Firecrawl Cloud** (`https://api.firecrawl.dev/v1/`). |
+| **Firecrawl Local** | Excluded from Author Registry V2; Layer 2 is strictly **Firecrawl Cloud** (`https://api.firecrawl.dev/v2/`). |
 | **Per-Publisher API Applications** | Prohibited — zero bespoke Guardian API, NYT API, or newsroom developer-key integrations. |
 | **Per-Site HTML Scrapers & Hardcoded Editorial Domain Whitelists** | Prohibited per `AGENTS.md` §7 D9 and `infra/workers/__tests__/architecture-guard.test.mjs`. |
 | **AWS Services** | Zero AWS services (Cloudflare-first + PlanetScale PostgreSQL + Django + SwiftUI). |
@@ -221,5 +222,5 @@ To cut Layer 2 credit spend by ~80%, eliminate container idle compute billing, a
 - **Zero Duplicate Credits (`fetchedPageUrls` Ledger)**: Persists canonicalized `fetched_page_urls` and `next_archive_urls` in R2 and PostgreSQL (`0007_author_pagination_and_kind.py`); `/v2/scrape`, `/v2/batch/scrape`, `/v2/crawl`, and `fetchNextAuthorArchivePagesViaFirecrawl` strictly skip any URL already recorded in `fetched_page_urls`.
 
 ### 3. 20-Item First Page & Cursor-Based R2 Incremental Pagination (Layer 3 + iOS)
-- `/v1/authors/resolve` and `/v1/authors/{author_id}` preserve all 19 canonical keys while returning a `DEFAULT_AUTHOR_PAGE_SIZE = 20` first page (persisting up to 200 works in R2) plus additive metadata: `has_more`, `next_cursor`, `content_kinds`, and `source_domains`, with per-item `source_domain`, `source_name`, `content_kind` (`article | podcast | newsletter | x_article | video`), and `audio_url`.
+- `/v1/authors/resolve` and `/v1/authors/{author_id}` preserve all 19 canonical keys while returning a `DEFAULT_AUTHOR_PAGE_SIZE = 20` first page (persisting up to 200 works in R2) plus additive metadata: `has_more`, `next_cursor`, `content_kinds`, and `source_domains`, with per-item `source_domain`, `source_name`, `content_kind` (`article | book | podcast | newsletter | x_article | video`), and `audio_url`.
 - Adds `GET /v1/authors/{author_id}/articles?cursor=<offset>&limit=20&kind=all` serving cached R2 slices in `< 100ms` (0 upstream calls) and incrementally fetching only unseen `next_archive_urls` via 1-credit `/v2/scrape` (`fetchNextAuthorArchivePagesViaFirecrawl`) when the user scrolls past cached works.

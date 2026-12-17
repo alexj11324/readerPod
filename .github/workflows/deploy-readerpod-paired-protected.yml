@@ -1,0 +1,142 @@
+name: ReaderPod protected paired release (held)
+on:
+  workflow_dispatch:
+    inputs:
+      prelaunch_direct:
+        description: Explicitly approved full replacement with a brief interruption
+        required: false
+        type: boolean
+        default: false
+      reviewed_target:
+        description: "Reviewed canonical main commit:backend tree:infra tree (prelaunch direct only)"
+        required: false
+        type: string
+      build_run_id:
+        description: Reviewed completed private release-build run for this exact protected commit
+        required: true
+        type: string
+      change_id:
+        description: Approved production change ID associated with the protected manifest
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: deploy-cloudflare-production
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Read reviewed build manifest and verify exact CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRELAUNCH_DIRECT: ${{ inputs.prelaunch_direct }}
+          BUILD_RUN: ${{ inputs.build_run_id }}
+          CHANGE_ID: ${{ inputs.change_id }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ && "$CHANGE_ID" =~ ^[A-Za-z0-9._-]{8,56}$ ]]
+          mkdir -m 700 .readerpod-release
+          if [[ "$PRELAUNCH_DIRECT" == true ]]; then
+            python3 -B scripts/readerpod_release_custody.py --candidate-build "$BUILD_RUN" --change "$CHANGE_ID" \
+              > .readerpod-release/manifest.json
+          else
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > .readerpod-release/run.json
+            test "$(jq -r '.event' .readerpod-release/run.json)" = workflow_dispatch
+            test "$(jq -r '.path' .readerpod-release/run.json)" = .github/workflows/build-readerpod-release.yml
+            test "$(jq -r '.head_branch' .readerpod-release/run.json)" = main
+            test "$(jq -r '.head_sha' .readerpod-release/run.json)" = "$GITHUB_SHA"
+            test "$(jq -r '.conclusion' .readerpod-release/run.json)" = success
+            test "$(jq -r '.status' .readerpod-release/run.json)" = completed
+            test "$(jq -r '.workflow_id' .readerpod-release/run.json)" = 454588240
+            gh run download "$BUILD_RUN" --name readerpod-paired-release-manifest --dir .readerpod-release
+          fi
+          test "$(jq -r '.source' .readerpod-release/manifest.json)" = "$GITHUB_SHA"
+          test "$(jq -r '.change_id' .readerpod-release/manifest.json)" = "$CHANGE_ID"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?head_sha=$GITHUB_SHA" \
+            | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/backend-ci.yml" \
+                -f scripts/readerpod-exact-main-ci.jq >/dev/null
+      - name: Validate predecessor custody and install locked isolated dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRELAUNCH_DIRECT: ${{ inputs.prelaunch_direct }}
+          REVIEWED_TARGET: ${{ inputs.reviewed_target }}
+        run: |
+          set -euo pipefail
+          W0=$(jq -er '.w0_source' .readerpod-release/manifest.json)
+          [[ "$W0" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$W0" "$GITHUB_SHA"
+          test -f infra/workers/release-ticket.ts
+          test -n "$(git show "$W0:infra/workers/release-ticket.ts")"
+          test "$(git rev-parse "$W0:infra/workers/release-ticket.ts")" = "$(git rev-parse "$GITHUB_SHA:infra/workers/release-ticket.ts")"
+          if [[ "$PRELAUNCH_DIRECT" == true ]]; then
+            # Independently bound previous protected pair and exact producer custody.
+            [[ "$REVIEWED_TARGET" =~ ^[a-f0-9]{40}:[a-f0-9]{40}:[a-f0-9]{40}$ ]]
+            test "$REVIEWED_TARGET" = "$GITHUB_SHA:$(git rev-parse "$GITHUB_SHA:backend"):$(git rev-parse "$GITHUB_SHA:infra")"
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/security-ci.yml/runs?head_sha=$GITHUB_SHA" \
+              | jq -e --arg sha "$GITHUB_SHA" --arg path ".github/workflows/security-ci.yml" \
+                  -f scripts/readerpod-exact-main-ci.jq >/dev/null
+          else
+            # The reviewed current-capability application cut cannot take the bridge or migration path.
+            test "$(git rev-parse "$GITHUB_SHA:infra")" != 41355c1aae2977c65a22bb835ba6fd0ac80ec65c
+            # Any other stock behavior, schedule, asset or provider delta before W0 needs a new release plan.
+            predecessor=d31cf609a5273b1789d700fee15028797f599842
+            git diff --name-only "$predecessor" "$W0" | while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/deploy-cloudflare.yml|infra/wrangler.jsonc|infra/workers/index.ts|infra/workers/release-readiness.ts|infra/workers/release-ticket.ts|infra/workers/__tests__/release-readiness.test.mjs) ;;
+                *) echo "::error::W0 is not the reviewed stock-behavior bridge"; exit 1 ;;
+              esac
+            done
+          fi
+          git worktree add --detach .readerpod-release/w0 "$W0"
+          (cd .readerpod-release/w0/infra && npm ci --no-audit --no-fund)
+          (cd infra && npm ci --no-audit --no-fund)
+          python -m pip install -e backend
+      - name: Activate Worker bridge, roll Django, and activate exact paired Worker
+        if: ${{ !inputs.prelaunch_direct }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace
+          PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          READERPOD_PROTECTED_RELEASE: production-approved
+          CHANGE_ID: ${{ inputs.change_id }}
+        run: |
+          set -euo pipefail
+          python scripts/readerpod-paired-release.py --manifest .readerpod-release/manifest.json --change "$CHANGE_ID"             --w0-infra .readerpod-release/w0/infra --w1-infra infra
+
+      - name: Direct prelaunch replacement, no bridge and no migration authority
+        if: inputs.prelaunch_direct
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace
+          READERPOD_PROTECTED_RELEASE: production-approved
+          READERPOD_PRELAUNCH_DIRECT: explicitly-approved
+          GH_TOKEN: ${{ github.token }}
+          CHANGE_ID: ${{ inputs.change_id }}
+          REVIEWED_TARGET: ${{ inputs.reviewed_target }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          git diff --exit-code "$GITHUB_SHA" -- backend infra scripts
+          python -B scripts/readerpod-current-capability-smoke.py
+          python -B scripts/readerpod-release-custody-smoke.py
+          python -B scripts/readerpod-prelaunch-direct-smoke.py
+          python scripts/readerpod-paired-release.py --manifest .readerpod-release/manifest.json --change "$CHANGE_ID" \
+            --w0-infra .readerpod-release/w0/infra --w1-infra infra --prelaunch-direct

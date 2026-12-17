@@ -1,0 +1,413 @@
+{
+  "schema_version": "1.0.0",
+  "owner": "task1-reliability (#49, #30)",
+  "aligned_telemetry_source": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReliabilityTelemetry.swift",
+  "sdk": {
+    "provider": "PostHog",
+    "ios_package": "posthog-ios",
+    "bridge": "LiveServicesManager.track -> PostHogSDK.shared.capture",
+    "session_replay_enabled": false,
+    "session_replay_policy": "permanently_disabled_for_private_reading_newsletter_and_folio",
+    "opt_out_honored": true,
+    "reset_on_signout_and_account_delete": true
+  },
+  "telemetry_contract": {
+    "common_envelope_keys": [
+      "schema_version",
+      "operation_id",
+      "app_version",
+      "app_build",
+      "os_version",
+      "device_class",
+      "environment",
+      "sample_rate",
+      "request_id"
+    ],
+    "forbidden_keys": [
+      "url",
+      "raw_url",
+      "canonical_url",
+      "feed_url",
+      "image_url",
+      "avatar_url",
+      "title",
+      "article_title",
+      "body",
+      "content",
+      "markdown",
+      "html",
+      "summary",
+      "excerpt",
+      "quote",
+      "quoted_text",
+      "selection",
+      "note",
+      "note_body",
+      "prompt",
+      "folio_prompt",
+      "email",
+      "sender",
+      "sender_email",
+      "author",
+      "author_name",
+      "token",
+      "authorization",
+      "cookie",
+      "api_key",
+      "password",
+      "error",
+      "error_message",
+      "raw_error",
+      "stack",
+      "stack_trace",
+      "path",
+      "file_path",
+      "query_string"
+    ],
+    "image_sampling_policy": {
+      "consistent_denominator": true,
+      "sampler": "FNV-1a-64bit(operation_id)",
+      "applies_identically_to": [
+        "article_image_load_completed",
+        "article_image_load_failed"
+      ]
+    },
+    "events": {
+      "reader_open": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "body_completeness",
+          "cache_hit",
+          "network_state",
+          "content_version"
+        ]
+      },
+      "reader_content_ready": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "body_completeness",
+          "ready_stage",
+          "cache_hit",
+          "result",
+          "duration_ms",
+          "network_ms",
+          "parse_ms",
+          "layout_ms",
+          "block_count",
+          "content_version",
+          "fetch_count",
+          "network_state"
+        ]
+      },
+      "reader_load_failed": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "body_completeness",
+          "result",
+          "error_category",
+          "http_status_bucket",
+          "stage",
+          "duration_ms",
+          "is_retry",
+          "network_state"
+        ]
+      },
+      "reader_open_cancelled": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "body_completeness",
+          "result",
+          "error_category",
+          "stage",
+          "duration_ms",
+          "network_state"
+        ]
+      },
+      "reader_unexpected_content_replace": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "previous_completeness",
+          "body_completeness",
+          "previous_block_count",
+          "block_count",
+          "content_version",
+          "preserved_scroll_anchor",
+          "blocked_downgrade",
+          "network_state"
+        ]
+      },
+      "feed_refresh_completed": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "source_type",
+          "trigger",
+          "parser_path",
+          "result",
+          "error_category",
+          "http_status_bucket",
+          "duration_ms",
+          "network_ms",
+          "parse_ms",
+          "feed_count",
+          "failed_count",
+          "items_added",
+          "full_entry_count",
+          "summary_only_count",
+          "cache_hit",
+          "is_retry",
+          "network_state"
+        ]
+      },
+      "article_image_load_completed": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "image_surface",
+          "result",
+          "cache_hit",
+          "error_category",
+          "http_status_bucket",
+          "used_article_referer",
+          "retried_with_referer",
+          "is_retry",
+          "duration_ms",
+          "decode_ms",
+          "network_state"
+        ]
+      },
+      "article_image_load_failed": {
+        "owner": "#49/#30",
+        "allowed_properties": [
+          "image_surface",
+          "result",
+          "cache_hit",
+          "error_category",
+          "http_status_bucket",
+          "used_article_referer",
+          "retried_with_referer",
+          "is_retry",
+          "duration_ms",
+          "network_state"
+        ]
+      },
+      "source_add_started": {
+        "owner": "#48/#30",
+        "allowed_properties": ["source_type", "network_state"]
+      },
+      "source_add_completed": {
+        "owner": "#48/#30",
+        "allowed_properties": ["source_type", "result", "duration_ms", "items_added", "network_state"]
+      },
+      "source_add_failed": {
+        "owner": "#48/#30",
+        "allowed_properties": ["source_type", "result", "error_category", "duration_ms", "network_state"]
+      },
+      "author_avatar_resolved": {
+        "owner": "#12/#30",
+        "allowed_properties": ["avatar_source", "result", "cache_hit", "duration_ms", "network_state"]
+      }
+    }
+  },
+  "dashboard": {
+    "external_id": "readerpod-feed-reader-reliability-v1",
+    "name": "ReaderPod — Feed, Reader & Media Reliability",
+    "description": "Production reliability dashboard for Issues #49, #30, #48, and #12 aligned 1:1 with ReliabilityTelemetry.swift. Tracks full-article open success, tap-to-first-readable-frame (ready_stage == ui_ready) p50/p95, unexpected content replacement, feed refresh reliability, denominator-matched image failure rate, source-add funnel, avatar resolution hit rate, and separate device-daily MetricKit aggregates.",
+    "tags": ["readerpod", "reliability", "p0", "issue-49", "issue-30"],
+    "pinned": true,
+    "filters": {
+      "date_from": "-7d",
+      "breakdown_dimensions": [
+        "app_version",
+        "app_build",
+        "device_class",
+        "os_version",
+        "source_type",
+        "network_state",
+        "environment"
+      ]
+    }
+  },
+  "statistical_guardrails": {
+    "min_sample_size_for_p95": 30,
+    "min_sample_size_for_rate_alert": 25,
+    "min_devices_for_metrickit_alert": 10,
+    "sampling_denominator_rule": "article_image_load_completed (denominator) and article_image_load_failed (numerator) share the exact same operation_id and FNV-1a sampling seed; always display sample_rate and raw sample count (n).",
+    "metrickit_granularity_rule": "ios_metrickit_metrics and ios_metrickit_diagnostic are 24-hour device-aggregated payloads and MUST stay in dedicated tiles — never compared as per-PR deltas."
+  },
+  "tiles": [
+    {
+      "id": "reader_full_open_success_rate",
+      "name": "Full-Article Open Success Rate (ui_ready, by Source Type & Version)",
+      "kind": "trend_formula",
+      "events": ["reader_content_ready", "reader_open", "reader_load_failed", "reader_open_cancelled"],
+      "formula": "100 * count(reader_content_ready where ready_stage == 'ui_ready' and body_completeness == 'full') / max(1, count(reader_open) - count(reader_open_cancelled))",
+      "denominator_description": "Non-cancelled reader_open operations (raw n displayed).",
+      "breakdowns": ["source_type", "app_version", "device_class"],
+      "min_sample_size": 25,
+      "target_threshold": { "green_min_pct": 98.0, "warn_min_pct": 95.0, "critical_below_pct": 95.0 }
+    },
+    {
+      "id": "reader_tap_to_first_readable_frame_latency",
+      "name": "Tap -> First Readable Frame Latency (p50 / p95 ms, data_ready vs ui_ready)",
+      "kind": "trend_percentiles",
+      "event": "reader_content_ready",
+      "metrics": [
+        { "property": "duration_ms", "aggregations": ["p50", "p95", "count"] },
+        { "property": "network_ms", "aggregations": ["p50", "p95"] },
+        { "property": "parse_ms", "aggregations": ["p50", "p95"] },
+        { "property": "layout_ms", "aggregations": ["p50", "p95"] }
+      ],
+      "breakdowns": ["ready_stage", "cache_hit", "body_completeness", "source_type", "device_class"],
+      "min_sample_size": 30,
+      "target_threshold": { "warm_cache_p95_ms_max": 350, "cold_network_p95_ms_max": 2500 }
+    },
+    {
+      "id": "reader_unexpected_content_replace_rate",
+      "name": "Summary Misclassification & Unexpected Content Replacement Rate",
+      "kind": "trend_formula",
+      "events": ["reader_unexpected_content_replace", "reader_content_ready"],
+      "formula": "100 * count(reader_unexpected_content_replace where blocked_downgrade == false) / max(1, count(reader_content_ready where ready_stage == 'ui_ready'))",
+      "denominator_description": "Total ui_ready reader_content_ready completions; tracks blocked shorter cache overwrites separately.",
+      "breakdowns": ["previous_completeness", "body_completeness", "source_type", "app_version"],
+      "min_sample_size": 20,
+      "target_threshold": { "green_max_pct": 0.1, "critical_above_pct": 0.5 }
+    },
+    {
+      "id": "reader_failures_and_cancellations",
+      "name": "Reader Failures & Cancellations by Error Category & Stage",
+      "kind": "trend_breakdown",
+      "events": ["reader_load_failed", "reader_open_cancelled"],
+      "breakdowns": ["error_category", "http_status_bucket", "stage", "network_state", "app_version"],
+      "min_sample_size": 10
+    },
+    {
+      "id": "feed_refresh_success_and_latency",
+      "name": "Feed Refresh Success Rate, 304 Rate & Latency (p50 / p95 ms)",
+      "kind": "trend_formula_and_percentiles",
+      "event": "feed_refresh_completed",
+      "formula": "100 * count(feed_refresh_completed where result == 'success') / max(1, count(feed_refresh_completed where result != 'cancelled'))",
+      "denominator_description": "Non-cancelled feed_refresh_completed operations (excludes user cancellations).",
+      "percentiles": { "property": "duration_ms", "aggregations": ["p50", "p95", "count"] },
+      "breakdowns": ["parser_path", "result", "error_category", "http_status_bucket", "trigger", "app_version"],
+      "min_sample_size": 25,
+      "target_threshold": { "green_min_pct": 97.0, "critical_below_pct": 92.0, "p95_ms_max": 2000 }
+    },
+    {
+      "id": "article_image_failure_rate_consistent_denominator",
+      "name": "Article Image Failure Rate & Referer Recovery (Matched Sampled Denominator)",
+      "kind": "trend_formula",
+      "events": ["article_image_load_failed", "article_image_load_completed"],
+      "formula": "100 * count(article_image_load_failed where error_category != 'cancelled') / max(1, count(article_image_load_completed where error_category != 'cancelled'))",
+      "denominator_description": "Exact matched sampled denominator: article_image_load_completed is emitted for both successes and failures under the same operation_id FNV-1a sampling seed; article_image_load_failed is emitted on failures with identical sample_rate.",
+      "breakdowns": ["image_surface", "error_category", "http_status_bucket", "used_article_referer", "cache_hit", "network_state"],
+      "min_sample_size": 50,
+      "target_threshold": { "green_max_pct": 2.0, "warn_max_pct": 5.0, "critical_above_pct": 5.0 }
+    },
+    {
+      "id": "source_add_funnel",
+      "name": "Add Sources Conversion Funnel & Latency (#48)",
+      "kind": "funnel",
+      "steps": [
+        { "event": "source_add_started", "order": 1 },
+        { "event": "source_add_completed", "order": 2 }
+      ],
+      "correlation_key": "operation_id",
+      "failure_event": "source_add_failed",
+      "breakdowns": ["source_type", "error_category", "network_state"],
+      "min_sample_size": 20,
+      "target_threshold": { "green_min_pct": 90.0 }
+    },
+    {
+      "id": "author_avatar_resolution_hit_rate",
+      "name": "Author Avatar Verified Portrait vs Fallback Rate (#12)",
+      "kind": "trend_breakdown",
+      "event": "author_avatar_resolved",
+      "formula": "100 * count(author_avatar_resolved where avatar_source in ['verified_portrait', 'cached_portrait']) / max(1, count(author_avatar_resolved))",
+      "denominator_description": "Deduplicated author_avatar_resolved operations.",
+      "breakdowns": ["avatar_source", "result", "cache_hit", "app_version"],
+      "min_sample_size": 25
+    },
+    {
+      "id": "metrickit_daily_health_aggregates",
+      "name": "MetricKit Device-Daily Health (Launch, Scroll Hitch, Hang, Peak Memory, Disk, CPU, Energy)",
+      "kind": "metrickit_daily_aggregate",
+      "events": ["ios_metrickit_metrics", "ios_metrickit_diagnostic"],
+      "properties": [
+        "launch_time_to_first_draw_ms",
+        "launch_optimized_first_draw_ms",
+        "scroll_hitch_time_ratio",
+        "responsiveness_hang_time_ms",
+        "peak_memory_mb",
+        "disk_logical_writes_mb",
+        "cpu_time_seconds",
+        "metric_sample_count"
+      ],
+      "breakdowns": ["app_version", "app_build", "device_type", "os_version"],
+      "min_sample_size": 10,
+      "granularity_note": "Apple MetricKit delivers aggregated 24h device payloads — never compare as per-PR delta."
+    }
+  ],
+  "alerts": [
+    {
+      "id": "alert_reader_open_success_drop",
+      "tile_id": "reader_full_open_success_rate",
+      "name": "P0: Reader Full-Article Open Success < 95%",
+      "condition": { "operator": "lt", "threshold": 95.0, "window_hours": 6, "min_samples": 25 },
+      "severity": "critical",
+      "owner": "task1-reliability",
+      "runbook": "Check Cloudflare Edge /v1/extract X-Request-Id errors, L3 synthetic canary, and PostHog error_category breakdown."
+    },
+    {
+      "id": "alert_reader_unexpected_content_replace",
+      "tile_id": "reader_unexpected_content_replace_rate",
+      "name": "P0: Unexpected Reader Content Replacement > 0.5%",
+      "condition": { "operator": "gt", "threshold": 0.5, "window_hours": 6, "min_samples": 20 },
+      "severity": "critical",
+      "owner": "task1-reliability",
+      "runbook": "Inspect feed body_completeness classification and ArticleReaderView atomic publication guard."
+    },
+    {
+      "id": "alert_article_image_failure_spike",
+      "tile_id": "article_image_failure_rate_consistent_denominator",
+      "name": "P1: Article Image Failure Rate > 5% (Online)",
+      "condition": {
+        "operator": "gt",
+        "threshold": 5.0,
+        "window_hours": 6,
+        "min_samples": 50,
+        "exclude_error_categories": ["offline", "cancelled"]
+      },
+      "severity": "high",
+      "owner": "task1-reliability",
+      "runbook": "Inspect http_status_bucket (403/404/429), used_article_referer, and RemoteImageCache decode failures."
+    },
+    {
+      "id": "alert_feed_refresh_failure_spike",
+      "tile_id": "feed_refresh_success_and_latency",
+      "name": "P1: Feed Refresh Success < 92% (Online)",
+      "condition": {
+        "operator": "lt",
+        "threshold": 92.0,
+        "window_hours": 6,
+        "min_samples": 25,
+        "exclude_error_categories": ["offline", "cancelled"]
+      },
+      "severity": "high",
+      "owner": "task1-reliability",
+      "runbook": "Inspect Edge POST /v1/feeds/fetch X-Request-Id logs, parser_path, and upstream HTTP 403/429/5xx codes."
+    },
+    {
+      "id": "alert_metrickit_hitch_or_hang_regression",
+      "tile_id": "metrickit_daily_health_aggregates",
+      "name": "P1: MetricKit Scroll Hitch >= 10 ms/s or Hang Spike",
+      "condition": { "operator": "gte", "metric": "scroll_hitch_time_ratio", "threshold": 10.0, "window_hours": 24, "min_devices": 10 },
+      "severity": "high",
+      "owner": "task1-reliability",
+      "runbook": "Run scripts/xctrace-perf-gate.sh on Release physical device build and compare against docs/governance/performance-budgets.json."
+    }
+  ]
+}

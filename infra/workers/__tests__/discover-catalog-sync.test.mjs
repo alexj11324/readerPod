@@ -1,0 +1,1559 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  DJANGO_CATALOG_SYNC_TIMEOUT_MS,
+  catalogItemIdentityFingerprint,
+  catalogItemsFingerprint,
+  catalogRunFingerprint,
+  discoverCatalogRunPayload,
+  drainDiscoverCatalogPgSyncOutbox,
+  enqueueDiscoverCatalogPgSync,
+  handleDiscoverCatalogPgSyncQueue,
+  prepareDiscoverCatalogPgSyncOutbox,
+  reconcileDiscoverCatalogPgSync,
+} from "../discover-catalog-sync.ts";
+
+function makeMemoryR2Bucket() {
+  const store = new Map();
+  const etags = new Map();
+  const nextEtag = (key) => {
+    const version = (etags.get(key) || 0) + 1;
+    etags.set(key, version);
+    return `etag-${key}-${version}`;
+  };
+  return {
+    store,
+    async get(key) {
+      if (!store.has(key)) return null;
+      const text = store.get(key);
+      return {
+        key,
+        etag: `etag-${key}-${etags.get(key) || 1}`,
+        async json() { return JSON.parse(text); },
+        async text() { return text; },
+      };
+    },
+    async put(key, value, options = {}) {
+      const exists = store.has(key);
+      const currentEtag = `etag-${key}-${etags.get(key) || 1}`;
+      const onlyIf = options.onlyIf;
+      if (onlyIf?.etagMatches && (!exists || onlyIf.etagMatches !== currentEtag)) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && exists) return null;
+      store.set(key, typeof value === "string" ? value : String(value));
+      const etag = nextEtag(key);
+      return { key, etag };
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+    async list(options = {}) {
+      const objects = Array.from(store.keys())
+        .filter((key) => key.startsWith(options.prefix || ""))
+        .sort()
+        .slice(0, options.limit || 1000)
+        .map((key) => ({ key }));
+      return { objects, truncated: false };
+    },
+  };
+}
+
+function makeQueue() {
+  return {
+    messages: [],
+    async send(body) { this.messages.push({ body }); },
+    async sendBatch(batch) { for (const entry of batch) this.messages.push({ body: entry.body }); },
+  };
+}
+
+const source = {
+  slug: "bbc-news-top",
+  name: "BBC News",
+  domain: "bbc.com",
+  feedUrl: "https://feeds.bbci.co.uk/news/rss.xml",
+  topics: ["news"],
+  kind: "publisher",
+  qualityWeight: 0.93,
+  typicalReadMinutes: 6,
+  adapter: "rss",
+  sourceCategory: "traditional_media",
+  isActive: true,
+  dailyCandidateBudget: 20,
+};
+
+const catalogItem = {
+  id: "item-1",
+  canonical_url: "https://www.bbc.com/news/articles/sync-test",
+  title: "Verified article",
+  summary: "Summary",
+  author_name: "BBC Reporter",
+  source_slug: "bbc-news-top",
+  source_name: "bbc.com",
+  source_domain: "bbc.com",
+  cover_image_url: "https://images.example.com/cover.jpg",
+  detected_language: "en",
+  topics: ["news"],
+  reading_time_minutes: 6,
+  word_count: 1350,
+  published_at: "2026-12-10T01:00:00.000Z",
+  discovered_at: "2026-12-10T01:05:00.000Z",
+  quality_weight: 0.93,
+  external_bookmarks: 321,
+  jev_assessed: true,
+  jev_intel_version: "article_intel_v2",
+  jev_content_format: "standalone_essay_or_report",
+  jev_standalone_prob: 0.94,
+  jev_timeliness_type: "evergreen_deep",
+  jev_assessed_at: "2026-12-10T01:06:00.000Z",
+  jev_composite_score: 0.86,
+  jev_triage_action: "pass",
+  jev_evidence_level: "metadata_only",
+  jev_evidence_hash: "a".repeat(64),
+  jev_answers: {
+    is_standalone_reading: { type: "noul", noul: 0.94 },
+    content_format: {
+      type: "choice",
+      choice: "standalone_essay_or_report",
+      confidence: 0.91,
+      probabilities: { standalone_essay_or_report: 0.91 },
+    },
+  },
+  jev_primary_topic: "science",
+  jev_secondary_topics: ["technology"],
+  jev_input_tokens: 1512,
+  jev_output_tokens: 0,
+  jev_estimated_cost_usd: 0.0000635,
+  jev_request_correlation_id: "edge-batch-correlation-1",
+  jev_model_id: "jev-1.14.0",
+  content_kind: "article",
+  rights_state: "metadata_only",
+  metadata_enrichment_state: "succeeded",
+  metadata_enriched_at: "2026-12-10T01:10:00.000Z",
+};
+
+describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
+  it("enqueues deterministic sync messages only when Django sync is configured", async () => {
+    const queue = makeQueue();
+    const unsent = await enqueueDiscoverCatalogPgSync(
+      { IMPORT_QUEUE: queue },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(unsent, false);
+    assert.equal(queue.messages.length, 0);
+
+    const withoutBucket = await enqueueDiscoverCatalogPgSync(
+      { IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(withoutBucket, false);
+    assert.equal(queue.messages.length, 0);
+
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(sent, true);
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.kind, "discover_catalog_pg_sync");
+    assert.equal(queue.messages[0].body.sync_key, "full:2026-12-10");
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    assert.equal(bucket.store.has(outboxKey), true, "successful queue sends must retain the outbox until PostgreSQL acknowledges it");
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.equal(outbox.captured_items.length, 1);
+  });
+
+
+
+  it("prepares a point-in-time outbox from memory before catalog publication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const prepared = await prepareDiscoverCatalogPgSyncOutbox(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      [catalogItem]
+    );
+    assert.ok(prepared);
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.equal(outbox.captured_items.length, 1);
+    assert.equal(outbox.captured_items[0].canonical_url, catalogItem.canonical_url);
+    assert.equal(queue.messages.length, 0, "preparation must not send the queue message before the serving snapshot is published");
+
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      { preparedPayload: prepared }
+    );
+    assert.equal(sent, true);
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.queued_at, prepared.queued_at);
+  });
+
+  it("replicates point-in-time daily run metrics even after the serving snapshot rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const snapshot = {
+      version: 1,
+      generated_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      source_count: 7,
+      synced_sources: 6,
+      skipped_inactive_sources: ["inactive-source"],
+      failed_sources: ["failed-source"],
+      item_count: 1,
+      daily_candidate_count: 42,
+      xworkmind_item_count: 2,
+      podcast_item_count: 3,
+      jev_route_mode: "cloudflare_ai_binding",
+      jev_enriched_count: 1,
+      jev_total_assessed_count: 1,
+      jev_batch_request_count: 2,
+      jev_input_tokens: 1200,
+      jev_output_tokens: 180,
+      jev_estimated_cost_usd: 0.000012,
+      jev_last_error: null,
+      items: [catalogItem],
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      {
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        run: discoverCatalogRunPayload(snapshot),
+      }
+    );
+    assert.equal(sent, true);
+
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      ...snapshot,
+      generated_at: "2026-12-11T05:00:00.000Z",
+      daily_run_date: "2026-12-11",
+      source_count: 99,
+      jev_input_tokens: 9999,
+    }));
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 0, "the original queue message is already published and not due for republication");
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: queue.messages[0].body,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].run.generated_at, "2026-12-10T05:00:00.000Z");
+    assert.equal(calls[0].run.source_count, 7);
+    assert.equal(calls[0].run.jev_input_tokens, 1200);
+    assert.equal(calls[0].run.jev_estimated_cost_usd, 0.000012);
+    assert.equal(calls[0].run.zero_background_ai.translation_calls, 0);
+  });
+
+
+  it("replicates a newer same-day audit run even when article fingerprints are unchanged", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const snapshot = {
+      version: 1,
+      generated_at: "2026-12-10T05:00:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      source_count: 7,
+      synced_sources: 7,
+      failed_sources: [],
+      item_count: 1,
+      items: [catalogItem],
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+    const firstRun = discoverCatalogRunPayload(snapshot);
+    assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      run: firstRun,
+    }), true);
+    const firstBody = queue.messages[0].body;
+
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const consume = async (body) => {
+      const events = [];
+      await handleDiscoverCatalogPgSyncQueue([{
+        body,
+        ack() { events.push("ack"); },
+        retry() { events.push("retry"); },
+      }], env, [source]);
+      return events;
+    };
+    try {
+      assert.deepEqual(await consume(firstBody), ["ack"]);
+      assert.equal(calls.length, 1);
+      const firstSuccessKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+      assert.equal(
+        JSON.parse(bucket.store.get(firstSuccessKey)).run_completion_time_source,
+        "run_completed_at",
+        "successful syncs must retain completion timestamp provenance for later redelivery decisions"
+      );
+
+      const refreshedSnapshot = {
+        ...snapshot,
+        generated_at: "2026-12-10T06:00:00.000Z",
+        run_completed_at: "2026-12-10T06:00:00.000Z",
+        jev_enriched_count: 0,
+      };
+      await bucket.put("discover/catalog_v1.json", JSON.stringify(refreshedSnapshot));
+      const secondRun = discoverCatalogRunPayload(refreshedSnapshot);
+      assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        run: secondRun,
+      }), true);
+      const secondBody = queue.messages[1].body;
+      assert.equal(secondBody.items_fingerprint, firstBody.items_fingerprint, "regression requires unchanged article payloads");
+
+      assert.deepEqual(await consume(secondBody), ["ack"]);
+      assert.equal(calls.length, 2, "unchanged articles must not hide a newer same-day audit run");
+      assert.equal(calls[1].run.generated_at, "2026-12-10T06:00:00.000Z");
+      assert.equal(calls[1].run.jev_enriched_count, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat metadata-only syncs as daily run audit revisions", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      version: 1,
+      generated_at: "2026-12-10T06:30:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      source_count: 7,
+      synced_sources: 7,
+      failed_sources: [],
+      item_count: 1,
+      items: [catalogItem],
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue([{
+        body: {
+          kind: "discover_catalog_pg_sync",
+          sync_key: "metadata:batch-no-run",
+          run_date: "2026-12-10",
+          canonical_urls: [catalogItem.canonical_url],
+        },
+        ack() { events.push("ack"); },
+        retry() { events.push("retry"); },
+      }], {
+        CONTENT_BUCKET: bucket,
+        BACKEND_ORIGIN: "https://django.example.internal",
+        WORKER_SHARED_SECRET: "test-secret",
+      }, [source]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].run, undefined, "metadata patches must not overwrite daily run completion/audit timestamps");
+  });
+
+  it("uses the stable collection completion timestamp rather than later serving metadata patch time", async () => {
+    const run = discoverCatalogRunPayload({
+      version: 1,
+      generated_at: "2026-12-10T06:30:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      source_count: 2,
+      synced_sources: 2,
+      failed_sources: [],
+      item_count: 0,
+      items: [],
+    });
+    assert.equal(run.generated_at, "2026-12-10T05:00:00.000Z");
+  });
+
+  it("does not send a replication message when the durable outbox write fails", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalPut = bucket.put;
+    bucket.put = async (key, value) => {
+      if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
+      return originalPut(key, value);
+    };
+    const queue = makeQueue();
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:write-failure", run_date: "2026-12-10" },
+      [catalogItem]
+    );
+    assert.equal(sent, false);
+    assert.equal(queue.messages.length, 0);
+    assert.equal(bucket.store.has("discover/pg_sync_outbox/full%3Awrite-failure.json"), false);
+  });
+
+  it("durably outboxes failed queue sends and drains them idempotently after transport recovery", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const sent = await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "metadata:batch-outbox", run_date: "2026-12-10", canonical_urls: [catalogItem.canonical_url] }
+    );
+    assert.equal(sent, false);
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("metadata:batch-outbox") + ".json";
+    assert.ok(bucket.store.has(outboxKey), "failed queue send must remain in the durable R2 outbox");
+
+    const queue = makeQueue();
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 1);
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.sync_key, "metadata:batch-outbox");
+    assert.deepEqual(queue.messages[0].body.canonical_urls, [catalogItem.canonical_url]);
+    assert.equal(bucket.store.has(outboxKey), true, "the outbox remains until PostgreSQL acknowledges the sync");
+  });
+
+  it("replays the durable point-in-time outbox projection after the serving snapshot rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const rotatedItem = {
+      ...catalogItem,
+      id: "item-rotated",
+      canonical_url: "https://www.bbc.com/news/articles/rotated-sync-test",
+      title: "Rotated article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem, rotatedItem] }));
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const sent = await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(sent, false);
+
+    const fresherSharedItem = { ...catalogItem, title: "Fresher title", summary: "Fresher summary" };
+    const replacementItem = {
+      ...catalogItem,
+      id: "item-2",
+      canonical_url: "https://www.bbc.com/news/articles/replacement-sync-test",
+      title: "Replacement article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [fresherSharedItem, replacementItem] }));
+
+    const queue = makeQueue();
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 1);
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: queue.messages[0].body,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    const syncedByUrl = new Map(calls[0].items.map((item) => [item.canonical_url, item]));
+    assert.equal(syncedByUrl.get(catalogItem.canonical_url)?.title, catalogItem.title);
+    assert.ok(!syncedByUrl.has(replacementItem.canonical_url), "replacement snapshot items belong to a newer projection");
+    assert.ok(syncedByUrl.has(rotatedItem.canonical_url), "rotated article must be recovered from the durable outbox");
+    assert.equal(syncedByUrl.size, 2);
+  });
+
+
+  it("preserves the original audit projection identity when the serving catalog rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const rotatedItem = {
+      ...catalogItem,
+      id: "item-rotated-audit",
+      canonical_url: "https://www.bbc.com/news/articles/rotated-audit-item",
+      title: "Rotated audit article",
+    };
+    const originalItems = [catalogItem, rotatedItem];
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: originalItems,
+    }));
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const originalRun = discoverCatalogRunPayload({
+      generated_at: "2026-12-10T05:00:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: originalItems,
+    });
+    assert.equal(await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10", run: originalRun }
+    ), false);
+
+    const replacementItem = {
+      ...catalogItem,
+      id: "item-replacement-audit",
+      canonical_url: "https://www.bbc.com/news/articles/replacement-audit-item",
+      title: "Replacement audit article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:00:00.000Z",
+      run_completed_at: "2026-12-10T06:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [replacementItem],
+    }));
+    const queue = makeQueue();
+    assert.equal(await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), 1);
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue([{
+        body: queue.messages[0].body,
+        ack() { events.push("ack"); },
+        retry() { events.push("retry"); },
+      }], {
+        CONTENT_BUCKET: bucket,
+        BACKEND_ORIGIN: "https://django.example.internal",
+        WORKER_SHARED_SECRET: "test-secret",
+      }, [source]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(
+      calls[0].run.item_identity_fingerprint,
+      await catalogItemIdentityFingerprint(originalItems),
+      "rotating the serving catalog must not reattribute the original run's metrics to replacement items"
+    );
+  });
+
+  it("retries without deleting the outbox when the captured-item record cannot be read", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [] }));
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const originalGet = bucket.get;
+    bucket.get = async (key) => {
+      if (key === outboxKey) throw new Error("temporary R2 read failure");
+      return originalGet(key);
+    };
+
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:60"]);
+    assert.equal(bucket.store.has(outboxKey), true, "unreadable captured items must not be deleted as missing");
+  });
+
+
+  it("uses captured outbox items when the serving snapshot is unavailable", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].items.length, 1);
+    assert.equal(calls[0].items[0].canonical_url, catalogItem.canonical_url);
+    assert.equal(bucket.store.has(outboxKey), false, "successful PostgreSQL sync consumes the durable outbox");
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const success = JSON.parse(bucket.store.get(successKey));
+    assert.equal(success.kind, "discover_catalog_pg_sync_success");
+    assert.equal(success.sync_key, "full:2026-12-10");
+    assert.equal(success.item_count, 1);
+  });
+
+  it("acknowledges already-synced retries without rewriting PostgreSQL rows", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const makeMessage = (events) => ({
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
+    try {
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
+
+      // Simulate the original R2 delete failing after PostgreSQL succeeded: the retry must use the
+      // success fingerprint only for the exact same replicated payload, not as a blanket key tombstone.
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const retryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(retryEvents)], env, [source]);
+      assert.deepEqual(retryEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(bucket.store.has(outboxKey), false);
+  });
+
+  it("syncs changed catalog payloads that reuse the same deterministic key", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const makeMessage = (events) => ({
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
+    try {
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.equal(fetchCalls, 1);
+
+      const enrichedItem = { ...catalogItem, title: "Enriched verified article" };
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [enrichedItem],
+      }));
+      const refreshEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(refreshEvents)], env, [source]);
+      assert.deepEqual(refreshEvents, ["ack"]);
+      assert.equal(fetchCalls, 2, "a same-day refresh or enriched retry must not be discarded as an exact duplicate");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("acknowledges completed full-sync redeliveries without replaying rotated replacement data", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+    assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+    }), true);
+    const originalBody = queue.messages[0].body;
+    assert.ok(originalBody.items_fingerprint);
+
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const makeMessage = (events) => ({
+      body: originalBody,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
+
+      const replacementItem = {
+        ...catalogItem,
+        canonical_url: "https://www.bbc.com/news/articles/replacement-after-success",
+        title: "Replacement after success",
+      };
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [replacementItem] }));
+      const redeliveryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(redeliveryEvents)], env, [source]);
+      assert.deepEqual(redeliveryEvents, ["ack"]);
+      assert.equal(fetchCalls, 1, "an at-least-once redelivery of completed work must not sync the replacement snapshot under the old run date");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("acknowledges completed metadata redeliveries even after every target URL rotates out", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+    assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: "metadata:batch-rotate",
+      run_date: "2026-12-10",
+      canonical_urls: [catalogItem.canonical_url],
+    }), true);
+    const originalBody = queue.messages[0].body;
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    const makeMessage = (events) => ({
+      body: originalBody,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [] }));
+      const redeliveryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(redeliveryEvents)], env, [source]);
+      assert.deepEqual(redeliveryEvents, ["ack"], "completed metadata redeliveries must not dead-letter after rotation");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("backs off repeated catalog sync retries instead of hammering a cold backend", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:backoff", run_date: "2026-12-10" },
+      attempts: 3,
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:240"]);
+  });
+
+  it("acks overlapping duplicate redeliveries while one catalog sync lease holder is active", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "full:singleflight";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const leaseKey = "discover/pg_sync_lease/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(leaseKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_lease",
+      sync_key: syncKey,
+      owner: "active-worker",
+      acquired_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [{
+          body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-10" },
+          ack() { events.push("ack"); },
+          retry(options) { events.push(`retry:${options.delaySeconds}`); },
+        }],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 0, "the overlapping duplicate must not start a competing Django sync");
+  });
+
+  it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:missing", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
+
+  it("keeps catalog batches aligned with PostgreSQL write latency and container cold starts", () => {
+    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 300_000);
+  });
+
+  it("uses bounded chunks and only the sources needed by each chunk", async () => {
+    const secondSource = {
+      ...source,
+      slug: "bbc-news-world",
+      feedUrl: "https://feeds.bbci.co.uk/news/world/rss.xml",
+    };
+    const items = Array.from({ length: 26 }, (_, index) => ({
+      ...catalogItem,
+      canonical_url: `https://www.bbc.com/news/articles/chunked-${index}`,
+      source_slug: index >= 20 ? secondSource.slug : source.slug,
+    }));
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:chunked") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:chunked",
+      run_date: "2026-12-10",
+      queued_at: "2026-12-10T05:00:47.000Z",
+      captured_items: items,
+      run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [{
+          body: { kind: "discover_catalog_pg_sync", sync_key: "full:chunked", run_date: "2026-12-10" },
+          ack() { events.push("ack"); },
+          retry() { events.push("retry"); },
+        }],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source, secondSource]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6]);
+    assert.deepEqual(calls.map((call) => call.projection_version), [
+      "2026-12-10T05:00:47.000Z",
+      "2026-12-10T05:00:47.000Z",
+      "2026-12-10T05:00:47.000Z",
+    ]);
+    assert.deepEqual(calls.map((call) => call.sources.map((entry) => entry.slug)), [[source.slug], [source.slug], [secondSource.slug]]);
+    assert.ok(calls[0].run, "the first posted chunk replicates the daily audit run");
+    assert.equal(calls[1].run, undefined);
+    assert.equal(calls[2].run, undefined);
+    assert.equal(bucket.store.has("discover/pg_sync_progress/full%3Achunked.json"), false);
+  });
+
+  it("resumes from the durable chunk checkpoint without re-posting completed items or the run", async () => {
+    const items = Array.from({ length: 26 }, (_, index) => ({
+      ...catalogItem,
+      canonical_url: `https://www.bbc.com/news/articles/resume-${index}`,
+    }));
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "full:resume";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-10",
+      captured_items: items,
+      run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    }));
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
+    const makeMessage = (events) => ({
+      body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    let failSecondChunk = true;
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      calls.push(payload);
+      if (failSecondChunk && payload.items.length === 6) throw new Error("simulated worker timeout");
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["retry"]);
+      const progressKey = "discover/pg_sync_progress/" + encodeURIComponent(syncKey) + ".json";
+      const progress = JSON.parse(bucket.store.get(progressKey));
+      assert.equal(progress.completed_canonical_urls.length, 20);
+      assert.equal(progress.run_replicated, true);
+      assert.equal(typeof progress.run_fingerprint, "string");
+      assert.equal(progress.run_fingerprint.length, 64);
+
+      failSecondChunk = false;
+      const retryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(retryEvents)], env, [source]);
+      assert.deepEqual(retryEvents, ["ack"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6, 6]);
+    assert.equal(calls[3].items[0].canonical_url, items[20].canonical_url);
+    assert.equal(calls[3].run, undefined, "checkpointed run replication must not be duplicated after a retry");
+    assert.equal(bucket.store.has(outboxKey), false);
+  });
+
+  it("replicates a revised audit run even when all item chunks are already checkpointed", async () => {
+    const items = [catalogItem];
+    const oldRun = { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" };
+    const newRun = { generated_at: "2026-12-10T06:00:00.000Z", completion_time_source: "run_completed_at" };
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "full:run-revision";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-10",
+      captured_items: items,
+      run: newRun,
+    }));
+    const progressKey = "discover/pg_sync_progress/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(progressKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_progress",
+      sync_key: syncKey,
+      items_fingerprint: await catalogItemsFingerprint(items),
+      completed_canonical_urls: [catalogItem.canonical_url],
+      run_replicated: true,
+      run_fingerprint: await catalogRunFingerprint(oldRun),
+      updated_at: "2026-12-10T05:10:00.000Z",
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [{
+          body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-10" },
+          ack() { events.push("ack"); },
+          retry() { events.push("retry"); },
+        }],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].items.length, 0);
+    assert.equal(calls[0].run.generated_at, newRun.generated_at);
+    assert.equal(bucket.store.has(outboxKey), false);
+  });
+
+  it("fails closed without calling Django when the catalog replication secret is missing", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["retry:60"]);
+    assert.equal(fetchCalls, 0, "unauthenticated catalog replication attempts must never reach Django");
+  });
+
+  it("posts bounded idempotent batches with source provenance and worker auth", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T02:00:00.000Z",
+      items: [catalogItem],
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, init, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: {
+        kind: "discover_catalog_pg_sync",
+        sync_key: "metadata:batch-1",
+        run_date: "2026-12-10",
+        canonical_urls: [catalogItem.canonical_url],
+      },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://django.example.internal/v1/discover/catalog/upsert-batch");
+    assert.equal(calls[0].init.headers["X-Worker-Secret"], "test-secret");
+    assert.equal(calls[0].body.sources[0].slug, "bbc-news-top");
+    assert.equal(calls[0].body.sources[0].feed_url, source.feedUrl);
+    assert.equal(calls[0].body.items.length, 1);
+    assert.equal(calls[0].body.items[0].canonical_url, catalogItem.canonical_url);
+    assert.equal(calls[0].body.items[0].metadata_enrichment_state, "succeeded");
+    assert.equal(calls[0].body.items[0].metadata_enriched_at, "2026-12-10T01:10:00.000Z");
+    assert.equal(calls[0].body.items[0].quality_weight, 0.93);
+    assert.equal(calls[0].body.items[0].external_bookmarks, 321);
+    assert.equal(calls[0].body.items[0].jev_intel_version, "article_intel_v2");
+    assert.equal(calls[0].body.items[0].jev_timeliness_type, "evergreen_deep");
+    assert.equal(calls[0].body.items[0].jev_assessed_at, "2026-12-10T01:06:00.000Z");
+    assert.equal(calls[0].body.items[0].jev_composite_score, 0.86);
+    assert.equal(calls[0].body.items[0].jev_triage_action, "pass");
+    assert.equal(calls[0].body.items[0].jev_evidence_hash, "a".repeat(64));
+    assert.equal(calls[0].body.items[0].jev_answers.is_standalone_reading.noul, 0.94);
+    assert.equal(calls[0].body.items[0].jev_primary_topic, "science");
+    assert.deepEqual(calls[0].body.items[0].jev_secondary_topics, ["technology"]);
+    assert.equal(calls[0].body.items[0].jev_input_tokens, 1512);
+    assert.equal(calls[0].body.items[0].jev_estimated_cost_usd, 0.0000635);
+    assert.equal(calls[0].body.items[0].jev_request_correlation_id, "edge-batch-correlation-1");
+    assert.equal(calls[0].body.items[0].jev_model_id, "jev-1.14.0");
+  });
+
+  it("retries the queue message when Django sync fails instead of acknowledging data loss", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response("upstream unavailable", { status: 503 });
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
+  it("retries instead of acknowledging an unreadable Django success body", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response("not-json", { status: 200 });
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
+  it("retries instead of acknowledging partial Django batches with skipped items", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, skipped_items: 1 }), { status: 200 });
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
+  it("reconciles an already-published snapshot into PostgreSQL once without crawling upstream", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:46.104Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    };
+
+    assert.equal(await reconcileDiscoverCatalogPgSync(env), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.kind, "discover_catalog_pg_sync");
+    assert.equal(queue.messages[0].body.sync_key, "full:2026-12-10");
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.equal(outbox.queue_publish_state, "sent");
+    assert.equal(outbox.captured_items.length, 1);
+
+    assert.equal(await reconcileDiscoverCatalogPgSync(env), "outbox_pending");
+    assert.equal(queue.messages.length, 1, "a recently published outbox must not be duplicated every cron tick");
+
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_generated_at: "2026-12-10T05:00:46.104Z",
+      synced_at: "2026-12-10T05:10:00.000Z",
+    }));
+    assert.equal(await reconcileDiscoverCatalogPgSync(env), "already_synced");
+    assert.equal(queue.messages.length, 1);
+  });
+
+
+
+  it("uses the durable daily run marker for legacy snapshots whose catalog timestamp was metadata-patch time", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
+  });
+
+
+  it("requeues a trusted legacy completion correction after mutable patch time was marked synced", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_item_identity_fingerprint: await catalogItemIdentityFingerprint([catalogItem]),
+      run_generated_at: "2026-12-10T06:30:00.000Z",
+      synced_at: "2026-12-10T06:35:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
+    assert.equal(queue.messages[0].body.run.completion_time_source, "daily_run_marker");
+  });
+
+
+  it("does not requeue an older trusted snapshot over a newer different projection", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_item_identity_fingerprint: "newer-unpublished-projection",
+      run_generated_at: "2026-12-10T06:30:00.000Z",
+      synced_at: "2026-12-10T06:35:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "already_synced");
+    assert.equal(queue.messages.length, 0);
+  });
+
+  it("heals a legacy successful catalog sync whose daily run audit was never replicated", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:46.104Z",
+      run_completed_at: "2026-12-10T05:00:46.104Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      synced_at: "2026-12-10T05:10:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:46.104Z");
+  });
+
+  it("captures the exact snapshot version being reconciled even if the serving snapshot rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const replacementItem = {
+      ...catalogItem,
+      canonical_url: "https://www.bbc.com/news/articles/next-day-item",
+      title: "Next day article",
+    };
+    const originalGet = bucket.get;
+    let catalogReads = 0;
+    bucket.get = async (key) => {
+      if (key !== "discover/catalog_v1.json") return originalGet(key);
+      catalogReads += 1;
+      const items = catalogReads === 1 ? [catalogItem] : [replacementItem];
+      const text = JSON.stringify({
+        generated_at: "2026-12-10T05:00:46.104Z",
+        daily_run_date: "2026-12-10",
+        items,
+      });
+      return { key, async json() { return JSON.parse(text); }, async text() { return text; } };
+    };
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.deepEqual(outbox.captured_items.map((item) => item.canonical_url), [catalogItem.canonical_url]);
+  });
+
+  it("drains independent metadata outboxes even when the full daily sync already succeeded", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:46.104Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_generated_at: "2026-12-10T05:00:46.104Z",
+      synced_at: "2026-12-10T05:10:00.000Z",
+    }));
+    const metadataOutboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("metadata:batch-1") + ".json";
+    await bucket.put(metadataOutboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "metadata:batch-1",
+      run_date: "2026-12-10",
+      canonical_urls: [catalogItem.canonical_url],
+      captured_items: [catalogItem],
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "already_synced");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.sync_key, "metadata:batch-1");
+  });
+
+  it("republishes a stale unreconciled outbox without depending on user traffic", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:46.104Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      queued_at: "2026-12-10T05:00:47.000Z",
+      captured_items: [catalogItem],
+      queue_publish_state: "sent",
+      last_enqueued_at: "2026-12-10T05:00:47.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "outbox_pending");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.sync_key, "full:2026-12-10");
+    assert.equal(queue.messages[0].body.captured_items, undefined);
+  });
+
+});
+
+it("gives directory and lifecycle reads time for a cold start without widening other reads", async t => {
+  const { fetchDiscoverCatalogSourceDirectory, fetchDiscoverCatalogSourceStates, fetchDiscoverCatalogGetJson } =
+    await import("../discover-catalog-sync.ts");
+  const env = { BACKEND_ORIGIN: "https://backend.example", WORKER_SHARED_SECRET: "test" };
+  const deadlines = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+    deadlines.push(delay);
+    return schedule(fn, delay);
+  });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ sources: [] }));
+  await fetchDiscoverCatalogSourceDirectory(env);
+  await fetchDiscoverCatalogSourceStates(env);
+  await fetchDiscoverCatalogGetJson(env, "/catalog/author-pending");
+  assert.deepEqual(deadlines, [45000, 45000, 6000]);
+});

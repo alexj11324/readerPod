@@ -1,0 +1,7 @@
+ReaderPod Discover source matrix attribution
+
+Selected and adapted feed entries in infra/workers/discover.ts incorporate the
+FeedsBar Signal 500 OPML (https://feeds.bar/signal-500/), made available under
+Creative Commons Attribution 4.0 International (CC BY 4.0). ReaderPod validated
+the activated unauthenticated public feed endpoints before inclusion; see the
+source validationProvenance metadata for the affected entries.

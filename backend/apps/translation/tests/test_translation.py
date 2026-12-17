@@ -1,3 +1,6 @@
+import json
+from types import SimpleNamespace
+
 import pytest
 from ninja import NinjaAPI
 from ninja.testing import TestClient
@@ -15,11 +18,64 @@ from apps.translation.models import TranslationArtifact, TranslationQuotaLedger
 from apps.translation.service import (
     DEFAULT_MONTHLY_TOKEN_QUOTA,
     CardTranslationResult,
+    OpenAIGatewayTranslationClient,
     SegmentTranslationResult,
     TranslationProviderError,
     request_article_translation,
     set_default_translation_client,
 )
+
+
+@pytest.mark.parametrize("transport", ["vertex", "compat"])
+def test_full_text_omits_gateway_payload_without_changing_public_card_policy(monkeypatch, transport):
+    calls: list[tuple[str, dict[str, str]]] = []
+    metadata = SimpleNamespace(model="fixture/mock", prompt_tokens=4, completion_tokens=3)
+
+    class GatewayFixture:
+        def is_vertex_configured(self):
+            return transport == "vertex"
+
+        def is_configured(self):
+            return transport == "compat"
+
+        def vertex_generate_json(self, *, prompt, system_instruction, extra_headers):
+            return self.respond("vertex", prompt, extra_headers)
+
+        def chat_json(self, *, messages, extra_headers):
+            return self.respond("compat", messages[-1]["content"], extra_headers)
+
+        def respond(self, used_transport, prompt, headers):
+            calls.append((used_transport, dict(headers)))
+            if "synthetic passage" in prompt:
+                return {"blocks": [{"locator_id": "p1", "translated_text": "测试"}]}, metadata
+            return {"translated_title": "测试标题", "translated_summary": "测试摘要"}, metadata
+
+    client = OpenAIGatewayTranslationClient(gateway_client=GatewayFixture())
+    monkeypatch.setattr(client, "_can_call_gateway", lambda *args, **kwargs: True)
+    full = client.translate_blocks(
+        blocks=[{"locator_id": "p1", "plain_text": "synthetic passage"}],
+        source_lang="en",
+        target_lang="zh-Hans",
+        glossary={},
+        segment_index=0,
+    )
+    assert full.translations_by_locator == {"p1": "测试"}
+    card = client.translate_card(
+        title="Public fixture",
+        summary="Public description",
+        source_lang="en",
+        target_lang="zh-Hans",
+    )
+    assert card.translated_title == "测试标题"
+
+    assert [name for name, _ in calls] == [transport, transport]
+    full_headers, card_headers = [headers for _, headers in calls]
+    assert full_headers["cf-aig-collect-log-payload"] == "false"
+    assert full_headers["cf-aig-skip-cache"] == "true"
+    assert json.loads(full_headers["cf-aig-metadata"])["action"] == "translation:article_blocks"
+    assert "cf-aig-collect-log-payload" not in card_headers
+    assert "cf-aig-skip-cache" not in card_headers
+    assert json.loads(card_headers["cf-aig-metadata"])["action"] == "translation:card_metadata"
 
 
 class StubTranslationClient:
@@ -426,8 +482,9 @@ def test_partial_failure_retry_preserves_completed_segments_and_priority_order(u
         segment_size=2,
     )
     assert hit1 is False
-    # Priority segment 2 was translated FIRST!
-    assert stub.segment_calls == [2, 0, 1]
+    # Priority segment 2 was translated FIRST; remaining segments 0 and 1 run concurrently!
+    assert stub.segment_calls[0] == 2
+    assert set(stub.segment_calls) == {0, 1, 2}
     assert res1["status"] == "partial_failed"
     assert res1["completed_segments"] == 2
     assert res1["total_segments"] == 3
@@ -524,3 +581,225 @@ def test_transcript_translation_job_cancel_and_quota_enforcement(trans_client, u
     )
     assert r_quota.status_code == 429
     assert r_quota.json()["code"] == "quota_exceeded"
+
+
+@pytest.mark.django_db
+def test_longform_markdown_links_tables_bounded_concurrency_and_r2_cache_roundtrips(users, monkeypatch):
+    import threading
+    import time
+
+    from apps.library.storage import article_content_repo
+
+    alice = users["alice"]
+    bob = users["bob"]
+
+    md_sections = [
+        "# Distributed Consensus & Markdown Preservation",
+        (
+            "Read the [Markdown v1 specification](https://example.org/specs/markdown-v1) "
+            "and [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114) carefully."
+        ),
+        (
+            "| Runtime | Parser | License |\n"
+            "| --- | --- | --- |\n"
+            "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n"
+            "| Django Backend | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |"
+        ),
+    ] + [f"Long-form paragraph {i} covering storage latency, streaming, and cache keys." for i in range(1, 22)]
+    markdown_body = "\n\n".join(md_sections)
+
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url="https://example.org/longform-md-tables-links",
+        url_hash="m" * 64,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.org",
+        title="Distributed Consensus & Markdown Preservation",
+        detected_language="en",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    article_content_repo.write_article_content(
+        article,
+        markdown_body=markdown_body,
+        save_article=True,
+    )
+
+    class ConcurrentMarkdownStubClient:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+            self.calls: list[int] = []
+            self.received_source_md: dict[str, str] = {}
+
+        def translate_card(self, **kwargs):
+            raise NotImplementedError
+
+        def translate_blocks(self, *, blocks, source_lang, target_lang, glossary, segment_index):
+            with self.lock:
+                self.calls.append(segment_index)
+                self.active += 1
+                if self.active > self.max_active:
+                    self.max_active = self.active
+            try:
+                time.sleep(0.06)
+                out = {}
+                for b in blocks:
+                    src_md = b.get("source_markdown") or b.get("plain_text", "")
+                    self.received_source_md[b["locator_id"]] = src_md
+                    if b.get("block_type") == "table":
+                        out[b["locator_id"]] = (
+                            "| 运行时 | 解析器 | 协议 |\n"
+                            "| --- | --- | --- |\n"
+                            "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n"
+                            "| Django Backend | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |"
+                        )
+                    elif "https://example.org/specs/markdown-v1" in src_md:
+                        out[b["locator_id"]] = (
+                            "请仔细阅读 [Markdown v1 规范](https://example.org/specs/markdown-v1) "
+                            "与 [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)。"
+                        )
+                    else:
+                        out[b["locator_id"]] = f"中文译文：{b.get('plain_text', '')}"
+                return SegmentTranslationResult(
+                    translations_by_locator=out,
+                    glossary_updates={"Markdown": "Markdown"} if segment_index == 0 else {},
+                    provider_model="stub/gemini-3.8-flash",
+                    input_tokens=100,
+                    output_tokens=80,
+                )
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    # Instrument content_store.get_text to count R2 GETs directly
+    get_count = 0
+    orig_get_text = content_store.get_text
+
+    def counted_get_text(key: str):
+        nonlocal get_count
+        get_count += 1
+        return orig_get_text(key)
+
+    monkeypatch.setattr(content_store, "get_text", counted_get_text)
+
+    stub = ConcurrentMarkdownStubClient()
+    resp1, hit1 = request_article_translation(
+        user=alice,
+        article_id=article.id,
+        target_lang="zh-Hans",
+        idempotency_key="longform-cold-0001",
+        client=stub,
+        segment_size=6,
+        max_concurrency=3,
+    )
+    assert hit1 is False
+    assert resp1["status"] == "completed"
+    # Segment 0 ran first; remaining 3 segments overlapped concurrently (max_active >= 2)
+    assert stub.calls[0] == 0
+    assert len(stub.calls) == 4
+    assert stub.max_active >= 2
+    # Cold path only read source .md + .sidecar.json (2 R2 GETs; 0 readback GETs, 0 post-write GETs!)
+    assert get_count == 2
+
+    # Verify clickable links survived into BOTH translated_rich_spans and translated_markdown!
+    link_block = next(
+        b for b in resp1["blocks"] if any(sp.get("kind") == "link" for sp in b.get("translated_rich_spans") or [])
+    )
+    link_hrefs = [sp["href"] for sp in link_block["translated_rich_spans"] if sp["kind"] == "link"]
+    assert link_hrefs == [
+        "https://example.org/specs/markdown-v1",
+        "https://datatracker.ietf.org/doc/html/rfc9114",
+    ]
+    translated_md = resp1["translated_markdown"] or ""
+    assert "[Markdown v1 规范](https://example.org/specs/markdown-v1)" in translated_md
+    assert "[RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)" in translated_md
+    assert "\\[Markdown v1 规范\\]" not in translated_md
+
+    # Verify GFM table & cell links survived intact into translated_markdown (no double-piping/escaping)!
+    assert "| 运行时 | 解析器 | 协议 |" in translated_md
+    assert "| --- | --- | --- |" in translated_md
+    assert "[markdown-it](https://github.com/markdown-it/markdown-it)" in translated_md
+    assert "[markdown-it-py](https://github.com/executablebooks/markdown-it-py)" in translated_md
+
+    # Repeat request by another user: 0 LLM calls, cache_hit=True, single R2 read (2 GETs, NOT 4!)
+    get_count = 0
+    stub.calls.clear()
+    resp2, hit2 = request_article_translation(
+        user=bob,
+        article_id=article.id,
+        target_lang="zh-Hans",
+        idempotency_key="longform-warm-bob-0001",
+        client=stub,
+        segment_size=6,
+    )
+    assert hit2 is True
+    assert stub.calls == []
+    assert get_count == 2
+    assert len(resp2["blocks"]) == len(resp1["blocks"])
+    assert "[Markdown v1 规范](https://example.org/specs/markdown-v1)" in (resp2["translated_markdown"] or "")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_duplicate_translation_requests_coalesce_zero_extra_llm_calls(users):
+    import threading
+    import time
+
+    from django.db import close_old_connections
+
+    alice = users["alice"]
+    bob = users["bob"]
+    article, _ = _create_article_with_blocks(
+        title="Single Flight Article",
+        raw_blocks=[{"block_type": "paragraph", "plain_text": f"Paragraph {i} text."} for i in range(4)],
+        url_suffix="single_flight_pub",
+    )
+
+    entered = threading.Event()
+
+    class SlowStubClient(StubTranslationClient):
+        def translate_blocks(self, *, blocks, source_lang, target_lang, glossary, segment_index):
+            entered.set()
+            time.sleep(0.12)
+            return super().translate_blocks(
+                blocks=blocks,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                glossary=glossary,
+                segment_index=segment_index,
+            )
+
+    stub = SlowStubClient()
+    results: list[tuple[dict, bool]] = []
+    errors: list[Exception] = []
+
+    def run_req(u, idem):
+        close_old_connections()
+        try:
+            res = request_article_translation(
+                user=u,
+                article_id=article.id,
+                target_lang="zh-Hans",
+                idempotency_key=idem,
+                client=stub,
+                segment_size=6,
+            )
+            results.append(res)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            close_old_connections()
+
+    t1 = threading.Thread(target=run_req, args=(alice, "sf-idem-alice"))
+    t2 = threading.Thread(target=run_req, args=(bob, "sf-idem-bob"))
+    t1.start()
+    assert entered.wait(timeout=3.0)
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert errors == []
+    assert len(results) == 2
+    assert len(stub.segment_calls) == 1
+    cache_flags = sorted(hit for _, hit in results)
+    assert cache_flags == [False, True]

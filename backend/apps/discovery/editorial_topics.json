@@ -1,0 +1,149 @@
+{
+  "version": "article_intel_v3",
+  "topics": [
+    {
+      "id": "ai",
+      "en": "Artificial intelligence",
+      "zh": "人工智能",
+      "criteria": "Machine learning, LLMs, AI agents, robotics and AI policy."
+    },
+    {
+      "id": "tech",
+      "en": "Technology",
+      "zh": "科技",
+      "criteria": "Devices, chips, platforms, networking, cybersecurity and consumer technology."
+    },
+    {
+      "id": "engineering",
+      "en": "Software engineering",
+      "zh": "软件工程",
+      "criteria": "Programming, developer tools, databases and system architecture."
+    },
+    {
+      "id": "business",
+      "en": "Business",
+      "zh": "商业",
+      "criteria": "Companies, startups, management, industry and supply chains."
+    },
+    {
+      "id": "economics",
+      "en": "Economics",
+      "zh": "经济",
+      "criteria": "Trade, tariffs, macroeconomics, inflation, labor and monetary policy."
+    },
+    {
+      "id": "science",
+      "en": "Science and mathematics",
+      "zh": "科学与数学",
+      "criteria": "Physics, biology, chemistry, astronomy, mathematics and basic research."
+    },
+    {
+      "id": "philosophy",
+      "en": "Philosophy",
+      "zh": "哲学",
+      "criteria": "Ethics, logic, epistemology and history of ideas."
+    },
+    {
+      "id": "psychology",
+      "en": "Psychology",
+      "zh": "心理学",
+      "criteria": "Behavior, emotions, cognition and decision making."
+    },
+    {
+      "id": "history",
+      "en": "History",
+      "zh": "历史",
+      "criteria": "Historical events, biographies and archival research."
+    },
+    {
+      "id": "culture",
+      "en": "Culture and media",
+      "zh": "文化与媒体",
+      "criteria": "Literature, film, music, journalism and entertainment."
+    },
+    {
+      "id": "politics",
+      "en": "Politics",
+      "zh": "政治",
+      "criteria": "Elections, government, parties, domestic policy and governance."
+    },
+    {
+      "id": "world",
+      "en": "International affairs",
+      "zh": "国际事务",
+      "criteria": "Diplomacy, geopolitics, international conflict and humanitarian crises."
+    },
+    {
+      "id": "law",
+      "en": "Law and justice",
+      "zh": "法律与司法",
+      "criteria": "Courts, legal rights, crime, justice and regulation."
+    },
+    {
+      "id": "finance",
+      "en": "Finance",
+      "zh": "金融与投资",
+      "criteria": "Investing, markets, banking, insurance and personal finance."
+    },
+    {
+      "id": "health",
+      "en": "Health and medicine",
+      "zh": "健康与医学",
+      "criteria": "Medicine, public health, clinical research, mental health and healthcare."
+    },
+    {
+      "id": "environment",
+      "en": "Environment",
+      "zh": "环境与能源",
+      "criteria": "Climate, ecosystems, energy transition, pollution, weather and disasters."
+    },
+    {
+      "id": "education",
+      "en": "Education",
+      "zh": "教育",
+      "criteria": "Schools, universities, teaching and learning."
+    },
+    {
+      "id": "society",
+      "en": "Society",
+      "zh": "社会",
+      "criteria": "Demographics, migration, inequality, housing and social change."
+    },
+    {
+      "id": "sports",
+      "en": "Sports",
+      "zh": "体育",
+      "criteria": "Athletes, teams, competition, endurance and sports training."
+    },
+    {
+      "id": "travel",
+      "en": "Travel",
+      "zh": "旅行",
+      "criteria": "Destinations, travel guides, tourism and journeys."
+    },
+    {
+      "id": "food",
+      "en": "Food",
+      "zh": "饮食",
+      "criteria": "Cooking, cuisine, restaurants and food traditions."
+    },
+    {
+      "id": "lifestyle",
+      "en": "Lifestyle",
+      "zh": "生活方式",
+      "criteria": "Relationships, parenting, home, hobbies, fashion and daily life."
+    },
+    {
+      "id": "art-design",
+      "en": "Art and design",
+      "zh": "艺术与设计",
+      "criteria": "Visual arts, architecture, photography and design."
+    },
+    {
+      "id": "religion",
+      "en": "Religion",
+      "zh": "宗教",
+      "criteria": "Faith, religious institutions, theology and spiritual practice."
+    }
+  ]
+}

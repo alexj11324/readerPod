@@ -1,8 +1,9 @@
 import json
 import os
 import re
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol
@@ -10,7 +11,6 @@ from uuid import UUID
 
 from django.db import transaction
 from django.utils import timezone
-from openai import APITimeoutError
 
 from apps.accounts.models import UserProfile
 from apps.ai_companion.grounding import (
@@ -18,15 +18,19 @@ from apps.ai_companion.grounding import (
     run_citation_grounding_gate,
 )
 from apps.ai_companion.models import CoReaderMessage, CoReaderThread, CoReaderUsageLedger
-from apps.core.ai_gateway import CloudflareAIGatewayClient, _strip_json_fences
+from apps.core.ai_gateway import (
+    CloudflareAIGatewayClient,
+    _strip_json_fences,
+    cloudflare_ai_gateway_metadata,
+)
 from apps.core.provider_governance import (
     DEFAULT_BUDGET_ADMISSION,
     SKU_REGISTRY,
     BudgetAdmission,
     BudgetLimits,
-    assert_billing_allowed,
     is_cloudflare_gateway_url,
     microusd_to_usd_decimal,
+    usd_to_microusd,
 )
 from apps.extraction.locators import resolve_locator_alias
 from apps.extraction.models import TranscriptDocument
@@ -42,6 +46,8 @@ FREE_CO_READER_MESSAGE_LIMIT = 20
 PRO_CO_READER_MESSAGE_LIMIT = 500
 MAX_CONTEXT_BLOCKS = 30
 DEFAULT_GATEWAY_MODEL = os.environ.get("CLOUDFLARE_AI_GATEWAY_MODEL", "google-ai-studio/gemini-2.5-flash")
+_CO_READER_QUOTA_LOCK = threading.Lock()
+_CO_READER_INFLIGHT_PER_USER: dict[tuple[str, str], int] = {}
 
 SYSTEM_PROMPT = """You are ReaderPod's grounded AI Co-Reader.
 Rules:
@@ -107,6 +113,7 @@ class LLMRequestContext:
     context_blocks: list[tuple[str, str]]
     history: list[dict[str, str]] = field(default_factory=list)
     user_id: str = "system"
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -270,8 +277,22 @@ class CloudflareAIGatewayLLMProvider:
             if budget_cap_usd is not None
             else float(microusd_to_usd_decimal(fallback_action_cap_microusd))
         )
+        self._explicit_budget_cap_microusd = (
+            usd_to_microusd(budget_cap_usd) if budget_cap_usd is not None else None
+        )
         self._policy_key = policy_key
         self._require_gateway_url = require_gateway_url
+
+    def _effective_limits(self) -> BudgetLimits | None:
+        if self._explicit_budget_cap_microusd is None:
+            return self._budget_limits
+        base = self._budget_limits or self._budget_admission._default_limits
+        action_cap = (
+            min(base.per_action_microusd, self._explicit_budget_cap_microusd)
+            if base.per_action_microusd is not None
+            else self._explicit_budget_cap_microusd
+        )
+        return replace(base, per_action_microusd=action_cap)
 
     def _parse_content(self, raw_content: str) -> dict[str, Any]:
         try:
@@ -355,7 +376,13 @@ class CloudflareAIGatewayLLMProvider:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": _build_user_prompt(ctx)})
 
-        extra_headers: dict[str, str] = {}
+        extra_headers: dict[str, str] = {
+            "cf-aig-metadata": cloudflare_ai_gateway_metadata(
+                action=f"folio:{ctx.action_kind}",
+                trigger="user_tap_folio",
+                extra={"privacy_zone": "private" if ctx.is_private_article else "public"},
+            )
+        }
         if ctx.is_private_article:
             # Zone C isolation: never cache private article payloads in shared gateway cache
             extra_headers["cf-skip-cache"] = "true"
@@ -370,18 +397,12 @@ class CloudflareAIGatewayLLMProvider:
             prompt_tokens=est_input_tokens,
             completion_tokens=est_output_tokens,
         )
-        est_cost_usd = float(microusd_to_usd_decimal(est_gross_microusd or 0))
-
-        # Gate D fail-closed policy admission BEFORE any outbound LLM call
-        assert_billing_allowed(
-            input_sku,
-            allow_paid_fallback=self._allow_paid_fallback,
-            estimated_cost_usd=est_cost_usd,
-            budget_cap_usd=self._budget_cap_usd,
-        )
+        eff_limits = self._effective_limits()
 
         # Support injected OpenAI-compatible SDK client (e.g. unit test doubles)
         if self._client is not None:
+            from openai import APITimeoutError
+
             reservation = self._budget_admission.reserve_budget(
                 sku_id=input_sku,
                 action=f"folio:{ctx.action_kind}",
@@ -392,62 +413,85 @@ class CloudflareAIGatewayLLMProvider:
                 routed_via_gateway=True,
                 trigger="user_tap_folio",
                 timeout_seconds=self._timeout_seconds,
-                limits=self._budget_limits,
+                limits=eff_limits,
+                idempotency_key=ctx.idempotency_key,
             )
+            reconciled = False
+            upstream_returned = False
             try:
-                completion = self._client.chat.completions.create(
-                    model=target_model,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    extra_headers=extra_headers or None,
-                )
-            except APITimeoutError as exc:
-                self._budget_admission.reconcile_reservation(
-                    reservation.reservation_id,
-                    succeeded=False,
-                    cancelled=True,
-                    reason="gateway_timeout",
-                )
-                raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
-            except TimeoutError as exc:
-                self._budget_admission.reconcile_reservation(
-                    reservation.reservation_id,
-                    succeeded=False,
-                    cancelled=True,
-                    reason="gateway_timeout",
-                )
-                raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
-            except Exception as exc:
-                self._budget_admission.reconcile_reservation(
-                    reservation.reservation_id,
-                    succeeded=False,
-                    cancelled=True,
-                    reason="gateway_error",
-                )
-                raise CoReaderGatewayError("gateway_error", str(exc)) from exc
+                try:
+                    completion = self._client.chat.completions.create(
+                        model=target_model,
+                        messages=messages,
+                        response_format={"type": "json_object"},
+                        extra_headers=extra_headers or None,
+                    )
+                    upstream_returned = True
+                except APITimeoutError as exc:
+                    self._budget_admission.reconcile_reservation(
+                        reservation.reservation_id,
+                        succeeded=False,
+                        cancelled=True,
+                        reason="gateway_timeout",
+                    )
+                    reconciled = True
+                    raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
+                except TimeoutError as exc:
+                    self._budget_admission.reconcile_reservation(
+                        reservation.reservation_id,
+                        succeeded=False,
+                        cancelled=True,
+                        reason="gateway_timeout",
+                    )
+                    reconciled = True
+                    raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
+                except Exception as exc:
+                    self._budget_admission.reconcile_reservation(
+                        reservation.reservation_id,
+                        succeeded=False,
+                        cancelled=True,
+                        reason="gateway_error",
+                    )
+                    reconciled = True
+                    raise CoReaderGatewayError("gateway_error", str(exc)) from exc
 
-            latency_ms = max(1, int((time.monotonic() - started) * 1000))
-            raw_content = completion.choices[0].message.content or "{}"
-            parsed = self._parse_content(raw_content)
-            usage = getattr(completion, "usage", None)
-            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-            actual_microusd = (
-                _compute_folio_cost_microusd(
-                    input_sku=input_sku,
-                    output_sku=output_sku,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                latency_ms = max(1, int((time.monotonic() - started) * 1000))
+                raw_content = completion.choices[0].message.content or "{}"
+                parsed = self._parse_content(raw_content)
+                usage = getattr(completion, "usage", None)
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                actual_microusd = (
+                    _compute_folio_cost_microusd(
+                        input_sku=input_sku,
+                        output_sku=output_sku,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
+                    if (prompt_tokens > 0 or completion_tokens > 0)
+                    else None
                 )
-                if (prompt_tokens > 0 or completion_tokens > 0)
-                else None
-            )
-            audit = self._budget_admission.reconcile_reservation(
-                reservation.reservation_id,
-                actual_units=prompt_tokens if prompt_tokens > 0 else None,
-                actual_gross_microusd=actual_microusd,
-                succeeded=True,
-            )
+                audit = self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    actual_units=prompt_tokens if prompt_tokens > 0 else None,
+                    actual_gross_microusd=actual_microusd,
+                    succeeded=True,
+                )
+                reconciled = True
+            finally:
+                if not reconciled:
+                    # If upstream returned before response parsing raised, retain conservative estimate;
+                    # otherwise refund cleanly so no active reservation or concurrency slot leaks.
+                    self._budget_admission.reconcile_reservation(
+                        reservation.reservation_id,
+                        succeeded=upstream_returned,
+                        cancelled=not upstream_returned,
+                        reason=(
+                            "post_response_parse_error"
+                            if upstream_returned
+                            else "unhandled_pre_response_error"
+                        ),
+                    )
 
             return LLMGenerationResult(
                 answer_sections=list(parsed.get("answer_sections") or []),
@@ -486,50 +530,70 @@ class CloudflareAIGatewayLLMProvider:
             gateway_url=gateway.endpoint_url if self._require_gateway_url else None,
             trigger="user_tap_folio",
             timeout_seconds=self._timeout_seconds,
-            limits=self._budget_limits,
+            limits=eff_limits,
+            idempotency_key=ctx.idempotency_key,
         )
+        reconciled = False
+        upstream_returned = False
         try:
-            resp = gateway.chat_completions(
-                messages=messages,
-                response_format={"type": "json_object"},
-                extra_headers=extra_headers or None,
-            )
-        except Exception:
-            self._budget_admission.reconcile_reservation(
-                reservation.reservation_id,
-                succeeded=False,
-                cancelled=True,
-                reason="gateway_exception",
-            )
-            raise
+            try:
+                resp = gateway.chat_completions(
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    extra_headers=extra_headers or None,
+                )
+            except Exception:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="gateway_exception",
+                )
+                reconciled = True
+                raise
 
-        latency_ms = max(1, int((time.monotonic() - started) * 1000))
-        if resp is None:
-            self._budget_admission.reconcile_reservation(
-                reservation.reservation_id,
-                succeeded=False,
-                cancelled=True,
-                reason="gateway_unavailable_fallback",
-            )
-            return self._fallback_generate(ctx, latency_ms=latency_ms)
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            if resp is None:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="gateway_unavailable_fallback",
+                )
+                reconciled = True
+                return self._fallback_generate(ctx, latency_ms=latency_ms)
 
-        parsed = self._parse_content(resp.content)
-        actual_microusd = (
-            _compute_folio_cost_microusd(
-                input_sku=input_sku,
-                output_sku=output_sku,
-                prompt_tokens=resp.prompt_tokens,
-                completion_tokens=resp.completion_tokens,
+            upstream_returned = True
+            parsed = self._parse_content(resp.content)
+            actual_microusd = (
+                _compute_folio_cost_microusd(
+                    input_sku=input_sku,
+                    output_sku=output_sku,
+                    prompt_tokens=resp.prompt_tokens,
+                    completion_tokens=resp.completion_tokens,
+                )
+                if (resp.prompt_tokens > 0 or resp.completion_tokens > 0)
+                else None
             )
-            if (resp.prompt_tokens > 0 or resp.completion_tokens > 0)
-            else None
-        )
-        audit = self._budget_admission.reconcile_reservation(
-            reservation.reservation_id,
-            actual_units=resp.prompt_tokens if resp.prompt_tokens > 0 else None,
-            actual_gross_microusd=actual_microusd,
-            succeeded=True,
-        )
+            audit = self._budget_admission.reconcile_reservation(
+                reservation.reservation_id,
+                actual_units=resp.prompt_tokens if resp.prompt_tokens > 0 else None,
+                actual_gross_microusd=actual_microusd,
+                succeeded=True,
+            )
+            reconciled = True
+        finally:
+            if not reconciled:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=upstream_returned,
+                    cancelled=not upstream_returned,
+                    reason=(
+                        "post_response_parse_error"
+                        if upstream_returned
+                        else "unhandled_pre_response_error"
+                    ),
+                )
 
         return LLMGenerationResult(
             answer_sections=list(parsed.get("answer_sections") or []),
@@ -757,7 +821,8 @@ def send_co_reader_message(
 
     thread = get_authorized_thread(user, thread_id)
 
-    # Idempotency check
+    # Idempotency check: only replay COMPLETED assistant responses so retries after
+    # transient timeouts/failures can re-execute cleanly without duplicating user messages.
     existing_user_msg = CoReaderMessage.objects.filter(
         thread=thread,
         user=user,
@@ -770,6 +835,7 @@ def send_co_reader_message(
                 thread=thread,
                 user=user,
                 role=CoReaderMessage.Role.ASSISTANT,
+                status=CoReaderMessage.Status.COMPLETED,
                 idempotency_key=idempotency_key,
             )
             .order_by("-created_at")
@@ -778,135 +844,172 @@ def send_co_reader_message(
         if existing_assistant_msg is not None:
             return existing_user_msg, existing_assistant_msg
 
-    # Enforce quota BEFORE invoking LLM
-    check_co_reader_quota(user)
-
-    effective_allow_external = (
-        thread.allow_external_context if allow_external_context is None else allow_external_context
-    )
+    # Atomically reserve an in-flight per-user quota slot BEFORE invoking LLM so concurrent
+    # requests cannot overshoot the billing-period message limit.
+    period, _ = _current_billing_period()
+    quota_key = (str(user.id), period)
+    with _CO_READER_QUOTA_LOCK:
+        snapshot = get_co_reader_quota_snapshot(user)
+        inflight = _CO_READER_INFLIGHT_PER_USER.get(quota_key, 0)
+        if snapshot["messages_used"] + inflight >= snapshot["messages_limit"]:
+            raise CoReaderQuotaExceededError(snapshot)
+        _CO_READER_INFLIGHT_PER_USER[quota_key] = inflight + 1
 
     try:
-        all_blocks, locator_aliases = load_article_blocks_and_aliases(thread.article, user)
-    except TenantIsolationError as exc:
-        raise CoReaderNotFoundError("Article not accessible.") from exc
+        effective_allow_external = (
+            thread.allow_external_context
+            if allow_external_context is None
+            else allow_external_context
+        )
 
-    resolved_selected_locators = [
-        resolve_locator_alias(loc, locator_aliases) for loc in selected_locator_ids
-    ]
-    valid_blocks_map = dict(all_blocks)
-    context_blocks = select_context_blocks(
-        all_blocks,
-        selected_locator_ids=resolved_selected_locators,
-        prompt=prompt,
-    )
+        try:
+            all_blocks, locator_aliases = load_article_blocks_and_aliases(thread.article, user)
+        except TenantIsolationError as exc:
+            raise CoReaderNotFoundError("Article not accessible.") from exc
 
-    prior_messages = list(
-        thread.messages.filter(status=CoReaderMessage.Status.COMPLETED).order_by("created_at")
-    )
-    history = [
-        {"role": m.role, "content": m.content_markdown}
-        for m in prior_messages
-        if m.content_markdown
-    ]
+        resolved_selected_locators = [
+            resolve_locator_alias(loc, locator_aliases) for loc in selected_locator_ids
+        ]
+        valid_blocks_map = dict(all_blocks)
+        context_blocks = select_context_blocks(
+            all_blocks,
+            selected_locator_ids=resolved_selected_locators,
+            prompt=prompt,
+        )
 
-    with transaction.atomic():
-        user_msg = CoReaderMessage.objects.create(
-            thread=thread,
-            user=user,
-            role=CoReaderMessage.Role.USER,
+        prior_messages = list(
+            thread.messages.filter(status=CoReaderMessage.Status.COMPLETED).order_by("created_at")
+        )
+        history = [
+            {"role": m.role, "content": m.content_markdown}
+            for m in prior_messages
+            if m.content_markdown
+        ]
+
+        llm = provider or get_llm_provider()
+        req_ctx = LLMRequestContext(
+            article_title=thread.article.title,
             action_kind=action_kind,
+            prompt=prompt,
             response_language=response_language,
+            allow_external_context=effective_allow_external,
+            is_private_article=(
+                thread.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
+            ),
             selected_locator_ids=list(resolved_selected_locators),
             selected_quote=selected_quote,
-            content_markdown=prompt,
-            status=CoReaderMessage.Status.COMPLETED,
-            verification_status=CoReaderMessage.VerificationStatus.NOT_APPLICABLE,
+            context_blocks=context_blocks,
+            history=history,
+            user_id=str(user.id),
             idempotency_key=idempotency_key,
         )
-        if not thread.title:
-            thread.title = prompt.strip()[:120]
-            thread.save(update_fields=["title", "updated_at"])
 
-    llm = provider or get_llm_provider()
-    req_ctx = LLMRequestContext(
-        article_title=thread.article.title,
-        action_kind=action_kind,
-        prompt=prompt,
-        response_language=response_language,
-        allow_external_context=effective_allow_external,
-        is_private_article=(
-            thread.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
-        ),
-        selected_locator_ids=list(resolved_selected_locators),
-        selected_quote=selected_quote,
-        context_blocks=context_blocks,
-        history=history,
-        user_id=str(user.id),
-    )
+        try:
+            gen = llm.generate(req_ctx)
+        except CoReaderGatewayTimeoutError:
+            with transaction.atomic():
+                if existing_user_msg is None:
+                    CoReaderMessage.objects.create(
+                        thread=thread,
+                        user=user,
+                        role=CoReaderMessage.Role.USER,
+                        action_kind=action_kind,
+                        response_language=response_language,
+                        selected_locator_ids=list(resolved_selected_locators),
+                        selected_quote=selected_quote,
+                        content_markdown=prompt,
+                        status=CoReaderMessage.Status.COMPLETED,
+                        verification_status=CoReaderMessage.VerificationStatus.NOT_APPLICABLE,
+                        idempotency_key=idempotency_key,
+                    )
+                CoReaderMessage.objects.create(
+                    thread=thread,
+                    user=user,
+                    role=CoReaderMessage.Role.ASSISTANT,
+                    action_kind=action_kind,
+                    response_language=response_language,
+                    status=CoReaderMessage.Status.FAILED,
+                    verification_status=CoReaderMessage.VerificationStatus.NOT_APPLICABLE,
+                    error_code="gateway_timeout",
+                    idempotency_key=idempotency_key,
+                )
+            raise
 
-    try:
-        gen = llm.generate(req_ctx)
-    except CoReaderGatewayTimeoutError:
-        CoReaderMessage.objects.create(
-            thread=thread,
-            user=user,
-            role=CoReaderMessage.Role.ASSISTANT,
-            action_kind=action_kind,
+        grounded = run_citation_grounding_gate(
+            valid_blocks=valid_blocks_map,
+            raw_sections=gen.answer_sections,
+            raw_citations=gen.citations,
+            raw_external_sources=gen.external_sources,
+            allow_external_context=effective_allow_external,
             response_language=response_language,
-            status=CoReaderMessage.Status.FAILED,
-            verification_status=CoReaderMessage.VerificationStatus.NOT_APPLICABLE,
-            error_code="gateway_timeout",
-            idempotency_key=idempotency_key,
+            locator_aliases=locator_aliases,
         )
-        raise
 
-    grounded = run_citation_grounding_gate(
-        valid_blocks=valid_blocks_map,
-        raw_sections=gen.answer_sections,
-        raw_citations=gen.citations,
-        raw_external_sources=gen.external_sources,
-        allow_external_context=effective_allow_external,
-        response_language=response_language,
-        locator_aliases=locator_aliases,
-    )
+        with transaction.atomic():
+            if existing_user_msg is not None:
+                user_msg = existing_user_msg
+            else:
+                user_msg = CoReaderMessage.objects.create(
+                    thread=thread,
+                    user=user,
+                    role=CoReaderMessage.Role.USER,
+                    action_kind=action_kind,
+                    response_language=response_language,
+                    selected_locator_ids=list(resolved_selected_locators),
+                    selected_quote=selected_quote,
+                    content_markdown=prompt,
+                    status=CoReaderMessage.Status.COMPLETED,
+                    verification_status=CoReaderMessage.VerificationStatus.NOT_APPLICABLE,
+                    idempotency_key=idempotency_key,
+                )
+                if not thread.title:
+                    thread.title = prompt.strip()[:120]
+                    thread.save(update_fields=["title", "updated_at"])
 
-    period, _ = _current_billing_period()
-    with transaction.atomic():
-        assistant_msg = CoReaderMessage.objects.create(
-            thread=thread,
-            user=user,
-            role=CoReaderMessage.Role.ASSISTANT,
-            action_kind=action_kind,
-            response_language=response_language,
-            selected_locator_ids=list(selected_locator_ids),
-            selected_quote=selected_quote,
-            content_markdown=grounded.content_markdown,
-            answer_sections=grounded.answer_sections,
-            citations=grounded.citations,
-            external_sources=grounded.external_sources,
-            status=CoReaderMessage.Status.COMPLETED,
-            verification_status=grounded.verification_status,
-            stripped_citation_count=grounded.stripped_citation_count,
-            idempotency_key=idempotency_key,
-        )
-        CoReaderUsageLedger.objects.create(
-            user=user,
-            thread=thread,
-            message=assistant_msg,
-            gateway_provider=gen.gateway_provider,
-            gateway_model=gen.gateway_model,
-            prompt_tokens=gen.prompt_tokens,
-            completion_tokens=gen.completion_tokens,
-            ttft_ms=gen.ttft_ms,
-            latency_ms=gen.latency_ms,
-            stripped_citations=grounded.stripped_citation_count,
-            external_retrieval_used=bool(grounded.external_sources),
-            estimated_cost_usd=gen.estimated_cost_usd,
-            billing_period=period,
-        )
-        thread.save(update_fields=["updated_at"])
+            assistant_msg = CoReaderMessage.objects.create(
+                thread=thread,
+                user=user,
+                role=CoReaderMessage.Role.ASSISTANT,
+                action_kind=action_kind,
+                response_language=response_language,
+                selected_locator_ids=list(selected_locator_ids),
+                selected_quote=selected_quote,
+                content_markdown=grounded.content_markdown,
+                answer_sections=grounded.answer_sections,
+                citations=grounded.citations,
+                external_sources=grounded.external_sources,
+                status=CoReaderMessage.Status.COMPLETED,
+                verification_status=grounded.verification_status,
+                stripped_citation_count=grounded.stripped_citation_count,
+                idempotency_key=idempotency_key,
+            )
+            # Only debit user message quota when a real LLM provider executed (never for $0 fallback)
+            if gen.gateway_provider != "fallback":
+                CoReaderUsageLedger.objects.create(
+                    user=user,
+                    thread=thread,
+                    message=assistant_msg,
+                    gateway_provider=gen.gateway_provider,
+                    gateway_model=gen.gateway_model,
+                    prompt_tokens=gen.prompt_tokens,
+                    completion_tokens=gen.completion_tokens,
+                    ttft_ms=gen.ttft_ms,
+                    latency_ms=gen.latency_ms,
+                    stripped_citations=grounded.stripped_citation_count,
+                    external_retrieval_used=bool(grounded.external_sources),
+                    estimated_cost_usd=gen.estimated_cost_usd,
+                    billing_period=period,
+                )
+            thread.save(update_fields=["updated_at"])
 
-    return user_msg, assistant_msg
+        return user_msg, assistant_msg
+    finally:
+        with _CO_READER_QUOTA_LOCK:
+            remaining = _CO_READER_INFLIGHT_PER_USER.get(quota_key, 0) - 1
+            if remaining <= 0:
+                _CO_READER_INFLIGHT_PER_USER.pop(quota_key, None)
+            else:
+                _CO_READER_INFLIGHT_PER_USER[quota_key] = remaining
 
 
 def cancel_co_reader_message(*, user: UserProfile, message_id: UUID) -> CoReaderMessage:

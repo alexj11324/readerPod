@@ -105,11 +105,26 @@ jobs:
       - name: Validate Resolved Release Build Settings & dSYM Generation
         working-directory: ios
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_ENV: ${{ inputs.environment || 'production' }}
+          HAS_PROD_CLERK: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY != '' }}
+          HAS_PROD_POSTHOG: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN != '' }}
+          HAS_PROD_RC: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY != '' }}
           READERPOD_PROD_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY || 'pk_live_ci_placeholder' }}
           READERPOD_PROD_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN || 'phc_prod_ci_placeholder' }}
           READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY || 'appl_prod_ci_placeholder' }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" || "$TARGET_ENV" == "production" ]]; then
+            if [[ "$HAS_PROD_CLERK" != "true" || "$HAS_PROD_POSTHOG" != "true" || "$HAS_PROD_RC" != "true" ]]; then
+              if [[ "$EVENT_NAME" == "push" ]]; then
+                echo "::error::Release tag builds require all 3 GitHub Secrets: READERPOD_PROD_CLERK_PUBLISHABLE_KEY, READERPOD_PROD_POSTHOG_PROJECT_TOKEN, READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY."
+                exit 1
+              fi
+              echo "::warning::One or more READERPOD_PROD_* secrets are unset; falling back to unsigned CI placeholders for manual preflight."
+            fi
+          fi
+
           SETTINGS=$(xcodebuild \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
@@ -118,23 +133,39 @@ jobs:
             -clonedSourcePackagesDirPath .spm-cache \
             -showBuildSettings)
 
-          echo "$SETTINGS" | grep -Eq 'DEBUG_INFORMATION_FORMAT = dwarf-with-dsym'
-          echo "$SETTINGS" | grep -Eq 'DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES'
+          grep -Eq 'DEBUG_INFORMATION_FORMAT = dwarf-with-dsym' <<< "$SETTINGS"
+          grep -Eq 'DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES' <<< "$SETTINGS"
+          grep -Eq 'CLERK_PUBLISHABLE_KEY = pk_live_' <<< "$SETTINGS"
+          grep -Eq 'POSTHOG_PROJECT_TOKEN = phc_' <<< "$SETTINGS"
+          grep -Eq 'REVENUECAT_PUBLIC_API_KEY = appl_' <<< "$SETTINGS"
 
-          if echo "$SETTINGS" | grep -Eiq '(pk_test_|preview\.workers\.dev|orvilo-preview)'; then
-            echo "::error::Resolved Release build settings leaked dev/preview values."
+          if [[ "$HAS_PROD_CLERK" == "true" && "$HAS_PROD_POSTHOG" == "true" && "$HAS_PROD_RC" == "true" ]]; then
+            if grep -Eiq 'placeholder' <<< "$SETTINGS"; then
+              echo "::error::Resolved Release build settings unexpectedly contain a placeholder value despite production secrets being configured."
+              exit 1
+            fi
+          fi
+
+          if grep -Eiq '(pk_test_|sk_live_|sk_test_|preview\.workers\.dev|orvilo-preview)' <<< "$SETTINGS"; then
+            echo "::error::Resolved Release build settings leaked dev/preview/secret values."
             exit 1
           fi
-          echo "PASS: Resolved Release build settings verified (dwarf-with-dsym, zero dev keys)."
+          echo "PASS: Resolved Release build settings verified (dwarf-with-dsym, production client keys injected, zero dev keys)."
 
       - name: Verify Unsigned Release Compilation (iOS Device)
         working-directory: ios
         env:
+          HAS_ALL_PROD_SECRETS: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY != '' && secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN != '' && secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY != '' }}
           READERPOD_PROD_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY || 'pk_live_ci_placeholder' }}
           READERPOD_PROD_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN || 'phc_prod_ci_placeholder' }}
           READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY || 'appl_prod_ci_placeholder' }}
         run: |
           set -euo pipefail
+          if [[ "$HAS_ALL_PROD_SECRETS" == "true" ]]; then
+            export READERPOD_ALLOW_UNSIGNED_CI_PLACEHOLDERS=NO
+          else
+            export READERPOD_ALLOW_UNSIGNED_CI_PLACEHOLDERS=YES
+          fi
           xcodebuild \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \

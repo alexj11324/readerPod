@@ -11,7 +11,10 @@ export class Container {
     this.envVars = {};
   }
 }
-export function getContainer() {
+export function getContainer(namespace) {
+  if (namespace && typeof namespace.__fetch === "function") {
+    return { fetch: namespace.__fetch.bind(namespace) };
+  }
   return {
     async fetch() {
       return new Response(JSON.stringify({ code: "CONTAINER_STUB" }), {
@@ -24,6 +27,12 @@ export function getContainer() {
 `;
 
 const CLOUDFLARE_WORKERS_STUB = `
+export class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
 export class WorkflowEntrypoint {
   constructor(ctx, env) {
     this.ctx = ctx;

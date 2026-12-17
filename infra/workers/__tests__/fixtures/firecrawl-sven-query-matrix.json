@@ -1,0 +1,50 @@
+{
+  "source": "Live Firecrawl /v2/search matrix run during issue #12 recall triage on 2026-12-10; limit=10, web source, unauthenticated/keyless API unless otherwise noted.",
+  "subject": "Sven Beckert",
+  "note": "Production code must not hardcode these publisher domains. The fixture documents why generic editorial genre facets replaced inurl-only facets.",
+  "queries": {
+    "\"Sven Beckert\" op-ed": {
+      "positive_hit_shapes": ["nytimes_byline_archive", "nytimes_2025_article", "chronicle_article"],
+      "assessment": "strongest single generic facet"
+    },
+    "\"Sven Beckert\" guest essay": {
+      "positive_hit_shapes": ["nytimes_byline_archive"],
+      "assessment": "high-precision fallback facet"
+    },
+    "\"Sven Beckert\" guest columnist": {
+      "positive_hit_shapes": ["nytimes_byline_archive", "atlantic_author_archive"],
+      "assessment": "strong cross-publication archive facet"
+    },
+    "\"Sven Beckert\" longform": {
+      "positive_hit_shapes": ["atlantic_author_archive"],
+      "assessment": "useful fallback archive facet"
+    },
+    "\"Sven Beckert\" newspaper": {
+      "positive_hit_shapes": ["nytimes_byline_archive"],
+      "assessment": "fallback facet"
+    },
+    "\"Sven Beckert\" author archive articles essays": {
+      "positive_hit_shapes": ["nytimes_2025_article"],
+      "assessment": "direct-article fallback; does not reliably surface archive pages"
+    },
+    "\"Sven Beckert\" article": {
+      "positive_hit_shapes": ["nytimes_2025_article"],
+      "assessment": "direct-article fallback; not sufficient alone"
+    },
+    "\"Sven Beckert\" inurl:by": {
+      "positive_hit_shapes": [],
+      "negative_hit_shapes": ["bookstore_or_publisher_noise"],
+      "assessment": "documented operator but empirically unreliable for this recall task"
+    },
+    "\"Sven Beckert\" inurl:author": {
+      "positive_hit_shapes": [],
+      "negative_hit_shapes": ["amazon_penguin_goodreads_noise"],
+      "assessment": "documented operator but empirically unreliable for this recall task"
+    },
+    "\"Sven Beckert\" inurl:writer": {
+      "positive_hit_shapes": [],
+      "negative_hit_shapes": ["bookstore_or_publisher_noise"],
+      "assessment": "documented operator but empirically unreliable for this recall task"
+    }
+  }
+}

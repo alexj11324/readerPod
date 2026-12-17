@@ -120,6 +120,29 @@ struct DatabaseMigrationAndStressTests {
         #expect(migratedItem.progressRatio == 0.45)
         #expect(migratedItem.detectedLanguage == "en")
         #expect(migratedItem.importStatus == "ready")
+        #expect(!migratedItem.bodyCompleteness.isEmpty)
+        var summaryRecord = LocalLibraryRecord(
+            id: "rss-sspai-120244",
+            articleID: "art-rss-sspai-120244",
+            sourceType: "web",
+            canonicalURL: "https://sspai.com/post/120244",
+            sourceDomain: "sspai.com",
+            title: "Apple at Work",
+            savedVia: "rss",
+            importStatus: "queued",
+            wordCount: 35,
+            bodyCompleteness: BodyCompleteness.summaryOnly.rawValue
+        )
+        try upgraded.upsert(summaryRecord)
+        let fetchedSummary = try #require(try upgraded.fetchItem(id: "rss-sspai-120244"))
+        #expect(fetchedSummary.bodyCompleteness == BodyCompleteness.summaryOnly.rawValue)
+        summaryRecord.bodyCompleteness = BodyCompleteness.full.rawValue
+        summaryRecord.importStatus = "ready"
+        summaryRecord.contentVersion = 2
+        try upgraded.upsert(summaryRecord)
+        let fetchedFull = try #require(try upgraded.fetchItem(id: "rss-sspai-120244"))
+        #expect(fetchedFull.bodyCompleteness == BodyCompleteness.full.rawValue)
+        #expect(fetchedFull.contentVersion == 2)
 
         // 4. Verify legacy pending import row survived with v4 flags defaulted cleanly.
         let pending = try upgraded.fetchPendingImports()
@@ -147,17 +170,32 @@ struct DatabaseMigrationAndStressTests {
         let blockMatches = try upgraded.searchOffline(query: "frontier discovery")
         #expect(blockMatches.map(\.id) == ["legacy-item-1"])
 
-        // 6. Verify v2 tables (highlights, translations, sync cursor) work post-migration.
+        // 6. Verify v2 + v6_highlight_anchor_context tables work post-migration with UTF-16 anchor metadata.
         let highlight = HighlightRecord(
             id: "hl-1",
             libraryItemID: "legacy-item-1",
             articleID: "legacy-art-1",
+            contentVersion: 2,
             startLocatorID: "blk_v1_0000_abcd1234",
             endLocatorID: "blk_v1_0000_abcd1234",
-            quotedText: "Curiosity drives frontier discovery."
+            startOffset: 10,
+            endOffset: 26,
+            quotedText: "frontier discovery",
+            prefixContext: "Curiosity drives ",
+            suffixContext: ".",
+            track: .original,
+            presentationStyle: .underline
         )
         try upgraded.upsertHighlight(highlight)
-        #expect(try upgraded.fetchHighlights(libraryItemID: "legacy-item-1").count == 1)
+        let fetchedHighlights = try upgraded.fetchHighlights(libraryItemID: "legacy-item-1")
+        #expect(fetchedHighlights.count == 1)
+        #expect(fetchedHighlights[0].prefixContext == "Curiosity drives ")
+        #expect(fetchedHighlights[0].suffixContext == ".")
+        #expect(fetchedHighlights[0].highlightTrack == .original)
+        #expect(fetchedHighlights[0].highlightPresentationStyle == .underline)
+        let roundTrippedAnchor = fetchedHighlights[0].toHighlightAnchor()
+        #expect(roundTrippedAnchor.utf16Start == 10)
+        #expect(roundTrippedAnchor.utf16Length == 16)
 
         // 7. Verify v5 local_article_documents + richSpansJSON round-trip & legacy v1 backward read.
         let v1Blocks = try upgraded.fetchContentBlocks(articleID: "legacy-art-1")

@@ -216,13 +216,27 @@ public struct DiscoverEditorialCardView: View {
         return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
     }
 
-    private var compactSourceLabel: String {
-        let author = card.primaryAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !author.isEmpty {
+    nonisolated static func compactSourceLabel(for card: DiscoverCardItem) -> String {
+        let author = card.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let publisher = (card.publisherSiteName?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let source = publisher ?? card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = source.isEmpty ? card.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines) : source
+
+        guard !author.isEmpty else {
+            return resolvedSource.isEmpty ? card.primaryAuthor : resolvedSource
+        }
+        guard !resolvedSource.isEmpty,
+              resolvedSource.caseInsensitiveCompare(author) != .orderedSame,
+              !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: author, domain: card.sourceDomain)
+        else {
             return author
         }
-        let source = card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return source.isEmpty ? card.sourceDomain : source
+        return "\(resolvedSource) · \(author)"
+    }
+
+    private var compactSourceLabel: String {
+        Self.compactSourceLabel(for: card)
     }
 
     private var badgeDescriptor: (icon: String, text: String, tint: Color)? {
@@ -322,15 +336,32 @@ public struct DiscoverEditorialCardView: View {
                             authorName: card.primaryAuthor,
                             domain: card.sourceDomain
                         )
-                    SourceFaviconView(
-                        domain: card.sourceDomain,
-                        fallbackTitle: compactSourceLabel,
-                        artworkURL: resolvedCardAvatarURL,
-                        size: 16,
-                        cornerRadius: 4,
-                        isCircular: resolvedCardAvatarURL != nil
-                    )
-                    .padding(.trailing, 2)
+                    let isIndividualWriterByline = resolvedCardAvatarURL != nil
+                        || (!card.authors.isEmpty
+                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain))
+                    if isIndividualWriterByline {
+                        AuthorPortraitAvatarView(
+                            authorName: card.primaryAuthor,
+                            domain: card.sourceDomain,
+                            avatarURL: resolvedCardAvatarURL,
+                            authorID: card.primaryAuthorID,
+                            size: 16,
+                            cornerRadius: 8,
+                            isCircular: true
+                        )
+                        .padding(.trailing, 2)
+                    } else {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: compactSourceLabel,
+                            artworkURL: nil,
+                            size: 16,
+                            cornerRadius: 4,
+                            isCircular: false,
+                            preferSiteIconOnly: true
+                        )
+                        .padding(.trailing, 2)
+                    }
 
                     Text(compactSourceLabel)
                         .font(.caption)
@@ -371,6 +402,7 @@ public struct DiscoverEditorialCardView: View {
                     }
                     .padding(.vertical, -12)
                     .padding(.trailing, -4)
+                    .accessibilityIdentifier("discover.card.moreOptions")
                     .accessibilityLabel("More options for \(card.title)")
                 }
                 .padding(.top, 2)
@@ -438,10 +470,12 @@ public struct DiscoverEditorialCardView: View {
                 Label("Hide This Article", systemImage: "hand.thumbsdown")
             }
 
-            Button(role: .destructive) {
-                onNotInterested(.author(card.primaryAuthor))
-            } label: {
-                Label("Less from \(card.primaryAuthor)", systemImage: "person.slash")
+            if !card.authors.isEmpty {
+                Button(role: .destructive) {
+                    onNotInterested(.author(card.primaryAuthor))
+                } label: {
+                    Label("Less from \(card.primaryAuthor)", systemImage: "person.slash")
+                }
             }
 
             Button(role: .destructive) {

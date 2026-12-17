@@ -76,9 +76,46 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
 
 test("handlePloySiteProxy falls back to built-in legal page when Ploy upstream returns 502", async () => {
   const mockFetch = async () => new Response("Bad Gateway", { status: 502 });
-  const req = new Request("https://getreaderpod.app/privacy", { method: "GET" });
+  const req = new Request("https://getreaderpod.app/terms", { method: "GET" });
   const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
   assert.equal(res.status, 200);
   const body = await res.text();
-  assert.match(body, /Privacy Policy/);
+  assert.match(body, /Terms of Service/);
+});
+
+test("handlePloySiteProxy serves versioned /privacy disclosure directly for GET and HEAD even when origin is healthy", async () => {
+  let originCalls = 0;
+  const healthyOrigin = async () => {
+    originCalls += 1;
+    return new Response("stale marketing privacy copy", { status: 200 });
+  };
+
+  for (const path of ["/privacy", "/privacy/"]) {
+    const res = await handlePloySiteProxy(
+      new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      healthyOrigin
+    );
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.match(body, /Privacy Policy/);
+    assert.match(body, /Clerk.*authenticate your account/);
+    assert.match(body, /Google account identifier, email address, and any basic profile information Google provides/);
+    assert.match(body, /Signing in with Google does not grant ReaderPod access to your Gmail messages/);
+    assert.match(body, /Cloudflare AI Gateway/);
+    assert.match(body, /Google Vertex AI/);
+    assert.match(body, /Saved private translations can remain/);
+    assert.match(body, /cannot confirm end-to-end account deletion/);
+    assert.doesNotMatch(body, /stale marketing privacy copy/);
+  }
+
+  const head = await handlePloySiteProxy(
+    new Request("https://getreaderpod.app/privacy", { method: "HEAD" }),
+    DEFAULT_PLOY_SITE_ORIGIN,
+    healthyOrigin
+  );
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get("content-type") || "", /text\/html/);
+  assert.equal(await head.text(), "");
+  assert.equal(originCalls, 0);
 });

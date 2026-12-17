@@ -14,48 +14,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from typesafe_sdk import Choice, Noul, NoulCriteria, Score
+if TYPE_CHECKING:
+    from typesafe_sdk import Choice, Noul, Score
 
-ARTICLE_INTEL_QUESTION_SET_VERSION = "article_intel_v2"
+_EDITORIAL = json.loads(Path(__file__).resolve().parents[1].joinpath("editorial_topics.json").read_text(encoding="utf-8"))
+ARTICLE_INTEL_QUESTION_SET_VERSION = _EDITORIAL["version"]
 PAIR_DEDUP_QUESTION_SET_VERSION = "pair_dedup_v1"
 RELATED_VALUE_QUESTION_SET_VERSION = "related_v1"
 PERSONALIZED_RERANK_QUESTION_SET_VERSION = "rerank_v1"
 
-CANONICAL_TOPICS: tuple[str, ...] = (
-    "ai",
-    "tech",
-    "software-engineering",
-    "business",
-    "startups",
-    "economics",
-    "science",
-    "philosophy",
-    "psychology",
-    "history",
-    "culture",
-    "art-design",
-    "health-life",
-    "classic-longform",
-)
-
-TOPIC_CRITERIA: dict[str, str] = {
-    "ai": "Artificial intelligence, machine learning, LLMs, robotics, alignment, or AI policy.",
-    "tech": "Consumer technology, hardware, platforms, semiconductors, cybersecurity, or internet infrastructure.",
-    "software-engineering": "Programming, distributed systems, databases, developer tools, architecture, or DevOps.",
-    "business": "Corporate strategy, finance, markets, industry analysis, leadership, or supply chains.",
-    "startups": "Founders, venture capital, product building, fundraising, or early-stage company growth.",
-    "economics": "Macroeconomics, monetary/fiscal policy, trade, labor markets, inflation, or economic research.",
-    "science": "Physics, biology, medicine, neuroscience, climate, space, mathematics, or empirical research.",
-    "philosophy": "Ethics, epistemology, logic, political philosophy, meaning, or history of ideas.",
-    "psychology": "Cognitive science, behavioral psychology, decision-making, habits, or human behavior.",
-    "history": "Historical narratives, archival research, biographies, or long-arc societal developments.",
-    "culture": "Literature, film, music, media, society, journalism, or cultural criticism.",
-    "art-design": "Visual arts, industrial or interface design, typography, architecture, or creative craft.",
-    "health-life": "Evidence-based health, medicine for lay readers, longevity, nutrition, or thoughtful living.",
-    "classic-longform": "Enduring literary essays, investigative features, or timeless memoirs.",
-}
+TOPIC_CRITERIA: dict[str, str] = {row["id"]: row["criteria"] for row in _EDITORIAL["topics"]}
+# Accept historical results without offering legacy categories for new decisions.
+CANONICAL_TOPICS = (*TOPIC_CRITERIA, "software-engineering", "startups", "health-life", "classic-longform")
 
 CONTENT_FORMAT_CRITERIA: dict[str, str] = {
     "standalone_essay_or_report": "A self-contained essay, news report, investigative feature, technical guide, interview, or opinion piece whose value is in the text itself.",
@@ -176,6 +149,8 @@ def build_article_intel_questions(
     include_multi_topic_nouls: bool = False,
 ) -> dict[str, Noul | Choice | Score]:
     """Build the bundled single-state Article Intelligence question set (Issue #11 §4B)."""
+    from typesafe_sdk import Choice, Noul, NoulCriteria, Score
+
     questions: dict[str, Noul | Choice | Score] = {
         "content_format": Choice(
             instructions="Which content format best describes this item?",
@@ -214,7 +189,7 @@ def build_article_intel_questions(
             criteria=CONTENT_TYPE_CRITERIA,
         ),
         "fits_canonical_topic": Noul(
-            instructions="Does this item clearly belong to at least one of ReaderPod's canonical reading topics (AI, tech, software engineering, business, startups, economics, science, philosophy, psychology, history, culture, art/design, health/life, or classic longform)?",
+            instructions="Does this item clearly fit an editorial subject listed in primary_topic, based on its content?",
             criteria=NoulCriteria(
                 true="Clearly fits one or more of those editorial topics.",
                 false="Outside those topics or lacks enough information to categorize.",
@@ -256,7 +231,7 @@ def build_article_intel_questions(
         )
 
     if include_multi_topic_nouls:
-        for topic in ("ai", "software-engineering", "economics", "science", "philosophy", "culture"):
+        for topic in ("ai", "engineering", "economics", "science", "philosophy", "culture"):
             questions[f"topic_{topic}"] = Noul(
                 instructions=f"Does this item substantially cover {topic} ({TOPIC_CRITERIA[topic]})?",
                 criteria=NoulCriteria(
@@ -298,6 +273,8 @@ def build_pair_state(
 
 def build_pair_dedup_questions() -> dict[str, Noul | Choice]:
     """Entity Alignment + Companion Nouls for semantic dedup vs same-event grouping (Issue #11 §4D)."""
+    from typesafe_sdk import Choice, Noul, NoulCriteria
+
     return {
         "pair_relationship": Choice(
             instructions="What is the editorial relationship between `article_a` and `article_b`?",
@@ -329,6 +306,8 @@ def build_pair_dedup_questions() -> dict[str, Noul | Choice]:
 
 def build_related_value_questions() -> dict[str, Noul | Score]:
     """Directed related-article evaluation (`article_a` = anchor read, `article_b` = candidate next read)."""
+    from typesafe_sdk import Noul, NoulCriteria, Score
+
     return {
         "topical_relevance": Score(
             instructions="How strongly relevant is `article_b` as a follow-up read for someone who just read `article_a`?",
@@ -358,6 +337,8 @@ def build_related_value_questions() -> dict[str, Noul | Score]:
 
 def build_personalized_rerank_questions() -> dict[str, Noul | Score]:
     """Selective personalized reranking on anonymized topic/depth profile (ZERO PII or user_id)."""
+    from typesafe_sdk import Noul, NoulCriteria, Score
+
     return {
         "matches_reader_interests": Score(
             instructions="How well does `candidate` match the anonymized `reader_profile` topics and preferred reading depth?",

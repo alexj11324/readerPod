@@ -11,6 +11,7 @@ import {
   classifyDiscoverArticleWithJev,
   evaluateDiscoverArticleJevAnswers,
   readJevBudgetLedger,
+  recordJevUsageBatch,
   rerankCandidatesWithJev,
 } from "../jev.ts";
 
@@ -32,6 +33,48 @@ function makeMemoryR2Bucket() {
     },
     async put(key, value) {
       store.set(key, typeof value === "string" ? value : String(value));
+    },
+  };
+}
+
+function makeCasMemoryR2Bucket({
+  failFirstWrite = false,
+  throwFirstWrite = false,
+  commitThenThrowFirstWrite = false,
+} = {}) {
+  const store = new Map();
+  let version = 0;
+  let writes = 0;
+  return {
+    store,
+    async get(key) {
+      if (!store.has(key)) return null;
+      const entry = store.get(key);
+      return {
+        etag: entry.etag,
+        async text() {
+          return entry.body;
+        },
+        async json() {
+          return JSON.parse(entry.body);
+        },
+      };
+    },
+    async put(key, value, options = {}) {
+      writes += 1;
+      const existing = store.get(key);
+      const onlyIf = options.onlyIf;
+      if (onlyIf?.etagMatches && existing?.etag !== onlyIf.etagMatches) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && existing) return null;
+      if (throwFirstWrite && writes === 1) throw new Error("simulated_r2_throttle");
+      if (failFirstWrite && writes === 1) return null;
+      version += 1;
+      store.set(key, {
+        body: typeof value === "string" ? value : String(value),
+        etag: `etag-${version}`,
+      });
+      if (commitThenThrowFirstWrite && writes === 1) throw new Error("simulated_lost_acknowledgement");
+      return { key };
     },
   };
 }
@@ -61,6 +104,15 @@ function makeEssayAnswers(overrides = {}) {
         philosophy: 0.25,
       },
     },
+    timeliness_type: {
+      type: "choice",
+      choice: overrides.timelinessType || "timely_discussion",
+      confidence: 0.84,
+      probabilities: {
+        [overrides.timelinessType || "timely_discussion"]: 0.84,
+        evergreen_deep: overrides.timelinessType === "evergreen_deep" ? 0.84 : 0.1,
+      },
+    },
     substantive_depth_score: {
       type: "score",
       score: overrides.depth ?? 2.6,
@@ -71,15 +123,17 @@ function makeEssayAnswers(overrides = {}) {
   };
 }
 
-describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank_v2)", () => {
+describe("TypeSafe Jev System One Edge Client (article_intel_v3 & batched rerank_v2)", () => {
   it("defines atomic content_format and is_standalone_reading questions with concrete criteria", () => {
-    assert.equal(JEV_ARTICLE_INTEL_VERSION, "article_intel_v2");
+    assert.equal(JEV_ARTICLE_INTEL_VERSION, "article_intel_v3");
     const questions = buildDiscoverArticleIntelQuestions("`articles.a0`");
     assert.ok(questions.content_format && questions.content_format.type === "choice");
     assert.ok(questions.is_standalone_reading && questions.is_standalone_reading.type === "noul");
     assert.ok(questions.content_format.instructions.includes("`articles.a0`"));
     assert.ok(questions.is_standalone_reading.criteria?.true);
     assert.ok(questions.is_standalone_reading.criteria?.false);
+    assert.ok(questions.timeliness_type && questions.timeliness_type.type === "choice");
+    assert.ok("evergreen_deep" in (questions.timeliness_type.criteria || {}));
     assert.ok("community_open_thread_or_ama" in JEV_CONTENT_FORMAT_CRITERIA);
     assert.ok(NON_STANDALONE_JEV_FORMATS.has("community_open_thread_or_ama"));
     assert.ok(NON_STANDALONE_JEV_FORMATS.has("classifieds_or_job_board"));
@@ -303,11 +357,24 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     );
     assert.equal(res10.requestCount, 1, "10 articles must be audited in ONE single Jev request");
     assert.equal(bindingCalls.length, 1);
+    assert.deepEqual(bindingCalls[0].options.gateway.metadata, {
+      action: "discover:jev_article_intel_batch",
+      trigger: "system_discover_jev",
+      surface: "edge_worker",
+    });
+    assert.ok(bindingCalls[0].inputs.questions.a0_timeliness_type);
     assert.equal(res10.enrichedCount, 10);
     assert.equal(res10.decisions[0].triageAction, "suppress_from_discover");
+    assert.equal(res10.decisions[0].timelinessType, "timely_discussion");
     assert.equal(res10.decisions[0].contentFormat, "community_open_thread_or_ama");
     assert.equal(res10.decisions[1].triageAction, "suppress_from_discover");
     assert.equal(res10.decisions[1].contentFormat, "classifieds_or_job_board");
+    assert.equal(res10.decisions[0].evidenceLevel, "excerpt");
+    assert.equal(res10.decisions[0].answers.content_format.type, "choice");
+    assert.equal(res10.decisions[0].inputTokens, 240);
+    assert.equal(res10.decisions[0].modelId, "jev-1.14.0");
+    assert.equal(typeof res10.decisions[0].requestCorrelationId, "string");
+    assert.equal(res10.decisions[1].requestCorrelationId, res10.decisions[0].requestCorrelationId);
     for (let i = 2; i < 10; i += 1) {
       assert.equal(res10.decisions[i].triageAction, "pass");
       assert.equal(res10.decisions[i].contentFormat, "standalone_essay_or_report");
@@ -329,6 +396,40 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(res35.enrichedCount, 35, "100% of all 35 items must be audited with zero 24-item cap");
     const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
     assert.equal(ledger.calls, 5);
+  });
+
+
+  it("marks incomplete batch item answers as unassessed instead of persisting a partial audit", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const mockAiBinding = {
+      async run() {
+        const answers = {};
+        for (const [qName, ans] of Object.entries(makeEssayAnswers())) {
+          if (qName !== "timeliness_type") answers[`a0_${qName}`] = ans;
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 1200, output_tokens: 0 },
+        };
+      },
+    };
+
+    const res = await classifyDiscoverArticleBatchWithJev(
+      { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+      [{
+        title: "Incomplete Answer Essay",
+        summary: "A substantive essay summary with enough public metadata context.",
+        source_name: "Example Review",
+        source_domain: "example.org",
+      }],
+      { batchSize: 10 }
+    );
+
+    assert.equal(res.enrichedCount, 0);
+    assert.equal(res.decisions[0].ok, false);
+    assert.equal(res.decisions[0].triageAction, "unassessed");
+    assert.equal(res.decisions[0].errorDetail, "missing_item_answers_in_batch");
   });
 
   it("rerankCandidatesWithJev packs shortlist into 1 request with atomic Nouls and rejects non-standalone threads", async () => {
@@ -417,4 +518,205 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     );
     assert.equal(res.ordered[0].id, "phil-essay");
   });
+
+  it("uses the conservative estimated input floor when the binding omits token usage", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const mockAiBinding = {
+      async run() {
+        return {
+          model: "jev-1.14.0",
+          answers: {},
+          usage: { input_tokens: 0, output_tokens: 0 },
+        };
+      },
+    };
+
+    const outcome = await callJevSystemOne(
+      { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+      { safe_public_state: true },
+      {
+        is_safe: {
+          type: "noul",
+          instructions: "Is `safe_public_state` true?",
+          criteria: { true: "It is true.", false: "It is false." },
+        },
+      },
+      { estimatedInputTokens: 777, maxRetries: 0 }
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.response?.usage.input_tokens, 777);
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
+    assert.equal(ledger.input_tokens, 777);
+    assert.equal(ledger.calls, 1);
+    assert.ok(ledger.estimated_cost_usd > 0);
+  });
+
+  it("atomically retries budget ledger writes after losing an R2 compare-and-swap race", async () => {
+    const bucket = makeCasMemoryR2Bucket({ failFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    const cost = await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 4 }],
+      now
+    );
+
+    assert.ok(cost > 0);
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100, "the retried write must apply the paid usage exactly once");
+    assert.equal(ledger.output_tokens, 4);
+    assert.equal(ledger.calls, 1);
+  });
+
+  it("retries a transient throttled ledger write before recording usage exactly once", async () => {
+    const bucket = makeCasMemoryR2Bucket({ throwFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100);
+    assert.equal(ledger.calls, 1);
+  });
+
+  it("does not double-count usage when a committed ledger write acknowledgement is lost", async () => {
+    const bucket = makeCasMemoryR2Bucket({ commitThenThrowFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100, "the committed write must be recognized idempotently on retry");
+    assert.equal(ledger.calls, 1);
+    assert.equal(ledger.write_ids.length, 1);
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+    const afterIndependentBatch = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(
+      afterIndependentBatch.input_tokens,
+      200,
+      "an independently identical usage batch must still be recorded separately"
+    );
+    assert.equal(afterIndependentBatch.calls, 2);
+  });
+
+  it("degrades optional personalized reranking instead of failing the feed when the ledger is unreadable", async () => {
+    const corruptBucket = {
+      async get() {
+        return {
+          async json() {
+            throw new Error("simulated_r2_read_failure");
+          },
+        };
+      },
+      async put() {
+        throw new Error("unreachable");
+      },
+    };
+    const candidates = [
+      {
+        id: "essay-1",
+        canonical_url: "https://example.com/essay-1",
+        title: "A real essay",
+        summary: "Substantive long-form analysis.",
+        source_name: "Example",
+        topics: ["philosophy"],
+      },
+    ];
+
+    const result = await rerankCandidatesWithJev(
+      {
+        AI: { async run() { throw new Error("must not be called"); } },
+        CONTENT_BUCKET: corruptBucket,
+        DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+      },
+      ["philosophy"],
+      candidates,
+      8
+    );
+
+    assert.equal(result.usedJev, false);
+    assert.equal(result.reason, "budget_ledger_unavailable");
+    assert.deepEqual(result.ordered, candidates);
+  });
+
+  it("does not retry or duplicate a paid upstream call when ledger accounting fails", async () => {
+    const store = new Map();
+    let bindingCalls = 0;
+    const failingBucket = {
+      async get() {
+        return null;
+      },
+      async put() {
+        throw new Error("simulated_r2_write_failure");
+      },
+    };
+    const mockAiBinding = {
+      async run() {
+        bindingCalls += 1;
+        return {
+          model: "jev-1.14.0",
+          answers: {},
+          usage: { input_tokens: 120, output_tokens: 0 },
+        };
+      },
+    };
+
+    const outcome = await callJevSystemOne(
+      { AI: mockAiBinding, CONTENT_BUCKET: failingBucket },
+      { safe_public_state: true },
+      {
+        is_safe: {
+          type: "noul",
+          instructions: "Is `safe_public_state` true?",
+          criteria: { true: "It is true.", false: "It is false." },
+        },
+      },
+      { maxRetries: 2 }
+    );
+
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.errorDetail || "", /jev_budget_ledger_write_failed/);
+    assert.equal(bindingCalls, 1, "budget storage failure must not be mistaken for a retryable upstream error");
+    assert.equal(store.size, 0);
+  });
+
+  it("fails closed instead of resetting a corrupt monthly budget ledger", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const key = `discover/jev-budget/v1/${new Date().toISOString().slice(0, 7)}.json`;
+    bucket.store.set(key, "not-json");
+
+    await assert.rejects(
+      recordJevUsageBatch({ CONTENT_BUCKET: bucket }, [{ input_tokens: 10, output_tokens: 0 }]),
+      /jev_budget_ledger_corrupt/
+    );
+  });
+});
+
+it("offers 24 subjects and keeps the most probable two supported secondary topics", async () => {
+  const { JEV_DISCOVER_TOPIC_CRITERIA: definitions } = await import("../jev.ts");
+  assert.equal(Object.keys(definitions).length, 24);
+  assert.ok(definitions.politics && definitions.world && definitions.finance && definitions.health);
+  const classify = noul => evaluateDiscoverArticleJevAnswers({
+    fits_canonical_topic: { type: "noul", noul },
+    primary_topic: { type: "choice", choice: "economics", probabilities:
+      { economics: 0.37, politics: 0.25, world: 0.27, finance: 0.11 } },
+  }, { hasSummary:true });
+  assert.equal(classify(.93).primaryTopic, "economics");
+  assert.deepEqual(classify(.93).secondaryTopics, ["world", "politics"]);
+  assert.deepEqual(classify(.2).secondaryTopics, []);
+  assert.equal(classify(.2).primaryTopic, undefined);
 });

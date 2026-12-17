@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Canonical Markdown Storage for Cross-Language Readers</title>
+    <meta name="author" content="Elena Vance" />
+    <meta property="og:site_name" content="Systems Craft Journal" />
+    <meta property="article:published_time" content="2026-12-09T10:00:00Z" />
+  </head>
+  <body>
+    <main>
+      <article>
+        <header>
+          <h1>Canonical Markdown Storage for Cross-Language Readers</h1>
+          <p class="byline">By <a rel="author" href="https://systemscraft.example.org/authors/elena-vance">Elena Vance</a></p>
+        </header>
+
+        <p>
+          Building a calm, multilingual reader starts with a single source of truth. Storing authoritative prose in
+          <strong>UTF-8 Markdown</strong> with <em>minimal structured sidecars</em> avoids maintaining brittle
+          <code>HTML-to-JSON</code> converters while eliminating <del>duplicate prose blobs</del>. Read the
+          <a href="/specs/markdown-v1">Markdown v1 specification</a> and the
+          <a href="https://www.w3.org/TR/annotation-model/">W3C Annotation Model</a> — and verify that unsafe links like
+          <a href="javascript:alert(1)">blocked script links</a> never survive sanitization. Budgets remain predictable
+          even when an article cites literal prices such as $100 and $200 in the same sentence.
+        </p>
+
+        <h2>Parser Performance &amp; License Matrix</h2>
+        <p>
+          Every runtime parses the exact same Markdown dialect using mature, permissive open-source AST libraries with
+          UTF-16 offsets so CJK prose and emoji surrogate pairs (中文排版 🚀 <strong>核心原则</strong>) align identically
+          across Cloudflare Workers, Django, and Swift TextKit 2.
+        </p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Runtime</th>
+              <th>Parser</th>
+              <th>License</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Cloudflare Workers</td>
+              <td>markdown-it</td>
+              <td>MIT</td>
+            </tr>
+            <tr>
+              <td>Django Backend</td>
+              <td>markdown-it-py</td>
+              <td>MIT</td>
+            </tr>
+            <tr>
+              <td>iOS / iPadOS</td>
+              <td>swift-markdown</td>
+              <td>Apache-2.0</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Deterministic Projection &amp; Nested Structure</h2>
+        <blockquote>
+          <p>Simplicity is prerequisite for reliability across every client upgrade and rollback.</p>
+        </blockquote>
+
+        <ul>
+          <li>
+            <strong>Edge SSOT</strong>: Fetch once and normalize into canonical Markdown.
+            <ul>
+              <li>
+                <em>Sidecar Contract</em>: Persist only locators, UTF-16 ranges, and media metadata.
+                <ul>
+                  <li>Zero duplicated <code>plain_text</code> in R2 sidecar artifacts.</li>
+                </ul>
+              </li>
+            </ul>
+          </li>
+          <li><strong>Fail-Closed Migration</strong>: Verify SHA-256 read-back before flipping PostgreSQL pointers.</li>
+        </ul>
+
+        <pre><code class="language-swift">let projected = MarkdownBlockProjector.project(markdown: body, sidecar: sidecar)
+assert(projected.blocks.count &gt; 0)</code></pre>
+
+        <figure>
+          <img
+            src="https://cdn.systemscraft.example.org/diagrams/markdown-first-pipeline.png"
+            alt="Markdown-first cross-stack architecture diagram"
+            width="960"
+            height="540"
+          />
+          <figcaption>Single-fetch Edge normalization feeding Django, R2, and native TextKit 2.</figcaption>
+        </figure>
+
+        <script>window.__xss_must_never_leak = true;</script>
+      </article>
+    </main>
+  </body>
+</html>

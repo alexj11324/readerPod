@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,6 +29,7 @@ from apps.discovery.jev.client import (
 from apps.discovery.jev.questions import build_article_intel_questions
 from apps.discovery.jev.scoring import (
     CompositeWeights,
+    compute_discover_rank_score,
     evaluate_article_triage,
     evaluate_pair_relation,
 )
@@ -225,6 +228,30 @@ def test_truth_table_never_auto_suppresses_metadata_only_and_protects_legitimate
     assert ev_v2.composite_score != ev_v1.composite_score
 
 
+def test_evergreen_deep_articles_remain_recallable_across_years():
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    old_date = now - timedelta(days=5 * 365)
+    common = {
+        "published_at": old_date,
+        "discovered_at": old_date,
+        "now": now,
+        "jev_composite_score": 0.8,
+        "triage_action": "pass",
+        "topic_affinity": 1.0,
+        "author_affinity": 0.0,
+        "lexical_relevance": 0.4,
+        "source_prior": 0.8,
+    }
+
+    evergreen_score = compute_discover_rank_score(timeliness_type="evergreen_deep", **common)
+    timely_score = compute_discover_rank_score(timeliness_type="timely_discussion", **common)
+
+    assert evergreen_score > timely_score
+    assert evergreen_score - timely_score > 0.2, (
+        "Evergreen articles must not be effectively erased from cross-year recall by short freshness decay"
+    )
+
+
 def test_evidence_gating_omits_body_questions_for_metadata_only() -> None:
     meta_qs = build_article_intel_questions(evidence_level="metadata_only")
     full_qs = build_article_intel_questions(evidence_level="full_text")
@@ -377,6 +404,12 @@ def test_jev_sdk_client_persists_once_enforces_budget_cap_and_privacy_guard() ->
     assert gw_requests[0][0] == "https://api.cloudflare.com/client/v4/accounts/acct_cf_1/ai/run"
     assert gw_requests[0][1]["authorization"] == "Bearer cf_ai_run_token"
     assert gw_requests[0][1]["cf-aig-gateway-id"] == "readerpod-ai-gateway"
+    gw_metadata = json.loads(gw_requests[0][1]["cf-aig-metadata"])
+    assert gw_metadata == {
+        "action": "discover:jev_article_intel",
+        "trigger": "system_discover_jev",
+        "surface": "django_backend",
+    }
     assert gw_requests[0][2]["model"] == "typesafe/jev-1.14.0"
     assert gw_requests[0][2]["input"]["state"]["title"] == "AI Gateway Routed Article"
 
@@ -562,6 +595,36 @@ SAMPLE_APPLE_PODCASTS = json.dumps(
 )
 
 
+def test_license_and_vector_contract_migration_is_state_only_expand_phase() -> None:
+    migration = importlib.import_module(
+        "apps.discovery.migrations.0008_remove_discover_source_license_gate"
+    ).Migration
+    operation = migration.operations[0]
+    assert len(operation.database_operations) == 3
+    assert all(type(op).__name__ == "AlterField" for op in operation.database_operations)
+    assert CatalogItem._meta.get_field("rights_basis").db_column == "license_basis"
+    assert (
+        DiscoverDailyRunLedger._meta.get_field("sources_skipped_inactive").db_column
+        == "sources_skipped_license"
+    )
+
+
+def test_legacy_embedding_and_google_ranking_runtime_paths_are_removed() -> None:
+    """Prevent future agents from reviving the retired dual-track ranking stack."""
+    assert importlib.util.find_spec("apps.discovery.embeddings") is None
+
+    from apps.discovery import reranker, service
+
+    assert not hasattr(reranker, "GoogleRankingAPIClient")
+    assert not hasattr(service, "_stage1_vector_recall")
+    catalog_field_names = {field.name for field in CatalogItem._meta.fields}
+    preference_field_names = {field.name for field in UserPreference._meta.fields}
+    assert "embedding" not in catalog_field_names
+    assert "embedding_model" not in catalog_field_names
+    assert "embedding_updated_at" not in catalog_field_names
+    assert "interest_embedding" not in preference_field_names
+
+
 SAMPLE_XWORKMIND_HTML = """<!doctype html><html><body>
 <li data-card="article"><a title="How to get dangerously good with AI agents" href="/en/rankings/articles/overseas/2128546860163879229">Title</a>
 <img src="https://pbs.twimg.com/media/HYodiixXkAAIgGf?format=jpg&amp;name=small"/>
@@ -572,13 +635,73 @@ SAMPLE_XWORKMIND_HTML = """<!doctype html><html><body>
 
 
 @pytest.mark.django_db
+def test_daily_source_seed_cannot_issue_or_restore_publisher_authority() -> None:
+    # First creation is lawful. Subsequent operator choices are not defaults.
+    seeded = seed_discover_v2_multi_category_sources()
+    held = [s for s in seeded if s.is_active and s.display_scope == DiscoverySource.DisplayScope.METADATA_AND_EXCERPT]
+    paused, withdrawn, restricted = held[:3]
+    for src in (paused, withdrawn, restricted):
+        src.is_active = src is restricted
+        src.is_withdrawn = src is withdrawn
+        src.display_scope = DiscoverySource.DisplayScope.METADATA_ONLY
+        src.daily_candidate_budget = 2
+        src.poll_interval_minutes = 3000
+        src.save()
+    expected = {row.pk: row.updated_at for row in (paused, withdrawn, restricted)}
+    for _ in range(2):
+        by_id = {row.pk: row for row in seed_discover_v2_multi_category_sources()}
+        assert len(by_id) == len(seeded)
+        assert not by_id[paused.pk].is_active
+        assert not by_id[withdrawn.pk].is_active and by_id[withdrawn.pk].is_withdrawn
+        assert by_id[restricted.pk].is_active
+        for pk, updated_at in expected.items():
+            assert by_id[pk].display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+            assert by_id[pk].daily_candidate_budget == 2
+            assert by_id[pk].poll_interval_minutes == 3000
+            assert by_id[pk].updated_at == updated_at
+
+    fetched: list[str] = []
+
+    def conditional(url: str, *_args: object) -> HttpConditionalResponse:
+        fetched.append(url)
+        return HttpConditionalResponse(status_code=304)
+
+    ledger = run_daily_discover_pipeline(
+        run_date="2026-01-02", sources=[by_id[pk] for pk in expected], fetcher=conditional, run_dedup=False,
+    )
+    assert fetched == [restricted.feed_url]
+    assert ledger.sources_skipped_inactive == 2
+
+
+@pytest.mark.django_db
+def test_daily_source_seed_still_honors_explicit_restrictions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from apps.discovery import supply
+
+    spec = next(s for s in supply.DISCOVER_V2_MULTI_CATEGORY_SOURCES if s.is_active and
+                s.display_scope == DiscoverySource.DisplayScope.METADATA_AND_EXCERPT)
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [spec])
+    original, = seed_discover_v2_multi_category_sources()
+    assert original.is_active and original.display_scope == spec.display_scope
+    blocked = replace(spec, is_active=False, display_scope=DiscoverySource.DisplayScope.METADATA_ONLY)
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [blocked])
+    tightened, = seed_discover_v2_multi_category_sources()
+    assert tightened.pk == original.pk and not tightened.is_active
+    assert tightened.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [spec])
+    restored, = seed_discover_v2_multi_category_sources()
+    assert not restored.is_active and restored.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+
+
+@pytest.mark.django_db
 def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> None:
     seeded = seed_discover_v2_multi_category_sources()
     by_slug = {s.name: s for s in seeded}
 
     xworkmind = DiscoverySource.objects.get(site_domain="xworkmind.com")
     assert xworkmind.is_active is True
-    assert xworkmind.is_collection_permitted is True
+    assert not hasattr(xworkmind, "license_status")
 
     kagi = by_slug["Kagi Small Web"]
     hn = by_slug["Hacker News"]
@@ -650,7 +773,7 @@ def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> N
         jev_client=jev_client,
     )
     assert ledger1.status == "completed"
-    assert ledger1.sources_skipped_license == 0
+    assert ledger1.sources_skipped_inactive == 0
     assert ledger1.sources_synced == 4
     assert ledger1.raw_candidates == 7  # 2 Kagi + 2 HN + 1 Podcast + 2 XWorkMind
     assert ledger1.items_created == 6  # HN 102 exact URL-deduped against 101
@@ -737,7 +860,7 @@ def test_sql_bounded_recall_snapshot_invalidation_and_zero_embedding_writes() ->
         for idx in range(18)
     ]
 
-    # Engagement event MUST NOT write interest_embedding (zero embedding dependency)
+    # Engagement events must not depend on any embedding state.
     recorded = record_engagement_event(
         user=user,
         catalog_item_id=items[0].id,
@@ -746,7 +869,7 @@ def test_sql_bounded_recall_snapshot_invalidation_and_zero_embedding_writes() ->
     )
     assert recorded is True
     pref.refresh_from_db()
-    assert pref.interest_embedding is None
+    assert not hasattr(pref, "interest_embedding")
 
     # Verify build_discover_feed executes bounded SQL queries with LIMIT (no full-table CatalogItem scan)
     with CaptureQueriesContext(connection) as ctx:
@@ -873,7 +996,6 @@ def test_seven_day_production_equivalent_zero_background_ai_gate() -> None:
         site_domain="public-essays.example.org",
         source_kind=DiscoverySource.SourceKind.RSS,
         source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         is_active=True,
         poll_interval_minutes=1440,
         daily_candidate_budget=20,
@@ -1019,3 +1141,176 @@ def test_non_essay_open_thread_filtered_in_backend_layer1_and_jev_layer2() -> No
     triage = evaluate_article_triage(open_thread_answers, evidence_level="excerpt")
     assert triage.triage_action == "suppress_from_discover"
     assert any(r.startswith("non_standalone_format:") for r in triage.reasons)
+
+
+@pytest.mark.django_db
+def test_paywall_overlay_removal_restores_active_supply_and_recall_without_waking_inactive_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #341: Django supply pipeline + SQL recall obey the reversible paywall overlay without mutating lifecycle."""
+    from apps.discovery import metadata_policy
+    from apps.discovery.service import _active_discover_base_qs
+
+    blocked_domain = "django-overlay.fixture.example"
+    open_display_domain = "open-display.fixture.example"
+
+    active_matched = DiscoverySource.objects.create(
+        name="Overlay Matched Active",
+        site_domain=blocked_domain,
+        feed_url=f"https://feeds.{blocked_domain}/rss.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    active_by_feed = DiscoverySource.objects.create(
+        name="Overlay Feed-Hosted Active",
+        site_domain=open_display_domain,
+        feed_url=f"https://syndication.{blocked_domain}/feed.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    manual_paused = DiscoverySource.objects.create(
+        name="Overlay Manual Pause",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/manual-paused.xml",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    historical_0016 = DiscoverySource.objects.create(
+        name="Overlay Historical 0016",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/historical-0016.xml",
+        discovery_method="curated_directory",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    withdrawn = DiscoverySource.objects.create(
+        name="Overlay Withdrawn",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/withdrawn.xml",
+        is_active=False,
+        is_withdrawn=True,
+    )
+    conflict_active = DiscoverySource.objects.create(
+        name="Overlay Conflict Active",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/conflict.xml",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    conflict_paused_alias = DiscoverySource.objects.create(
+        name="Overlay Conflict Paused Alias",
+        site_domain=blocked_domain,
+        feed_url=f"https://{blocked_domain}/conflict.xml/",
+        is_active=False,
+        is_withdrawn=False,
+    )
+    all_rows = [
+        active_matched,
+        active_by_feed,
+        manual_paused,
+        historical_0016,
+        withdrawn,
+        conflict_active,
+        conflict_paused_alias,
+    ]
+    inactive_snapshot = {
+        s.pk: (s.is_active, s.is_withdrawn, s.updated_at, s.last_polled_at)
+        for s in (manual_paused, historical_0016, withdrawn, conflict_paused_alias)
+    }
+
+    fetched: list[str] = []
+
+    def fake_fetch(url: str, _etag: str | None, _lm: str | None, _timeout: float) -> HttpConditionalResponse:
+        fetched.append(url)
+        item_host = open_display_domain if url == active_by_feed.feed_url else blocked_domain
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Fixture</title>
+          <item>
+            <title>Deep Systems Analysis from {item_host}</title>
+            <link>https://{item_host}/essays/restored-piece</link>
+            <description>Independent long-form analysis on distributed consensus.</description>
+          </item>
+        </channel></rss>"""
+        return HttpConditionalResponse(status_code=200, text=xml)
+
+    # Pre-existing active item from the feed-hosted source to prove SQL recall also checks source__feed_url.
+    preexisting_url = f"https://{open_display_domain}/essays/preexisting"
+    preexisting_article = CanonicalArticle.objects.create(
+        url_hash="h_preexisting_feed_host",
+        canonical_url=preexisting_url,
+        source_domain=open_display_domain,
+        title="Preexisting Feed-Hosted Essay",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    preexisting_item = CatalogItem.objects.create(
+        article=preexisting_article,
+        source=active_by_feed,
+        url_hash="h_preexisting_feed_host",
+        canonical_url=preexisting_url,
+        title="Preexisting Feed-Hosted Essay",
+        source_name=active_by_feed.name,
+        source_domain=open_display_domain,
+        triage_action=CatalogItem.TriageAction.PASS,
+    )
+
+    # Day 1: synthetic domain IN overlay -> zero origin fetches, policy_hold recorded, durable is_active untouched.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset({blocked_domain}))
+    ledger_held = run_daily_discover_pipeline(
+        run_date="2026-12-14",
+        sources=all_rows,
+        fetcher=fake_fetch,
+        jev_client=JevDecisionClient(api_key=""),
+        run_dedup=False,
+    )
+    assert fetched == []
+    assert ledger_held.sources_eligible == 0
+    assert ledger_held.items_created == 0
+    assert ledger_held.per_source_metrics[active_matched.name] == {
+        "status": "policy_hold",
+        "disposition": "policy_hold",
+    }
+    assert ledger_held.per_source_metrics[active_by_feed.name] == {
+        "status": "policy_hold",
+        "disposition": "policy_hold",
+    }
+    assert ledger_held.per_source_metrics[manual_paused.name]["disposition"] == "paused"
+    assert ledger_held.per_source_metrics[historical_0016.name]["disposition"] == "paused"
+    assert ledger_held.per_source_metrics[withdrawn.name]["disposition"] == "withdrawn"
+    assert ledger_held.per_source_metrics[conflict_active.name]["disposition"] == "paused"
+    assert not _active_discover_base_qs().filter(pk=preexisting_item.pk).exists()
+    for src in (active_matched, active_by_feed):
+        src.refresh_from_db()
+        assert src.is_active is True
+        assert src.last_polled_at is None
+
+    # Day 2: synthetic domain REMOVED from overlay, ZERO lifecycle edits -> both active sources restore automatically.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", frozenset())
+    ledger_restored = run_daily_discover_pipeline(
+        run_date="2026-12-15",
+        sources=all_rows,
+        fetcher=fake_fetch,
+        jev_client=JevDecisionClient(api_key=""),
+        run_dedup=False,
+    )
+    assert fetched == [active_matched.feed_url, active_by_feed.feed_url]
+    assert ledger_restored.sources_eligible == 2
+    assert ledger_restored.sources_synced == 2
+    assert ledger_restored.items_created == 2
+    assert _active_discover_base_qs().filter(pk=preexisting_item.pk).exists()
+    assert set(
+        _active_discover_base_qs()
+        .filter(source__in=[active_matched, active_by_feed])
+        .values_list("canonical_url", flat=True)
+    ) == {
+        preexisting_url,
+        f"https://{blocked_domain}/essays/restored-piece",
+        f"https://{open_display_domain}/essays/restored-piece",
+    }
+    for pk, before in inactive_snapshot.items():
+        row = DiscoverySource.objects.get(pk=pk)
+        assert (row.is_active, row.is_withdrawn, row.updated_at, row.last_polled_at) == before
+    assert ledger_restored.per_source_metrics[manual_paused.name]["disposition"] == "paused"
+    assert ledger_restored.per_source_metrics[historical_0016.name]["disposition"] == "paused"
+    assert ledger_restored.per_source_metrics[withdrawn.name]["disposition"] == "withdrawn"
+    assert ledger_restored.per_source_metrics[conflict_active.name]["disposition"] == "paused"

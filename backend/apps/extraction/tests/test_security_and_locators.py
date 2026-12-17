@@ -18,11 +18,22 @@ from apps.library.storage import TenantIsolationError, assert_can_read_article, 
 
 
 def test_canonicalize_url_strips_tracking_params():
-    u1, h1 = canonicalize_url("https://Example.COM/post/hello/?utm_source=x&fbclid=123&id=42")
+    u1, h1 = canonicalize_url("https://Example.COM/post/hello/?utm_source=x&fbclid=123&lrh=abc&refid=share&id=42")
     u2, h2 = canonicalize_url("https://example.com/post/hello?id=42")
     assert u1 == "https://example.com/post/hello?id=42"
     assert u1 == u2
     assert h1 == h2
+
+    dotted, _ = canonicalize_url("HTTPS://Example.COM:443/a/../post/hello/?z=2&id=42&utm_source=x#top")
+    assert dotted == "https://example.com/post/hello?id=42&z=2"
+    blank_filtered, _ = canonicalize_url("https://example.com/post/hello?z=2&empty=&id=42")
+    assert blank_filtered == "https://example.com/post/hello?id=42&z=2"
+    double_slash, _ = canonicalize_url("https://example.com//foo/../bar")
+    assert double_slash == "https://example.com//bar"
+    interior_double_slash, _ = canonicalize_url("https://example.com/news//story")
+    assert interior_double_slash == "https://example.com/news//story"
+    retained_source, _ = canonicalize_url("https://example.com/post/hello?source=archive&src=print&id=42")
+    assert retained_source == "https://example.com/post/hello?id=42&source=archive&src=print"
 
 
 @pytest.mark.parametrize(

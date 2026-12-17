@@ -358,6 +358,7 @@ def compute_discover_rank_score(
     topic_affinity: float = 0.0,
     author_affinity: float = 0.0,
     external_trend_boost: float = 0.0,
+    lexical_relevance: float = 0.0,
     source_prior: float = 0.5,
     jev_rerank_score: float | None = None,
 ) -> float:
@@ -365,12 +366,17 @@ def compute_discover_rank_score(
     ref_dt = published_at or discovered_at
     age_hours = max(0.0, (now - ref_dt).total_seconds() / 3600.0)
     if timeliness_type == "breaking_news":
-        half_life_hours = 24.0
+        half_life_hours = 48.0
+        freshness_floor = 0.0
     elif timeliness_type == "evergreen_deep":
-        half_life_hours = 168.0
+        # Long-term essays must remain recallable across years; use a three-year half-life
+        # with a floor instead of the prior seven-day decay that effectively erased classics.
+        half_life_hours = 24.0 * 1095.0
+        freshness_floor = 0.65
     else:
-        half_life_hours = 72.0
-    freshness = math.exp(-math.log(2.0) * age_hours / half_life_hours)
+        half_life_hours = 24.0 * 21.0
+        freshness_floor = 0.0
+    freshness = max(freshness_floor, math.exp(-math.log(2.0) * age_hours / half_life_hours))
 
     # Unassessed items use neutral 0.55 prior rather than zero or fabricated 0.92
     quality_component = jev_composite_score if jev_composite_score is not None else min(0.65, max(0.35, source_prior * 0.65))
@@ -381,6 +387,7 @@ def compute_discover_rank_score(
         + (min(topic_affinity, 5.0) * 0.45)
         + (min(author_affinity, 5.0) * 0.65)
         + (min(external_trend_boost, 2.0) * 0.35)
+        + (min(max(lexical_relevance, 0.0), 1.0) * 0.85)
     )
     if jev_rerank_score is not None:
         score += jev_rerank_score * 1.2

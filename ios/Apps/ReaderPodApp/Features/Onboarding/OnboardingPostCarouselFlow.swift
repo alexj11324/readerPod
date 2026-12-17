@@ -15,7 +15,7 @@ struct OnboardingPostCarouselFlow: View {
     let onDismissToCarousel: () -> Void
     let onComplete: () -> Void
     let onExplorePro: () -> Void
-    let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
+    let onImportFile: ((URL) async throws -> FileImportSummary)?
 
     private enum OnboardingAlertAction {
         case none
@@ -52,14 +52,14 @@ struct OnboardingPostCarouselFlow: View {
         onDismissToCarousel: @escaping () -> Void,
         onComplete: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
-        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil
+        onImportFile: ((URL) async throws -> FileImportSummary)? = nil
     ) {
         self.mode = mode
         _step = State(initialValue: initialStep)
         self.onDismissToCarousel = onDismissToCarousel
         self.onComplete = onComplete
         self.onExplorePro = onExplorePro
-        self.onImportEntries = onImportEntries
+        self.onImportFile = onImportFile
     }
 
     private let useCaseOptions: [(id: String, title: String, subtitle: String)] = [
@@ -1117,18 +1117,18 @@ struct OnboardingPostCarouselFlow: View {
                     }
                 }
                 do {
-                    let entries = try await FileImportService.importFileAsync(at: url)
+                    guard let onImportFile else { throw URLError(.userAuthenticationRequired) }
+                    let summary = try await onImportFile(url)
                     guard !Task.isCancelled else { return }
-                    if entries.isEmpty {
+                    if summary.totalAdded == 0 {
                         alertAction = .retryImport
                         alertTitle = "Nothing Imported"
                         alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
                     } else {
-                        onImportEntries?(entries)
-                        importedFileCount += entries.count
+                        importedFileCount += summary.itemsAdded
                         alertAction = .none
                         alertTitle = "Import Complete"
-                        alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                        alertMessage = "Imported \(summary.totalAdded) \(summary.totalAdded == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
                     }
                     isShowingAlert = true
                 } catch is CancellationError {

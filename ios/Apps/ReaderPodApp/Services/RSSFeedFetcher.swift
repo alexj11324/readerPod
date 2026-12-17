@@ -32,6 +32,8 @@ public struct RSSFeedEntry: Sendable, Hashable {
     public let author: String?
     public let publishedAt: Date?
     public let coverImageURL: String?
+    public let bodyCompleteness: BodyCompleteness
+    public let contentVersion: Int
 
     public init(
         title: String,
@@ -41,7 +43,9 @@ public struct RSSFeedEntry: Sendable, Hashable {
         blocks: [RSSFeedBlock] = [],
         author: String?,
         publishedAt: Date?,
-        coverImageURL: String? = nil
+        coverImageURL: String? = nil,
+        bodyCompleteness: BodyCompleteness = .unknown,
+        contentVersion: Int = 1
     ) {
         self.title = title
         self.link = link
@@ -51,10 +55,14 @@ public struct RSSFeedEntry: Sendable, Hashable {
         self.author = author
         self.publishedAt = publishedAt
         self.coverImageURL = coverImageURL
+        self.bodyCompleteness = bodyCompleteness
+        self.contentVersion = max(1, contentVersion)
     }
 
-    /// Converts structured RSS/Atom blocks into canonical `ContentBlock` values for the Reader.
+    /// Converts verified full RSS/Atom blocks into canonical `ContentBlock` values for the Reader.
+    /// Summary-only / partial / empty entries return `[]` so Reader never mistakes a summary for a full article.
     public func contentBlocks(idPrefix: String) -> [ContentBlock] {
+        guard bodyCompleteness == .full else { return [] }
         if !blocks.isEmpty {
             return blocks.enumerated().map { offset, block in
                 ContentBlock(
@@ -67,10 +75,7 @@ public struct RSSFeedEntry: Sendable, Hashable {
                 )
             }
         }
-        let fallbackTexts = paragraphs.isEmpty
-            ? (summary.isEmpty ? [] : [summary])
-            : paragraphs
-        return fallbackTexts.enumerated().map { offset, text in
+        return paragraphs.enumerated().map { offset, text in
             ContentBlock(
                 locatorID: "\(idPrefix)-p-\(offset)",
                 position: offset,
@@ -85,11 +90,30 @@ public struct ParsedRSSFeed: Sendable {
     public let feedTitle: String?
     public let siteURL: String?
     public let entries: [RSSFeedEntry]
+    public let etag: String?
+    public let lastModified: String?
+    public let notModified: Bool
+    public let requestID: String?
+    public let parserPath: String
 
-    public init(feedTitle: String?, siteURL: String?, entries: [RSSFeedEntry]) {
+    public init(
+        feedTitle: String?,
+        siteURL: String?,
+        entries: [RSSFeedEntry],
+        etag: String? = nil,
+        lastModified: String? = nil,
+        notModified: Bool = false,
+        requestID: String? = nil,
+        parserPath: String = "local_fallback"
+    ) {
         self.feedTitle = feedTitle
         self.siteURL = siteURL
         self.entries = entries
+        self.etag = etag
+        self.lastModified = lastModified
+        self.notModified = notModified
+        self.requestID = requestID
+        self.parserPath = parserPath
     }
 }
 
@@ -97,6 +121,50 @@ public enum RSSFeedFetcherError: Error, LocalizedError, Sendable {
     case invalidURL
     case httpError(Int)
     case parseFailed(String)
+    case categorized(
+        category: FeedRefreshErrorCategory,
+        upstreamStatus: Int?,
+        retryAfterSeconds: Int?,
+        requestID: String?
+    )
+
+    public var errorCategory: FeedRefreshErrorCategory {
+        switch self {
+        case .invalidURL:
+            return .invalidURL
+        case .httpError(let status):
+            return FeedRefreshErrorCategory.fromHTTPStatus(status)
+        case .parseFailed:
+            return .parseFailed
+        case .categorized(let category, _, _, _):
+            return category
+        }
+    }
+
+    public var upstreamStatus: Int? {
+        switch self {
+        case .httpError(let status):
+            return status
+        case .categorized(_, let status, _, _):
+            return status
+        case .invalidURL, .parseFailed:
+            return nil
+        }
+    }
+
+    public var retryAfterSeconds: Int? {
+        if case .categorized(_, _, let retryAfter, _) = self {
+            return retryAfter
+        }
+        return nil
+    }
+
+    public var requestID: String? {
+        if case .categorized(_, _, _, let reqID) = self {
+            return reqID
+        }
+        return nil
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -106,6 +174,8 @@ public enum RSSFeedFetcherError: Error, LocalizedError, Sendable {
             return "Feed returned HTTP \(status)."
         case .parseFailed(let detail):
             return "Could not parse feed XML: \(detail)"
+        case .categorized(let category, _, _, _):
+            return category.feedUserFacingMessage ?? "Feed refresh failed."
         }
     }
 }
@@ -124,6 +194,18 @@ public final class RSSFeedFetcher: Sendable {
     }
 
     public func fetchFeed(from urlString: String, maxEntries: Int = 15) async throws -> ParsedRSSFeed {
+        if self === Self.shared {
+            let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
+                from: urlString,
+                maxEntries: maxEntries,
+                discover: false
+            )
+            return result.feed
+        }
+        return try await fetchFeedDirectly(from: urlString, maxEntries: maxEntries)
+    }
+
+    internal func fetchFeedDirectly(from urlString: String, maxEntries: Int = 15) async throws -> ParsedRSSFeed {
         let url = try validatedHTTPURL(from: urlString)
         let (data, finalURL) = try await fetchFeedData(from: url, timeout: 15)
         return try parse(data: data, baseURL: finalURL, maxEntries: maxEntries)
@@ -142,9 +224,24 @@ public final class RSSFeedFetcher: Sendable {
         return false
     }
 
-    /// Fetches a feed directly if `urlString` points to RSS/Atom XML, or automatically discovers
-    /// an alternate feed URL from HTML (`<link rel="alternate">`) and common feed path fallbacks.
+    /// Fetches a feed via Edge canonical `POST /v1/feeds/fetch` (reusing `feedsmith_v1` SSOT),
+    /// falling back cleanly to local direct XML/discovery parsing only if Edge is unavailable.
     public func fetchFeedWithDiscovery(
+        from urlString: String,
+        maxEntries: Int = 15
+    ) async throws -> (feed: ParsedRSSFeed, resolvedFeedURL: URL) {
+        if self === Self.shared {
+            let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
+                from: urlString,
+                maxEntries: maxEntries,
+                discover: true
+            )
+            return (result.feed, result.resolvedFeedURL)
+        }
+        return try await fetchFeedDirectlyWithDiscovery(from: urlString, maxEntries: maxEntries)
+    }
+
+    internal func fetchFeedDirectlyWithDiscovery(
         from urlString: String,
         maxEntries: Int = 15
     ) async throws -> (feed: ParsedRSSFeed, resolvedFeedURL: URL) {
@@ -170,7 +267,7 @@ public final class RSSFeedFetcher: Sendable {
         }
 
         if let discovered = try await discoverFeedURL(from: resolvedPageURL, prefetchedHTML: initialHTML, throwOnOffline: true) {
-            let parsed = try await fetchFeed(from: discovered.absoluteString, maxEntries: maxEntries)
+            let parsed = try await fetchFeedDirectly(from: discovered.absoluteString, maxEntries: maxEntries)
             return (parsed, discovered)
         }
 
@@ -518,7 +615,7 @@ private enum RegexPatternEscape {
 
 // MARK: - Rich HTML-to-Block Extractor (Preserves Headings, Blockquotes, Lists, Code & Images up to 200 Blocks)
 
-private enum RSSHTMLContentParser {
+enum RSSHTMLContentParser {
     static let maxBlocks = 200
 
     private enum StructuralKind {
@@ -1083,43 +1180,54 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         guard !cleanTitle.isEmpty, !cleanLink.isEmpty else { return }
 
         let entryBaseURL = URL(string: cleanLink) ?? baseURL
-        let rawBody = entryContent.count >= entrySummary.count ? entryContent : entrySummary
-        let structuredBlocks = RSSHTMLContentParser.extractBlocks(fromHTML: rawBody, baseURL: entryBaseURL)
-
-        let paragraphs: [String] = structuredBlocks.compactMap { block in
-            guard block.blockType != "image" && block.blockType != "divider" else { return nil }
-            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
+        let contentBlocks = entryContent.isEmpty
+            ? []
+            : RSSHTMLContentParser.extractBlocks(fromHTML: entryContent, baseURL: entryBaseURL)
+        let contentPlainText = contentBlocks
+            .filter { $0.blockType != "image" && $0.blockType != "divider" }
+            .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
 
         let summaryText: String = {
             let summaryBlocks = RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
             if let firstSummary = summaryBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText {
                 return firstSummary
             }
-            return paragraphs.first ?? cleanTitle
+            return contentBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText ?? cleanTitle
         }()
 
-        let resolvedBlocks = structuredBlocks.isEmpty
-            ? [RSSFeedBlock(blockType: "paragraph", plainText: summaryText)]
-            : structuredBlocks
+        let completeness = BodyCompletenessPolicy.classifyFeedEntry(
+            contentHTML: entryContent.isEmpty ? nil : entryContent,
+            contentText: contentPlainText.isEmpty ? nil : contentPlainText,
+            summaryText: summaryText.isEmpty ? nil : summaryText
+        )
+
+        let resolvedBlocks: [RSSFeedBlock] = completeness == .full ? contentBlocks : []
+        let paragraphs: [String] = resolvedBlocks.compactMap { block in
+            guard block.blockType != "image" && block.blockType != "divider" else { return nil }
+            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
 
         let rawDateString = entryPublishedString.isEmpty ? entryUpdatedString : entryPublishedString
         let resolvedCoverURL: String? = {
             if !entryBestMediaURL.isEmpty {
                 return entryBestMediaURL
             }
-            return resolvedBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
+            return contentBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
         }()
         let entry = RSSFeedEntry(
             title: cleanTitle,
             link: cleanLink,
             summary: summaryText,
-            paragraphs: paragraphs.isEmpty ? [summaryText] : paragraphs,
+            paragraphs: paragraphs,
             blocks: resolvedBlocks,
             author: entryAuthor.isEmpty ? nil : entryAuthor,
             publishedAt: Self.parseDate(rawDateString),
-            coverImageURL: resolvedCoverURL
+            coverImageURL: resolvedCoverURL,
+            bodyCompleteness: completeness,
+            contentVersion: 1
         )
         entries.append(entry)
     }

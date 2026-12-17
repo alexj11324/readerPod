@@ -1,8 +1,9 @@
+import { authorFetch, authorDelay } from "./author-budget";
 /**
  * Author Registry V2 — Layer 2: Firecrawl Cloud v2 Unified Acquisition Provider (Strategy A)
  *
  * Fallback ONLY when Layer 1 (Serverless RSSHub / RSSHub Radar / Native RSS / free podcasts) is
- * unsupported or returns insufficient data (missing avatar OR fewer than FIRECRAWL_TRIGGER_MIN_ARTICLES=5
+ * unsupported or returns insufficient data (missing avatar OR fewer than FIRECRAWL_TRIGGER_MIN_ARTICLES=20
  * works). Once triggered, backfills up to TARGET_INITIAL_ARTICLES=20+ cross-platform works.
  *
  * Strategy A upgrades (ADR-0020 Addendum & AGENTS.md D9):
@@ -21,9 +22,9 @@
  *   4. Cross-web multi-platform + podcast discovery (`/v2/search` strictly capped at total limit <= 10 =
  *      2 credits max, supporting v2 `sources: [{ type: "web" }, { type: "news" }]` with per-source limit
  *      splitting so total results never exceed 10; NO single-site `[cleanDomain]` lock for non-X authors).
- *   5. Lightweight single-request batched Jev (`typesafe/jev-1.14.0`) attribution check ONLY for uncertain
- *      cross-web Search candidates (0 Jev calls for official scraped author profile pages & RSS/same_as sites;
- *      clean deterministic fallback when Jev is unconfigured).
+ *   5. Bounded batched Jev (`typesafe/jev-1.14.0`) attribution checks for uncertain
+ *      cross-web/profile candidates; exact evidence is deterministic and model/API failure
+ *      is preserved as unevaluated rather than treated as a negative verdict.
  *   6. Incremental bottom-scroll archive fetcher (`fetchNextAuthorArchivePagesViaFirecrawl`) for R2 pagination.
  *
  * Strict compliance invariants (ADR-0020 & AGENTS.md D9):
@@ -31,19 +32,24 @@
  *     ZERO hardcoded editorial newspaper/magazine domain lists.
  */
 
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import {
   callJevSystemOne,
   isJevConfigured,
   type JevEnv,
   type JevQuestion,
 } from "./jev";
+import { isRetiredSubstackArchive, shouldStripArticleQueryParam } from "./author-url";
+import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
 export const DEFAULT_CF_AIG_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace" as const;
 export const DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway" as const;
-export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 5 as const;
+export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 20 as const;
 export const TARGET_INITIAL_ARTICLES = 20 as const;
 export const MAX_FIRECRAWL_SEARCH_LIMIT = 10 as const;
+export const MAX_DISCOVERED_PROFILE_SCRAPES = 4 as const;
+export const MAX_TARGETED_BIBLIOGRAPHY_EXTRA_PROFILE_SCRAPES = 2 as const;
 
 export type FirecrawlEndpointName =
   | "search"
@@ -55,7 +61,7 @@ export type FirecrawlEndpointName =
 
 export type FirecrawlTransportMode = "cf_ai_gateway_byok" | "direct" | "unconfigured";
 
-export type FirecrawlContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
+export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 
 export interface FirecrawlResolvedTransport {
   mode: FirecrawlTransportMode;
@@ -75,6 +81,17 @@ export interface FirecrawlEnv extends JevEnv {
   FIRECRAWL_API_KEY?: string;
 }
 
+function countTextualFirecrawlWorks(
+  articles: ReadonlyArray<Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "audio_url" | "content_kind">>
+): number {
+  return articles.filter((article) => {
+    const kind =
+      article.content_kind ||
+      classifyFirecrawlContentKind(article.url, article.title, article.summary, article.audio_url);
+    return kind === "article" || kind === "newsletter" || kind === "x_article";
+  }).length;
+}
+
 export interface FirecrawlAuthorArticle {
   title: string;
   url: string;
@@ -86,6 +103,12 @@ export interface FirecrawlAuthorArticle {
   author_name?: string | null;
   content_kind?: FirecrawlContentKind;
   audio_url?: string | null;
+  x_article_verified?: boolean;
+  /** Internal attribution evidence extracted from the candidate work page; never required by clients. */
+  page_evidence?: string | null;
+  /** Internal verification state: the candidate page could not be fetched for attribution evidence. */
+  page_evidence_fetch_failed?: boolean;
+  firecrawl_evidence_retryable?: boolean;
 }
 
 export type FirecrawlSearchSourceType = "web" | "news" | "images";
@@ -132,6 +155,8 @@ export interface FirecrawlScrapeAuthorOptions {
   isPersonalSite?: boolean;
   fetchedPageUrls?: Iterable<string>;
   useJsonMode?: boolean;
+  /** Include the scrape response's raw HTML so caller code can inspect head-level feed discovery links. */
+  includeRawHtml?: boolean;
   timeoutMs?: number;
 }
 
@@ -145,8 +170,12 @@ export interface FirecrawlScrapeAuthorResult {
   same_as: string[];
   articles: FirecrawlAuthorArticle[];
   next_archive_urls?: string[];
+  /** Bounded raw HTML used for head-level `<link rel="alternate">` feed discovery; not persisted. */
+  rawHtml?: string | null;
   skippedAlreadyFetched?: boolean;
   httpStatus?: number;
+  /** Target-page HTTP status reported by Firecrawl (`metadata.statusCode`), distinct from the Firecrawl API status. */
+  pageStatusCode?: number;
   error?: string;
 }
 
@@ -215,13 +244,16 @@ export interface FirecrawlCrawlResponse {
 
 export interface FirecrawlMonitorRequestPayload {
   url: string;
-  formats: ["markdown", "changeTracking"];
-  changeTrackingOptions: {
-    modes: Array<"git-diff" | "json">;
-    schema: Record<string, unknown>;
-    tag: string;
-    prompt: string;
-  };
+  formats: [
+    "markdown",
+    {
+      type: "changeTracking";
+      modes: Array<"git-diff" | "json">;
+      schema: Record<string, unknown>;
+      tag: string;
+      prompt: string;
+    },
+  ];
 }
 
 export interface ParsedArchivePage {
@@ -250,6 +282,8 @@ export interface FirecrawlAuthorEnrichmentInput {
   skipCrossWebSearch?: boolean;
   includePodcastSearch?: boolean;
   forceTrigger?: boolean;
+  /** Bottom-scroll continuation mode: run cross-web/archive discovery even after the initial 20-work target. */
+  forceCrossWebSearch?: boolean;
   maxArticles?: number;
 }
 
@@ -267,6 +301,18 @@ export interface FirecrawlAuthorEnrichmentResult {
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
   jevVerifiedCount: number;
+  /** True when at least one attribution candidate had no trustworthy verdict during this enrichment. */
+  attributionIncomplete?: boolean;
+  /** True when the targeted bibliographic query facets either ran successfully or were unnecessary. */
+  targetedBibliographySearchCompleted?: boolean;
+  /** True when targeted bibliographic search transport either ran successfully or was unnecessary. */
+  targetedBibliographyQueriesCompleted?: boolean;
+  /** True when the archive-map/pagination continuation stage ran in this enrichment. */
+  archiveContinuationAttempted?: boolean;
+  /** Exact high-precision targeted editorial archive URLs whose bounded scrape failed or was never attempted. */
+  targetedEditorialArchiveFailures?: string[];
+  /** Bounded raw HTML for high-precision targeted editorial archives, keyed by the exact archive URL scraped. */
+  archiveHtmlByUrl?: Record<string, { html: string; finalUrl: string }>;
   monitorPayload: FirecrawlMonitorRequestPayload | null;
   errors: string[];
 }
@@ -299,6 +345,10 @@ export interface JevCrossWebVerificationResult {
   verifiedCount: number;
   accepted: FirecrawlAuthorArticle[];
   rejectedCount: number;
+  /** Candidates with no trustworthy verdict (evidence budget overflow or failed Jev batch). */
+  unevaluated: FirecrawlAuthorArticle[];
+  /** True when at least one candidate could not be evaluated; destructive migrations must preserve those rows. */
+  incomplete: boolean;
 }
 
 export const AUTHOR_PROFILE_JSON_SCHEMA: Record<string, unknown> = {
@@ -354,26 +404,16 @@ const MAX_INITIAL_ARCHIVE_EXTRA_PAGES = 2;
 const MAX_JEV_BATCH_CANDIDATES = 10;
 const JEV_ATTRIBUTION_THRESHOLD = 0.7;
 
-const TRACKING_QUERY_PARAMS = new Set<string>([
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "fbclid",
-  "gclid",
-  "mc_cid",
-  "mc_eid",
-  "ref",
-  "ref_src",
-  "ref_url",
-  "s",
-]);
-
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
+const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
+  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support|opt-out|unsubscribe)(?:\/|\.(?:html?)?$|$)|[\/-](?:opt-out|unsubscribe)\.html?$/i;
+const SUBSCRIPTION_CONFIRMATION_TITLE_RE =
+  /^(?:you['’]re all set|subscription confirmed|confirm(?:ed)? your subscription|thanks for subscribing)[.!\s]*$/i;
+const DATE_ARCHIVE_INDEX_PATH_RE = /^\/\d{4}(?:\/\d{2}){0,2}$/i;
+const CURATED_ARCHIVE_INDEX_PATH_RE = /^\/(?:top|popular|best)(?:-posts|-articles)?$/i;
 const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
 const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
 const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
@@ -399,6 +439,18 @@ const RETAIL_SEARCH_PATH_RE = /(?:^|\/)s$/i;
 const RETAIL_PRODUCT_CATALOG_PATH_RE =
   /(?:^|\/)(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/asin|stores\/author)(?:\/|$)/i;
 const RETAIL_AUTHOR_ASIN_PATH_RE = /(?:^|\/)e\/B[0-9][0-9A-Z]{8}(?:\/|$)/;
+const BOOK_METADATA_CATALOG_PATH_RE = /(?:^|\/)(?:book\/show|work\/editions|works\/editions)(?:\/|$)/i;
+const BOOK_EDITORIAL_CONTINUATION_SEGMENTS = new Set([
+  "article",
+  "backmatter",
+  "chapter",
+  "chapter-abstract",
+  "division",
+  "frontmatter",
+  "section",
+]);
+const EVENT_NOTICE_TITLE_RE = /^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]/i;
+const GENERIC_INFO_OR_EDITIONS_TITLE_RE = /^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$/i;
 const DOCUMENT_LIKE_PATH_RE = /(?:^|\/)(?:cv|curriculum-vitae|resume)(?:\/|$)/i;
 const UNCONDITIONAL_CV_TITLE_RE =
   /(?:\bcurriculum\s+vitae\b|\b(?:see|view|download)\s+.+\bcv\b)/i;
@@ -412,7 +464,7 @@ const FEED_URL_HINT_RE =
 const AVATAR_URL_HINT_RE = /(?:avatar|portrait|headshot|profile|author|bio[-_]?pic|mugshot)/i;
 const LOGO_OR_ICON_URL_RE = /(?:logo|favicon|apple-touch-icon|brand[-_]?card|default[-_]?og|sprite|placeholder|\.svg(?:$|[?#]))/i;
 const BOILERPLATE_TEXT_RE =
-  /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
+  /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe\b(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
 const CHROME_TITLE_PATTERNS: readonly RegExp[] = [
   /^(?:browse|explore|view|see|shop)\s+(?:all\s+)?(?:issues?|books?|genres?|imprints?|topics?|categories|collections?|catalog|archives?|articles?|reading\s+lists?|programs?|courses?|departments?)$/i,
   /^(?:view|see|browse)\s+all(?:\s+[^?!]{1,60})?$/i,
@@ -653,7 +705,7 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
+export function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
   const cleanTitle = title.trim();
   const cleanAuthor = authorName.trim();
   if (!cleanTitle || !cleanAuthor || cleanAuthor.length < 3) return false;
@@ -661,6 +713,22 @@ function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
   const byReviewRe = new RegExp(`\\bby\\s+${escaped}\\b[^\\n]{0,28}\\breview\\b`, "i");
   const reviewByRe = new RegExp(`\\breview\\b[^\\n]{0,40}\\bby\\s+${escaped}\\b`, "i");
   return byReviewRe.test(cleanTitle) || reviewByRe.test(cleanTitle);
+}
+
+const INSTITUTIONAL_AWARD_NEWS_TITLE_RE =
+  /^(?:(?:[a-z0-9][a-z0-9\s,'"“”&:-]{0,80})\s+)?(?:winner|winners|wins|won|receives?|received|awarded|named|selected|honou?red)\s+(?:of|for|as|with|the)?\s*.{0,120}\b(?:award|prize|honou?r|fellowship|medal)\b|^(?:award|prize|honou?r|fellowship|medal)\s+(?:winner|winners|announcement|recipient|recipients)\b/i;
+
+function isInstitutionalAwardNewsTitle(title: string, rawUrl: string): boolean {
+  const clean = title.trim();
+  if (clean.length < 8 || !INSTITUTIONAL_AWARD_NEWS_TITLE_RE.test(clean)) return false;
+  // First-person essays can legitimately use award language in the title ("How I Won...").
+  if (/\b(?:i|me|my|we|our)\b/i.test(clean)) return false;
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return /(?:^|\/)(?:news|press|press-releases?|announcements?)(?:\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
 }
 
 function isMentionBriefingAboutAuthor(title: string, authorName: string): boolean {
@@ -744,8 +812,8 @@ export function isFirecrawlConfigured(env?: FirecrawlEnv): boolean {
 /**
  * Cost-saving Layer 2 trigger gate:
  *   - Returns `false` (0 Firecrawl credits!) when Layer 1 (RSSHub / Native RSS / free podcasts /
- *     R2 catalog) ALREADY returned an avatar AND >= FIRECRAWL_TRIGGER_MIN_ARTICLES (5) works.
- *   - Returns `true` ONLY when Layer 1 returned < 5 works OR no avatar, triggering Firecrawl v2
+ *     R2 catalog) ALREADY returned an avatar AND >= FIRECRAWL_TRIGGER_MIN_ARTICLES (20) works.
+ *   - Returns `true` ONLY when Layer 1 returned < 20 textual works OR no avatar, triggering Firecrawl v2
  *     to backfill up to TARGET_INITIAL_ARTICLES (20+) cross-platform works.
  */
 export function shouldTriggerFirecrawlFallback(input: {
@@ -784,7 +852,8 @@ export function canonicalizeFirecrawlUrl(raw: unknown, baseUrl?: string): string
     const path = parsed.pathname.replace(/\/+$/, "") || "/";
     const keptParams: Array<[string, string]> = [];
     for (const [k, v] of parsed.searchParams.entries()) {
-      if (TRACKING_QUERY_PARAMS.has(k.toLowerCase())) continue;
+      const lowerKey = k.toLowerCase();
+      if (shouldStripArticleQueryParam(lowerKey, parsed.hostname) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
       keptParams.push([k, v]);
     }
     keptParams.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
@@ -858,7 +927,7 @@ function sanitizeEditorialImageUrl(
 export function classifyFirecrawlContentKind(
   url: string,
   title?: string | null,
-  summary?: string | null,
+  _summary?: string | null,
   audioUrl?: string | null
 ): FirecrawlContentKind {
   const host = extractDomainFromUrl(url) || "";
@@ -907,9 +976,16 @@ export function classifyFirecrawlContentKind(
     return "newsletter";
   }
 
-  const combined = `${title || ""} ${summary || ""}`;
-  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(combined)) {
+  // Episode wording is strong evidence only in the title. Summaries often mention an
+  // adjacent podcast episode while linking an ordinary written essay.
+  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(title || "")) {
     return "podcast";
+  }
+
+  try {
+    if (isPublisherBookProductUrl(new URL(url))) return "book";
+  } catch {
+    // malformed URLs are rejected by the caller's work-item hygiene checks
   }
 
   return "article";
@@ -1350,6 +1426,7 @@ function isChromeOrBoilerplateTitle(
   if (!stripped) return true;
   const lower = stripped.toLowerCase();
   if (NON_ARTICLE_TITLES.has(lower)) return true;
+  if (GENERIC_INFO_OR_EDITIONS_TITLE_RE.test(stripped)) return true;
   if (PAGINATION_LABEL_RE.test(stripped)) return true;
   if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(stripped)) return true;
   if (BOILERPLATE_TEXT_RE.test(stripped)) return true;
@@ -1476,8 +1553,37 @@ function hasStaticAssetExtension(pathname: string): boolean {
   return false;
 }
 
+function isBookMetadataCatalogUrl(parsed: URL): boolean {
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (BOOK_METADATA_CATALOG_PATH_RE.test(cleanPath)) return true;
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  // Scanned-item/object detail pages are bibliographic metadata or lending artifacts,
+  // not editorial text written for reading as an article.
+  if ((host === "archive.org" || host.endsWith(".archive.org")) && /^\/details\/[^/]+/i.test(cleanPath)) {
+    return true;
+  }
+  return false;
+}
+
+function isPublisherBookProductUrl(parsed: URL): boolean {
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    if (!/^books?$/i.test(segments[index])) continue;
+    if (!/^\d{5,}$/.test(segments[index + 1])) continue;
+    const remainder = segments.slice(index + 2);
+    if (remainder.length === 0) return true;
+    // Canonical publisher product pages usually have exactly one title slug after the numeric id.
+    // Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+    // fail conservative rather than excluding real textual works from the article target.
+    if (remainder.length > 1) return false;
+    return !BOOK_EDITORIAL_CONTINUATION_SEGMENTS.has(remainder[0].toLowerCase());
+  }
+  return false;
+}
+
 function isRetailOrBookstoreCatalogUrl(parsed: URL): boolean {
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (isBookMetadataCatalogUrl(parsed)) return true;
   if (RETAIL_SEARCH_PATH_RE.test(cleanPath)) {
     const sp = parsed.searchParams;
     if (sp.has("rh") || sp.has("k") || sp.has("field-keywords")) {
@@ -1547,10 +1653,19 @@ export function isCleanAuthorWorkItem(
   if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (!cleanPath || cleanPath === "/") return false;
+  const hasWordPressPostIdQuery = /[?&](?:p|post_id|page_id)=\d+(?:&|$)/i.test(parsed.search);
+  const isWordPressPostPermalink = hasWordPressPostIdQuery && (!cleanPath || cleanPath === "/");
+  if ((!cleanPath || cleanPath === "/") && !hasWordPressPostIdQuery) return false;
   if (hasStaticAssetExtension(parsed.pathname)) return false;
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
-  if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
+  if (STRICT_PAGINATION_URL_RE.test(rawUrl) && !isWordPressPostPermalink) return false;
+
+  // Account/subscription utility routes are never works, even when their path happens
+  // to contain the word "podcast" (for example podcast subscription handoff URLs).
+  // Keep this deliberately narrower than the generic directory regex: legitimate
+  // podcast/video episodes can live under author directories and must remain eligible
+  // for the media-kind exemptions below.
+  if (ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE.test(cleanPath)) return false;
 
   const cleanPublishedAt =
     typeof article.published_at === "string" && article.published_at.trim()
@@ -1569,6 +1684,7 @@ export function isCleanAuthorWorkItem(
   );
   const rawKind = (article.content_kind || "").trim().toLowerCase();
   const effectiveKind: FirecrawlContentKind =
+    rawKind === "book" ||
     rawKind === "podcast" ||
     rawKind === "newsletter" ||
     rawKind === "x_article" ||
@@ -1582,11 +1698,24 @@ export function isCleanAuthorWorkItem(
     effectiveKind !== "x_article"
   ) {
     if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (DATE_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (CURATED_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
     if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
     if (isUndatedAcademicResearchAreaPath(cleanPath, rawUrl, cleanPublishedAt)) return false;
   }
 
+  if (SUBSCRIPTION_CONFIRMATION_TITLE_RE.test(rawTitle)) return false;
   if (isChromeOrBoilerplateTitle(rawTitle, { url: rawUrl, publishedAt: cleanPublishedAt })) {
+    return false;
+  }
+  if (isInstitutionalAwardNewsTitle(rawTitle, rawUrl)) return false;
+  if (
+    effectiveKind !== "book" &&
+    effectiveKind !== "podcast" &&
+    effectiveKind !== "video" &&
+    effectiveKind !== "x_article" &&
+    EVENT_NOTICE_TITLE_RE.test(rawTitle)
+  ) {
     return false;
   }
   if (isCvOrBookstoreTitle(rawTitle, parsed, cleanPublishedAt)) return false;
@@ -1613,6 +1742,16 @@ export function isCleanAuthorWorkItem(
   return true;
 }
 
+function hasDatedOrExplicitWorkPath(url: string): boolean {
+  if (hasDatedArticleUrl(url)) return true;
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, "");
+    return ACADEMIC_WORK_URL_PATH_RE.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 function hasGenuineMultiAuthorWorkSignal(input: {
   title: string;
   url: string;
@@ -1622,6 +1761,7 @@ function hasGenuineMultiAuthorWorkSignal(input: {
 }): boolean {
   if (input.publishedAt !== null) return true;
   if (
+    input.contentKind === "book" ||
     input.contentKind === "podcast" ||
     input.contentKind === "video" ||
     input.contentKind === "x_article"
@@ -1629,7 +1769,7 @@ function hasGenuineMultiAuthorWorkSignal(input: {
     return true;
   }
   if (isPureTaxonomyLabel(input.title)) {
-    return hasDatedArticleUrl(input.url);
+    return hasDatedOrExplicitWorkPath(input.url);
   }
   if (input.summary !== null) return true;
   if (hasDescriptiveHeadline(input.title)) return true;
@@ -1704,6 +1844,57 @@ function extractImmediateTrailingText(
     kept.push(raw);
   }
   return kept.join("\n");
+}
+
+function extractImmediateItemAuthorByline(
+  evidenceText: string,
+  authorName: string | null | undefined
+): string | null {
+  const cleanAuthor = (authorName || "").trim();
+  if (!cleanAuthor || !evidenceText) return null;
+  const normalizedAuthor = normalizeAuthorEvidenceText(cleanAuthor);
+  if (!normalizedAuthor) return null;
+  const leadingBylinePrefix = /^\s*(?:(?:guest essay|guest column|guest columnist|op-ed|opinion|nonfiction review|book review|review|essay|column|article)\s+)?(?:by|written by)\s+/i;
+  const mediaCreditBeforeNameRe = /\b(?:photo|photograph|photography|illustration|image|video|credit)s?\b/i;
+  for (const rawLine of evidenceText.split(/\r?\n/).slice(0, 4)) {
+    const line = cleanMarkdownInlineText(rawLine)
+      .replace(/^(?:published|updated|posted)\s*:?\s*/i, "")
+      .replace(
+        /^(?:20\d{2}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+20\d{2})\s*[—–•|:-]+\s*/i,
+        ""
+      )
+      .trim();
+    if (!line || line.length > 180) continue;
+    const normalizedLine = normalizeAuthorEvidenceText(line);
+    if (!normalizedLine) continue;
+    // Bibliographic sentences often contain "Title, by Author". Only a leading byline or a
+    // bare author line is article authorship evidence; arbitrary "by" phrases inside the
+    // first markdown lines are not.
+    if (normalizedLine === normalizedAuthor) {
+      return cleanAuthor;
+    }
+    const bylineMatch = leadingBylinePrefix.exec(line);
+    if (bylineMatch) {
+      const bylineBody = line.slice(bylineMatch[0].length);
+      const escapedAuthor = escapeRegExpText(cleanAuthor);
+      const completeNameMatch = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu").exec(bylineBody);
+      const targetIndex = completeNameMatch ? completeNameMatch.index + completeNameMatch[1].length : -1;
+      const beforeTarget = bylineBody.slice(0, targetIndex);
+      const sentenceBoundaryEvidence = beforeTarget
+        .replace(/\b(?:jr|sr|md|phd|esq)\./giu, "")
+        .replace(/\b\p{L}\./gu, "");
+      if (
+        targetIndex >= 0 &&
+        targetIndex <= 140 &&
+        !/[.;!?]/.test(sentenceBoundaryEvidence) &&
+        !/\bby\b/i.test(beforeTarget) &&
+        !mediaCreditBeforeNameRe.test(beforeTarget)
+      ) {
+        return cleanAuthor;
+      }
+    }
+  }
+  return null;
 }
 
 function extractSummaryAfterToken(
@@ -1790,7 +1981,7 @@ function sortArchivePaginationUrls(urls: string[]): string[] {
  *
  * Extracts:
  *   - 20-30+ real works with title, absolute URL, published date, summary, cover image,
- *     per-item `source_domain`, and `content_kind` (`article | podcast | newsletter | x_article | video`).
+ *     per-item `source_domain`, and `content_kind` (`article | book | podcast | newsletter | x_article | video`).
  *   - Unseen pagination `nextArchiveUrls` (`?page=2`, `/page/2`, `Older`, `Next`), strictly
  *     filtering out any URL already present in `fetchedPageUrls`.
  *   - Author profile metadata (`display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`).
@@ -1948,8 +2139,9 @@ export function parseArchivePageMarkdownAndLinks(input: {
     const innerExtraLines = labelLines.slice(titleLineIdx + 1);
     const innerText = innerExtraLines.join(" ");
 
-    const publishedAt =
-      extractDateFromUrlOrText(absHref, `${innerText}\n${trailingContext}`);
+    const itemEvidenceText = `${innerText}\n${trailingContext}`;
+    const publishedAt = extractDateFromUrlOrText(absHref, itemEvidenceText);
+    const itemAuthorName = extractImmediateItemAuthorByline(itemEvidenceText, input.authorName);
 
     let summary: string | null = null;
     for (const extraLine of innerExtraLines) {
@@ -2012,7 +2204,7 @@ export function parseArchivePageMarkdownAndLinks(input: {
       source_name: sourceDomain,
       source_domain: sourceDomain,
       cover_image_url: coverImageUrl,
-      author_name: null,
+      author_name: itemAuthorName,
       content_kind: contentKind,
       audio_url: audioUrl,
     });
@@ -2143,6 +2335,9 @@ function parseScrapeDataObject(
   } = {}
 ): FirecrawlScrapeAuthorResult {
   const metadata = (dataObj?.metadata || {}) as Record<string, unknown>;
+  const rawPageStatus = Number(metadata.statusCode ?? metadata.status_code ?? metadata.status);
+  const pageStatusCode = Number.isFinite(rawPageStatus) && rawPageStatus > 0 ? Math.trunc(rawPageStatus) : undefined;
+  const rawHtml = typeof dataObj?.rawHtml === "string" ? dataObj.rawHtml.slice(0, 256 * 1024) : null;
   const resolvedUrl =
     sanitizeHttpUrl(metadata.sourceURL ?? metadata.url ?? dataObj?.url) || fallbackUrl;
   const jsonBlock = (dataObj?.json ?? dataObj?.extract ?? {}) as Record<string, unknown>;
@@ -2211,8 +2406,10 @@ function parseScrapeDataObject(
     mergedArticles.push(art);
   }
 
+  const targetPageFailed = pageStatusCode !== undefined && pageStatusCode >= 400;
+
   return {
-    ok: true,
+    ok: !targetPageFailed,
     url: resolvedUrl,
     display_name: displayName,
     bio,
@@ -2221,13 +2418,22 @@ function parseScrapeDataObject(
     same_as: Array.from(sameAsSet).slice(0, 20),
     articles: mergedArticles,
     next_archive_urls: parsedMd?.nextArchiveUrls || [],
+    rawHtml,
+    pageStatusCode,
+    error: targetPageFailed ? `target_status_${pageStatusCode}` : undefined,
   };
 }
 
-async function firecrawlFetchJson(
+export async function firecrawlFetchJson(
   transport: FirecrawlResolvedTransport,
   path: string,
-  options: { method?: "GET" | "POST"; body?: Record<string, unknown>; timeoutMs?: number } = {}
+  options: {
+    method?: "GET" | "POST";
+    body?: Record<string, unknown>;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+    action?: string;
+  } = {}
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null; error?: string }> {
   if (transport.mode === "unconfigured" || !transport.baseUrl) {
     return { ok: false, status: 0, data: null, error: "unconfigured" };
@@ -2238,10 +2444,18 @@ async function firecrawlFetchJson(
   const url = `${transport.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
   try {
-    const resp = await fetch(url, {
+    const httpFetch = options.fetchFn ?? fetch;
+    const headers = { ...transport.headers };
+    if (transport.mode === "cf_ai_gateway_byok" && options.action) {
+      headers["cf-aig-metadata"] = edgeAIGatewayMetadata(
+        options.action,
+        "system_author_enrichment"
+      );
+    }
+    const resp = await httpFetch(url, {
       method: options.method ?? "POST",
       signal: controller.signal,
-      headers: transport.headers,
+      headers,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
     });
     if (!resp.ok) {
@@ -2357,6 +2571,7 @@ export async function firecrawlSearch(
     method: "POST",
     body: payload,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_search",
   });
   if (!res.ok || !res.data) {
     return { ok: false, results: [], images: [], httpStatus: res.status, error: res.error };
@@ -2372,7 +2587,7 @@ export async function firecrawlSearch(
     const obj = item as Record<string, unknown>;
     const url = sanitizeHttpUrl(obj.url ?? obj.link);
     const title = sanitizeText(obj.title, 200);
-    if (!url || !title) return;
+    if (!url || !title || isRetiredSubstackArchive(url)) return;
     const key = canonicalizeFirecrawlUrl(url) || url.toLowerCase().replace(/\/+$/, "");
     if (seenUrls.has(key)) return;
     seenUrls.add(key);
@@ -2446,7 +2661,7 @@ export async function firecrawlScrapeAuthor(
   options: FirecrawlScrapeAuthorOptions = {}
 ): Promise<FirecrawlScrapeAuthorResult | null> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (transport.mode === "unconfigured" || !cleanUrl) return null;
 
   const fetchedLedger = buildCanonicalUrlSet(options.fetchedPageUrls);
@@ -2465,7 +2680,9 @@ export async function firecrawlScrapeAuthor(
     };
   }
 
-  let formats: Array<string | Record<string, unknown>> = ["markdown", "links"];
+  let formats: Array<string | Record<string, unknown>> = options.includeRawHtml === true
+    ? ["markdown", "links", "rawHtml"]
+    : ["markdown", "links"];
   if (options.useJsonMode === true) {
     const authorFocus = options.authorName?.trim()
       ? ` specifically for author "${options.authorName.trim()}"`
@@ -2477,6 +2694,7 @@ export async function firecrawlScrapeAuthor(
     formats = [
       "markdown",
       "links",
+      ...(options.includeRawHtml === true ? ["rawHtml"] : []),
       {
         type: "json",
         schema: AUTHOR_PROFILE_JSON_SCHEMA,
@@ -2493,6 +2711,7 @@ export async function firecrawlScrapeAuthor(
       onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_profile_scrape",
   });
 
   if (!res.ok || !res.data) {
@@ -2530,7 +2749,7 @@ export async function firecrawlMap(
   options: FirecrawlMapOptions = {}
 ): Promise<FirecrawlMapResponse> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (transport.mode === "unconfigured" || !cleanUrl) {
     return {
       ok: false,
@@ -2552,6 +2771,7 @@ export async function firecrawlMap(
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_archive_map",
   });
   if (!res.ok || !res.data) {
     return { ok: false, links: [], httpStatus: res.status, error: res.error };
@@ -2601,7 +2821,7 @@ export async function firecrawlBatchScrape(
 
   for (const raw of urls) {
     const clean = sanitizeHttpUrl(raw);
-    if (!clean) continue;
+    if (!clean || isRetiredSubstackArchive(clean)) continue;
     const canon = canonicalizeFirecrawlUrl(clean);
     if (!canon || seenInput.has(canon)) continue;
     seenInput.add(canon);
@@ -2661,6 +2881,7 @@ export async function firecrawlBatchScrape(
       onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_batch_scrape",
   });
 
   if (!res.ok || !res.data) {
@@ -2688,13 +2909,14 @@ export async function firecrawlBatchScrape(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 400));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(
         transport,
         `/batch/scrape/${encodeURIComponent(jobId)}`,
         {
           method: "GET",
           timeoutMs: 4_000,
+          action: "authors:firecrawl_batch_status",
         }
       );
       if (!statusRes.ok || !statusRes.data) break;
@@ -2763,7 +2985,7 @@ export async function firecrawlCrawl(
   options: FirecrawlCrawlOptions = {}
 ): Promise<FirecrawlCrawlResponse> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   const fetchedLedger = buildCanonicalUrlSet(options.fetchedPageUrls);
 
   if (transport.mode === "unconfigured" || !cleanUrl) {
@@ -2828,6 +3050,7 @@ export async function firecrawlCrawl(
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_crawl",
   });
   if (!res.ok || !res.data) {
     return {
@@ -2851,10 +3074,11 @@ export async function firecrawlCrawl(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 500));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(transport, `/crawl/${encodeURIComponent(jobId)}`, {
         method: "GET",
         timeoutMs: 4_000,
+        action: "authors:firecrawl_crawl_status",
       });
       if (!statusRes.ok || !statusRes.data) break;
       if (Array.isArray(statusRes.data.data) && statusRes.data.data.length > 0) {
@@ -2914,7 +3138,7 @@ export function firecrawlMonitorPayload(
   targetUrl: string,
   options: { authorId?: string; authorName?: string; tag?: string } = {}
 ): FirecrawlMonitorRequestPayload | null {
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (!cleanUrl) return null;
   const safeTag =
     (options.tag || (options.authorId ? `author:${options.authorId}` : "author:monitor"))
@@ -2923,15 +3147,18 @@ export function firecrawlMonitorPayload(
 
   return {
     url: cleanUrl,
-    formats: ["markdown", "changeTracking"],
-    changeTrackingOptions: {
-      modes: ["git-diff", "json"],
-      schema: AUTHOR_PROFILE_JSON_SCHEMA,
-      tag: safeTag,
-      prompt: options.authorName
-        ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
-        : "Track newly published articles, bio edits, or portrait updates on this author page.",
-    },
+    formats: [
+      "markdown",
+      {
+        type: "changeTracking",
+        modes: ["git-diff", "json"],
+        schema: AUTHOR_PROFILE_JSON_SCHEMA,
+        tag: safeTag,
+        prompt: options.authorName
+          ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
+          : "Track newly published articles, bio edits, or portrait updates on this author page.",
+      },
+    ],
   };
 }
 
@@ -3008,6 +3235,20 @@ function profileUrlMatchesAuthorTokens(url: string, authorName: string): boolean
   return false;
 }
 
+export function isHighPrecisionEditorialArchiveUrl(url: string, authorName: string): boolean {
+  if (!profileUrlMatchesAuthorTokens(url, authorName)) return false;
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (/\/author\/(?:list|show)\/[^/?#]+/i.test(pathname)) return false;
+    if (/\/authors?\/\d{2,}(?:[/.-]|\/)/i.test(pathname)) return false;
+    return /\/(?:by|author|authors|writer|writers|columnist|columnists|journalist|journalists)\/[^/?#]+/i.test(
+      pathname
+    );
+  } catch {
+    return false;
+  }
+}
+
 function scoreDiscoveredProfileUrl(
   url: string,
   cleanDomain: string,
@@ -3043,6 +3284,21 @@ function scoreDiscoveredProfileUrl(
     )
   ) {
     score += 80;
+    // Editorial publication archives usually expose the human directly at `/by/<name>` or
+    // singular `/author|writer|columnist/<name>`. Book catalog/profile databases more often
+    // use plural `/authors/<numeric-id>/<name>` or `/author/list|show/<id>`; those are useful
+    // metadata but must not consume sparse-textual editorial archive scrape slots first.
+    if (/\/by\/[^/?#]+/i.test(pathname)) {
+      score += 70;
+    } else if (/\/(?:author|writer|columnist|journalist)\/[^/?#]+/i.test(pathname)) {
+      score += 40;
+    }
+    if (/\/authors?\/\d{2,}(?:[/.-]|\/)/i.test(pathname)) {
+      score -= 120;
+    }
+    if (/\/author\/(?:list|show)\/[^/?#]+/i.test(pathname)) {
+      score -= 160;
+    }
   } else if (NEWSLETTER_PLATFORM_SUFFIXES.some((s) => host.endsWith(s)) && pathname === "/") {
     score += 60;
   } else if (/\/(?:people|staff|faculty)\/[^/?#]+/i.test(pathname)) {
@@ -3062,6 +3318,206 @@ function scoreDiscoveredProfileUrl(
   }
 
   return score;
+}
+
+function normalizeAuthorEvidenceText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasCompleteAuthorNameEvidence(authorName: string, url: string, title?: string | null): boolean {
+  const fullName = normalizeAuthorEvidenceText(authorName);
+  if (!fullName) return false;
+  const urlText = normalizeAuthorEvidenceText(url);
+  const titleText = normalizeAuthorEvidenceText(title || "");
+  const needle = ` ${fullName} `;
+  if (` ${urlText} `.includes(needle) || ` ${titleText} `.includes(needle)) return true;
+  // Academic and personal bibliography systems often use compact full-name slugs/hosts
+  // (`svenbeckert`) rather than spaced or hyphenated slugs. Treat the complete compact
+  // name as strong URL evidence while still rejecting shared surnames.
+  const compactName = fullName.replace(/\s+/g, "");
+  const compactUrl = urlText.replace(/\s+/g, "");
+  return compactName.length >= 6 && compactUrl.includes(compactName);
+}
+
+function structuredAuthorEvidenceContainsName(evidenceText: string, authorName: string): boolean {
+  for (const line of evidenceText.split(/\r?\n/)) {
+    const match = /^(meta_author|jsonld_author|byline):\s*(.+)$/i.exec(line.trim());
+    if (!match?.[2]?.trim()) continue;
+    for (const part of match[2].split(/\s+\|\s+/)) {
+      if (normalizedTextContainsCompleteName(part, authorName)) return true;
+    }
+  }
+  return false;
+}
+
+function summaryContainsStandaloneBylineLabel(summary: string | null | undefined, authorName: string): boolean {
+  if (!summary) return false;
+  const cleanAuthor = authorName.trim();
+  const normalizedTarget = normalizeAuthorEvidenceText(cleanAuthor);
+  if (!cleanAuthor || !normalizedTarget) return false;
+  const mediaCreditBeforeNameRe = /\b(?:photo|photograph|photography|illustration|image|video|credit)s?\b/i;
+  for (const line of summary.split(/\r?\n/)) {
+    const match = /^\s*byline:\s*([^.;!?]+)\s*$/i.exec(line.trim());
+    if (!match?.[1]) continue;
+    for (const part of match[1].split(/\s+\|\s+/)) {
+      if (!normalizedTextContainsCompleteName(part, cleanAuthor)) continue;
+      const normalizedPart = normalizeAuthorEvidenceText(part);
+      const targetIndex = normalizedPart.indexOf(normalizedTarget);
+      if (targetIndex < 0) continue;
+      const beforeTarget = normalizedPart.slice(0, targetIndex).trim();
+      const afterTarget = normalizedPart.slice(targetIndex + normalizedTarget.length).trim();
+      if (
+        mediaCreditBeforeNameRe.test(beforeTarget) ||
+        /\b(?:edited|editor|editing)\b/.test(beforeTarget) ||
+        /^(?:photo|photograph|photography|illustration|image|video|credit)s?\b/.test(afterTarget) ||
+        /^(?:edited|editor|editing)\b/.test(afterTarget)
+      ) {
+        continue;
+      }
+      const hasByBeforeTarget = /(?:^| )by(?: |$)/.test(beforeTarget);
+      const byIsWriterPrefix = /^(?:written )?by(?: |$)/.test(beforeTarget);
+      if (!hasByBeforeTarget || byIsWriterPrefix) return true;
+    }
+  }
+  return false;
+}
+
+export function hasExplicitAuthorAttribution(
+  article: Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "author_name" | "page_evidence">,
+  authorName: string
+): boolean {
+  const cleanAuthor = authorName.trim();
+  if (!cleanAuthor) return false;
+  if (
+    article.author_name &&
+    hasCompleteAuthorNameEvidence(cleanAuthor, article.author_name, article.author_name)
+  ) {
+    return true;
+  }
+
+  const normalizedName = normalizeAuthorEvidenceText(cleanAuthor);
+  if (!normalizedName) return false;
+  const evidenceText = [article.title, article.summary, article.page_evidence]
+    .filter(Boolean)
+    .join("\n");
+  const normalizedEvidence = normalizeAuthorEvidenceText(evidenceText);
+  if (!normalizedEvidence) return false;
+  const structuredEvidenceText = article.page_evidence || "";
+  const normalizedStructuredEvidence = normalizeAuthorEvidenceText(structuredEvidenceText);
+
+  // Structured/page-level evidence is deterministic when it names the target author.
+  // Bare search snippets such as "Capitalism: A Global History, by Sven Beckert"
+  // often describe the reviewed book rather than the page byline, so they are not enough.
+  if (
+    structuredAuthorEvidenceContainsName(structuredEvidenceText, cleanAuthor) ||
+    summaryContainsStandaloneBylineLabel(article.summary, cleanAuthor) ||
+    normalizedStructuredEvidence.includes(`meta author ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`meta author: ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`jsonld author ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`jsonld author: ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`byline ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`byline: ${normalizedName}`) ||
+    normalizedEvidence.includes(`featuring ${normalizedName}`) ||
+    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
+    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
+    normalizedEvidence.includes(`conversation with ${normalizedName}`)
+  ) {
+    return true;
+  }
+
+  const rawEvidence = evidenceText.toLowerCase();
+  const escapedName = escapeRegExpText(cleanAuthor.toLowerCase());
+  const lineStartByline = new RegExp(`^\\s*(?:by|written by)\\s+${escapedName}\\b`, "i");
+  if (evidenceText.split(/\r?\n/).some((line) => lineStartByline.test(line))) return true;
+  const roleBeforeName = new RegExp(`\\b(?:interview with|featuring|podcast with|conversation with)\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
+  const episodeContextBeforeName = new RegExp(`\\b(?:podcast|episode|interview|conversation|guest)\\b[^.\\n]{0,80}\\bwith\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
+  const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}\\b${escapedName}\\b`, "i");
+  if (roleBeforeName.test(rawEvidence) || episodeContextBeforeName.test(rawEvidence) || guestBeforeName.test(rawEvidence)) return true;
+
+  // URL slugs are only weak retrieval hints. In particular, publisher review URLs such as
+  // `empire-of-cotton-by-sven-beckert` encode the reviewed book's author, not the article
+  // byline, so a path match must never be deterministic authorship evidence.
+  return false;
+}
+
+function normalizedTextContainsCompleteName(value: string, authorName: string): boolean {
+  const normalizedName = normalizeAuthorEvidenceText(authorName);
+  const normalizedValue = normalizeAuthorEvidenceText(value);
+  if (!normalizedName || !normalizedValue) return false;
+  return ` ${normalizedValue} `.includes(` ${normalizedName} `);
+}
+
+type StructuredAuthorEvidenceAssessment = "none" | "supportive" | "mixed" | "conflict";
+
+function isLikelyAttributionUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value) || /^[a-z0-9.-]+\.[a-z]{2,}(?:\/|$)/i.test(value);
+}
+
+function assessStructuredAuthorEvidence(
+  article: Pick<FirecrawlAuthorArticle, "page_evidence">,
+  authorName: string
+): StructuredAuthorEvidenceAssessment {
+  const cleanAuthor = authorName.trim();
+  const evidence = article.page_evidence || "";
+  if (!cleanAuthor || !evidence) return "none";
+  const strongValues: string[] = [];
+  const weakValues: string[] = [];
+  for (const line of evidence.split(/\r?\n/)) {
+    const match = /^(meta_author|jsonld_author|byline):\s*(.+)$/i.exec(line.trim());
+    if (!match?.[2]?.trim()) continue;
+    const kind = match[1].toLowerCase();
+    const value = match[2].trim();
+    if (kind === "byline") {
+      weakValues.push(value);
+    } else {
+      for (const part of value.split(/\s+\|\s+/)) {
+        if (part.trim() && !isLikelyAttributionUrl(part.trim())) strongValues.push(part.trim());
+      }
+    }
+  }
+  if (strongValues.length === 0) return "none";
+  if (strongValues.some((value) => normalizedTextContainsCompleteName(value, cleanAuthor))) return "supportive";
+  const normalizedEvidence = normalizeAuthorEvidenceText(evidence);
+  const normalizedName = normalizeAuthorEvidenceText(cleanAuthor);
+  const hasRoleEvidence =
+    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
+    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
+    normalizedEvidence.includes(`conversation with ${normalizedName}`) ||
+    normalizedEvidence.includes(`featuring ${normalizedName}`);
+  if (weakValues.some((value) => normalizedTextContainsCompleteName(value, cleanAuthor)) || hasRoleEvidence) {
+    return "mixed";
+  }
+  return "conflict";
+}
+
+/**
+ * Fail closed when a fetched page exposes strong structured authorship metadata that does
+ * not contain the target author. Weaker byline or guest-role evidence makes the result
+ * mixed rather than destructive: it must go to Jev/remain unevaluated instead of being
+ * either pre-accepted or deleted.
+ */
+export function hasConflictingStructuredAuthorEvidence(
+  article: Pick<FirecrawlAuthorArticle, "page_evidence">,
+  authorName: string
+): boolean {
+  return assessStructuredAuthorEvidence(article, authorName) === "conflict";
+}
+
+export function hasMixedStructuredAuthorEvidence(
+  article: Pick<FirecrawlAuthorArticle, "page_evidence">,
+  authorName: string
+): boolean {
+  return assessStructuredAuthorEvidence(article, authorName) === "mixed";
+}
+
+function isBibliographyIndexPathname(pathname: string): boolean {
+  return /(?:^|\/)(?:publications|bibliography|writing|articles)\/?$/i.test(pathname);
 }
 
 function isProfilePageCandidate(url: string, authorName: string, title?: string | null): boolean {
@@ -3091,6 +3547,21 @@ function isProfilePageCandidate(url: string, authorName: string, title?: string 
     normAuthorTokens.length === 0 ||
     normAuthorTokens.some((tok) => lowerUrl.includes(tok) || lowerTitle.includes(tok));
 
+  // University/author bibliography index pages are authoritative discovery sources even
+  // though they are not conventional `/author/<name>` profiles. Check them before the
+  // generic `/people/<slug>` profile heuristic so a shared surname nested under `/people`
+  // cannot bypass complete-name verification.
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (isBibliographyIndexPathname(pathname)) {
+      // A bibliography/publications index is authoritative only when the complete author
+      // name is visible in the title or URL. A shared surname (or a generic index title)
+      // is not enough to trust every unbylined link on that page as this writer's work.
+      return hasCompleteAuthorNameEvidence(authorName, url, title);
+    }
+  } catch {
+    return false;
+  }
   if (PROFILE_URL_SEGMENT_RE.test(url)) {
     return matchesAuthorToken;
   }
@@ -3182,119 +3653,696 @@ function isArticleOwnedByAuthor(
  * - Batches up to 10 candidates into ONE single `callJevSystemOne` request (~50ms / ~$0.00008).
  * - When Jev is unconfigured or fails, falls back cleanly to deterministic ownership checks.
  */
+function escapeRegExpText(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0));
+}
+
+function parseHtmlAttribute(tag: string, attr: string): string | null {
+  const re = new RegExp(`${attr}\\s*=\\s*(["'])(.*?)\\1`, "is");
+  const match = re.exec(tag);
+  return match?.[2] ? decodeBasicHtmlEntities(match[2]).trim() : null;
+}
+
+function stripHtmlForEvidence(value: string): string {
+  return decodeBasicHtmlEntities(value.replace(/<script\b[\s\S]*?<\/script>/gi, " ").replace(/<style\b[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function jsonLdTypeIsEditorialArticle(typeValue: unknown): boolean {
+  const types = Array.isArray(typeValue) ? typeValue : [typeValue];
+  return types.some((item) => {
+    if (typeof item !== "string") return false;
+    const clean = item.toLowerCase();
+    return (
+      clean === "article" ||
+      clean === "newsarticle" ||
+      clean === "blogposting" ||
+      clean === "scholarlyarticle" ||
+      clean === "report" ||
+      clean === "reviewarticle"
+    );
+  });
+}
+
+type JsonLdArticleEntity = {
+  authors: string[];
+  identityUrls: string[];
+};
+
+function collectJsonLdUrlValues(value: unknown, out: Set<string>, baseUrl?: string): void {
+  const items = Array.isArray(value) ? value : [value];
+  for (const item of items.slice(0, 8)) {
+    if (typeof item === "string") {
+      const clean = sanitizeHttpUrl(item, baseUrl);
+      if (clean) out.add(clean);
+    } else if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      for (const key of ["url", "@id"]) {
+        if (typeof obj[key] === "string") {
+          const clean = sanitizeHttpUrl(obj[key], baseUrl);
+          if (clean) out.add(clean);
+        }
+      }
+    }
+  }
+}
+
+function collectJsonLdArticleEntities(
+  value: unknown,
+  out: JsonLdArticleEntity[],
+  depth = 0,
+  pageUrl?: string
+): void {
+  if (depth > 6 || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 20)) collectJsonLdArticleEntities(item, out, depth + 1, pageUrl);
+    return;
+  }
+  if (typeof value !== "object") return;
+  const obj = value as Record<string, unknown>;
+
+  // Only bylines attached to the candidate editorial Article-like entity are evidence. Related
+  // articles in the same graph are not the candidate's byline, even when they are Article nodes.
+  if (jsonLdTypeIsEditorialArticle(obj["@type"])) {
+    const authors = new Set<string>();
+    for (const key of ["author", "creator"]) {
+      const authorValue = obj[key];
+      const authorItems = Array.isArray(authorValue) ? authorValue : [authorValue];
+      for (const item of authorItems.slice(0, 8)) {
+        if (typeof item === "string") {
+          const clean = sanitizeText(item, 160);
+          if (clean) authors.add(clean);
+        } else if (item && typeof item === "object") {
+          const name = sanitizeText((item as Record<string, unknown>).name, 160);
+          if (name) authors.add(name);
+        }
+      }
+    }
+    const identityUrls = new Set<string>();
+    for (const key of ["url", "@id", "mainEntityOfPage"]) {
+      collectJsonLdUrlValues(obj[key], identityUrls, pageUrl);
+    }
+    out.push({ authors: Array.from(authors).slice(0, 4), identityUrls: Array.from(identityUrls).slice(0, 8) });
+  }
+
+  // `itemListElement` commonly carries related/recommended articles on article pages, so it is
+  // deliberately not authorship evidence for the candidate page itself.
+  for (const key of ["@graph", "mainEntity"]) {
+    if (obj[key]) collectJsonLdArticleEntities(obj[key], out, depth + 1, pageUrl);
+  }
+}
+
+function canonicalizeArticleVariantIdentityUrl(rawUrl: string): string | null {
+  const canonical = canonicalizeFirecrawlUrl(rawUrl);
+  if (!canonical) return null;
+  try {
+    const parsed = new URL(canonical);
+    for (const key of ["amp", "output", "print", "printable"]) {
+      const value = (parsed.searchParams.get(key) || "").toLowerCase();
+      if (["", "1", "true", "yes"].includes(value)) parsed.searchParams.delete(key);
+    }
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length > 1 && ["print", "amp", "printer-friendly"].includes(segments[0] || "")) {
+      segments.shift();
+    }
+    if (segments.length > 1 && ["print", "amp"].includes(segments[segments.length - 1] || "")) {
+      segments.pop();
+    }
+    parsed.pathname = `/${segments.join("/")}`;
+    return canonicalizeFirecrawlUrl(parsed.toString());
+  } catch {
+    return canonical;
+  }
+}
+
+function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
+  const entities: JsonLdArticleEntity[] = [];
+  let count = 0;
+  for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    count += 1;
+    if (count > 12) break;
+    const raw = decodeBasicHtmlEntities((match[1] || "").trim());
+    if (!raw || raw.length > 120_000) continue;
+    try {
+      collectJsonLdArticleEntities(JSON.parse(raw), entities, 0, pageUrl);
+    } catch {
+      // Malformed publisher JSON-LD is evidence absence, not a negative verdict.
+    }
+    if (entities.length >= 8) break;
+  }
+  if (!entities.length) return [];
+
+  const exactTargetKey = pageUrl ? canonicalizeFirecrawlUrl(pageUrl) : null;
+  const variantTargetKey = pageUrl ? canonicalizeArticleVariantIdentityUrl(pageUrl) : null;
+  const exactMatchingEntities = exactTargetKey
+    ? entities.filter((entity) =>
+        entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === exactTargetKey)
+      )
+    : [];
+  const matchingEntities = exactMatchingEntities.length
+    ? exactMatchingEntities
+    : variantTargetKey
+      ? entities.filter((entity) =>
+          entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === variantTargetKey)
+        )
+      : [];
+  const mergedMatchingAuthors: string[] = [];
+  for (const entity of matchingEntities) {
+    for (const author of entity.authors) {
+      if (!mergedMatchingAuthors.includes(author)) mergedMatchingAuthors.push(author);
+    }
+  }
+  if (mergedMatchingAuthors.length > 0) return mergedMatchingAuthors.slice(0, 4);
+
+  // Publishers sometimes split one article across adjacent JSON-LD nodes: one carries the page
+  // identity and another carries the byline. A sibling byline is usable only when that sibling
+  // does not identify a different article URL; otherwise a related/recommended article's writer
+  // would become proof of authorship for this page.
+  const compatibleBylineEntity = entities.find((entity) => {
+    if (entity.authors.length === 0) return false;
+    if (!variantTargetKey || entity.identityUrls.length === 0) return true;
+    const exactMatch = entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === exactTargetKey);
+    if (exactMatch) return true;
+    if (exactMatchingEntities.length > 0) return false;
+    return entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === variantTargetKey);
+  });
+  return (compatibleBylineEntity?.authors || []).slice(0, 4);
+}
+
+function extractAttributionEvidenceFromHtml(html: string, authorName: string, pageUrl?: string): string {
+  const limited = html.slice(0, 450_000);
+  let pageTitle: string | null = null;
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(limited);
+  if (titleMatch?.[1]) pageTitle = stripHtmlForEvidence(titleMatch[1]).slice(0, 220) || null;
+
+  const metaAuthors: string[] = [];
+  let metaDescription: string | null = null;
+  for (const match of limited.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    const key = (parseHtmlAttribute(tag, "name") || parseHtmlAttribute(tag, "property") || "").toLowerCase();
+    const content = parseHtmlAttribute(tag, "content");
+    if (!key || !content) continue;
+    if ((key === "author" || key === "article:author" || key === "parsely-author") && metaAuthors.length < 4) {
+      metaAuthors.push(content.slice(0, 240));
+    }
+    if (!metaDescription && (key === "description" || key === "og:description" || key === "twitter:description")) {
+      metaDescription = content.slice(0, 420);
+    }
+    if (metaAuthors.length >= 4 && metaDescription) break;
+  }
+
+  const jsonLdAuthors = extractJsonLdAuthorNames(limited, pageUrl);
+
+  const contexts: string[] = [];
+  const cleanAuthor = authorName.trim();
+  if (cleanAuthor) {
+    const re = new RegExp(escapeRegExpText(cleanAuthor), "gi");
+    for (const match of limited.matchAll(re)) {
+      const idx = match.index ?? 0;
+      const context = stripHtmlForEvidence(limited.slice(Math.max(0, idx - 220), idx + cleanAuthor.length + 260));
+      if (context && !contexts.includes(context)) contexts.push(context.slice(0, 420));
+      if (contexts.length >= 2) break;
+    }
+  }
+
+  return [
+    `exact_author_name_found: ${contexts.length > 0 ? "yes" : "no"}`,
+    pageTitle ? `page_title: ${pageTitle}` : null,
+    metaAuthors.length ? `meta_author: ${metaAuthors.join(" | ")}` : null,
+    jsonLdAuthors.length ? `jsonld_author: ${jsonLdAuthors.join(" | ")}` : null,
+    metaDescription ? `meta_description: ${metaDescription}` : null,
+    contexts.length ? `author_contexts: ${contexts.join(" | ")}` : null,
+  ].filter(Boolean).join("\n").slice(0, 1400);
+}
+
+const MAX_ATTRIBUTION_HTML_BYTES = 192 * 1024;
+
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes = MAX_ATTRIBUTION_HTML_BYTES
+): Promise<{ text: string; truncated: boolean }> {
+  if (!res.body) return { text: "", truncated: false };
+  const declaredLength = Number.parseInt(res.headers.get("content-length") || "", 10);
+  let truncated = Number.isFinite(declaredLength) && declaredLength > maxBytes;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      chunks.push(value.byteLength > remaining ? value.slice(0, remaining) : value);
+      total += Math.min(value.byteLength, remaining);
+      if (value.byteLength > remaining) truncated = true;
+      if (value.byteLength > remaining || total >= maxBytes) {
+        if (!(Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength <= maxBytes)) {
+          truncated = true;
+        }
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: decoder.decode(bytes), truncated };
+}
+
+async function fetchAttributionPageEvidenceDetailed(
+  url: string,
+  authorName: string,
+  timeoutMs = 2_800
+): Promise<{ evidence: string | null; retryableWithFirecrawl: boolean }> {
+  const unavailable = (retryableWithFirecrawl: boolean) => ({ evidence: null, retryableWithFirecrawl });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let currentUrl = url;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok) return unavailable(false);
+      const res = await authorFetch(validated.url.toString(), {
+        signal: controller.signal,
+        redirect: "manual",
+        headers: {
+          "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)",
+          Accept: "text/html,application/xhtml+xml",
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!location) return unavailable(false);
+        const redirected = validateSafePublicHttpUrl(location, validated.url.toString());
+        if (!redirected.ok) return unavailable(false);
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!res.ok) {
+        return unavailable(
+          res.status === 401 ||
+            res.status === 403 ||
+            res.status === 408 ||
+            res.status === 409 ||
+            res.status === 425 ||
+            res.status === 429 ||
+            res.status >= 500
+        );
+      }
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType && !/html|xml|text\//i.test(contentType)) return unavailable(false);
+      const bounded = await readResponseTextBounded(res);
+      if (!bounded.text) return unavailable(true);
+      const evidence = extractAttributionEvidenceFromHtml(bounded.text, authorName, currentUrl);
+      if (!evidence) return unavailable(true);
+      // A truncated page can hide the byline. Trust positive explicit evidence found inside
+      // the bounded prefix, but otherwise treat the page as unavailable rather than letting
+      // an incomplete scan become negative evidence in destructive legacy repairs.
+      if (
+        bounded.truncated &&
+        !hasExplicitAuthorAttribution(
+          { title: "", url, summary: null, author_name: null, page_evidence: evidence },
+          authorName
+        )
+      ) {
+        return unavailable(true);
+      }
+      return { evidence, retryableWithFirecrawl: false };
+    }
+    return unavailable(false);
+  } catch {
+    return unavailable(true);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractFirecrawlAttributionEvidence(
+  dataObj: Record<string, unknown> | null | undefined,
+  authorName: string,
+  pageUrl?: string
+): string | null {
+  if (!dataObj) return null;
+  const rawHtml = typeof dataObj.rawHtml === "string"
+    ? dataObj.rawHtml
+    : typeof dataObj.raw_html === "string"
+      ? dataObj.raw_html
+      : typeof dataObj.html === "string"
+        ? dataObj.html
+        : null;
+  if (rawHtml) {
+    const evidence = extractAttributionEvidenceFromHtml(rawHtml, authorName, pageUrl);
+    if (evidence) return evidence;
+  }
+
+  const metadata = (dataObj.metadata || {}) as Record<string, unknown>;
+  const evidenceParts: string[] = [];
+  const metaAuthor = sanitizeText(
+    metadata.author ?? metadata["article:author"] ?? metadata["parsely-author"] ?? metadata.byline,
+    160
+  );
+  if (metaAuthor) evidenceParts.push(`meta_author: ${metaAuthor}`);
+
+  const markdown = typeof dataObj.markdown === "string" ? dataObj.markdown : "";
+  let immediateByline: string | null = null;
+  if (markdown) {
+    immediateByline = extractImmediateItemAuthorByline(markdown, authorName);
+    if (immediateByline) evidenceParts.push(`byline: ${immediateByline}`);
+  }
+  // Firecrawl's main-content markdown can omit publisher bylines even when the full article is
+  // available. A byline-free preview is therefore incomplete evidence, not negative evidence:
+  // only explicit metadata or an exact byline may replace the unavailable direct fetch.
+  if (!metaAuthor && !immediateByline) return null;
+  if (markdown) {
+    evidenceParts.push(`firecrawl_markdown: ${markdown.split(/\r?\n/).slice(0, 5).join("\n").slice(0, 1200)}`);
+  }
+  return evidenceParts.join("\n");
+}
+
+async function fetchFirecrawlAttributionPageEvidence(
+  env: FirecrawlEnv | undefined,
+  url: string,
+  authorName: string
+): Promise<string | null> {
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") return null;
+  const validated = validateSafePublicHttpUrl(url);
+  if (!validated.ok) return null;
+  const res = await firecrawlFetchJson(transport, "/scrape", {
+    method: "POST",
+    body: {
+      url: validated.url.toString(),
+      formats: ["markdown"],
+      onlyMainContent: true,
+    },
+    timeoutMs: 6_000,
+    action: "authors:firecrawl_attribution_scrape",
+  });
+  if (!res.ok || !res.data) return null;
+  const dataObj = (res.data.data || {}) as Record<string, unknown>;
+  const metadata = (dataObj.metadata || {}) as Record<string, unknown>;
+  const status = Number(metadata.statusCode ?? metadata.status_code ?? metadata.status);
+  if (Number.isFinite(status) && status >= 400) return null;
+  return extractFirecrawlAttributionEvidence(dataObj, authorName, url);
+}
+
+const MAX_ATTRIBUTION_EVIDENCE_FETCHES = 30;
+const ATTRIBUTION_EVIDENCE_CONCURRENCY = 5;
+
+async function attachCandidatePageEvidence(
+  candidates: FirecrawlAuthorArticle[],
+  authorName: string,
+  env?: FirecrawlEnv,
+  firecrawlEvidenceScrapeLimit: number = 2
+): Promise<FirecrawlAuthorArticle[]> {
+  const out = [...candidates];
+  const indexes = candidates
+    .map((candidate, index) => ({ candidate, index }))
+    .filter(({ candidate, index }) => index < MAX_ATTRIBUTION_EVIDENCE_FETCHES && !hasExplicitAuthorAttribution(candidate, authorName))
+    .map(({ index }) => index);
+  for (let offset = 0; offset < indexes.length; offset += ATTRIBUTION_EVIDENCE_CONCURRENCY) {
+    const batchIndexes = indexes.slice(offset, offset + ATTRIBUTION_EVIDENCE_CONCURRENCY);
+    const evidence = await Promise.all(
+      batchIndexes.map((index) => fetchAttributionPageEvidenceDetailed(candidates[index].url, authorName))
+    );
+    for (let i = 0; i < batchIndexes.length; i += 1) {
+      const pageEvidence = evidence[i].evidence;
+      if (pageEvidence) {
+        out[batchIndexes[i]] = { ...out[batchIndexes[i]], page_evidence: pageEvidence, page_evidence_fetch_failed: false };
+      } else {
+        out[batchIndexes[i]] = {
+          ...out[batchIndexes[i]],
+          page_evidence_fetch_failed: true,
+          firecrawl_evidence_retryable: evidence[i].retryableWithFirecrawl,
+        };
+      }
+    }
+  }
+
+  // Direct evidence fetches are free but publisher bot protection often blocks them. Spend a
+  // small, selective scrape budget only on the first few unresolved editorial candidates; this
+  // follows Firecrawl's selective follow-up extraction model instead of hydrating every result.
+  let firecrawlEvidenceAttempts = 0;
+  for (const index of indexes) {
+    if (firecrawlEvidenceAttempts >= firecrawlEvidenceScrapeLimit) break;
+    if (!out[index]?.page_evidence_fetch_failed || out[index]?.firecrawl_evidence_retryable !== true) continue;
+    firecrawlEvidenceAttempts += 1;
+    const pageEvidence = await fetchFirecrawlAttributionPageEvidence(env, candidates[index].url, authorName);
+    if (pageEvidence) {
+      out[index] = { ...out[index], page_evidence: pageEvidence, page_evidence_fetch_failed: false };
+    }
+  }
+  return out;
+}
+
+/**
+ * Batched TypeSafe Jev (`typesafe/jev-1.14.0`) attribution check for uncertain cross-web
+ * candidates and for legacy registry rows whose provenance predates strict attribution.
+ * Candidates are chunked in groups of 10 so recall does not silently stop at the first batch;
+ * when page evidence fetching is enabled, direct article-page metadata/name contexts are included
+ * in the state so topic overlap alone cannot pass as authorship.
+ */
 export async function verifyCrossWebCandidatesWithJev(
   env: FirecrawlEnv | undefined,
-  candidates: FirecrawlAuthorArticle[],
+  inputCandidates: FirecrawlAuthorArticle[],
   context: {
     authorName: string;
     primaryDomain: string;
     bio?: string | null;
     knownTitles?: string[];
+  },
+  options?: {
+    unattributedFallback?: "keep" | "reject";
+    fetchPageEvidence?: boolean;
+    /** Destructive legacy repairs must not treat unavailable evidence as proof of non-authorship. */
+    preserveUnavailableEvidence?: boolean;
+    /** Paid Firecrawl fallback budget for publisher-blocked evidence pages in this verification batch. */
+    firecrawlEvidenceScrapeLimit?: number;
   }
 ): Promise<JevCrossWebVerificationResult> {
-  if (candidates.length === 0) {
-    return { usedJev: false, verifiedCount: 0, accepted: [], rejectedCount: 0 };
+  const emptyResult = {
+    usedJev: false,
+    verifiedCount: 0,
+    accepted: [],
+    rejectedCount: 0,
+    unevaluated: [],
+    incomplete: false,
+  } satisfies JevCrossWebVerificationResult;
+  if (inputCandidates.length === 0) return emptyResult;
+
+  // Exact structured/byline evidence already present on the candidate is deterministic proof
+  // and does not need either a page fetch or a paid model call.
+  const preAccepted: FirecrawlAuthorArticle[] = [];
+  const uncertainInput: FirecrawlAuthorArticle[] = [];
+  let preRejectedCount = 0;
+  for (const candidate of inputCandidates) {
+    if (
+      hasConflictingStructuredAuthorEvidence(candidate, context.authorName) ||
+      isMentionBriefingAboutAuthor(candidate.title, context.authorName) ||
+      isBookReviewAboutAuthor(candidate.title, context.authorName)
+    ) {
+      preRejectedCount += 1;
+    } else if (
+      hasExplicitAuthorAttribution(candidate, context.authorName) &&
+      !hasMixedStructuredAuthorEvidence(candidate, context.authorName)
+    ) {
+      preAccepted.push(candidate);
+    } else {
+      uncertainInput.push(candidate);
+    }
   }
 
-  const deterministicFallback = (): JevCrossWebVerificationResult => {
+  // Page-evidence fetching is bounded. Candidates beyond the budget are unevaluated rather
+  // than falsely rejected: destructive legacy migrations must preserve them for a later pass.
+  const evidenceCandidates = options?.fetchPageEvidence
+    ? uncertainInput.slice(0, MAX_ATTRIBUTION_EVIDENCE_FETCHES)
+    : uncertainInput;
+  const unevaluated: FirecrawlAuthorArticle[] = options?.fetchPageEvidence
+    ? uncertainInput.slice(MAX_ATTRIBUTION_EVIDENCE_FETCHES)
+    : [];
+  const enrichedCandidates = options?.fetchPageEvidence
+    ? await attachCandidatePageEvidence(
+        evidenceCandidates,
+        context.authorName,
+        env,
+        options?.firecrawlEvidenceScrapeLimit ?? 2
+      )
+    : evidenceCandidates;
+
+  const candidates: FirecrawlAuthorArticle[] = [];
+  for (const candidate of enrichedCandidates) {
+    if (hasConflictingStructuredAuthorEvidence(candidate, context.authorName)) {
+      preRejectedCount += 1;
+    } else if (
+      hasExplicitAuthorAttribution(candidate, context.authorName) &&
+      !hasMixedStructuredAuthorEvidence(candidate, context.authorName)
+    ) {
+      preAccepted.push(candidate);
+    } else {
+      candidates.push(candidate);
+    }
+  }
+
+  const fallbackFor = (items: FirecrawlAuthorArticle[]): JevCrossWebVerificationResult => {
     const kept: FirecrawlAuthorArticle[] = [];
+    const fallbackUnevaluated: FirecrawlAuthorArticle[] = [];
     let rejected = 0;
-    for (const c of candidates) {
-      if (isMentionBriefingAboutAuthor(c.title, context.authorName)) {
+    for (const c of items) {
+      if (
+        hasConflictingStructuredAuthorEvidence(c, context.authorName) ||
+        isMentionBriefingAboutAuthor(c.title, context.authorName)
+      ) {
         rejected += 1;
+        continue;
+      }
+      if (hasMixedStructuredAuthorEvidence(c, context.authorName)) {
+        unevaluated.push(c);
+        fallbackUnevaluated.push(c);
+        continue;
+      }
+      // `unattributedFallback: "reject"` is not permission to invent a negative verdict when
+      // Jev is unavailable. Only deterministic conflicts above may reject without the model;
+      // missing/blocked evidence remains unevaluated so a later configured Jev pass can decide.
+      if (options?.unattributedFallback !== "keep" && !hasExplicitAuthorAttribution(c, context.authorName)) {
+        unevaluated.push(c);
+        fallbackUnevaluated.push(c);
         continue;
       }
       kept.push(c);
     }
-    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected };
+    // Unresolved candidates are returned as unevaluated with incomplete=true: the caller's
+    // healed-set union (explicit ∪ accepted ∪ unevaluated) preserves them for a later
+    // configured pass. Returning unevaluated:[] here silently DROPPED rows when the model
+    // was unavailable — a destructive false-negative, exactly what the invariant forbids.
+    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected, unevaluated: fallbackUnevaluated, incomplete: fallbackUnevaluated.length > 0 };
   };
 
-  if (!isJevConfigured(env) || !context.authorName.trim()) {
-    return deterministicFallback();
-  }
-
-  const batch = candidates.slice(0, MAX_JEV_BATCH_CANDIDATES);
-  const overflow = candidates.slice(MAX_JEV_BATCH_CANDIDATES);
-
-  const candidateMap: Record<string, Record<string, unknown>> = {};
-  const questions: Record<string, JevQuestion> = {};
-
-  for (let i = 0; i < batch.length; i += 1) {
-    const c = batch[i];
-    const key = `c${i}`;
-    candidateMap[key] = {
-      title: c.title,
-      url: c.url,
-      source_domain: c.source_domain || extractDomainFromUrl(c.url),
-      snippet: c.summary || null,
-      byline: c.author_name || null,
-      content_kind: c.content_kind || classifyFirecrawlContentKind(c.url, c.title, c.summary, c.audio_url),
-    };
-    questions[`${key}_authored_or_featured`] = {
-      type: "noul",
-      instructions: `Is \`candidates.${key}\` actually written/co-authored by, or a podcast/interview featuring, the specific person described in \`target_author\`?`,
-      criteria: {
-        true: "Written or co-authored by this specific author, or a podcast episode/interview directly featuring this specific person as host or guest.",
-        false: "Written by a different namesake, a book review or third-party piece merely reviewing or mentioning this person, a contributor directory, or an unrelated item.",
-      },
-    };
-  }
-
-  const state: Record<string, unknown> = {
-    target_author: {
-      name: context.authorName.trim(),
-      primary_domain: context.primaryDomain.trim().toLowerCase(),
-      bio: context.bio ? context.bio.slice(0, 320) : null,
-      known_titles: (context.knownTitles || []).slice(0, 5),
-    },
-    candidates: candidateMap,
-  };
-
-  const estimatedInputTokens = Math.min(3_500, 350 + batch.length * 140);
-  const outcome = await callJevSystemOne(env, state, questions, {
-    timeoutMs: 4_500,
-    maxRetries: 0,
-    estimatedInputTokens,
-  });
-
-  if (!outcome.ok || !outcome.response) {
-    return deterministicFallback();
-  }
-
-  const answers = outcome.response.answers;
-  const accepted: FirecrawlAuthorArticle[] = [];
-  let rejectedCount = 0;
-  let verifiedCount = 0;
-
-  for (let i = 0; i < batch.length; i += 1) {
-    const ans = answers[`c${i}_authored_or_featured`];
-    if (ans && ans.type === "noul" && ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
-      accepted.push(batch[i]);
-      verifiedCount += 1;
-    } else {
-      rejectedCount += 1;
-    }
-  }
-
-  // Deterministic guard for any overflow beyond 10 (fail-closed if unattributed)
-  for (const extra of overflow) {
-    if (
-      extra.author_name &&
-      namesRoughlyMatch(context.authorName, extra.author_name) &&
-      !isMentionBriefingAboutAuthor(extra.title, context.authorName)
-    ) {
-      accepted.push(extra);
-    } else {
-      rejectedCount += 1;
-    }
-  }
-
-  return {
-    usedJev: true,
+  const finish = (
+    accepted: FirecrawlAuthorArticle[],
+    rejectedCount: number,
+    verifiedCount: number,
+    usedJev: boolean
+  ): JevCrossWebVerificationResult => ({
+    usedJev,
     verifiedCount,
     accepted,
-    rejectedCount,
-  };
+    rejectedCount: preRejectedCount + rejectedCount,
+    unevaluated,
+    incomplete: unevaluated.length > 0,
+  });
+
+  if (candidates.length === 0) {
+    return finish(preAccepted, 0, 0, false);
+  }
+  if (!isJevConfigured(env) || !context.authorName.trim()) {
+    const fallback = fallbackFor(candidates);
+    return finish(
+      [...preAccepted, ...fallback.accepted],
+      fallback.rejectedCount,
+      0,
+      false
+    );
+  }
+
+  const accepted: FirecrawlAuthorArticle[] = [...preAccepted];
+  let rejectedCount = 0;
+  let verifiedCount = 0;
+  let usedJev = false;
+
+  for (let offset = 0; offset < candidates.length; offset += MAX_JEV_BATCH_CANDIDATES) {
+    const batch = candidates.slice(offset, offset + MAX_JEV_BATCH_CANDIDATES);
+    const candidateMap: Record<string, Record<string, unknown>> = {};
+    const questions: Record<string, JevQuestion> = {};
+
+    for (let i = 0; i < batch.length; i += 1) {
+      const c = batch[i];
+      const key = `c${i}`;
+      candidateMap[key] = {
+        title: c.title,
+        url: c.url,
+        source_domain: c.source_domain || extractDomainFromUrl(c.url),
+        snippet: c.summary || null,
+        byline: c.author_name || null,
+        page_evidence: c.page_evidence || null,
+        content_kind: c.content_kind || classifyFirecrawlContentKind(c.url, c.title, c.summary, c.audio_url),
+      };
+      questions[`${key}_authored_or_featured`] = {
+        type: "noul",
+        instructions: `Is \`candidates.${key}\` actually written/co-authored by, or a podcast/interview featuring, the specific person described in \`target_author\`?`,
+        criteria: {
+          true: "Direct evidence in the byline, metadata, page evidence, title, or snippet identifies this specific author as writer/co-author, host, interviewee, or podcast guest.",
+          false: "No direct evidence identifies this specific author; the item is unrelated site-wide news, written by a namesake, only topically similar, a third-party mention/review, a contributor directory, or a utility/navigation page.",
+        },
+      };
+    }
+
+    const state: Record<string, unknown> = {
+      target_author: {
+        name: context.authorName.trim(),
+        primary_domain: context.primaryDomain.trim().toLowerCase(),
+        bio: context.bio ? context.bio.slice(0, 320) : null,
+        known_titles: (context.knownTitles || []).slice(0, 5),
+      },
+      candidates: candidateMap,
+    };
+
+    const estimatedInputTokens = Math.min(3_500, 350 + batch.length * 180);
+    const outcome = await callJevSystemOne(env, state, questions, {
+      timeoutMs: 4_500,
+      maxRetries: 0,
+      estimatedInputTokens,
+      action: "authors:jev_attribution_verification",
+      trigger: "system_author_enrichment",
+    });
+
+    if (!outcome.ok || !outcome.response) {
+      // A model/API failure is not a negative verdict. Preserve these candidates as
+      // unevaluated so destructive precision healing cannot delete them without evidence.
+      unevaluated.push(...batch);
+      continue;
+    }
+
+    usedJev = true;
+    const answers = outcome.response.answers;
+    for (let i = 0; i < batch.length; i += 1) {
+      const candidate = batch[i];
+      const ans = answers[`c${i}_authored_or_featured`];
+      if (!ans || ans.type !== "noul") {
+        // A missing or malformed model verdict is not negative evidence.
+        unevaluated.push(candidate);
+      } else if (ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
+        accepted.push(candidate);
+        verifiedCount += 1;
+      } else if (options?.preserveUnavailableEvidence === true && candidate.page_evidence_fetch_failed === true) {
+        // A blocked/unavailable publisher page cannot prove non-authorship in a destructive repair.
+        unevaluated.push(candidate);
+      } else {
+        rejectedCount += 1;
+      }
+    }
+  }
+
+  return finish(accepted, rejectedCount, verifiedCount, usedJev);
 }
 
 /**
@@ -3336,7 +4384,7 @@ export async function fetchNextAuthorArchivePagesViaFirecrawl(
 
   for (const raw of archiveUrls) {
     const clean = sanitizeHttpUrl(raw);
-    if (!clean) continue;
+    if (!clean || isRetiredSubstackArchive(clean)) continue;
     const canon = canonicalizeFirecrawlUrl(clean);
     if (!canon || seenTargets.has(canon)) continue;
     seenTargets.add(canon);
@@ -3448,18 +4496,18 @@ export async function enrichAuthorViaFirecrawl(
     fetchedPageUrls: Array.from(fetchedLedger),
     nextArchiveUrls: [],
     jevVerifiedCount: 0,
+    targetedBibliographySearchCompleted: false,
+    targetedBibliographyQueriesCompleted: false,
     monitorPayload: null,
     errors: [],
   };
 
-  if (!isFirecrawlConfigured(env)) {
+  if (!isFirecrawlConfigured(env) || isRetiredSubstackArchive("https://" + input.domain)) {
     return empty;
   }
 
-  const initialExistingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const initialExistingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
   if (
     !input.forceTrigger &&
     !shouldTriggerFirecrawlFallback({
@@ -3475,11 +4523,15 @@ export async function enrichAuthorViaFirecrawl(
   const errors: string[] = [];
   const sameAs = new Set<string>();
   const articles: FirecrawlAuthorArticle[] = [];
+  const unattributedProfileCandidates: FirecrawlAuthorArticle[] = [];
   const seenArticleUrls = buildCanonicalUrlSet(input.existingArticleUrls);
   const seenUrlIndex = new Map<string, number>();
   const nextArchiveMap = new Map<string, string>();
   const scrapedProfileDomains = new Set<string>();
   const trustedSameAsDomains = new Set<string>();
+  const archiveHtmlByUrl: Record<string, { html: string; finalUrl: string }> = {};
+  const targetedEditorialArchiveFailureUrls = new Set<string>();
+  const attemptedEditorialArchiveKeys = new Set<string>();
 
   let displayName: string | null = null;
   let bio: string | null = input.bio?.trim() || null;
@@ -3488,6 +4540,10 @@ export async function enrichAuthorViaFirecrawl(
   let feedUrl: string | null = null;
   let profileUrl: string | null = input.profileUrl || null;
   let jevVerifiedCount = 0;
+  let attributionIncomplete = false;
+  let targetedBibliographySearchCompleted = true;
+  let targetedBibliographyQueriesCompleted = true;
+  let archiveContinuationAttempted = false;
 
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanAuthor = input.authorName.trim();
@@ -3512,7 +4568,7 @@ export async function enrichAuthorViaFirecrawl(
   };
 
   const appendArticle = (art: FirecrawlAuthorArticle) => {
-    if (!isArticleOwnedByAuthor(art, input)) return;
+    if (isRetiredSubstackArchive(art.url) || !isArticleOwnedByAuthor(art, input)) return;
     const key = canonicalizeFirecrawlUrl(art.url) || art.url.toLowerCase().replace(/\/+$/, "");
     const existingIdx = seenUrlIndex.get(key);
     if (existingIdx !== undefined) {
@@ -3550,13 +4606,13 @@ export async function enrichAuthorViaFirecrawl(
   };
 
   const mergeScrapePage = (page: FirecrawlScrapeAuthorResult | null, requestedUrl?: string) => {
-    if (requestedUrl) markFetched(requestedUrl);
     if (!page) return;
-    if (page.url) markFetched(page.url);
     if (!page.ok) {
       if (page.error) errors.push(`scrape:${page.error}`);
       return;
     }
+    if (requestedUrl) markFetched(requestedUrl);
+    if (page.url) markFetched(page.url);
     const pageHost = extractDomainFromUrl(page.url);
     if (pageHost) scrapedProfileDomains.add(pageHost);
     if (!displayName && page.display_name) displayName = page.display_name;
@@ -3573,16 +4629,39 @@ export async function enrichAuthorViaFirecrawl(
         trustedSameAsDomains.add(saHost);
       }
     }
-    for (const art of page.articles) appendArticle(art);
+    let trustedAuthorScopedBibliography = false;
+    try {
+      const scrapePath = new URL(requestedUrl || page.url).pathname;
+      trustedAuthorScopedBibliography =
+        isBibliographyIndexPathname(scrapePath) &&
+        hasCompleteAuthorNameEvidence(cleanAuthor, requestedUrl || page.url, page.display_name);
+    } catch {
+      trustedAuthorScopedBibliography = false;
+    }
+    const trustedPersonalScope = Boolean(
+      input.isPersonalSite && pageHost && (pageHost === cleanDomain || pageHost.endsWith(`.${cleanDomain}`))
+    );
+    for (const art of page.articles) {
+      if (
+        trustedPersonalScope ||
+        trustedAuthorScopedBibliography ||
+        hasExplicitAuthorAttribution(art, cleanAuthor)
+      ) {
+        appendArticle(art);
+      } else {
+        // Multi-author profile pages often mix author cards with site-wide/recommended news.
+        // The page URL containing the author's slug is not per-item proof of authorship;
+        // keep these as candidates for attribution verification instead of trusting the page wholesale.
+        unattributedProfileCandidates.push(art);
+      }
+    }
     for (const nextUrl of page.next_archive_urls || []) {
       recordNextArchiveUrl(nextUrl);
     }
   };
 
-  const existingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const existingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
 
   // Step 1: If we already have a profile URL (or verified personal site homepage) NOT in fetchedPageUrls,
   // scrape it directly via `/v2/scrape` (`formats: ["markdown", "links"]`, 1 credit, 0 Jev calls!).
@@ -3602,8 +4681,9 @@ export async function enrichAuthorViaFirecrawl(
   // Step 2: Cross-Web Multi-Platform + Podcast Discovery via `/v2/search` (limit <= 10 = 2 credits max!)
   // NOTE: NO `[cleanDomain]` single-site lock for non-X authors!
   const needsMoreForTarget =
+    input.forceCrossWebSearch === true ||
     !avatarUrl ||
-    existingCount + articles.length < TARGET_INITIAL_ARTICLES ||
+    existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES ||
     (!profileUrl && !input.isPersonalSite);
 
   if (!input.skipCrossWebSearch && needsMoreForTarget) {
@@ -3628,51 +4708,58 @@ export async function enrichAuthorViaFirecrawl(
     }
 
     const discoveredProfileUrls: string[] = [];
+    const targetedBibliographyProfileKeys = new Set<string>();
+    const targetedEditorialArchiveKeys = new Set<string>();
+    const targetedEditorialArchiveSuccessKeys = new Set<string>();
     const rawSearchCandidates: FirecrawlAuthorArticle[] = [];
 
-    for (const r of searchRes.results) {
-      const normalizedProfile = !isX ? normalizeProfileCandidateUrl(r.url) : null;
-      if (
-        !isX &&
-        normalizedProfile &&
-        isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, r.title)
-      ) {
-        if (!feedUrl && normalizedProfile.discoveredFeedUrl) {
-          feedUrl = normalizedProfile.discoveredFeedUrl;
-        }
-        const candidateProfileUrl = normalizedProfile.profileUrl;
-        const canonP = canonicalizeFirecrawlUrl(candidateProfileUrl);
+    const ingestSearchResults = (results: FirecrawlSearchResultItem[]) => {
+      for (const r of results) {
+        const normalizedProfile = !isX ? normalizeProfileCandidateUrl(r.url) : null;
         if (
-          canonP &&
-          !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonP)
+          !isX &&
+          normalizedProfile &&
+          isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, r.title)
         ) {
-          // Prefer profiles on primary domain first
-          const pHost = extractDomainFromUrl(candidateProfileUrl);
-          if (pHost === cleanDomain) {
-            discoveredProfileUrls.unshift(candidateProfileUrl);
-          } else {
-            discoveredProfileUrls.push(candidateProfileUrl);
+          if (!feedUrl && normalizedProfile.discoveredFeedUrl) {
+            feedUrl = normalizedProfile.discoveredFeedUrl;
           }
+          const candidateProfileUrl = normalizedProfile.profileUrl;
+          const canonP = canonicalizeFirecrawlUrl(candidateProfileUrl);
+          if (
+            canonP &&
+            !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonP)
+          ) {
+            // Prefer profiles on primary domain first
+            const pHost = extractDomainFromUrl(candidateProfileUrl);
+            if (pHost === cleanDomain) {
+              discoveredProfileUrls.unshift(candidateProfileUrl);
+            } else {
+              discoveredProfileUrls.push(candidateProfileUrl);
+            }
+          }
+          continue;
         }
-        continue;
-      }
 
-      const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
-      const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
-      const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
-      rawSearchCandidates.push({
-        title: r.title,
-        url: r.url,
-        published_at: r.publishedAt,
-        summary: r.description,
-        source_name: itemDomain,
-        source_domain: itemDomain,
-        cover_image_url: r.imageUrl,
-        author_name: r.author,
-        content_kind: contentKind,
-        audio_url: audioUrl,
-      });
-    }
+        const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
+        const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
+        const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
+        rawSearchCandidates.push({
+          title: r.title,
+          url: r.url,
+          published_at: r.publishedAt,
+          summary: r.description,
+          source_name: itemDomain,
+          source_domain: itemDomain,
+          cover_image_url: r.imageUrl,
+          author_name: r.author,
+          content_kind: contentKind,
+          audio_url: audioUrl,
+        });
+      }
+    };
+
+    ingestSearchResults(searchRes.results);
 
     // Primary-domain profile discovery: when cross-web Search didn't return a profile URL on
     // `cleanDomain`, try ONE lightweight `/v2/map` (1 credit) on `https://<cleanDomain>` so the
@@ -3736,66 +4823,249 @@ export async function enrichAuthorViaFirecrawl(
         limit: 5,
       });
       if (podRes.ok) {
-        for (const r of podRes.results) {
-          const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
-          const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
-          const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
-          rawSearchCandidates.push({
-            title: r.title,
-            url: r.url,
-            published_at: r.publishedAt,
-            summary: r.description,
-            source_name: itemDomain,
-            source_domain: itemDomain,
-            cover_image_url: r.imageUrl,
-            author_name: r.author,
-            content_kind: contentKind,
-            audio_url: audioUrl,
-          });
-        }
+        ingestSearchResults(podRes.results);
       }
     }
 
-    // Step 2a: ALWAYS scrape discovered official author profile page FIRST via `/v2/scrape`
-    // (`markdown+links`, 1 credit, 0 Jev calls!) so verified author works take top priority.
-    const primaryDiscoveredProfile = discoveredProfileUrls[0] || null;
-    if (primaryDiscoveredProfile) {
-      if (!profileUrl) profileUrl = primaryDiscoveredProfile;
-      sameAs.add(primaryDiscoveredProfile);
-      if (!isUrlInCanonicalSet(primaryDiscoveredProfile, fetchedLedger)) {
+    // Step 2a: Scrape discovered official author profile pages before uncertain keyword hits.
+    // Do not stop at an arbitrary first/second profile while the textual bibliography is still
+    // below target: mature author discovery follows the entity across a bounded set of distinct
+    // authoritative profiles (primary publication, personal site, other publications/archives).
+    // The 4-profile cap is a cost bound, not a completeness signal.
+    let discoveredProfileScrapeCount = 0;
+    const attemptedProfileScrapeKeys = new Set<string>();
+    const failedProfileScrapeKeys = new Set<string>();
+    const targetedProfileScore = (url: string): number => {
+      const canon = canonicalizeFirecrawlUrl(url);
+      return canon && targetedBibliographyProfileKeys.has(canon) ? 150 : 0;
+    };
+    const sortDiscoveredProfiles = () => {
+      discoveredProfileUrls.sort(
+        (a, b) =>
+          scoreDiscoveredProfileUrl(b, cleanDomain, cleanAuthor) + targetedProfileScore(b) -
+          (scoreDiscoveredProfileUrl(a, cleanDomain, cleanAuthor) + targetedProfileScore(a))
+      );
+    };
+    const scrapeDiscoveredProfiles = async (scrapeLimit: number = MAX_DISCOVERED_PROFILE_SCRAPES) => {
+      sortDiscoveredProfiles();
+      for (const candidateProfileUrl of discoveredProfileUrls) {
+        if (discoveredProfileScrapeCount >= scrapeLimit) break;
+        if (
+          discoveredProfileScrapeCount > 0 &&
+          existingCount + countTextualFirecrawlWorks(articles) >= TARGET_INITIAL_ARTICLES
+        ) {
+          break;
+        }
+        const candidateHost = extractDomainFromUrl(candidateProfileUrl);
+        if (!candidateHost) continue;
+        let candidateIsBibliographyIndex = false;
+        try {
+          candidateIsBibliographyIndex = isBibliographyIndexPathname(new URL(candidateProfileUrl).pathname);
+        } catch {
+          candidateIsBibliographyIndex = false;
+        }
+        if (scrapedProfileDomains.has(candidateHost) && !candidateIsBibliographyIndex) continue;
+        if (!profileUrl) profileUrl = candidateProfileUrl;
+        sameAs.add(candidateProfileUrl);
+        if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
+        const provisionalCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
+        const isHighPrecisionEditorialArchive = Boolean(
+          (provisionalCanon && targetedEditorialArchiveKeys.has(provisionalCanon)) ||
+            isHighPrecisionEditorialArchiveUrl(candidateProfileUrl, cleanAuthor)
+        );
+        if (provisionalCanon && attemptedProfileScrapeKeys.has(provisionalCanon)) {
+          if (
+            failedProfileScrapeKeys.has(provisionalCanon) &&
+            (targetedBibliographyProfileKeys.has(provisionalCanon) || isHighPrecisionEditorialArchive)
+          ) {
+            // A profile first discovered by broad search may fail before targeted facets establish
+            // that it is bibliographic evidence. Do not retry it, but once rediscovered by a targeted
+            // facet its known failure must still make deep discovery incomplete.
+            targetedBibliographySearchCompleted = false;
+            if (isHighPrecisionEditorialArchive) targetedEditorialArchiveFailureUrls.add(candidateProfileUrl);
+          }
+          continue;
+        }
+        if (provisionalCanon) attemptedProfileScrapeKeys.add(provisionalCanon);
         endpointsUsed.add("scrape");
-        const profileScraped = await firecrawlScrapeAuthor(env, primaryDiscoveredProfile, {
+        if (isHighPrecisionEditorialArchive && provisionalCanon) {
+          attemptedEditorialArchiveKeys.add(provisionalCanon);
+        }
+        const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
           authorName: cleanAuthor,
-          isPersonalSite: false,
+          isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
           fetchedPageUrls: fetchedLedger,
+          includeRawHtml: isHighPrecisionEditorialArchive,
           timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
         });
-        mergeScrapePage(profileScraped, primaryDiscoveredProfile);
+        discoveredProfileScrapeCount += 1;
+        const candidateCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
+        if (isHighPrecisionEditorialArchive && profileScraped?.rawHtml) {
+          archiveHtmlByUrl[candidateProfileUrl] = {
+            html: profileScraped.rawHtml,
+            finalUrl: profileScraped.url || candidateProfileUrl,
+          };
+        }
+        if (
+          candidateCanon &&
+          (targetedBibliographyProfileKeys.has(candidateCanon) || isHighPrecisionEditorialArchive) &&
+          (!profileScraped || profileScraped.ok !== true)
+        ) {
+          // A targeted author-archive hit is critical recall evidence. If its scrape fails,
+          // sparse bibliographies remain incomplete rather than falsely terminal-exhausted.
+          targetedBibliographySearchCompleted = false;
+          if (isHighPrecisionEditorialArchive) targetedEditorialArchiveFailureUrls.add(candidateProfileUrl);
+        }
+        if (candidateCanon && (!profileScraped || profileScraped.ok !== true)) {
+          failedProfileScrapeKeys.add(candidateCanon);
+        }
+        if (
+          candidateCanon &&
+          targetedEditorialArchiveKeys.has(candidateCanon) &&
+          profileScraped?.ok === true
+        ) {
+          targetedEditorialArchiveSuccessKeys.add(candidateCanon);
+        }
+        mergeScrapePage(profileScraped, candidateProfileUrl);
       }
+    };
+
+    await scrapeDiscoveredProfiles();
+
+    // Broad entity search is intentionally not enough for sparse bibliographies: its top results
+    // are often podcasts, bookstore pages, and third-party reviews. When the textual target is
+    // still unmet, run bounded targeted bibliographic query facets shaped the way humans search
+    // for an author's works. These surface author archive pages and exact-byline essays that the
+    // broad entity query misses, without hardcoding any publisher domains.
+    const runTargetedBibliographicSearch = async (
+      query: string,
+      limit: number = MAX_FIRECRAWL_SEARCH_LIMIT
+    ): Promise<{ ok: boolean; hitCount: number; archiveHitCount: number; directEditorialHitCount: number }> => {
+      const bibliographicRes = await firecrawlSearch(env, {
+        query,
+        // Keep all slots in the long-tail web index instead of splitting with recency-biased
+        // news results; older essays, author archive pages, and publication bibliographies are the
+        // exact evidence needed for sparse author entities.
+        sources: [{ type: "web" }],
+        limit,
+      });
+      if (!bibliographicRes.ok) {
+        targetedBibliographySearchCompleted = false;
+        targetedBibliographyQueriesCompleted = false;
+        if (bibliographicRes.error) {
+          errors.push(`search:${bibliographicRes.error}`);
+        }
+      }
+      let archiveHitCount = 0;
+      let directEditorialHitCount = 0;
+      for (const result of bibliographicRes.results) {
+        const normalizedProfile = normalizeProfileCandidateUrl(result.url);
+        if (!isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, result.title)) {
+          const contentKind = classifyFirecrawlContentKind(result.url, result.title, result.description);
+          const resultKey = canonicalizeFirecrawlUrl(result.url);
+          if (
+            resultKey &&
+            !seenArticleUrls.has(resultKey) &&
+            hasExplicitAuthorAttribution(
+              {
+                title: result.title,
+                url: result.url,
+                summary: result.description,
+              },
+              cleanAuthor
+            ) &&
+            isCleanAuthorWorkItem(
+              {
+                title: result.title,
+                url: result.url,
+                summary: result.description,
+                content_kind: contentKind,
+              },
+              { authorName: cleanAuthor, isPersonalSite: input.isPersonalSite }
+            )
+          ) {
+            directEditorialHitCount += 1;
+          }
+          continue;
+        }
+        const canonProfile = canonicalizeFirecrawlUrl(normalizedProfile.profileUrl);
+        if (canonProfile) {
+          targetedBibliographyProfileKeys.add(canonProfile);
+          if (isHighPrecisionEditorialArchiveUrl(normalizedProfile.profileUrl, cleanAuthor)) {
+            targetedEditorialArchiveKeys.add(canonProfile);
+            archiveHitCount += 1;
+          }
+        }
+      }
+      ingestSearchResults(bibliographicRes.results);
+      // Reserve a small additional bounded scrape budget for high-precision bibliographic
+      // profiles; otherwise four broad-search directory/storefront profiles can consume the
+      // entire budget before the NYT/Atlantic-style author archives are even discovered.
+      await scrapeDiscoveredProfiles(
+        MAX_DISCOVERED_PROFILE_SCRAPES + MAX_TARGETED_BIBLIOGRAPHY_EXTRA_PROFILE_SCRAPES
+      );
+      return {
+        ok: bibliographicRes.ok,
+        hitCount: bibliographicRes.results.length,
+        archiveHitCount,
+        directEditorialHitCount,
+      };
+    };
+
+    const countExplicitlyAttributedTextualSearchHits = () => {
+      const countedCandidateKeys = new Set<string>();
+      return countTextualFirecrawlWorks(
+        rawSearchCandidates.filter((candidate) => {
+          if (!hasExplicitAuthorAttribution(candidate, cleanAuthor)) return false;
+          const key = canonicalizeFirecrawlUrl(candidate.url);
+          if (!key || seenArticleUrls.has(key) || countedCandidateKeys.has(key)) return false;
+          countedCandidateKeys.add(key);
+          return true;
+        })
+      );
+    };
+    const needsTargetedBibliography = () =>
+      !isX &&
+      Boolean(cleanAuthor) &&
+      existingCount +
+        countTextualFirecrawlWorks(articles) +
+        countExplicitlyAttributedTextualSearchHits() <
+        TARGET_INITIAL_ARTICLES;
+
+    // Real Firecrawl `/v2/search` matrix evidence showed documented `inurl:` facets do not
+    // reliably surface NYT/Atlantic-style archives and are dominated by bookstore metadata.
+    // Human-shaped editorial genre facets perform better without hardcoding publisher domains.
+    // Cost governance: the two strongest complementary facets are the default 4-credit targeted
+    // pass. Extra facets are true fallbacks only when those searches transport-fail or surface
+    // no high-precision archive/direct editorial hit at all; they are not a fixed 10-credit path.
+    const targetedRuns: Array<Awaited<ReturnType<typeof runTargetedBibliographicSearch>>> = [];
+    if (needsTargetedBibliography()) {
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" op-ed`, MAX_FIRECRAWL_SEARCH_LIMIT));
+    }
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" guest columnist`, MAX_FIRECRAWL_SEARCH_LIMIT));
+    }
+    const defaultFacetsUseful = targetedRuns.some(
+      (run) => run.archiveHitCount > 0 || run.directEditorialHitCount > 0
+    );
+    const defaultFacetsTransportFailed = targetedRuns.length > 0 && targetedRuns.every((run) => run.ok !== true);
+    const shouldRunFallbackFacets = defaultFacetsTransportFailed || !defaultFacetsUseful;
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" guest essay`, MAX_FIRECRAWL_SEARCH_LIMIT);
+    }
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" longform`, MAX_FIRECRAWL_SEARCH_LIMIT);
+    }
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" newspaper`, MAX_FIRECRAWL_SEARCH_LIMIT);
     }
 
-    // Optional second cross-platform official profile (e.g., author's Substack or second publication)
-    // ONLY if still below TARGET_INITIAL_ARTICLES and on a distinct unseen domain
-    const secondaryProfile = discoveredProfileUrls.find((u) => {
-      const host = extractDomainFromUrl(u);
-      return (
-        host &&
-        !scrapedProfileDomains.has(host) &&
-        !isUrlInCanonicalSet(u, fetchedLedger)
-      );
-    });
-    if (secondaryProfile && existingCount + articles.length < TARGET_INITIAL_ARTICLES) {
-      sameAs.add(secondaryProfile);
-      endpointsUsed.add("scrape");
-      const secondaryScraped = await firecrawlScrapeAuthor(env, secondaryProfile, {
-        authorName: cleanAuthor,
-        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) =>
-          (extractDomainFromUrl(secondaryProfile) || "").endsWith(s)
-        ),
-        fetchedPageUrls: fetchedLedger,
-        timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
-      });
-      mergeScrapePage(secondaryScraped, secondaryProfile);
+    for (const archiveKey of targetedEditorialArchiveKeys) {
+      if (!attemptedEditorialArchiveKeys.has(archiveKey) && !fetchedLedger.has(archiveKey)) {
+        targetedBibliographySearchCompleted = false;
+        const rawArchiveUrl = discoveredProfileUrls.find((url) => canonicalizeFirecrawlUrl(url) === archiveKey);
+        if (rawArchiveUrl) targetedEditorialArchiveFailureUrls.add(rawArchiveUrl);
+      }
     }
 
     // Step 2b: Partition search candidates into trusted (0 Jev calls) vs uncertain cross-web (1 batched Jev call)
@@ -3847,23 +5117,34 @@ export async function enrichAuthorViaFirecrawl(
       uncertainCrossWebCandidates.length > 0 &&
       existingCount + articles.length < maxArticles
     ) {
-      const verified = await verifyCrossWebCandidatesWithJev(env, uncertainCrossWebCandidates, {
-        authorName: cleanAuthor,
-        primaryDomain: cleanDomain,
-        bio,
-        knownTitles: articles.slice(0, 5).map((a) => a.title),
-      });
+      const verified = await verifyCrossWebCandidatesWithJev(
+        env,
+        uncertainCrossWebCandidates,
+        {
+          authorName: cleanAuthor,
+          primaryDomain: cleanDomain,
+          bio,
+          knownTitles: articles.slice(0, 5).map((a) => a.title),
+        },
+        { fetchPageEvidence: true, preserveUnavailableEvidence: true, firecrawlEvidenceScrapeLimit: 3 }
+      );
       jevVerifiedCount += verified.verifiedCount;
+      if (verified.incomplete) attributionIncomplete = true;
       for (const art of verified.accepted) {
         appendArticle(art);
       }
     }
   }
 
-  // Step 3: If we still have < TARGET_INITIAL_ARTICLES, check unseen pagination links first
-  // (discovered free from `/v2/scrape` markdown+links!), or call `/v2/map` if none found yet.
+  // Step 3: If we still have < TARGET_INITIAL_ARTICLES — or this is an explicit bottom-scroll
+  // continuation — check unseen pagination links first, or call `/v2/map` if none found yet.
   const mapRoot = profileUrl || (input.isPersonalSite && !isX ? `https://${cleanDomain}/` : null);
-  if (mapRoot && existingCount + articles.length < TARGET_INITIAL_ARTICLES) {
+  if (
+    mapRoot &&
+    (input.forceCrossWebSearch === true ||
+      existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES)
+  ) {
+    archiveContinuationAttempted = true;
     if (nextArchiveMap.size === 0) {
       endpointsUsed.add("map");
       const mapRes = await firecrawlMap(env, mapRoot, {
@@ -3909,6 +5190,35 @@ export async function enrichAuthorViaFirecrawl(
     }
   }
 
+  if (unattributedProfileCandidates.length > 0) {
+    const uniqueCandidates: FirecrawlAuthorArticle[] = [];
+    const seenCandidateKeys = new Set<string>();
+    for (const candidate of unattributedProfileCandidates) {
+      const key = canonicalizeFirecrawlUrl(candidate.url) || candidate.url.toLowerCase().replace(/\/+$/, "");
+      if (!key || seenArticleUrls.has(key) || seenCandidateKeys.has(key)) continue;
+      seenCandidateKeys.add(key);
+      uniqueCandidates.push(candidate);
+    }
+    if (uniqueCandidates.length > 0) {
+      const verified = await verifyCrossWebCandidatesWithJev(
+        env,
+        uniqueCandidates,
+        {
+          authorName: cleanAuthor,
+          primaryDomain: cleanDomain,
+          bio,
+          knownTitles: articles.slice(0, 5).map((a) => a.title),
+        },
+        { unattributedFallback: "reject", fetchPageEvidence: true, firecrawlEvidenceScrapeLimit: 1 }
+      );
+      jevVerifiedCount += verified.verifiedCount;
+      if (verified.incomplete) attributionIncomplete = true;
+      for (const art of verified.accepted) {
+        appendArticle(art);
+      }
+    }
+  }
+
   const monitorTarget = profileUrl || (input.isPersonalSite && !isX ? `https://${cleanDomain}/` : null);
   const monitorPayload = monitorTarget
     ? firecrawlMonitorPayload(monitorTarget, { authorName: cleanAuthor })
@@ -3928,6 +5238,12 @@ export async function enrichAuthorViaFirecrawl(
     fetchedPageUrls: Array.from(fetchedLedger),
     nextArchiveUrls: sortArchivePaginationUrls(Array.from(nextArchiveMap.values())).slice(0, 25),
     jevVerifiedCount,
+    attributionIncomplete,
+    targetedBibliographySearchCompleted,
+    targetedBibliographyQueriesCompleted,
+    archiveContinuationAttempted,
+    targetedEditorialArchiveFailures: Array.from(targetedEditorialArchiveFailureUrls).slice(0, 10),
+    archiveHtmlByUrl: Object.keys(archiveHtmlByUrl).length > 0 ? archiveHtmlByUrl : undefined,
     monitorPayload,
     errors,
   };

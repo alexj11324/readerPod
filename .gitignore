@@ -10,6 +10,7 @@ Thumbs.db
 .env.*
 !.env.example
 ios/Config/Local.xcconfig
+ios/Config/Local.Release.xcconfig
 *.pem
 *.key
 *.p12
@@ -34,6 +35,8 @@ DerivedData/
 DerivedData*/
 .derivedData/
 *.xcuserdata
+xcuserdata/
+/ios/Config/LocalWorktreeCache.xcconfig
 *.xcscmblueprint
 *.xccheckout
 *.moved-aside

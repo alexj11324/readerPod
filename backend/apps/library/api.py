@@ -10,12 +10,12 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.accounts.auth import _extract_header, _get_worker_shared_secret
+from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
@@ -35,14 +35,30 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.extraction.service import ContentExtractionService
+from apps.library.import_processing import (
+    article_has_stored_content,
+    finish_unreadable_web_import,
+    has_readable_text_blocks,
+    mark_import_job_extracted,
+    record_bodyless_web_verdict,
+    stored_body_matches_article_edition,
+    unreadable_web_import_status,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import (
+    ProgressConflict,
+    apply_reading_change,
+    completed_items,
+    completion_fields,
+)
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
     assert_can_read_article,
     content_store,
+    is_storage_read_error,
 )
+from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
 router = Router(tags=["library"])
 
@@ -50,14 +66,17 @@ READING_WPM = 225
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
 
-SourceTypeLiteral = Literal["web", "x_post", "x_article", "wechat", "youtube", "podcast"]
+SourceTypeLiteral = Literal[
+    "web", "x_post", "x_article", "wechat", "youtube", "podcast", "pdf", "epub"
+]
 LibraryStateLiteral = Literal["inbox", "queue", "archive"]
 SavedViaRequestLiteral = Literal["manual", "share_extension", "authorized_web"]
-SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss"]
+SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss", "file_import"]
 ImportStatusLiteral = Literal["queued", "processing", "ready", "fallback", "failed"]
 ImportJobStatusLiteral = Literal["queued", "fetching", "parsing", "completed", "fallback", "failed"]
 AccessStateLiteral = Literal[
     "public_full",
+    "metadata_only",
     "authorized_full",
     "paywall_preview",
     "partial_extraction",
@@ -123,6 +142,8 @@ class LibraryItemSchema(Schema):
     note: str
     progress_locator_id: str | None = None
     progress_ratio: float
+    is_completed: bool
+    read_revision: int
     saved_via: SavedViaLiteral
     import_status: ImportStatusLiteral
     saved_at: datetime
@@ -207,7 +228,9 @@ class UpdateLibraryItemRequestSchema(Schema):
     tags: list[str] | None = None
     note: str | None = Field(default=None, max_length=4000)
     progress_locator_id: str | None = None
-    progress_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    progress_ratio: float | None = Field(default=None, ge=0.0, le=1.0, strict=True)
+    read_action: Literal["mark_read", "mark_unread"] | None = None
+    read_revision: int | None = Field(default=None, ge=0, strict=True)
 
 
 class BulkLibraryActionRequestSchema(Schema):
@@ -297,7 +320,7 @@ _VALID_SPAN_KINDS = frozenset({"bold", "italic", "code", "strike", "link"})
 
 
 def _article_has_stored_content(article: CanonicalArticle) -> bool:
-    return bool(article.r2_markdown_key or article.r2_content_key or article.content_json)
+    return article_has_stored_content(article)
 
 
 def _serialize_rich_spans(raw_spans: Any) -> list[RichSpanSchema]:
@@ -342,6 +365,30 @@ def _apply_preextracted_content(
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
         CanonicalArticle.AccessState.FETCH_FAILED,
     )
+    def retain_unreadable_attempt(blocks: list[dict[str, Any]]) -> bool:
+        outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
+        if outcome is None:
+            return False
+        record_bodyless_web_verdict(
+            article,
+            preextracted.access_state,
+            preextracted.fallback_reason or outcome[2],
+            title=preextracted.title,
+            authors=_normalize_authors(preextracted.authors),
+            published_at=preextracted.published_at,
+            detected_language=preextracted.detected_language,
+        )
+        finish_unreadable_web_import(
+            item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
+        )
+        return True  # Terminal evidence for this attempt; do not start a second extraction.
+
+    if preextracted.access_state in (
+        CanonicalArticle.AccessState.METADATA_ONLY,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+    ) and retain_unreadable_attempt([]):
+        return True
+
     use_markdown = (
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
         and preextracted.markdown_body is not None
@@ -360,6 +407,8 @@ def _apply_preextracted_content(
             preextracted.markdown_body or "",
             sidecar=preextracted.sidecar,
         )
+        if retain_unreadable_attempt(parsed_doc["blocks"]):
+            return True
         if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
             return False
         detected_lang_pre = (
@@ -396,7 +445,7 @@ def _apply_preextracted_content(
             raw_blocks.append(raw_entry)
 
         if not raw_blocks and preextracted.access_state not in terminal_empty_block_states:
-            return False
+            return retain_unreadable_attempt([])
 
         built_blocks = build_content_blocks(raw_blocks)
         serialized_blocks = []
@@ -415,6 +464,8 @@ def _apply_preextracted_content(
                     block_dict[meta_key] = raw_blocks[idx][meta_key]
             serialized_blocks.append(block_dict)
 
+        if retain_unreadable_attempt(serialized_blocks):
+            return True
         detected_lang_pre = (
             preextracted.detected_language.strip()
             if preextracted.detected_language and preextracted.detected_language.strip()
@@ -572,6 +623,7 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         note=item.note or "",
         progress_locator_id=item.progress_locator_id,
         progress_ratio=item.progress_ratio,
+        **completion_fields(item),
         saved_via=item.saved_via,  # type: ignore[arg-type]
         import_status=item.import_status,  # type: ignore[arg-type]
         saved_at=item.saved_at,
@@ -640,6 +692,76 @@ def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile
     if is_owned_private and not LibraryItem.objects.filter(article=article).exists():
         article_content_repo.delete_article_objects(article)
         article.delete()
+
+
+@router.post(
+    "/imports/existing-readable",
+    response={200: ImportResponseSchema, 404: ErrorResponseSchema},
+    include_in_schema=False,
+    auth=ExistingClerkBearerAuth(),
+)
+def find_existing_readable_import(request: Any,
+    payload: ImportRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Only the Edge importer may reuse a verified same-owner readable copy."""
+    missing = Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    secret = _get_worker_shared_secret()
+    supplied = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+    purpose = _extract_header(request, "X-ReaderPod-Import-Replay", "HTTP_X_READERPOD_IMPORT_REPLAY")
+    if not secret or not supplied or not hmac.compare_digest(secret, supplied) or purpose != "1":
+        return missing
+    if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
+        return missing
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return missing
+    user = _get_current_user(request)
+    try:
+        safe_url = validate_safe_public_url(payload.url, resolve_dns=False)
+        canonical_url, url_hash = canonicalize_url(safe_url)
+    except UnsafeURLError:
+        return missing
+    job = ImportJob.objects.filter(user=user, idempotency_key=idempotency_key.strip()).first()
+    if job is not None and job.submitted_url != canonical_url:
+        return missing
+    item = (
+        LibraryItem.objects.select_related("article")
+        .filter(
+            user=user,
+            article__url_hash=url_hash,
+            article__canonical_url=canonical_url,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+            import_status=LibraryItem.ImportStatus.READY,
+        )
+        .first()
+    )
+    if item is None or (job is not None and item.idempotency_key != idempotency_key.strip()):
+        return missing
+    try:
+        document = article_content_repo.read_article_content(
+            item.article, requesting_user_id=user.id
+        )
+    except TenantIsolationError:
+        return missing
+    except Exception as exc:
+        if not is_storage_read_error(exc):
+            raise
+        return missing
+    if (
+        not document
+        or not stored_body_matches_article_edition(item.article, document)
+        or not has_readable_text_blocks(document.get("blocks") or [])
+    ):
+        return missing
+    return Status(
+        200,
+        ImportResponseSchema(
+            deduplicated=True,
+            import_job_id=job.id if job is not None else None,
+            library_item=_serialize_library_item(item),
+        ),
+    )
 
 
 @router.post(
@@ -790,59 +912,26 @@ def import_content_url(
                 preextracted=payload.preextracted_content,
             )
         except Exception:
+            article.refresh_from_db()
             persisted_from_edge = False
 
-    # Fallback: in live runtime (outside pytest unit tests), extract directly if Edge SSOT
-    # payload was not provided (e.g. direct backend call or Edge timeout).
-    if (
-        not persisted_from_edge
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-        and not _article_has_stored_content(article)
+    # Existing web content must be reopened by its real owner before reporting
+    # READY. An unreadable stored pointer never starts a second extraction.
+    # A real miss keeps the existing live-only extraction fallback.
+    has_stored_content = _article_has_stored_content(article)
+    if not persisted_from_edge and (
+        (has_stored_content and article.source_type == CanonicalArticle.SourceType.WEB)
+        or (not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
     ):
         try:
-            extracted = ContentExtractionService().extract(canonical_url)
-            content_payload = extracted.to_content_payload(
-                str(article.id), content_version=article.content_version
-            )
-            article_content_repo.write_article_content(
-                article,
-                blocks=list(content_payload.get("blocks") or []),
-                detected_language=extracted.detected_language or "en",
-                save_article=False,
-            )
-            article.title = extracted.title or article.title
-            article.authors = extracted.authors or []
-            article.word_count = extracted.word_count
-            article.detected_language = extracted.detected_language or "en"
-            article.access_state = extracted.access_state
-            article.fallback_reason = extracted.fallback_reason
-            article.save(
-                update_fields=[
-                    "title",
-                    "authors",
-                    "word_count",
-                    "detected_language",
-                    "access_state",
-                    "fallback_reason",
-                    "r2_content_key",
-                    "content_json",
-                    "content_format",
-                    "r2_markdown_key",
-                    "r2_sidecar_key",
-                    "content_sha256",
-                    "updated_at",
-                ]
-            )
-            item.import_status = LibraryItem.ImportStatus.READY
-            item.save(update_fields=["import_status"])
-            job.status = ImportJob.Status.COMPLETED
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "completed_at"])
+            mark_import_job_extracted(article=article, item=item, job=job)
         except Exception as exc:
-            job.status = ImportJob.Status.FAILED
-            job.error_category = type(exc).__name__[:64]
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "error_category", "completed_at"])
+            finish_unreadable_web_import(
+                item,
+                job,
+                (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, type(exc).__name__[:64]),
+                provider=job.provider_used or "",
+            )
 
     return Status(
         201,
@@ -891,7 +980,11 @@ def list_library_items(
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
 
-    qs = LibraryItem.objects.select_related("article").filter(user=user)
+    qs = LibraryItem.objects.select_related("article").filter(
+        Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        | Q(article__owner_user=user),
+        user=user,
+    )
     if state is not None:
         qs = qs.filter(state=state)
     if source_type is not None:
@@ -899,11 +992,11 @@ def list_library_items(
     if favorite is not None:
         qs = qs.filter(is_favorite=favorite)
     if read_status == "unread":
-        qs = qs.filter(progress_ratio__lte=0.0)
+        qs = qs.exclude(completed_items()).filter(progress_ratio__lte=0.0)
     elif read_status == "in_progress":
-        qs = qs.filter(progress_ratio__gt=0.0, progress_ratio__lt=1.0)
+        qs = qs.exclude(completed_items()).filter(progress_ratio__gt=0.0)
     elif read_status == "read":
-        qs = qs.filter(progress_ratio__gte=1.0)
+        qs = qs.filter(completed_items())
 
     items = list(qs)
 
@@ -997,18 +1090,54 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
     return Status(200, BulkLibraryActionResponseSchema(updated_count=updated_count))
 
 
-@router.patch(
+@router.get(
     "/items/{item_id}",
     response={200: LibraryItemSchema, 404: ErrorResponseSchema},
-    operation_id="updateLibraryItem",
+    operation_id="getLibraryItem",
 )
-def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemRequestSchema):
+def get_library_item(request: Any, item_id: UUID):
     user = _get_current_user(request)
     item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    try:
+        assert_can_read_article(
+            visibility_zone=item.article.visibility_zone,
+            owner_user_id=item.article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    return Status(200, _serialize_library_item(item))
 
+
+@router.patch(
+    "/items/{item_id}",
+    response={200: LibraryItemSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema},
+    operation_id="updateLibraryItem",
+)
+@transaction.atomic
+def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemRequestSchema):
+    user = _get_current_user(request)
     fields_set = payload.model_fields_set
+    if fields_set & {"read_action", "progress_ratio", "progress_locator_id"}:
+        lock_change_stream(user)
+    item = (
+        LibraryItem.objects.select_for_update(of=("self",))
+        .select_related("article").filter(id=item_id, user=user).first()
+    )
+    if item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    try:
+        assert_can_read_article(
+            visibility_zone=item.article.visibility_zone,
+            owner_user_id=item.article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+
+    before = reading_projection(item)
     update_fields: list[str] = []
 
     if "state" in fields_set and payload.state is not None:
@@ -1040,16 +1169,16 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
         item.note = payload.note
         update_fields.append("note")
 
-    if "progress_locator_id" in fields_set:
-        item.progress_locator_id = payload.progress_locator_id
-        update_fields.append("progress_locator_id")
-
-    if "progress_ratio" in fields_set and payload.progress_ratio is not None:
-        item.progress_ratio = payload.progress_ratio
-        update_fields.append("progress_ratio")
+    try:
+        update_fields.extend(apply_reading_change(
+            item, payload.model_dump(exclude_unset=True), positional=True,
+        ))
+    except ProgressConflict as exc:
+        return Status(409, ErrorResponseSchema(code=str(exc), message="Reload this item and try again."))
 
     if update_fields:
         item.save(update_fields=update_fields)
+        append_direct_progress(item, before)
 
     return Status(200, _serialize_library_item(item))
 

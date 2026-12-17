@@ -88,7 +88,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { handleWebExtract } from "./workers/extract.ts";
-import { handleAuthorResolve } from "./workers/authors.ts";
+import { handleFeedFetch } from "./workers/feed-fetch.ts";
+import { handleAuthorBatchLookup, handleAuthorResolve } from "./workers/authors.ts";
 import {
   handlePublisherAssetServe,
   handlePublisherBrandGet,
@@ -97,6 +98,10 @@ import {
   handleLiveBlockTranslation,
   handleLiveCoReaderAsk,
 } from "./workers/index.ts";
+import {
+  handleListDynamicVoices,
+  handleVoicePreview,
+} from "./workers/voices.ts";
 
 function assertKeys(obj, keys, label) {
   for (const k of keys) {
@@ -196,24 +201,63 @@ function assertKeys(obj, keys, label) {
   }
 }
 
+// 2b. POST /v1/authors/batch contract (read-only R2 batch lookup)
+{
+  const req = new Request("https://api.readerpod.app/v1/authors/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      authors: [{ key: "k1", domain: "theatlantic.com", author_name: "Annie Lowrey" }],
+    }),
+  });
+  const resp = await handleAuthorBatchLookup(req, {});
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assertKeys(data, ["results", "checked_count", "hit_count", "read_only"], "POST /v1/authors/batch");
+  assert.equal(data.read_only, true);
+  assert.equal(data.checked_count, 1);
+  assertKeys(
+    data.results[0],
+    [
+      "key",
+      "author_id",
+      "found",
+      "domain",
+      "display_name",
+      "is_personal_site",
+      "avatar_url",
+      "avatar_source",
+      "feed_url",
+      "stale_while_revalidate",
+      "cached_at",
+    ],
+    "POST /v1/authors/batch results[0]"
+  );
+  console.log("  ✔ POST /v1/authors/batch contract verified");
+}
+
 // 3. POST /v1/translations/blocks contract
 {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     Response.json({
-      candidates: [
+      id: "chatcmpl-contract-test",
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: "google-vertex-ai/google/gemini-3.8-flash",
+      choices: [
         {
-          content: {
-            parts: [
-              {
-                text: JSON.stringify({
-                  translations: [{ locator_id: "b1", translated_text: "这是一个用于契约验证的中文段落。" }],
-                }),
-              },
-            ],
+          index: 0,
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              elements: [{ locator_id: "b1", translated_text: "这是一个用于契约验证的中文段落。" }],
+            }),
           },
+          finish_reason: "stop",
         },
       ],
+      usage: { prompt_tokens: 32, completion_tokens: 16, total_tokens: 48 },
     });
   try {
     const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
@@ -245,18 +289,74 @@ function assertKeys(obj, keys, label) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const body = JSON.parse(String(init?.body || "{}"));
-    const isSearch = Array.isArray(body.tools);
-    if (isSearch) {
+    if (Array.isArray(body.messages)) {
+      const schemaName = body.response_format?.json_schema?.name;
+      const payload =
+        schemaName === "folio_chat_response"
+          ? {
+              answerMarkdown: "Edge caching cuts p95 latency to 42ms.",
+              citedBlockIds: ["b1"],
+              suggestedFollowUps: [
+                "Which workloads benefit most from edge caching?",
+                "How should latency budgets guide rollout?",
+              ],
+            }
+          : {
+              bullets: [
+                "Edge caching cuts p95 latency to 42ms.",
+                "Edge inference reduces repeated origin work.",
+                "Cache placement determines tail-latency improvements.",
+                "Measured latency budgets should guide rollout decisions.",
+              ],
+            };
+      if (body.stream === true) {
+        const serialized = JSON.stringify(payload);
+        const pieceSize = Math.max(1, Math.ceil(serialized.length / 3));
+        const frames = [];
+        for (let index = 0; index < serialized.length; index += pieceSize) {
+          const content = serialized.slice(index, index + pieceSize);
+          frames.push(
+            `data: ${JSON.stringify({
+              id: "chatcmpl-contract",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "google-vertex-ai/google/gemini-3.8-flash",
+              choices: [{ index: 0, delta: { content }, finish_reason: null }],
+            })}\n\n`
+          );
+        }
+        frames.push(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-contract",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "google-vertex-ai/google/gemini-3.8-flash",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          })}\n\n`
+        );
+        frames.push("data: [DONE]\n\n");
+        return new Response(frames.join(""), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
       return Response.json({
-        candidates: [
+        id: "chatcmpl-contract",
+        object: "chat.completion",
+        created: 0,
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [
           {
-            content: { parts: [{ text: "Edge caching cuts p95 latency to 42ms [[b1]]." }] },
-            groundingMetadata: {
-              webSearchQueries: ["edge caching latency"],
-              groundingChunks: [{ web: { uri: "https://example.org/edge", title: "Edge Caching" } }],
+            index: 0,
+            message: {
+              role: "assistant",
+              content: JSON.stringify(payload),
             },
+            finish_reason: "stop",
           },
         ],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
       });
     }
     return Response.json({
@@ -314,6 +414,39 @@ function assertKeys(obj, keys, label) {
       "POST /v1/co-reader/co-reader/summary"
     );
     assert.equal(sumData.mode, "summary");
+
+    const uiAskReq = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+      },
+      body: JSON.stringify({
+        article_title: "Edge Caching",
+        question: "How much does edge caching cut latency?",
+        blocks: [{ locator_id: "b1", plain_text: "Edge caching cuts p95 latency to 42ms." }],
+      }),
+    });
+    const uiAskResp = await handleLiveCoReaderAsk(uiAskReq, { CF_AIG_TOKEN: "contract-test-token" }, false);
+    assert.equal(uiAskResp.status, 200);
+    assert.equal(uiAskResp.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+    const uiRaw = await uiAskResp.text();
+    const uiTypes = uiRaw
+      .split(/\r?\n\r?\n/)
+      .map((frame) => frame.trim())
+      .filter(Boolean)
+      .map((frame) => {
+        const payload = frame
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .join("\n");
+        return payload === "[DONE]" ? "[DONE]" : JSON.parse(payload).type;
+      });
+    for (const type of ["start", "text-start", "text-delta", "text-end", "data-citations", "data-follow-ups", "finish", "[DONE]"]) {
+      assert.ok(uiTypes.includes(type), `missing UI Message Stream part ${type}`);
+    }
     console.log("  ✔ POST /v1/co-reader/* (ask & summary) contracts verified");
   } finally {
     globalThis.fetch = originalFetch;
@@ -470,6 +603,186 @@ function assertKeys(obj, keys, label) {
   );
   assert.equal(traversalResp.status, 400);
   console.log("  ✔ GET /v1/publishers/asset/:key contract verified");
+}
+
+// 6. POST /v1/feeds/fetch canonical contract (Issue #49)
+{
+  const sspaiXml = fs.readFileSync(path.resolve("workers/__tests__/fixtures/sspai-feed.xml"), "utf8");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(sspaiXml, {
+      status: 200,
+      headers: { "Content-Type": "application/xml; charset=UTF-8" },
+    });
+  try {
+    const feedReq = new Request("https://api.readerpod.app/v1/feeds/fetch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Request-Id": "contract_feed_001",
+      },
+      body: JSON.stringify({ url: "https://sspai.com/feed", max_entries: 15 }),
+    });
+    const feedResp = await handleFeedFetch(feedReq, {});
+    assert.equal(feedResp.status, 200);
+    assert.equal(feedResp.headers.get("X-Request-Id"), "contract_feed_001");
+    const feedData = await feedResp.json();
+    assertKeys(
+      feedData,
+      [
+        "contract_version",
+        "status",
+        "not_modified",
+        "parser_version",
+        "content_version",
+        "format",
+        "feed_url",
+        "resolved_feed_url",
+        "title",
+        "distinct_authors",
+        "upstream_status",
+        "fetched_at",
+        "request_id",
+        "entries",
+      ],
+      "POST /v1/feeds/fetch"
+    );
+    assert.equal(feedData.status, "ok");
+    assert.ok(Array.isArray(feedData.entries) && feedData.entries.length === 10);
+    assertKeys(
+      feedData.entries[0],
+      [
+        "url",
+        "canonical_url",
+        "title",
+        "authors",
+        "primary_author",
+        "has_full_content",
+        "body_completeness",
+        "content_version",
+        "media",
+      ],
+      "POST /v1/feeds/fetch entries[0]"
+    );
+    assert.equal(feedData.entries[0].body_completeness, "summary_only");
+    console.log("  ✔ POST /v1/feeds/fetch contract verified");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// 7. GET /v1/reader-audio/audio/voices & GET /v1/reader-audio/audio/voices/:voiceId/preview contracts (Issue #6)
+{
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    Response.json([
+      { Locale: "zh-HK", ShortName: "zh-HK-HiuMaanNeural", Gender: "Female" },
+      { Locale: "zh-CN", ShortName: "zh-CN-XiaoxiaoNeural", Gender: "Female" },
+      { Locale: "zh-TW", ShortName: "zh-TW-HsiaoChenNeural", Gender: "Female" },
+      { Locale: "en-US", ShortName: "en-US-AvaNeural", Gender: "Female" },
+    ]);
+  try {
+    const zhResp = await handleListDynamicVoices(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices?lang=zh-Hans")
+    );
+    assert.equal(zhResp.status, 200);
+    const zhData = await zhResp.json();
+    assertKeys(
+      zhData,
+      ["language", "total", "default_voice_id", "edge_catalog", "voices"],
+      "GET /v1/reader-audio/audio/voices"
+    );
+    assert.equal(zhData.edge_catalog, "complete");
+    assert.equal(zhData.default_voice_id, "edge_zh_cn_xiaoxiaoneural");
+    assert.ok(
+      zhData.voices.every((v) => v.provider_voice_id !== "zh-HK-HiuMaanNeural"),
+      "Cantonese voice must be excluded from Mandarin catalog"
+    );
+    assertKeys(
+      zhData.voices[0],
+      [
+        "id",
+        "display_name",
+        "provider",
+        "provider_voice_id",
+        "language_codes",
+        "language_tag",
+        "subtitle",
+        "primary_rgb",
+        "secondary_rgb",
+        "accent_rgb",
+        "is_default",
+        "preview_url",
+      ],
+      "GET /v1/reader-audio/audio/voices voices[0]"
+    );
+
+    const yueResp = await handleListDynamicVoices(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices?lang=yue")
+    );
+    assert.equal(yueResp.status, 200);
+    const yueData = await yueResp.json();
+    assert.equal(yueData.edge_catalog, "complete");
+    assert.deepEqual(yueData.voices, []);
+
+    const previewStore = new Map();
+    const previewBucket = {
+      async get(key) {
+        const entry = previewStore.get(key);
+        if (!entry) return null;
+        return {
+          key,
+          size: entry.bytes.byteLength,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(entry.bytes);
+              controller.close();
+            },
+          }),
+          httpMetadata: entry.httpMetadata,
+          customMetadata: entry.customMetadata,
+        };
+      },
+      async put(key, value, options) {
+        const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+        previewStore.set(key, {
+          bytes,
+          httpMetadata: options?.httpMetadata || {},
+          customMetadata: options?.customMetadata || {},
+        });
+      },
+    };
+    let synthCalls = 0;
+    const synthStub = async () => {
+      synthCalls += 1;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg", "X-ReaderPod-TTS-Provider": "edge_tts" },
+      });
+    };
+    const prev1 = await handleVoicePreview(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview"),
+      "edge_zh_xiaoxiao",
+      { CONTENT_BUCKET: previewBucket },
+      undefined,
+      synthStub
+    );
+    assert.equal(prev1.status, 200);
+    assert.equal(prev1.headers.get("X-ReaderPod-Cache"), "MISS");
+    const prev2 = await handleVoicePreview(
+      new Request("https://api.readerpod.app/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview"),
+      "edge_zh_xiaoxiao",
+      { CONTENT_BUCKET: previewBucket },
+      undefined,
+      synthStub
+    );
+    assert.equal(prev2.status, 200);
+    assert.equal(prev2.headers.get("X-ReaderPod-Cache"), "HIT");
+    assert.equal(synthCalls, 1);
+    console.log("  ✔ GET /v1/reader-audio/audio/voices & /preview contracts verified");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 console.log("PASS: All Edge Worker & Django Ninja API contracts verified.");

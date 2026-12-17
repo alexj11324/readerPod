@@ -93,3 +93,15 @@ infra/
 ## Complexity Tracking
 
 No Constitution violations requiring exception justification. All P0 technology selections are locked in ADRs `0001`–`0005`; only the STT fallback provider (Google Chirp 3 vs. Cloudflare Whisper Large V3 Turbo) remains open pending audio benchmark evidence.
+
+## Joined reading lifecycle
+
+Resolve actual operation receipts before reconciliation. Use the existing account-scoped save, article and sync stream. One transition applies to direct PATCH and sync. Position, status, history and Queue are distinct. Test both app and share-extension ingress against the [joined contract](../002-discover-and-cold-start/contracts/reading-lifecycle.md).
+
+## Reuse of an existing readable save (#9)
+
+After existing URL and extraction access checks, and only for inputs outside the existing wrapper adapters, use one read-only lookup against the canonical Library owner and existing content repository before origin work. A miss, a recognized wrapper, or an older backend without the internal lookup continues the existing resolver/extractor/import path. Reuse the saved canonical copy rather than querying the original site to guess whether it has changed. No new cache, alias table, public endpoint or migration.
+
+## Confirm a readable article save (#354)
+
+Use one existing web body verdict in the trusted Edge import and queued Django importer. An existing content pointer triggers only the authorized durable-body read (not a publisher retry). A first save of a readable stored article can be confirmed for its own authenticated Library item; already saved direct imports keep #9's existing fast path. No new migration, route, scope, data store, or paid fallback. Native work remains separate: commit the current same-owner body and import receipt before announcing completion; a pending import or denial stays explicit.

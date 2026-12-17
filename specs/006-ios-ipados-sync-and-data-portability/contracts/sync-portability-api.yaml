@@ -91,13 +91,22 @@ paths:
     get:
       operationId: getSyncSnapshot
       summary: Paginated authoritative snapshot for initial device hydration or stale-cursor resync
+      description: >
+        recent_read is the private, reverse chronological projection of verified article
+        sessions only. No body grant; a null link with no save denotes unavailable content.
+        Each item has id, article_id, occurred_at and nullable library_item_id, title,
+        canonical_url. A stale or cross-owner continuation requires a fresh first page.
+        Saved sessions use history_event upsert, one UUID for entity_id and mutation_id,
+        with the exact library_item_id, article_id, content_version, reading_evidence=foreground-v1,
+        event_type=read_session, duration_seconds and occurred_at. A duplicate retries
+        the same command. Unsaved work uses the published Discover receipt, never a synthetic save.
       parameters:
         - name: entity_type
           in: query
           required: true
           schema:
             type: string
-            enum: [library_item, highlight, note, listening_progress, history_event]
+            enum: [library_item, highlight, note, listening_progress, history_event, recent_read]
         - name: page_token
           in: query
           required: false
@@ -118,6 +127,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SyncSnapshotResponse'
+        '409':
+          description: Recent history changed or token invalid. Start a fresh first page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [detail]
+                properties:
+                  detail: {const: refresh_recent_history}
 
   /search:
     get:
@@ -291,30 +309,42 @@ paths:
   /account/erasure-requests:
     post:
       operationId: requestPermanentAccountErasure
-      summary: Initiate two-step verified permanent account and Zone B/C PG + R2 erasure
+      summary: Reject deletion safely with 503 until end-to-end IdP-backed account erasure is verified (#336)
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [confirmation_phrase, recent_auth_token]
+              required: [confirmation_phrase]
               properties:
                 confirmation_phrase:
                   type: string
                   const: DELETE MY ACCOUNT
                 recent_auth_token:
                   type: string
-                  description: Freshly minted Clerk step-up session token (< 5 minutes old)
+                  nullable: true
+                  description: Optional legacy field retained for backward client payload compatibility
       responses:
-        '202':
-          description: Account locked and durable Cloudflare Workflow erasure initiated
+        '400':
+          description: Invalid confirmation phrase
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErasureRequestStatus'
-        '400':
-          description: Invalid confirmation phrase or stale step-up authentication
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing, invalid, or unprovisioned Clerk credential (never auto-provisions a profile)
+        '503':
+          description: Account deletion is held; no data is deleted and no receipt is emitted
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+            Vary:
+              schema:
+                type: string
+                const: Authorization
           content:
             application/json:
               schema:
@@ -323,7 +353,7 @@ paths:
   /account/erasure-requests/{job_id}:
     get:
       operationId: getAccountErasureStatus
-      summary: Retrieve erasure progress or final non-PII verifiable ErasureAuditReceipt
+      summary: Reject unauthenticated or legacy receipt polling safely with 503 while erasure is held (#336)
       parameters:
         - name: job_id
           in: path
@@ -331,22 +361,20 @@ paths:
           schema:
             type: string
             format: uuid
-        - name: receipt_token
-          in: query
-          required: true
-          schema:
-            type: string
-            description: One-time bearer token returned at erasure initiation (usable after Clerk deletion)
-      security: []
       responses:
-        '200':
-          description: Erasure workflow status and verifiable receipt when completed
-          content:
-            application/json:
+        '401':
+          description: Missing, invalid, or unprovisioned Clerk credential
+        '503':
+          description: Account deletion status is unavailable; unverified historical receipts are never reissued
+          headers:
+            Cache-Control:
               schema:
-                $ref: '#/components/schemas/ErasureRequestStatus'
-        '404':
-          description: Erasure request not found or invalid receipt token
+                type: string
+                const: private, no-store
+            Vary:
+              schema:
+                type: string
+                const: Authorization
           content:
             application/json:
               schema:
@@ -365,9 +393,59 @@ components:
       description: Dedicated RevenueCat webhook Authorization header secret
 
   schemas:
+    VerifiedSavedVisit:
+      type: object
+      description: >
+        One foreground visit of this exact saved article version. Retry with the same
+        identifiers and observed time. A visit does not itself set completion.
+      required: [reading_evidence, library_item_id, article_id, content_version, event_type, duration_seconds, occurred_at]
+      properties:
+        reading_evidence: {const: foreground-v1}
+        library_item_id: {type: string, format: uuid}
+        article_id: {type: string, format: uuid}
+        content_version: {type: integer}
+        event_type: {const: read_session}
+        duration_seconds: {type: integer, minimum: 15, maximum: 86400}
+        occurred_at: {type: string, format: date-time}
+
+    ReadStatusCommand:
+      type: object
+      description: >
+        Compare with the current save revision. client_ts must be aware, strictly newer
+        than the last position/status observation and not in the future. After an explicit
+        mark, position writers also need read_revision.
+      required: [read_action, read_revision]
+      properties:
+        read_action: {enum: [mark_read, mark_unread]}
+        read_revision: {type: integer, minimum: 0}
+      not:
+        anyOf:
+          - required: [progress_ratio]
+          - required: [progress_locator_id]
+          - required: [locator_id]
+          - required: [is_explicit_seek]
+
     SyncMutation:
       type: object
       required: [mutation_id, entity_type, entity_id, operation, client_ts, payload]
+      allOf:
+        - if:
+            properties:
+              entity_type: {const: history_event}
+              payload: {required: [reading_evidence]}
+          then:
+            description: Use the same fresh v4 UUID for mutation_id and entity_id. Unverified legacy events do not enter Recently read.
+            properties:
+              operation: {const: upsert}
+              payload: {$ref: '#/components/schemas/VerifiedSavedVisit'}
+        - if:
+            properties:
+              entity_type: {enum: [library_item, reading_progress]}
+              payload: {required: [read_action]}
+          then:
+            properties:
+              operation: {const: upsert}
+              payload: {$ref: '#/components/schemas/ReadStatusCommand'}
       properties:
         mutation_id:
           type: string
@@ -418,6 +496,16 @@ components:
 
     SyncMutationResult:
       type: object
+      description: >
+        Require the matching mutation_id, applied or duplicate_ignored, positive server_seq
+        and typed merged_payload before dropping a queued read. A visit echoes session,
+        save and work identifiers, measured time, duration, event kind and foreground evidence.
+        Compare the observed instant (RFC 3339 with Z or numeric offset, up to six
+        fractional digits), not the raw spelling, send time or a newly sampled clock.
+        A conflicting replay is rejected with read_session_intent_conflict and no
+        server_seq, entity_version or merged_payload. Keep the original observation.
+        A library status command echoes save identity, is_completed and the successor
+        read_revision. A replay proves an earlier command, not the current state.
       required: [mutation_id, status]
       properties:
         mutation_id:
@@ -500,19 +588,40 @@ components:
           items:
             $ref: '#/components/schemas/SyncChangeEntry'
 
+    RecentReadEntry:
+      type: object
+      required: [id, article_id, occurred_at, library_item_id, title, canonical_url]
+      description: >
+        Latest verified visit per work. Reopen a matching save or offer a deliberate
+        publisher link if authorized. When both are absent do not resurrect cached text.
+      properties:
+        id: {type: string, format: uuid}
+        article_id: {type: string, format: uuid}
+        occurred_at: {type: string, format: date-time}
+        library_item_id: {type: [string, 'null'], format: uuid}
+        title: {type: [string, 'null']}
+        canonical_url: {type: [string, 'null'], format: uri}
+
     SyncSnapshotResponse:
       type: object
       required: [snapshot_cursor, entity_type, items]
+      if:
+        properties:
+          entity_type: {const: recent_read}
+      then:
+        properties:
+          items:
+            type: array
+            items: {$ref: '#/components/schemas/RecentReadEntry'}
       properties:
         snapshot_cursor:
           type: integer
           format: int64
         entity_type:
           type: string
-          enum: [library_item, highlight, note, listening_progress, history_event]
+          enum: [library_item, highlight, note, listening_progress, history_event, recent_read]
         next_page_token:
-          type: string
-          nullable: true
+          type: [string, 'null']
         items:
           type: array
           items:

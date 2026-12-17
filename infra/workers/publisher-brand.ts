@@ -16,7 +16,7 @@
  *   - 2-Layer Waterfall:
  *       - Layer 0 ($0): First-party HTML `theme-color` + `og:site_name` hints (chromaticity-validated).
  *       - Layer 1 (1 Firecrawl Credit, ONLY when chromatic `brand_color_hex` OR logo is missing):
- *                       Firecrawl Cloud `/v1/scrape` on `https://brandfetch.com/<domain>` via
+ *                       Firecrawl Cloud `/v2/scrape` on `https://brandfetch.com/<domain>` via
  *                       CF AI Gateway BYOK (`custom-firecrawl`) first -> direct `FIRECRAWL_API_KEY` fallback;
  *                       permanently archives SVG/PNG assets + converts SVGs to Retina PNG in R2.
  *   - Security:
@@ -26,7 +26,9 @@
  *                     `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'`.
  */
 
+import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { getContainer } from "@cloudflare/containers";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl";
@@ -1649,10 +1651,17 @@ async function scrapeBrandfetchViaFirecrawl(
   const timer = setTimeout(() => controller.abort(), FIRECRAWL_BRANDFETCH_TIMEOUT_MS);
 
   try {
+    const headers = { ...transport.headers };
+    if (transport.mode === "cf_ai_gateway_byok") {
+      headers["cf-aig-metadata"] = edgeAIGatewayMetadata(
+        "publishers:firecrawl_brandfetch_scrape",
+        "system_publisher_brand_enrichment"
+      );
+    }
     const resp = await fetch(`${transport.baseUrl}/scrape`, {
       method: "POST",
       signal: controller.signal,
-      headers: transport.headers,
+      headers,
       body: JSON.stringify({
         url: `https://brandfetch.com/${domain}`,
         formats: ["markdown"],
@@ -2247,6 +2256,12 @@ export async function handlePublisherBrandEnrichQueue(
     }
 
     try {
+      if ((body.trigger === "discover_refresh" || body.trigger === "discover_feed") &&
+          rssOnly(cleanDomain, await rssOnlyOrigins(env.CONTENT_BUCKET))) {
+        message.ack();
+        dropped++;
+        continue;
+      }
       if (!body.forceRefresh && env.CONTENT_BUCKET) {
         const existing = await lookupPublisherBrand(env, cleanDomain);
         if (existing && !needsPublisherBrandEnrichment(existing)) {

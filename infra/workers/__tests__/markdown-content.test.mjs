@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,10 +27,13 @@ import worker, {
   handleLiveBlockTranslation,
   handleLiveBlockTranslationStream,
   handleLiveCoReaderAsk,
+  isTranslationQualityValid,
+  setClerkJwtVerifierForTests,
   setContainerFetchForTests,
 } from "../index.ts";
 import {
   buildBlockTranslationSystemInstruction,
+  buildBlockTranslationUserPrompt,
   NO_TRANSLATION_NEEDED_SENTINEL,
 } from "../prompts/translation.ts";
 import { normalizeCacheText, sha256Hex } from "../r2-cache.ts";
@@ -37,6 +41,23 @@ import { normalizeCacheText, sha256Hex } from "../r2-cache.ts";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
 const REPO_ROOT = path.resolve(__dirname, "../../..");
+
+function makeOpenAICompatibleJsonResponse(payload) {
+  return Response.json({
+    id: "chatcmpl-markdown-test",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: "google-vertex-ai/google/gemini-3.8-flash",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: JSON.stringify(payload) },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 64, completion_tokens: 32, total_tokens: 96 },
+  });
+}
 
 function createInMemoryR2Bucket() {
   const store = new Map();
@@ -87,7 +108,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     const spec = JSON.parse(fs.readFileSync(conformancePath, "utf8"));
     assert.equal(spec.schema_version, 1);
     assert.equal(spec.content_format, "markdown_v1");
-    assert.ok(Array.isArray(spec.cases) && spec.cases.length >= 5);
+    assert.ok(Array.isArray(spec.cases) && spec.cases.length >= 6);
 
     for (const testCase of spec.cases) {
       const parsed = parseMarkdownToCanonicalDocument(testCase.markdown_body, testCase.sidecar ?? null);
@@ -378,7 +399,16 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     };
 
     const capturedImports = [];
+    setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-jwt",sub:"synthetic-import-owner"}));
     setContainerFetchForTests(async (req) => {
+      const proof=existingOwnerReceipt(req,"Bearer clerk-jwt");
+      if (proof) return proof;
+      const path = new URL(req.url).pathname;
+      if (path === "/v1/library/imports/existing-readable") {
+        assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
+        return new Response(null, { status: 404 });
+      }
+      assert.equal(path, "/v1/library/imports");
       capturedImports.push(JSON.parse(await req.text()));
       return Response.json({ deduplicated: false, import_job_id: "job-video" }, { status: 201 });
     });
@@ -429,6 +459,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(pre.blocks[0].duration_seconds, 750);
       assert.equal(pre.blocks[0].provider, "vimeo");
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }
@@ -659,43 +690,19 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       if (callNum === 1) {
         // First batch: mdBlock returns degraded output (missing link URL) -> MUST NOT cache, triggers retry;
         // alreadyZh returns NO_TRANSLATION_NEEDED sentinel -> resolves to original Chinese text!
-        return Response.json({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      translations: [
-                        { locator_id: "b_md", translated_text: "阅读 **清晰** 并丢掉了链接。" },
-                        { locator_id: "b_zh", translated_text: NO_TRANSLATION_NEEDED_SENTINEL },
-                      ],
-                    }),
-                  },
-                ],
-              },
-            },
+        return makeOpenAICompatibleJsonResponse({
+          elements: [
+            { locator_id: "b_md", translated_text: "阅读 **清晰** 并丢掉了链接。" },
+            { locator_id: "b_zh", translated_text: NO_TRANSLATION_NEEDED_SENTINEL },
           ],
         });
       }
       // Single-block strict retry for b_md succeeds with intact Markdown markers
-      return Response.json({
-        candidates: [
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
           {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    translations: [
-                      {
-                        locator_id: "b_md",
-                        translated_text: "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。",
-                      },
-                    ],
-                  }),
-                },
-              ],
-            },
+            locator_id: "b_md",
+            translated_text: "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。",
           },
         ],
       });
@@ -807,22 +814,35 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     assert.ok(compactCtx.includes("[blk_v1_0001_legacy02] Inference accounts for **68%**"));
 
     const originalFetch = globalThis.fetch;
+    let capturedSystemPrompt = "";
     let capturedUserPrompt = "";
     globalThis.fetch = async (_input, init) => {
       const payload = JSON.parse(String(init?.body || "{}"));
-      capturedUserPrompt = payload?.contents?.[0]?.parts?.[0]?.text || "";
+      capturedSystemPrompt = payload?.messages?.find((message) => message.role === "system")?.content || "";
+      capturedUserPrompt = payload?.messages?.filter((message) => message.role === "user")?.at(-1)?.content || "";
       return Response.json({
-        candidates: [
+        id: "chatcmpl-test",
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [
           {
-            content: {
-              parts: [
-                {
-                  text: "Inference drives 68% of datacenter power [[blk_v1_0001_oldalias]] [[blk_v1_9999_fake]].",
-                },
-              ],
+            index: 0,
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                answerMarkdown: "Inference drives 68% of datacenter power.",
+                citedBlockIds: ["blk_v1_0001_oldalias", "blk_v1_9999_fake"],
+                suggestedFollowUps: [
+                  "Which workloads dominate inference demand?",
+                  "How are datacenter operators reducing power draw?",
+                ],
+              }),
             },
+            finish_reason: "stop",
           },
         ],
+        usage: { prompt_tokens: 64, completion_tokens: 32, total_tokens: 96 },
       });
     };
 
@@ -841,9 +861,11 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      // Sent prompt uses compact locator-tagged Markdown format (not verbose JSON blocks)
+      // Untrusted article context uses compact locator-tagged Markdown in the user boundary,
+      // not system instructions or verbose JSON blocks.
       assert.ok(capturedUserPrompt.includes("[blk_v1_0001_legacy02]"));
       assert.equal(capturedUserPrompt.includes('"locator_id"'), false);
+      assert.equal(capturedSystemPrompt.includes("[blk_v1_0001_legacy02]"), false);
 
       // Alias resolved to canonical locator_id; fabricated locator stripped
       assert.equal(data.citations.length, 1);
@@ -978,6 +1000,181 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(roundTripped.blocks[i].block_type, emptyLegacy[i].block_type);
       assert.equal(roundTripped.blocks[i].locator_id, emptyLegacy[i].locator_id);
       assert.equal(roundTripped.blocks[i].plain_text.includes("\u200b"), false);
+    }
+  });
+
+  it("preserves <figure><picture>, multi-image figures, fenced image syntax, preserveLeadingH1 without sentinel leak, and nested list indentation", async () => {
+    // 1. <figure><picture><source srcset>...</picture><figcaption>...</figcaption></figure>
+    const pictureFigHtml = `
+      <article>
+        <figure>
+          <picture>
+            <source srcset="https://cdn.example.com/hi.webp 1200w" type="image/webp" />
+            <img alt="Fallback alt" />
+          </picture>
+          <figcaption>High-res chart caption</figcaption>
+        </figure>
+      </article>`;
+    const picDoc = htmlToCanonicalMarkdown(pictureFigHtml, "https://example.com/post");
+    const picImgs = picDoc.blocks.filter((b) => b.block_type === "image");
+    assert.equal(picImgs.length, 1);
+    assert.equal(picImgs[0].media_ref, "https://cdn.example.com/hi.webp");
+    assert.equal(picImgs[0].plain_text, "High-res chart caption");
+
+    // 2. Multi-image <figure> emits two separate image blocks (never collapsed into one paragraph)
+    const multiFigHtml = `
+      <article>
+        <figure>
+          <img src="https://cdn.example.com/one.jpg" alt="One" />
+          <img src="https://cdn.example.com/two.jpg" alt="Two" />
+        </figure>
+      </article>`;
+    const multiDoc = htmlToCanonicalMarkdown(multiFigHtml, "https://example.com/post");
+    const multiImgs = multiDoc.blocks.filter((b) => b.block_type === "image");
+    assert.equal(multiImgs.length, 2);
+    assert.deepEqual(
+      multiImgs.map((b) => b.media_ref),
+      ["https://cdn.example.com/one.jpg", "https://cdn.example.com/two.jpg"]
+    );
+
+    // 3. Fenced code block containing Markdown image syntax is NEVER corrupted
+    const codeWithImgHtml = `
+      <article>
+        <pre><code class="language-markdown"># Title
+![alt](https://example.com/a.png)
+Done</code></pre>
+      </article>`;
+    const codeDoc = htmlToCanonicalMarkdown(codeWithImgHtml, "https://example.com/post");
+    const codeBlock = codeDoc.blocks.find((b) => b.block_type === "code");
+    assert.ok(codeBlock);
+    assert.equal(codeBlock.plain_text, "# Title\n![alt](https://example.com/a.png)\nDone");
+
+    // 4. preserveLeadingH1 keeps <h1> intact with ZERO sentinel string leaked anywhere
+    const h1Doc = htmlToCanonicalMarkdown(
+      "<article><h1>Leading Dispatch Heading</h1><p>Body prose.</p></article>",
+      "https://example.com/dispatch",
+      { preserveLeadingH1: true }
+    );
+    assert.equal(h1Doc.markdown_body.includes("SENTINEL"), false);
+    assert.equal(h1Doc.blocks.length, 2);
+    assert.equal(h1Doc.blocks[0].block_type, "heading");
+    assert.equal(h1Doc.blocks[0].level, 1);
+    assert.equal(h1Doc.blocks[0].plain_text, "Leading Dispatch Heading");
+
+    // 5. rich-technical-essay.html retains 3-level nested list indentation in markdown_body itself
+    const richHtml = fs.readFileSync(path.join(FIXTURES_DIR, "rich-technical-essay.html"), "utf8");
+    const richExtracted = await extractArticleFromHtml(
+      richHtml,
+      "https://systemscraft.example.org/articles/canonical-markdown"
+    );
+    const reparsedRich = parseMarkdownToCanonicalDocument(richExtracted.markdown_body);
+    const listLevels = reparsedRich.blocks
+      .filter((b) => b.block_type === "list_item")
+      .map((b) => b.level);
+    assert.ok(listLevels.includes(2) && listLevels.includes(3), `Expected nested list levels [2,3] in reparsed markdown_body, got ${JSON.stringify(listLevels)}`);
+  });
+
+  it("preserves Markdown links with nested parentheses, GFM tables with cell links, skips redundant v1 R2 GETs on formatted blocks, and does not truncate >2400-char blocks", async () => {
+    // 1. Nested-parenthesis Wikipedia URL: intact passes; corrupted suffix AFTER ')' MUST be rejected
+    assert.equal(
+      verifyMarkdownMarkerIntegrity(
+        "Read [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) now.",
+        "阅读 [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) 现在。"
+      ).ok,
+      true
+    );
+    assert.equal(
+      verifyMarkdownMarkerIntegrity(
+        "Read [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_v2) now.",
+        "阅读 [QUIC](https://en.wikipedia.org/wiki/QUIC_(protocol)_BROKEN) 现在。"
+      ).ok,
+      false
+    );
+
+    // 2. GFM Markdown table structure + cell link verification
+    const srcTable =
+      "| Runtime | Parser | License |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n" +
+      "| Django Backend | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+    const validTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |\n" +
+      "| Django 后端 | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+    const brokenSeparatorTable = "| 运行时 | 解析器 | 协议 |\n| Cloudflare Workers 仅一行 |";
+    const brokenRowCountTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://github.com/markdown-it/markdown-it) | MIT |";
+    const corruptedCellLinkTable =
+      "| 运行时 | 解析器 | 协议 |\n" +
+      "| --- | --- | --- |\n" +
+      "| Cloudflare Workers | [markdown-it](https://evil.example/hijacked) | MIT |\n" +
+      "| Django 后端 | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | MIT |";
+
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, validTable).ok, true);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, brokenSeparatorTable).ok, false);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, brokenRowCountTable).ok, false);
+    assert.equal(verifyMarkdownMarkerIntegrity(srcTable, corruptedCellLinkTable).ok, false);
+
+    // 3. Short link-heavy prose must NOT false-reject because of Latin URL characters
+    assert.equal(
+      isTranslationQualityValid(
+        "See [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)",
+        "见 [RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)",
+        "zh-Hans"
+      ),
+      true
+    );
+
+    // 4. Long block (>2400 chars) with trailing Markdown link must NOT be truncated mid-link by prompt builder
+    const longBlock = `${"Long technical prose covering distributed systems. ".repeat(60)}See [spec](https://example.org/tail-link).`;
+    assert.ok(longBlock.length > 2600);
+    const userPrompt = buildBlockTranslationUserPrompt([{ locator_id: "b_long", text: longBlock }]);
+    assert.ok(userPrompt.includes("https://example.org/tail-link"), "Prompt must not truncate blocks at 2400 chars");
+
+    // 5. Cold markdown_v1 formatted block (with links/table) skips guaranteed-miss legacy v1 R2 GET (1 GET, not 2!)
+    const baseBucket = createInMemoryR2Bucket();
+    const readKeys = [];
+    const trackedBucket = {
+      ...baseBucket,
+      async get(key) {
+        readKeys.push(key);
+        return baseBucket.get(key);
+      },
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "t_tbl", translated_text: validTable }],
+      });
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Table Cache Check",
+          blocks: [{ locator_id: "t_tbl", text: srcTable }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: trackedBucket,
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.blocks[0].translated_text, validTable);
+      assert.equal(
+        readKeys.length,
+        1,
+        `Formatted markdown_v1 block must skip guaranteed-miss v1 R2 GET (saw ${JSON.stringify(readKeys)})`
+      );
+      assert.ok(readKeys[0].startsWith("cache/translations/v2/"));
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

@@ -59,11 +59,26 @@ public enum PodcastArtworkCache {
     }
 }
 
+/// Reactive revision broadcaster notifying mounted `AuthorPortraitAvatarView`s when
+/// bounded read-only batch hydration resolves verified writer portraits.
+@Observable
+@MainActor
+public final class AuthorAvatarRegistryObserver {
+    public static let shared = AuthorAvatarRegistryObserver()
+    public private(set) var revision: Int = 0
+
+    private init() {}
+
+    public func notifyUpdated() {
+        revision &+= 1
+    }
+}
+
 /// Persists per-item / per-author avatar URLs (e.g. Author Registry portraits & X profile photos)
-/// scoped by `author_id` and composite `(domain, authorName)` keys without colliding across
-/// shared-hosting domains or multi-author publications.
+/// scoped strictly by `author_id` and composite `(domain, authorName)` keys with positive/negative
+/// TTL caching and zero cross-author collisions across shared-hosting or multi-author publications.
 public enum AuthorAvatarCache {
-    private static let sharedStore = AuthorAvatarCacheStore(
+    public static let sharedStore = AuthorAvatarCacheStore(
         storageKey: AuthorAvatarCacheStore.defaultStorageKey,
         maxEntries: 300
     )
@@ -77,6 +92,49 @@ public enum AuthorAvatarCache {
     ) {
         sharedStore.store(
             url: url,
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
+        Task { @MainActor in
+            AuthorAvatarRegistryObserver.shared.notifyUpdated()
+        }
+    }
+
+    public static func recordMissing(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil
+    ) {
+        sharedStore.recordMissing(
+            authorID: authorID,
+            authorName: authorName,
+            domain: domain
+        )
+    }
+
+    public static func invalidate(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil,
+        itemID: String = ""
+    ) {
+        sharedStore.invalidate(
+            authorID: authorID,
+            authorName: authorName,
+            domain: domain,
+            itemID: itemID
+        )
+    }
+
+    public static func status(
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) -> AuthorAvatarLookupStatus {
+        sharedStore.status(
             authorID: authorID,
             itemID: itemID,
             authorName: authorName,
@@ -100,6 +158,9 @@ public enum AuthorAvatarCache {
 
     public static func clearMemoryCache() {
         sharedStore.clear()
+        Task { @MainActor in
+            AuthorAvatarRegistryObserver.shared.notifyUpdated()
+        }
     }
 }
 
@@ -215,38 +276,12 @@ public struct SourceFaviconView: View {
         return nil
     }
 
-    private var resolvedPersonalPortraitURL: URL? {
-        guard !preferSiteIconOnly else { return nil }
-        guard artworkURL == nil else { return nil }
-        guard bundledBrandAssetName == nil else { return nil }
-        if !cleanDomain.isEmpty,
-           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
-           seed.isPersonalSite,
-           let raw = seed.avatarURL,
-           let url = URL(string: raw) {
-            return url
-        }
-        let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedFallback.isEmpty {
-            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback, domain: cleanDomain) {
-                return cached
-            }
-            if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedFallback),
-               seed.isPersonalSite,
-               let raw = seed.avatarURL,
-               let url = URL(string: raw) {
-                return url
-            }
-        }
-        return nil
-    }
-
     private var effectiveArtworkURL: URL? {
-        artworkURL ?? resolvedPersonalPortraitURL
+        preferSiteIconOnly ? nil : artworkURL
     }
 
     private var effectiveIsCircular: Bool {
-        isCircular || resolvedPersonalPortraitURL != nil
+        isCircular && effectiveArtworkURL != nil
     }
 
     private var badgeShape: RoundedRectangle {
@@ -260,7 +295,17 @@ public struct SourceFaviconView: View {
     }
 
     private var strokeColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)
+        let ink: Color = colorScheme == .dark ? .white : .black
+        return ink.opacity(colorScheme == .dark ? 0.16 : 0.14)
+    }
+
+    @ViewBuilder
+    private var containerStrokeOverlay: some View {
+        if effectiveIsCircular {
+            Circle().strokeBorder(strokeColor, lineWidth: 0.75)
+        } else {
+            badgeShape.strokeBorder(strokeColor, lineWidth: 0.75)
+        }
     }
 
     public var body: some View {
@@ -275,7 +320,7 @@ public struct SourceFaviconView: View {
                             .scaledToFill()
                             .frame(width: size, height: size)
                             .clipShape(containerShape)
-                            .overlay(containerShape.stroke(strokeColor, lineWidth: 0.5))
+                            .overlay(containerStrokeOverlay)
                     },
                     placeholder: {
                         loadingSkeleton
@@ -300,7 +345,7 @@ public struct SourceFaviconView: View {
             .clipShape(badgeShape)
             .overlay(
                 badgeShape
-                    .stroke(strokeColor, lineWidth: 0.5)
+                    .strokeBorder(strokeColor, lineWidth: 0.75)
             )
     }
 
@@ -312,14 +357,9 @@ public struct SourceFaviconView: View {
                 .interpolation(.high)
                 .scaledToFill()
         } else if let r2IconURL = EditorialBrandMetadataCache.iconURL(for: cleanDomain) {
-            CachedRemoteImage(
+            TrimmedRemoteIconView(
                 url: r2IconURL,
-                content: { image in
-                    image
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                },
+                backdropColor: remoteFaviconBackground,
                 placeholder: { loadingSkeleton },
                 failure: { googleFaviconContent }
             )
@@ -331,14 +371,9 @@ public struct SourceFaviconView: View {
     @ViewBuilder
     private var googleFaviconContent: some View {
         if let faviconURL {
-            CachedRemoteImage(
+            TrimmedRemoteIconView(
                 url: faviconURL,
-                content: { image in
-                    image
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                },
+                backdropColor: remoteFaviconBackground,
                 placeholder: { loadingSkeleton },
                 failure: { fallbackGlobe }
             )
@@ -370,51 +405,327 @@ public struct SourceFaviconView: View {
     }
 }
 
-/// Canonical personal author avatar view used across Reader header and Author Detail screens.
+#if canImport(UIKit)
+private enum RemoteIconTrimCache {
+    struct ProcessedIcon: Sendable {
+        let image: UIImage
+        let hasAlphaTransparency: Bool
+    }
+
+    private struct CacheState: Sendable {
+        var entries: [String: ProcessedIcon] = [:]
+        var order: [String] = []
+    }
+
+    private static let maxCacheEntries = 256
+    private static let lock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
+
+    static func cachedIcon(for key: String) -> ProcessedIcon? {
+        lock.withLock { $0.entries[key] }
+    }
+
+    static func storeIcon(_ value: ProcessedIcon, for key: String) {
+        lock.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.order.count > maxCacheEntries {
+                    let evicted = state.order.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+            }
+            state.entries[key] = value
+        }
+    }
+
+    static nonisolated func trimTransparentMarginsAsync(_ image: UIImage) async -> ProcessedIcon {
+        trimTransparentMargins(image)
+    }
+
+    /// Inspects real RGBA alpha bounds and crops excess transparent margins (`< 86%` fill)
+    /// into a centered square so small favicons fill their container edge-to-edge.
+    static nonisolated func trimTransparentMargins(_ image: UIImage) -> ProcessedIcon {
+        guard let cgImage = image.cgImage,
+              cgImage.width >= 16,
+              cgImage.height >= 16 else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        var transparentCornerPixels = 0
+
+        for y in 0..<height {
+            let rowOffset = y * bytesPerRow
+            for x in 0..<width {
+                let alpha = pixels[rowOffset + x * 4 + 3]
+                if alpha >= 24 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                } else if (x < 2 || x >= width - 2) && (y < 2 || y >= height - 2) {
+                    transparentCornerPixels += 1
+                }
+            }
+        }
+
+        let hasAlpha = transparentCornerPixels >= 4
+        guard maxX >= minX, maxY >= minY else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+
+        let contentW = maxX - minX + 1
+        let contentH = maxY - minY + 1
+        let fillRatio = max(Double(contentW) / Double(width), Double(contentH) / Double(height))
+        guard fillRatio < 0.86, contentW >= 8, contentH >= 8 else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+
+        let side = max(contentW, contentH)
+        let centerX = (minX + maxX) / 2
+        let centerY = (minY + maxY) / 2
+        let cropX = max(0, min(width - side, centerX - side / 2))
+        let cropY = max(0, min(height - side, centerY - side / 2))
+        let cropW = min(side, width - cropX)
+        let cropH = min(side, height - cropY)
+        guard cropW >= 8, cropH >= 8,
+              let croppedCG = cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+        return ProcessedIcon(
+            image: UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation),
+            hasAlphaTransparency: hasAlpha
+        )
+    }
+}
+#endif
+
+/// Signal-driven remote icon renderer that trims excess transparent padding from downloaded
+/// favicons/R2 icons so emblems fill their rounded-square container cleanly edge-to-edge
+/// instead of floating small inside an empty dark border.
+private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
+    let url: URL
+    let backdropColor: Color
+    @ViewBuilder let placeholder: () -> Placeholder
+    @ViewBuilder let failure: () -> Failure
+
+    #if canImport(UIKit)
+    @State private var processed: RemoteIconTrimCache.ProcessedIcon?
+    @State private var didFail: Bool = false
+
+    init(
+        url: URL,
+        backdropColor: Color,
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder failure: @escaping () -> Failure
+    ) {
+        self.url = url
+        self.backdropColor = backdropColor
+        self.placeholder = placeholder
+        self.failure = failure
+        let key = url.absoluteString
+        if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+            self._processed = State(initialValue: cached)
+        } else {
+            self._processed = State(initialValue: nil)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let processed {
+                ZStack {
+                    if processed.hasAlphaTransparency {
+                        backdropColor
+                    }
+                    Image(uiImage: processed.image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                }
+            } else if didFail {
+                failure()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url) {
+            let key = url.absoluteString
+            if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+                processed = cached
+                didFail = false
+                return
+            }
+            processed = nil
+            didFail = false
+            guard let raw = await RemoteImageCache.shared.image(for: url, maxPixelSize: 256) else {
+                didFail = true
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let trimmed = await RemoteIconTrimCache.trimTransparentMarginsAsync(raw)
+            guard !Task.isCancelled else { return }
+            RemoteIconTrimCache.storeIcon(trimmed, for: key)
+            processed = trimmed
+            didFail = false
+        }
+    }
+    #else
+    var body: some View {
+        CachedRemoteImage(
+            url: url,
+            content: { image in
+                image
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+            },
+            placeholder: placeholder,
+            failure: failure
+        )
+    }
+    #endif
+}
+
+/// Class 1 (Writer) canonical personal author avatar view used across Discover Writers,
+/// Following, Search, Reader bylines, X embeds, and Author Detail screens.
 ///
-/// Priority:
-/// 1. Real verified author portrait (`avatarURL`)
-/// 2. If representing an individual writer on a multi-author publication (`theguardian.com`, `nytimes.com`, `x.com`, etc.),
-///    a clean editorial initials monogram (e.g. `HW`) — NEVER misrepresenting the newspaper's logo (`G`, `T`) as the author's face.
-/// 3. Otherwise (for a publication or single-author blog site), `SourceFaviconView`.
+/// Strict 4-Class Separation Contract (ADR-0012 & Issue #12):
+/// 1. Verified personal portrait (`avatarURL` -> canonical `author_id` / `(domain, name)` Registry V2 cache -> verified personal-site portrait).
+/// 2. Clean editorial initials monogram (e.g. `AL`, `DT`, `EK`, `JL`) — NEVER falling back to
+///    multi-author publisher logos (`BrandAtlantic`, `BrandNYT`, `BrandSubstack`, `BrandX`) or
+///    domain favicons for an individual writer.
+/// 3. ONLY when `isOrganization == true` (representing a publication/organization, NOT a human writer)
+///    may it fall back to `SourceFaviconView`.
 public struct AuthorPortraitAvatarView: View {
     public let authorName: String
     public let domain: String
     public let avatarURL: URL?
+    public let authorID: String?
     public let isPersonalSite: Bool
+    public let isOrganization: Bool
     public let size: CGFloat
     public let cornerRadius: CGFloat
+    public let isCircular: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
         authorName: String,
         domain: String,
-        avatarURL: URL?,
+        avatarURL: URL? = nil,
+        authorID: String? = nil,
         isPersonalSite: Bool = false,
+        isOrganization: Bool = false,
         size: CGFloat = 82,
-        cornerRadius: CGFloat = 22
+        cornerRadius: CGFloat = 22,
+        isCircular: Bool = false
     ) {
         self.authorName = authorName
         self.domain = domain
         self.avatarURL = avatarURL
+        self.authorID = authorID
         self.isPersonalSite = isPersonalSite
+        self.isOrganization = isOrganization
         self.size = size
         self.cornerRadius = cornerRadius
+        self.isCircular = isCircular
     }
 
     private var cleanDomain: String {
         AuthorIdentityMatcher.normalizedDomain(from: domain)
     }
 
-    /// Fail-closed signal: show personal monogram initials (never a newspaper/publication logo) whenever
-    /// `authorName` is an individual writer whose name does NOT match `cleanDomain` and the host is not
-    /// explicitly verified as a personal site — works for 100% of publications worldwide with zero domain lists.
+    private var effectiveAuthorID: String? {
+        if let explicit = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        let trimmedName = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDomain.isEmpty, !trimmedName.isEmpty, !isOrganization else { return nil }
+        return AuthorIdentityMatcher.deterministicAuthorID(domain: cleanDomain, authorName: trimmedName)
+    }
+
+    /// Resolves verified writer portrait strictly via canonical `author_id` / composite `(domain, authorName)` cache
+    /// or name-compatible personal-site seed — NEVER returning a publisher logo or multi-author favicon.
+    private var resolvedPortraitURL: URL? {
+        // Subscribe to batch hydration updates without per-cell network calls.
+        _ = AuthorAvatarRegistryObserver.shared.revision
+
+        if let avatarURL, !LiveWebArticleExtractor.isWrapperAppIconURL(avatarURL) {
+            return avatarURL
+        }
+        guard !isOrganization else { return nil }
+
+        let trimmedName = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cached = AuthorAvatarCache.url(
+            authorID: effectiveAuthorID,
+            itemID: "",
+            authorName: trimmedName,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain
+        ) {
+            return cached
+        }
+        if !cleanDomain.isEmpty,
+           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
+           seed.isPersonalSite,
+           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedName, candidate: seed.displayName),
+           let raw = seed.avatarURL,
+           let url = URL(string: raw) {
+            return url
+        }
+        return nil
+    }
+
     private var shouldUsePersonalMonogramFallback: Bool {
-        guard !isPersonalSite else { return false }
+        if isOrganization { return false }
         let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(".") else { return false }
-        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain)
+        guard !trimmed.isEmpty, !(trimmed.contains(".") && !trimmed.contains(" ")) else { return false }
+        if isPersonalSite { return true }
+        if AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain) {
+            return false
+        }
+        if let resolvedDomain = LiveWebArticleExtractor.canonicalPublisherDomain(forDisplayName: trimmed),
+           resolvedDomain == cleanDomain {
+            return false
+        }
+        if let cachedSiteName = EditorialBrandMetadataCache.siteName(for: cleanDomain),
+           cachedSiteName.caseInsensitiveCompare(trimmed) == .orderedSame {
+            return false
+        }
+        return true
+    }
+
+    private var shouldUsePublisherLogoFallback: Bool {
+        if isOrganization { return true }
+        let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || (trimmed.contains(".") && !trimmed.contains(" ")) { return true }
+        return !shouldUsePersonalMonogramFallback
+    }
+
+    private var avatarShape: AnyShape {
+        isCircular
+            ? AnyShape(Circle())
+            : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     private var monogramText: String {
@@ -434,49 +745,148 @@ public struct AuthorPortraitAvatarView: View {
     }
 
     private var monogramFont: Font {
-        size >= 64 ? .title.weight(.semibold) : .headline.weight(.semibold)
+        if size >= 64 {
+            return .title.weight(.semibold)
+        }
+        if size >= 36 {
+            return .headline.weight(.semibold)
+        }
+        if size >= 24 {
+            return .caption.weight(.semibold)
+        }
+        return .caption2.weight(.semibold)
+    }
+
+    private var avatarBorderColor: Color {
+        let ink: Color = colorScheme == .dark ? .white : .black
+        return ink.opacity(colorScheme == .dark ? 0.16 : 0.14)
+    }
+
+    private var prefersBundledPublicationAsset: Bool {
+        shouldUsePublisherLogoFallback && SourceFaviconView.hasBundledBrand(for: cleanDomain)
     }
 
     @ViewBuilder
     private var fallbackView: some View {
-        if shouldUsePersonalMonogramFallback {
+        if shouldUsePublisherLogoFallback {
+            SourceFaviconView(
+                domain: domain,
+                fallbackTitle: authorName,
+                size: size,
+                cornerRadius: isCircular ? size / 2 : cornerRadius,
+                preferSiteIconOnly: true
+            )
+        } else {
             ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                avatarShape
                     .fill(DesignTokens.Colors.groupedSurface)
                 Text(monogramText)
                     .font(monogramFont)
                     .fontDesign(.rounded)
-                    .foregroundStyle(.secondary)
-                    .minimumScaleFactor(0.6)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .minimumScaleFactor(0.55)
                     .lineLimit(1)
+                    .padding(.horizontal, max(2, size * 0.08))
             }
             .frame(width: size, height: size)
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                avatarShape
+                    .stroke(avatarBorderColor, lineWidth: DesignTokens.Border.hairline)
             )
-        } else {
-            SourceFaviconView(domain: domain, fallbackTitle: authorName, size: size, cornerRadius: cornerRadius)
+            .accessibilityHidden(true)
         }
     }
 
     public var body: some View {
         Group {
-            if let avatarURL {
-                FixedAspectImage(url: avatarURL, aspectRatio: 1, cornerRadius: cornerRadius) {
-                    fallbackView
-                } failure: {
-                    fallbackView
-                }
-                .frame(width: size, height: size)
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+            if let portraitURL = resolvedPortraitURL {
+                CachedRemoteImage(
+                    url: portraitURL,
+                    content: { image in
+                        image
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(avatarShape)
+                            .overlay(
+                                avatarShape
+                                    .stroke(avatarBorderColor, lineWidth: DesignTokens.Border.hairline)
+                            )
+                    },
+                    placeholder: {
+                        fallbackView
+                    },
+                    failure: {
+                        fallbackView
+                    }
                 )
             } else {
                 fallbackView
             }
         }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Class 3 (Newsletter) canonical badge view for email/forwarded/hosted newsletters.
+/// Renders the sender/newsletter brand icon with a subtle envelope indicator so Newsletters stay
+/// visually distinct from circular Writer portraits and Publisher/RSS feeds without polluting author caches.
+public struct NewsletterSenderBadgeView: View {
+    public let senderName: String
+    public let domain: String
+    public let iconURL: URL?
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+    public let showNewsletterIndicator: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        senderName: String,
+        domain: String,
+        iconURL: URL? = nil,
+        size: CGFloat = 44,
+        cornerRadius: CGFloat = 11,
+        showNewsletterIndicator: Bool = true
+    ) {
+        self.senderName = senderName
+        self.domain = domain
+        self.iconURL = iconURL
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.showNewsletterIndicator = showNewsletterIndicator
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            SourceFaviconView(
+                domain: domain,
+                fallbackTitle: senderName,
+                artworkURL: iconURL,
+                size: size,
+                cornerRadius: cornerRadius,
+                isCircular: false,
+                preferSiteIconOnly: iconURL == nil
+            )
+
+            if showNewsletterIndicator && size >= 34 {
+                Image(systemName: "envelope.fill")
+                    .font(.caption2.weight(.semibold))
+                    .imageScale(.small)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .frame(width: 18, height: 18)
+                    .background(DesignTokens.Colors.canvas(for: colorScheme), in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                    )
+                    .offset(x: 3, y: 3)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

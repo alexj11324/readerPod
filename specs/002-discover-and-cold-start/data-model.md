@@ -2,9 +2,11 @@
 
 **Feature**: `002-discover-and-cold-start` | **Date**: 2026-12-09 (Discover V2 Revision) | **Spec**: [spec.md](spec.md)
 
+**FR-019 refresh.** No schema change. The two-rail projection uses an additional `:personalized` suffix in the existing per-user, per-limit snapshot scope. Both summaries follow the same preference, dismissal and reset invalidations; neither is a source of authorization.
+
 > **2026-12-09 Discover V2 Schema Delta (`0004_discover_v2_jev_and_supply`)**:
-> - `DiscoverySource`: adds `source_category`, `license_status` (`verified_commercial|verified_public_feed|unverified|restricted`, default `unverified`), `license_evidence_url`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn`; `poll_interval_minutes` default raised to `1440` (24h).
-> - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `license_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy `embedding` and `UserPreference.interest_embedding` remain nullable for safe compatibility only (zero writes/reads in Discover V2).
+> - `DiscoverySource`: adds `source_category`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn` (no license metadata or license gate; activation is operational only); `poll_interval_minutes` default raised to `1440` (24h).
+> - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `rights_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy embedding vector runtime paths and schema columns are removed; Discover uses bounded SQL + persisted TypeSafe Jev decisions only.
 > - New Zone A / Governance tables: `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision` (persisted Jev classification/triage/composite score keyed by `(catalog_item, content_version, evidence_level, question_set_version)`), `ArticlePairRelation` (semantic dedup & directed related-value judgements), `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger` (7-day zero-background-AI & cost audit), `ProviderCallLedger`.
 
 > **2026-12-09 Author Registry V2 Schema Delta (`0005_author_registry_v2`, `ADR-0020`)**:
@@ -32,13 +34,13 @@ AuthorProfile (author_id PK, enrichment_layer, enrichment_status, article_count)
    └──< (0..N) AuthorEnrichmentJob (idempotency_key UNIQUE, status, layer_used, firecrawl_endpoints_used)
 
 [Zone B: User-Private Personalization & Feedback]
-User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, personalization_enabled)
+User (1) ──── (0..1) UserDiscoveryPreference (personalization_enabled)
   │
   ├──────────< (N) UserDiscoveryFeedback (not_interested: article | author | source | topic)
   └──────────< (N) EngagementEventDedup (unique user+article+event_type guard, Zone B internal only)
 ```
 
-## 2. Core Entities (PlanetScale for Postgres + `pgvector`)
+## 2. Core Entities (PlanetScale for Postgres bounded SQL indexes)
 
 ### `DiscoverySource` (PostgreSQL: `discovery_source` — Zone A, Django Admin Managed)
 | Field | Type | Constraints | Notes |
@@ -80,7 +82,6 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 | `is_dead_link` | `BOOLEAN` | Default `false`, INDEX | Set `true` by dead-link probe on 404/410/paywall conversion |
 | `is_suppressed` | `BOOLEAN` | Default `false`, INDEX | Manual Django Admin suppression switch |
 | `last_checked_at` | `TIMESTAMPTZ` | NULL | Last dead-link verification timestamp |
-| `embedding` | `vector(1536)` | NULL, HNSW/vectorscale INDEX | Optional semantic recall embedding (PlanetScale `pgvector`) |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
 **Zone A Integrity Invariant**: A database check / application guard enforces that `DiscoveryCatalogItem` can ONLY be created for `CanonicalArticle` rows where `visibility_zone = 'public'` and `access_state = 'public_full'`. If an article is later reclassified as `paywall_preview` or `fetch_failed`, `is_dead_link` / `is_suppressed` is immediately flipped to `true`.
@@ -137,7 +138,6 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 | `user_id` | `UUID` | PK, FK -> `User` | Strict tenant boundary |
 | `personalization_enabled` | `BOOLEAN` | Default `true` | Instant disable switch |
 | `preferred_topics` | `JSONB` | Default `[]` | Explicit user-selected topic slugs |
-| `interest_embedding` | `vector(1536)` | NULL | Centroid of recent valid reads/favorites (cleared on reset) |
 | `last_reset_at` | `TIMESTAMPTZ` | NULL | Signals prior to this timestamp are ignored for personalization |
 | `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
@@ -196,7 +196,7 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 | `identity_conflict` | `BOOLEAN` | Default `false`, INDEX | `true` when same-name cross-domain ambiguity cannot be resolved safely (fail-closed) |
 | `enrichment_layer` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `rsshub` \| `native_rss` \| `firecrawl_cloud` \| `hybrid` \| `registry_cache` |
 | `enrichment_status` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `completed` \| `partial` \| `stale_refreshing` \| `failed` |
-| `last_enriched_at` | `TIMESTAMPTZ` | NULL | **V2 (`0005`)**: Drives 24h Stale-While-Revalidate freshness window |
+| `last_enriched_at` | `TIMESTAMPTZ` | NULL | **V2 (`0005`)**: Records last enrichment; age does not authorize re-enrichment of a complete author |
 | `article_count` | `INTEGER` | Default `0` | **V2 (`0005`)**: Denormalized count of deduplicated `AuthorArticle` rows |
 | `verified_at` | `TIMESTAMPTZ` | NULL | |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
@@ -267,14 +267,19 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 - Key: `discover:cold_start:v1:<lang_or_orig>` (TTL: 5 minutes) — caches the non-personalized cold-start `Top Picks`, `Trending`, and `Timeless Classics` section payloads so anonymous and first-launch users get sub-100ms edge responses without waking Django Containers unnecessarily.
 
 ### Cloudflare R2 Author Registry Index & Avatar Mirror/CDN (Zone A, `ADR-0020`)
-- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness window and Stale-While-Revalidate (`stale_while_revalidate: true`).
+- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness classification, not age-triggered enrichment. Detail and resolve keep the `stale_while_revalidate` field false on cached responses, even when the HTTP cache policy is `STALE`. The read-only batch response retains its existing age-derived bit. A direct read of a failed cold-start stub (`source=cold_start_zero_verification`) may queue a non-forced repair only after the freshness window, at most once per 24-hour dedup window, independent of the article URL through which the profile was found. Registry articles carry canonical `content_kind` (`article|book|podcast|newsletter|x_article|video`); textual bibliography targets count only `article`, `newsletter`, and verified long-form `x_article` entries.
 - `authors/by-key/<domain>::<normalized_name>.json` — Composite writer index record guaranteeing strict multi-author isolation (never keyed by bare domain for multi-author publications).
 - `authors/avatars/<sha256>.<ext>` — R2-mirrored author portraits (permitted licenses only per `ADR-0012`, image magic-byte & `Content-Type` validated, `<= 2 MB` size cap), served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
+
+### Substack feed retention (Issue #12)
+
+The current public RSS response is a rolling input window. The existing `AuthorArticle` key and canonical catalog URL remain the deduplication keys. Missing entries in a later response do not imply deletion. Preserve previously stored articles and their attribution even when their original source was a historical archive. A legacy Substack cursor in `next_archive_urls` carries no authority to resume remote acquisition. Ignore it when deciding whether more work is available, without discarding unrelated source cursors or the verified RSS URL.
 
 ### Cloudflare Queue (`IMPORT_QUEUE`) Async Enrichment Message
 - Discriminator: `kind: "author_enrich"`
 - Schema: `{ "kind": "author_enrich", "author_id"?: UUID, "author_name": string, "domain": string, "article_url"?: string, "profile_url"?: string, "force_refresh"?: boolean, "idempotency_key": string, "enqueued_at": ISO8601 }`
-- Scope invariant: Strictly resolves author metadata, avatar mirror, identities, and bibliography via Layer 1 (`RSSHub / Native RSS`) -> Layer 2 (`Firecrawl Cloud`) -> Layer 3 (`R2 + Django POST /v1/authors/upsert`) + optional Jev `is_same_person` disambiguation. Zero translation, summary, TTS, STT, or embedding calls.
+- For Substack bibliography updates, use native RSS and the persistent registry only. Previously queued jobs must honor the current acquisition rules.
+- Scope invariant for other sources: Strictly resolves author metadata, avatar mirror, identities, and bibliography via Layer 1 (`RSSHub / Native RSS`) -> Layer 2 (`Firecrawl Cloud`) -> Layer 3 (`R2 + Django POST /v1/authors/upsert`) + optional Jev `is_same_person` disambiguation. Zero translation, summary, TTS, STT, or embedding calls.
 
 ### Local iOS/iPadOS `GRDB.swift` Snapshot & Author Directory Schema
 - `local_discover_sections` (`section_key` PK, `position`, `title`, `subtitle`, `layout`, `fetched_at`)
@@ -287,11 +292,43 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 Section              | Personalized Source (when enabled + history)         | Cold-Start / Fallback (Honest Labels)
 ---------------------+------------------------------------------------------+-----------------------------------------------
 top_picks            | Active EditorialPick (section='top_picks')           | Same ("Editorial Pick")
-for_you              | pgvector + topic/author affinity + diversity cap     | Omitted if anonymous/disabled; or explicit preferred_topics
-because_you_read     | pgvector nearest neighbors to recent anchor article  | Omitted if no eligible anchor article
+for_you              | bounded SQL + Jev/topic/author affinity + diversity cap     | Omitted if anonymous/disabled; or explicit preferred_topics
+because_you_read     | bounded SQL + persisted Jev relatedness to recent anchor article  | Omitted if no eligible anchor article
 trending             | PlatformEngagementSignal (meets_min_threshold=true)  | ExternalTrendSignal ("External Trending: HN") or EditorialPick
 favorite_authors     | Recent Zone A articles from followed/read authors    | Omitted if user has no followed/read authors
 timeless_classics    | EditorialPick (section='timeless_classics') + flags  | Same ("Timeless Classic")
 ```
 - **Diversity Cap**: Within any single carousel (default 10–12 cards), at most 2 cards (<= 25%) may come from the same `source_domain` or author.
 - **Suppression Rule**: Any card matching `UserDiscoveryFeedback` (`article`, `author`, `source`, or `topic`), `is_dead_link = true`, or `is_suppressed = true` is filtered out before response assembly.
+
+### Recovery spend records (#11)
+
+The public catalog retains the classifier version, timestamp, normalized evidence digest and answers. An R2 object under `ops/firecrawl-recovery/v1/recent/<url-digest>` holds the last attempt time. A conditional write prevents repeated attempts for seven days, even across UTC midnight. Daily reservations remain keyed by UTC day and shared across all aliases. Only public bodies with valid publisher access proof may enter the existing reading cache. No new database columns.
+
+### FR-020 · Cycle state
+
+A UTC day identifies one daily cycle. Durable selection holds bounded public catalog records, independent source identity, acquisition lane and continuation. URL digests join free and recovery outcomes to the shared reservation ledger. An approved reading projection stores public metadata only. Article Markdown stays in the existing expiring public cache. Catalog history is read under Worker authentication and never changes ownership of existing records. No schema migration.
+
+For author arrivals use existing source, identity, author article and catalog relationships. Append validated new metadata through the existing registry. The private R2 daily feed plan, per-feed receipt and reusable validators are independent of the serving projection.
+
+Only the priority and archive fields in acquisition progress are continuation tokens. The recent count remains in daily scan receipts. The server orders the recent window by descending discovered_at, descending published_at and ascending catalog ID. Per-day frozen selections remain replayable.
+
+The author intake stores a host digest and an absolute retry-until time when the publisher responds with HTTP 429. It keeps that state separate from acknowledged per-feed validators. A skipped feed records origin_cooldown and leaves the article ledger unchanged.
+
+Truncation is a transient property of the bounded transport. It neither creates a new record nor changes stored dates. Persist a feed validator only when the bounded document parses and existing ingestion checks acknowledge it. Keep daily receipts and the previously published snapshot unchanged on a failed parse.
+
+Editorial seed and author-bibliography source rows remain durable catalog provenance. The publishing directory does not convert a placeholder URL into an RSS adapter. Real inactive or withdrawn feeds remain visible to the internal lifecycle check.
+
+### D11 · Recent review
+
+An optional recent_limited_origins array in the private immutable selection and report lists at most 50 exact www-normalized origins. Old selections without it use the initial five-distinct-URL threshold. Existing progress, article rows, history continuation and client projections stay unchanged.
+
+### D12–D13 · Reading evidence and source restrictions
+
+Keep the existing title, summary, source, Jev version, answers and evidence hash together. A free receipt may record editorial_skip without an origin request. It is not an availability observation. A compact positive set of normalized custom RSS-only hosts in R2 complements curated source classifications and the existing publisher and author identities. Never put article text, credentials or user data in this policy. An optional is_substack signal in the private author append request may only tighten the existing attribution and path rules.
+
+D15. The optional internal feed_trailing_slash hint records the publisher’s own HTTPS permalink representation. Missing means use the canonical URL as before. Never persist arbitrary request targets, raw tracking strings or URL aliases in a public card or a charge receipt. No change to PostgreSQL, IDs or URL hashes.
+
+## Joined reading lifecycle
+
+A selection is not an eligibility catalog. The held reviewer requires durable intake and sweep cursors, atomic receipts, stable work identity, current-policy identity and an expiring decision. Personal exclusions are a private intersection. A null UserSignal.published_body_verified cannot establish that a metadata-only article was readable. Verified visits are in Spec 006, not an analytics timestamp.

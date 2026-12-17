@@ -6,6 +6,10 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 **Input**: Design documents from `/specs/002-discover-and-cold-start/` and accepted ADRs `0001`–`0006`, `ADR-0011`, `ADR-0014`
 
+**FR-019 refresh.** R1: narrow only the authenticated hybrid forwarding path. R2: bound and reuse personalized candidate work without loading bodies. R3: remove duplicate author index writes from batch reads. R4: exercise parity, query shape, isolation, fallback and offline timing per verification plan.
+
+**#405 publication retirement.** Verify raw-only input returns unavailable and the cron tick only captures/enqueues, then verify ordinary release publishes validated output through the existing writer, including previously eligible historical works. Keep unrelated ranking and account behavior intact.
+
 > **2026-12-09 Discover V2 Task Alignment**: Superseded tasks (`T006` embedding generator, `pgvector` HNSW dependency, Google Ranking API, Discover background AI pre-warming) are replaced by Phase V2 tasks below.
 
 ## Phase V2: 2026-12-09 Discover V2 Implementation (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`)
@@ -14,11 +18,13 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [x] V2-002 Update conflicting ADRs (`ADR-0011`, `ADR-0014`, `docs/adr/README.md`) and Specs (`002`, `003`, `005`) to 2026-12-09 Discover V2 contract
 - [ ] V2-003 Disable Discover background AI pre-warming across `infra/workers/discover-prewarm.ts`, `infra/workers/index.ts`, and `infra/wrangler.jsonc` (once-per-24h Discover Cron, safe legacy queue drain, `POST /v1/ops/discover/prewarm` -> 410, paid search disabled by default)
 - [ ] V2-004 Implement server-side free FxTwitter X Article/Post extraction + free-first extraction waterfall (`dom_readability` → `firecrawl_local` → `cf_browser_run`, paid cloud disabled by default) in `infra/workers/extract.ts` and `backend/apps/extraction/service.py`
-- [ ] V2-005 Upgrade `infra/workers/discover.ts` to 24h TTL, full qualified catalog retention, expanded free-first sources (Kagi Small Web, HN, Lobsters, Techmeme, Longreads, AL Daily, Apple Podcasts Top Episodes; XWorkMind disabled), honest `published_at`/`summary`, and remove Google Ranking API dependency (`infra/workers/jev.ts` optional Jev adapter)
+- [ ] V2-005 Upgrade `infra/workers/discover.ts` to 24h TTL, full qualified catalog retention, expanded free-first sources (Kagi Small Web, HN, Lobsters, Techmeme, Longreads, AL Daily, Apple Podcasts Top Episodes; XWorkMind enabled with zero license metadata/gates), honest `published_at`/`summary`, and remove Google Ranking API dependency (`infra/workers/jev.ts` optional Jev adapter)
 - [ ] V2-006 Add incremental Django migration `0004_discover_v2_jev_and_supply` (`DiscoverySource` licensing/24h fields, `CatalogItem` nullable `published_at`/`quality_score`/podcast/rights/triage fields, `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision`, `ArticlePairRelation`, `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger`, `ProviderCallLedger`)
 - [ ] V2-007 Implement TypeSafe Jev System One engine (`backend/apps/discovery/jev/client.py`, `questions.py`, `scoring.py`) with `$5/mo` hard budget cap, 429 `Retry-After` backoff, privacy guard, truth-table triage, composite scoring, semantic dedup, and selective rerank
 - [ ] V2-008 Implement free-first daily supply pipeline (`backend/apps/discovery/supply.py`), bounded SQL recall (`backend/apps/discovery/service.py`), snapshot caching, and offline eval + 7-day zero-background-AI verification gate (`backend/apps/discovery/evals.py`, `scripts/discover-v2-gate.sh`)
 - [ ] V2-009 Verify iOS client DTO compatibility (`published_at: null`, empty `summary`, `content_kind`, zero background AI on save/open/refresh/sync) and run all architecture/contract/test gates
+- [ ] V2-010 Implement managed PlanetScale TIN BM25 long-term catalog recall (`backend/apps/discovery/migrations/0009_catalog_tin_bm25.py`, `backend/apps/discovery/service.py`) merged with SQL channels for `For You` / `Because You Read`, including deterministic fallback tests, hybrid Edge/PostgreSQL serving continuity, durable canonical URL signal replication, stable client card identity, and post-deploy live TIN verification
+- [x] V2-011 Upsert approved author/media bibliography metadata into the authoritative PostgreSQL catalog with canonical-URL dedupe, merged multi-author attribution, provenance evidence, bounded independent author-backfill source channel excluded from the 420–700 recommendation budget, and an idempotent migration for existing `AuthorArticle` rows
 **Prerequisites**: `spec.md`, `plan.md`, `data-model.md`, `contracts/discover-api.yaml`, and `001-article-import-and-library` canonical article & `Queue` contracts
 
 ## Format: `[ID] [P?] [Story] Description`
@@ -70,7 +76,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 ## Phase 4: User Story 4 — Explainable Personalization, "Not Interested" & Reset Controls (Priority: P2)
 
 ### Tests for User Story 4
-- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying diversity caps <= 25%, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
+- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying final publisher exposure per ADR-0299, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
 
 ### Implementation for User Story 4
 - [ ] T012 [US4] Implement section assembly & explainable reranker (`Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, `Timeless Classics`) combining topic/author affinity, PlanetScale `pgvector` semantic recall, freshness decay, domain diversity caps, and truthful `RecommendationReason` generation in `backend/apps/discovery/ranking.py`
@@ -100,3 +106,103 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [ ] T019 Verify zero-user cold start, real RSS + HN ingestion, `"Not Interested"` suppression, personalization reset, and offline Discover snapshot on real iPhone & iPad simulators/devices; record baseline freshness, domain diversity, and p50/p95 feed latency (`SC-005`)
 - [ ] T020 Verify accessibility (Dynamic Type, VoiceOver carousel navigation, Dark/Light themes, Reduce Motion) and PostHog telemetry events (`SC-006`)
 - [ ] T021 Run `/speckit-converge` to verify zero spec-to-implementation drift before opening feature PR
+
+## Issue #12 — Substack RSS updates (FR-014)
+
+- [x] T022 [US2] Record the RSS acquisition boundary, retention rules and source-specific acceptance criteria in the specification, implementation plan and data model.
+- [x] T023 [US2] Use the current RSS window for hosted and verified custom-domain publications. Preserve authorship checks, canonical deduplication and stored history across refreshes.
+- [x] T024 [US2] Block historical discovery, pagination, secondary fallback and new archive continuations for Substack. Check previously queued jobs and stored cursors, including mixed-source records and redelivery.
+- [ ] T025 [US2] Verify feed rotation, duplicate delivery, failure recovery, retained local pages and independent progress for other sources. Record results using the [verification plan](verification-plan.md).
+
+### Operator refresh (#12)
+
+- [x] Add discover_free_refresh consumer, isolated snapshot, selective catalog sync and regression tests.
+
+- [x] Verify Jev-only refresh and incremental public author decisions.
+
+- [x] Verify full public registry replay and bulk insert semantics.
+
+- [x] Align Jev topics and keep legacy interests usable.
+- [x] Verify public-only metadata enrichment and replay.
+
+- [x] Probe the 33 publisher candidates and additional sections with the live feed parser.
+- [x] Verify daily registration, domain and date filtering, bounded refresh, and selective sync.
+
+- [x] Verify alias resolution and bounded background read timeouts under #11.
+
+- [x] Check selective retry, invalid parent rejection and failed-only reports.
+
+- [x] Verify live index links, publisher binding, freshness, no destination fetch, scope isolation, fallback and sync.
+
+### Public reading before recommendation (#11)
+
+Prepare public bodies, verify production counts, then enforce on feed, section and related responses and reuse verified bodies on open.
+
+### Serving verified reading (#11)
+
+Apply identical eligibility to anonymous, personalized and related responses, including both cards and items.
+
+### Operator public article recovery (#11)
+
+- [x] Verify explicit BYOK credit checks and failover with a bounded, provider-specific list.
+- [x] Enforce operator-only recovery, atomic limits, source checks and public HTML verification.
+- [x] Isolate automatic author and brand calls. Validate with local controls and a read-only production credit query.
+
+### Source retirement across runtimes (#11)
+
+Check anonymous Worker outcomes, retire failed endpoints and align Django source seeding and regression tests.
+
+### Illustrated public articles (#11)
+- [x] Share optimizer image identity across the extractor and Markdown converter.
+- [x] Reconcile retained figure captions against public word count declarations. Test duplicate, alt-only, truncated, short and restricted negatives.
+
+### Jev before Firecrawl (#11)
+
+- [x] T026 Retain public index descriptions and bind Jev reuse to the classified input in the Worker.
+- [x] T027 Verify value before spending and provide a zero-cost shortlist. Bound repeat attempts by URL across days and gateway aliases.
+- [x] T028 Check marked original pages anonymously and separate their display authorization from assessment.
+- [x] T029 Replay admission, access and budget cases against the packaged Worker and document deployment checks.
+
+### FR-020
+- [x] D1 Add the internal public history page and eligibility checks, including exclusion tests.
+- [x] D2 Integrate daily collection, resumable free reading and source validation.
+- [x] D3 Share daily and rolling reservations, rank recovery and survive duplicate processing.
+- [x] D4 Publish verified passing content across recommendation routes and exercise the packaged Worker.
+
+- [x] D5 Poll eligible public author feeds with conditional requests, append only recent verified arrivals, test withdrawals, shared-site attribution, duplicate delivery and Substack RSS limits.
+- [x] D6 Persist new supplemental classifications through conditional catalog feedback and validate independent release on a transient write failure.
+
+- [x] D7 [US2] Order recent author review by arrival, isolate historical continuation and verify Rising freshness during migration, replay and ordinary publication.
+
+- [x] D8 [US2] Pace shared author feeds across intake and honor rate-limit deadlines across consumers.
+
+- [x] D9 [US2] Share bounded scheduled feed reads, test complete-entry recovery, UTF-8 boundaries, invalid responses and incremental acknowledgment.
+
+- [x] D10 [US2] Derive source eligibility in one place and validate the canonical feed representation. Verify both directory routes and real RSS metadata without replaying production.
+
+- [x] D11 [US2] Reallocate recent review slots after uniform origin denial, restore automatically, and test the bounded recent selection with shared-host aliases.
+
+- [x] D12 [US2] Keep Jev inputs stable across asynchronous enrichment and replication, apply the decision before fetching and preserve independent final checks.
+
+- [x] D13 [US2] Share trusted channel detection, preserve RSS-only provenance and apply the same policy at scheduled intake, metadata, reading, recovery and publication.
+
+- [x] D14 [US2] Guard author ownership before snapshot writes, record deterministic refusals, and verify that incremental RSS works survive stale reconciliation.
+
+- [x] D15 [US2] Preserve first-party feed permalinks and validate exact public publisher aliases without altering stored identity. Verify the bounded redirects, free and paid paths, and released body keys.
+
+The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.
+
+## Joined reading lifecycle
+
+- [x] Define the joined acceptance contract and add deterministic offline regression cases.
+- [ ] Validate durable eligibility, observed refresh latency, matched deployment/rollback, PostgreSQL and native interoperability; do not publish from shadow.
+
+## Exact daily source intake readback (#298)
+
+- [x] Add read-only command, shared settlement digest, and PostgreSQL-backed test cases.
+- [ ] Run matched Linux PostgreSQL acceptance and verify a naturally completed receipt after normal protected release. Do not replay intake.
+
+## #299: final publisher exposure
+
+- [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
+- [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.

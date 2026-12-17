@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { parseMarkdownToCanonicalDocument } from "../markdown-content.ts";
 import {
   NEWSLETTER_CONTENT_FORMAT,
   NEWSLETTER_PARSER_VERSION,
@@ -188,6 +189,28 @@ describe("Canonical Newsletter MIME & Semantic Parser (Content G — Issue #38, 
       assert.equal(gmailDoc.html_content.includes("track.example.com/open"), false);
       assert.equal(gmailDoc.hero_image_url, "https://cdn.example.com/charts/q4-growth.png");
       assert.equal(gmailDoc.estimated_read_minutes, 1);
+
+      // Issue #33/#38 round-trip parity lock: reparsing `markdown_body` via canonical markdown-it
+      // MUST match `blocks[]` 100% on count, block_type, media_ref, and deterministic locator_id!
+      assert.equal(gmailDoc.markdown_body.includes("SENTINEL"), false, "Internal H1 sentinel must never leak");
+      assert.equal(gmailDoc.snippet.includes("SENTINEL"), false, "Internal H1 sentinel must never leak into snippet");
+      assert.equal(gmailDoc.blocks.length, 6, "Expected exact 6 blocks (no leaked sentinel block)");
+      assert.equal(gmailDoc.blocks[0].block_type, "heading");
+      assert.equal(gmailDoc.blocks[0].plain_text, "Morning Markets & AI Digest");
+      const reparsed = parseMarkdownToCanonicalDocument(gmailDoc.markdown_body);
+      assert.equal(reparsed.blocks.length, gmailDoc.blocks.length);
+      assert.deepEqual(
+        reparsed.blocks.map((b) => ({
+          block_type: b.block_type,
+          locator_id: b.locator_id,
+          media_ref: b.media_ref,
+        })),
+        gmailDoc.blocks.map((b) => ({
+          block_type: b.block_type,
+          locator_id: b.locator_id,
+          media_ref: b.media_ref,
+        }))
+      );
       assert.equal(fetchCalls, 0);
     } finally {
       globalThis.fetch = originalFetch;
@@ -420,6 +443,43 @@ describe("Canonical Newsletter MIME & Semantic Parser (Content G — Issue #38, 
     assert.equal(
       countVisibleNewsletterWords([{ block_type: "paragraph", plain_text: "Hello world https://example.com/a/b/c?x=1&y=2" }]),
       2
+    );
+  });
+
+  it("strips bare layout-table <td> unsubscribe noise, preserves leading <h1> with zero sentinel leak, and keeps boundary <hr> parity", async () => {
+    const htmlWithTableNoiseAndHr = `
+      <hr />
+      <h1>Weekly Systems Note</h1>
+      <p>Careful engineering eliminates silent drops.</p>
+      <table><tr><td>Click here to unsubscribe from this newsletter</td></tr></table>
+      <hr />
+    `;
+    const doc = await normalizeNewsletterDocument({
+      id: "edge_parity_1",
+      threadId: null,
+      title: "Weekly Systems Note",
+      senderName: "Systems",
+      senderEmail: "sys@example.com",
+      listId: null,
+      receivedAt: "2026-12-10T09:00:00.000Z",
+      html: htmlWithTableNoiseAndHr,
+      plain: "",
+      source: "gmail",
+    });
+
+    assert.equal(doc.markdown_body.includes("SENTINEL"), false);
+    assert.equal(doc.snippet.includes("SENTINEL"), false);
+    assert.equal(doc.markdown_body.toLowerCase().includes("unsubscribe"), false);
+    assert.equal(doc.blocks.length, 2);
+    assert.equal(doc.blocks[0].block_type, "heading");
+    assert.equal(doc.blocks[0].level, 1);
+    assert.equal(doc.blocks[0].plain_text, "Weekly Systems Note");
+    assert.equal(doc.blocks[1].block_type, "paragraph");
+
+    const reparsed = parseMarkdownToCanonicalDocument(doc.markdown_body);
+    assert.deepEqual(
+      reparsed.blocks.map((b) => b.locator_id),
+      doc.blocks.map((b) => b.locator_id)
     );
   });
 });

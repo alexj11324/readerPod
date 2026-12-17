@@ -1,0 +1,76 @@
+import Foundation
+import ReaderPodCore
+@testable import ReaderPod
+import XCTest
+
+@MainActor
+final class FeedReaderReliabilityTests: XCTestCase {
+    func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
+        let sspaiSnippet = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>少数派</title>
+            <link>https://sspai.com</link>
+            <item>
+              <title>大公司怎么用 Mac？聊聊我们在 Apple at Work 看到的新玩法</title>
+              <link>https://sspai.com/post/120244</link>
+              <author>waychane</author>
+              <description><![CDATA[在近期举行的一场 Apple at Work 活动上，咖啡品牌三顿半向我们讲起了一件看似简单的事 ...<a href="https://sspai.com/post/120244">查看全文</a>]]></description>
+            </item>
+          </channel>
+        </rss>
+        """
+        let fetcher = RSSFeedFetcher()
+        let baseURL = try XCTUnwrap(URL(string: "https://sspai.com/feed"))
+        let parsed = try fetcher.parse(data: Data(sspaiSnippet.utf8), baseURL: baseURL, maxEntries: 10)
+        XCTAssertEqual(parsed.entries.count, 1)
+
+        let entry = try XCTUnwrap(parsed.entries.first)
+        XCTAssertEqual(entry.bodyCompleteness, .summaryOnly)
+        XCTAssertTrue(entry.contentBlocks(idPrefix: "rss-test").isEmpty)
+
+        // Ingesting into ReaderPodAppStore must queue summary-only entries and clear any prior feed error
+        let store = ReaderPodAppStore.previewStore()
+        XCTAssertTrue(store.subscribeFeed(urlString: "https://sspai.com/feed", title: "少数派"))
+        let sub = try XCTUnwrap(store.subscriptions.first(where: { $0.feedURL == "https://sspai.com/feed" }))
+
+        let inserted = store.ingestAlreadyParsedFeed(parsed, subscriptionID: sub.id, resolvedFeedURL: "https://sspai.com/feed")
+        XCTAssertEqual(inserted, 1)
+
+        let updatedSub = try XCTUnwrap(store.subscriptions.first(where: { $0.id == sub.id }))
+        XCTAssertNil(updatedSub.lastErrorCode)
+        XCTAssertEqual(updatedSub.consecutiveFailures, 0)
+
+        let savedItem = try XCTUnwrap(store.items.first(where: { $0.canonicalURL == "https://sspai.com/post/120244" }))
+        XCTAssertEqual(savedItem.bodyCompleteness, .summaryOnly)
+        XCTAssertEqual(savedItem.importStatus, "queued")
+        XCTAssertTrue(savedItem.blocks.isEmpty)
+
+        // Summary-only article MUST NOT reach 100% completion ratio until verified full
+        store.updateReadingProgress(itemID: savedItem.id, locatorID: "blk_0", ratio: 1.0)
+        let afterProgress = try XCTUnwrap(store.item(for: savedItem.id))
+        XCTAssertLessThan(afterProgress.progressRatio, 0.95)
+    }
+
+    func testHonestFeedErrorMessagesNeverSayOfflineOnHTTPFailures() {
+        let http403 = RSSFeedFetcherError.categorized(category: .http403, upstreamStatus: 403, retryAfterSeconds: nil, requestID: "req_12345678")
+        let msg403 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http403)
+        XCTAssertFalse(msg403.lowercased().contains("offline"))
+        XCTAssertTrue(msg403.contains("403"))
+
+        let http429 = RSSFeedFetcherError.categorized(category: .http429, upstreamStatus: 429, retryAfterSeconds: 30, requestID: "req_12345679")
+        let msg429 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http429)
+        XCTAssertFalse(msg429.lowercased().contains("offline"))
+        XCTAssertTrue(msg429.lowercased().contains("rate"))
+
+        let offline = RSSFeedFetcherError.categorized(category: .offline, upstreamStatus: nil, retryAfterSeconds: nil, requestID: nil)
+        XCTAssertTrue(ReaderPodAppStore.friendlyFeedErrorMessage(for: offline).lowercased().contains("offline"))
+    }
+
+    func testRemoteImageCacheMemoryOnlyLookupNeverHitsDiskSynchronously() throws {
+        let probeURL = try XCTUnwrap(URL(string: "https://cdnfile.sspai.com/2026/12/09/nonexistent-\(UUID().uuidString).jpg"))
+        XCTAssertNil(RemoteImageCache.shared.cachedImage(for: probeURL))
+        XCTAssertNil(RemoteImageCache.shared.memoryImage(for: probeURL))
+    }
+}

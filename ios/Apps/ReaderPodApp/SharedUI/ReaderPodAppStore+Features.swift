@@ -329,6 +329,7 @@ public extension ReaderPodAppStore {
             if existing.authorAvatarURL == nil { existing.authorAvatarURL = card.authorAvatarURL }
             return existing
         }
+        let isVerifiedFullCard = card.bodyCompleteness == .full && !card.blocks.isEmpty
         return LibraryItemViewModel(
             id: "preview-\(card.id)",
             articleID: card.articleID,
@@ -344,19 +345,22 @@ public extension ReaderPodAppStore {
             isFavorite: false,
             tags: card.topics,
             note: "",
-            accessState: .publicFull,
+            accessState: isVerifiedFullCard ? .publicFull : .partialExtraction,
             fallbackReason: nil,
-            importStatus: card.blocks.isEmpty ? "queued" : "ready",
+            importStatus: isVerifiedFullCard ? "ready" : "queued",
             estimatedMinutes: max(1, card.readingTimeMinutes),
             publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: card.blocks,
+            blocks: isVerifiedFullCard ? card.blocks : [],
             transcriptMetadata: nil,
             transcriptSegments: [],
             authorID: card.primaryAuthorID,
-            authorAvatarURL: card.authorAvatarURL
+            authorAvatarURL: card.authorAvatarURL,
+            savedVia: card.id.hasPrefix("feed-") ? .rss : .manual,
+            bodyCompleteness: card.bodyCompleteness,
+            contentVersion: card.contentVersion
         )
     }
 
@@ -419,7 +423,10 @@ public extension ReaderPodAppStore {
             transcriptMetadata: item.transcriptMetadata,
             transcriptSegments: item.transcriptSegments,
             authorID: item.authorID,
-            authorAvatarURL: item.authorAvatarURL
+            authorAvatarURL: item.authorAvatarURL,
+            savedVia: item.savedVia,
+            bodyCompleteness: item.bodyCompleteness,
+            contentVersion: item.contentVersion
         )
         items.insert(newItem, at: 0)
         rekeyAnnotations(
@@ -450,17 +457,37 @@ public extension ReaderPodAppStore {
             return self.item(for: existing.id) ?? existing
         }
 
-        let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
-        let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
-        let isReadyPaywallHandoff = item.accessState == .paywallPreview && item.importStatus == "ready"
-        let needsExtraction = !isReadyPaywallHandoff && !hasSubstantialContent && (
-            item.importStatus == "queued"
-                || item.blocks.isEmpty
-                || item.blocks.count <= 1
-                || totalTextLength < 180
+        let proseCount = item.blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+        }.count
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: item.accessState,
+            bodyCompleteness: item.bodyCompleteness,
+            importStatus: item.importStatus,
+            proseBlockCount: proseCount,
+            isTranscriptOrMedia: item.isTranscriptItem,
+            transcriptSegmentCount: item.transcriptSegments.count
         )
-        guard needsExtraction,
-              let url = URL(string: item.canonicalURL),
+        if item.isTranscriptItem
+            && TranscriptReusePolicy.hasCompletedTranscript(segmentCount: item.transcriptSegments.count) {
+            return item
+        }
+        let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
+        let hasLegacyInterstitialBlocks = item.blocks.contains(where: {
+            LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        })
+        let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview && (
+            hasLegacyInterstitialBlocks
+                || LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
+                || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(item.title)
+                || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
+                    && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(item.summary))
+        )
+        let targetURL = isLegacyPaywallNeedingHeal
+            ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
+            : URL(string: item.canonicalURL)
+        guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal,
+              let url = targetURL,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return item
@@ -469,8 +496,51 @@ public extension ReaderPodAppStore {
         var updated = item
         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
         case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
-            if !extracted.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                updated.title = extracted.title
+            let incomingProseBlocks = extracted.blocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+            }
+            let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
+            let isPaywall = extracted.accessState == .paywallPreview
+                || extracted.paywallPolicy == "allowlist_handoff"
+                || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+            let incomingCompleteness: BodyCompleteness = {
+                if isPaywall { return .partial }
+                if extracted.accessState == .fetchFailed { return .empty }
+                if extracted.accessState == .partialExtraction { return .partial }
+                if extracted.isPodcast || incomingProseBlocks.count >= 2 || incomingChars >= 240 {
+                    return .full
+                }
+                return incomingProseBlocks.isEmpty ? .empty : .partial
+            }()
+            let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+            let decision = BodyCompletenessPolicy.evaluateUpdate(
+                currentCompleteness: updated.bodyCompleteness,
+                currentBlockCount: updated.blocks.count,
+                currentCharCount: currentChars,
+                currentContentVersion: updated.contentVersion,
+                hasRenderedNonPlaceholderBody: false,
+                incomingCompleteness: incomingCompleteness,
+                incomingBlockCount: extracted.blocks.count,
+                incomingCharCount: incomingChars,
+                incomingIsPaywall: isPaywall
+            )
+            if decision.blockedShorterOverwrite {
+                return updated
+            }
+            let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
+            let candidateIsSlugFallback = LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(candidateTitle)
+                || (candidateURLForSlugCheck.map {
+                    candidateTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+                } ?? false)
+            let existingTitleIsReal = !existingTitle.isEmpty
+                && !LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(existingTitle)
+                && !(candidateURLForSlugCheck.map {
+                    existingTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+                } ?? false)
+            if !candidateTitle.isEmpty && !(candidateIsSlugFallback && existingTitleIsReal) {
+                updated.title = candidateTitle
             }
             if !extracted.authors.isEmpty {
                 updated.authors = extracted.authors
@@ -481,13 +551,36 @@ public extension ReaderPodAppStore {
             if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
                 updated.authorAvatarURL = extractedAvatar
             }
-            if !extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                updated.summary = extracted.summary
+            let cleanedSummary = extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanedSummary.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedSummary) {
+                updated.summary = cleanedSummary
+            } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
+                updated.summary = ""
             }
-            updated.blocks = extracted.blocks
+            if extracted.accessState == .paywallPreview {
+                let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
+                let existingCleanPreview = updated.blocks.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+                }
+                var mergedBlocks = extracted.blocks
+                if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
+                    mergedBlocks.insert(existingCover, at: 0)
+                }
+                let extractedCleanPreview = mergedBlocks.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+                }
+                if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
+                    mergedBlocks.append(contentsOf: existingCleanPreview)
+                }
+                updated.blocks = mergedBlocks
+            } else {
+                updated.blocks = extracted.blocks
+            }
             ArticleDocumentProjectionCache.shared.cacheExtracted(
                 articleID: updated.articleID,
-                blocks: extracted.blocks,
+                blocks: updated.blocks,
                 markdownBody: extracted.markdownBody,
                 contentSha256: extracted.contentSha256,
                 tables: extracted.projectedTables,
@@ -495,9 +588,13 @@ public extension ReaderPodAppStore {
                 locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
             )
             persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
-            updated.accessState = extracted.accessState
-            updated.fallbackReason = extracted.paywallPolicy
-            updated.importStatus = "ready"
+            updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
+            updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
+            updated.bodyCompleteness = decision.nextCompleteness
+            updated.contentVersion = decision.nextContentVersion
+            updated.importStatus = updated.accessState == .fetchFailed
+                ? "failed"
+                : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
             updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
             if let publishedAt = extracted.publishedAt {
                 updated.publishedAt = publishedAt
@@ -513,27 +610,22 @@ public extension ReaderPodAppStore {
             if updated.authorID != nil || extracted.authorAvatarURL != nil {
                 AuthorDirectory.hydrateFrameZeroAuthor(
                     authorID: updated.authorID,
-                    authorName: updated.authors.first ?? updated.authorsDisplay,
-                    domain: updated.sourceDomain,
+                    authorName: updated.authors.first ?? updated.effectiveBylineDisplay,
+                    domain: updated.effectivePublisherDomain,
                     avatarURL: extracted.authorAvatarURL?.absoluteString ?? updated.authorAvatarURL,
                     itemID: updated.id
                 )
             }
-        case .success, .failure:
-            if updated.blocks.isEmpty {
-                let fallbackSummary = updated.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !fallbackSummary.isEmpty {
-                    updated.blocks = [
-                        ContentBlock(
-                            locatorID: LocatorBuilder.blockLocator(position: 0, plainText: fallbackSummary),
-                            position: 0,
-                            blockType: "paragraph",
-                            plainText: fallbackSummary
-                        )
-                    ]
-                }
-            }
-            updated.importStatus = "ready"
+        case .success:
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = "unreadable_content"
+            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
+            updated.importStatus = "failed"
+        case .failure(let error):
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = error.localizedDescription
+            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
+            updated.importStatus = "failed"
         }
         return updated
     }
@@ -633,6 +725,7 @@ public extension ReaderPodAppStore {
             dismissedDiscoverTargets.append(target)
         }
         lastDismissedTarget = target
+        lastDismissedItemURL = itemURL?.isEmpty == false ? itemURL : nil
         if let itemURL, !itemURL.isEmpty {
             let signal = if case .article = target { "thumbs_down" } else { "dismiss" }
             sendDiscoverSignal(itemURL: itemURL, signal: signal, section: section)
@@ -642,16 +735,22 @@ public extension ReaderPodAppStore {
     func undoLastNotInterested() {
         guard let last = lastDismissedTarget else { return }
         dismissedDiscoverTargets.removeAll { $0 == last }
+        if case .article = last, let itemURL = lastDismissedItemURL, !itemURL.isEmpty {
+            sendDiscoverSignal(itemURL: itemURL, signal: "undo_not_interested")
+        }
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
     }
 
     func dismissNotInterestedToast() {
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
     }
 
     func resetPersonalization() {
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
         bannerMessage = "Personalization history and dismissals reset."
     }
 
@@ -755,7 +854,15 @@ public extension ReaderPodAppStore {
                 articleTitle: title ?? ann.articleTitle,
                 sourceDomain: sourceDomain ?? ann.sourceDomain,
                 locatorID: ann.locatorID,
+                utf16Start: ann.utf16Start,
+                utf16Length: ann.utf16Length,
                 quotedText: ann.quotedText,
+                prefixContext: ann.prefixContext,
+                suffixContext: ann.suffixContext,
+                track: ann.track,
+                isLegacyTrackInferred: ann.isLegacyTrackInferred,
+                contentVersion: ann.contentVersion,
+                presentationStyle: ann.presentationStyle,
                 noteBody: ann.noteBody,
                 color: ann.color,
                 viewLanguage: ann.viewLanguage,
@@ -784,21 +891,45 @@ public extension ReaderPodAppStore {
         noteBody: String = "",
         color: HighlightColor = .yellow,
         viewLanguage: String = "en",
-        allowEmptyNoteClear: Bool = false
+        allowEmptyNoteClear: Bool = false,
+        utf16Start: Int? = nil,
+        utf16Length: Int? = nil,
+        prefixContext: String? = nil,
+        suffixContext: String? = nil,
+        track: HighlightTrack = .original,
+        contentVersion: Int = 1,
+        presentationStyle: HighlightPresentationStyle = .highlight
     ) -> ReaderAnnotation {
         let normalizedQuote = Self.normalizedAnnotationQuote(quotedText)
+        let hasExplicitRange = (utf16Start != nil && (utf16Length ?? 0) > 0)
         let matchIndex: Int?
-        if !normalizedQuote.isEmpty {
-            matchIndex = annotations.firstIndex {
-                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
-                    && $0.locatorID == locatorID
-                    && Self.normalizedAnnotationQuote($0.quotedText) == normalizedQuote
+        if hasExplicitRange, let start = utf16Start, let length = utf16Length {
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                guard sameItem, existing.locatorID == locatorID, existing.track == track else {
+                    return false
+                }
+                if let existingStart = existing.utf16Start, let existingLength = existing.utf16Length {
+                    return existingStart == start && existingLength == length
+                }
+                return false
+            }
+        } else if !normalizedQuote.isEmpty {
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                return sameItem
+                    && existing.locatorID == locatorID
+                    && existing.track == track
+                    && existing.utf16Start == nil
+                    && Self.normalizedAnnotationQuote(existing.quotedText) == normalizedQuote
             }
         } else {
-            matchIndex = annotations.firstIndex {
-                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
-                    && $0.locatorID == locatorID
-                    && Self.normalizedAnnotationQuote($0.quotedText).isEmpty
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                return sameItem
+                    && existing.locatorID == locatorID
+                    && existing.track == track
+                    && Self.normalizedAnnotationQuote(existing.quotedText).isEmpty
             }
         }
         if let idx = matchIndex {
@@ -806,6 +937,7 @@ public extension ReaderPodAppStore {
                 annotations[idx].noteBody = noteBody
             }
             annotations[idx].color = color
+            annotations[idx].presentationStyle = presentationStyle
             annotations[idx].updatedAt = Date()
             return annotations[idx]
         }
@@ -815,7 +947,15 @@ public extension ReaderPodAppStore {
             articleTitle: item.title,
             sourceDomain: item.sourceDomain,
             locatorID: locatorID,
+            utf16Start: utf16Start,
+            utf16Length: utf16Length,
             quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: track,
+            isLegacyTrackInferred: false,
+            contentVersion: contentVersion,
+            presentationStyle: presentationStyle,
             noteBody: noteBody,
             color: color,
             viewLanguage: viewLanguage
@@ -823,6 +963,31 @@ public extension ReaderPodAppStore {
         annotations.insert(created, at: 0)
         growthCoordinator.recordHighlightCreated()
         return created
+    }
+
+    @discardableResult
+    func upsertAnchoredAnnotation(
+        item: LibraryItemViewModel,
+        anchor: HighlightAnchor,
+        noteBody: String = "",
+        color: HighlightColor = .yellow,
+        presentationStyle: HighlightPresentationStyle = .highlight
+    ) -> ReaderAnnotation {
+        upsertAnnotation(
+            item: item,
+            locatorID: anchor.locatorID,
+            quotedText: anchor.quotedText,
+            noteBody: noteBody,
+            color: color,
+            viewLanguage: anchor.viewLanguage,
+            utf16Start: anchor.utf16Start,
+            utf16Length: anchor.utf16Length,
+            prefixContext: anchor.prefixContext,
+            suffixContext: anchor.suffixContext,
+            track: anchor.track,
+            contentVersion: anchor.contentVersion,
+            presentationStyle: presentationStyle
+        )
     }
 
     func updateAnnotationNote(id: String, noteBody: String) {
@@ -834,6 +999,12 @@ public extension ReaderPodAppStore {
     func updateAnnotationColor(id: String, color: HighlightColor) {
         guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
         annotations[idx].color = color
+        annotations[idx].updatedAt = Date()
+    }
+
+    func updateAnnotationStyle(id: String, style: HighlightPresentationStyle) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[idx].presentationStyle = style
         annotations[idx].updatedAt = Date()
     }
 
@@ -1003,12 +1174,15 @@ public extension ReaderPodAppStore {
         }
         RemoteImageCache.shared.clearMemoryCache()
         URLCache.shared.removeAllCachedResponses()
+        scheduleSpotlightCacheClear()
     }
 
     func deleteAccountAndWipeLocalData() {
+        let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
         audioPlayer.stop()
         dismissUndo()
         wipeAllPersistedLocalDataForAccountDeletion()
+        scheduleSpotlightAccountDeletion(previousAccountID: previousAccountID)
 
         // Wipe all integration credentials stored in Keychain.
         let credentialKeys: [IntegrationCredentialKey] = [
@@ -1133,6 +1307,47 @@ public extension ReaderPodAppStore {
             let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
             let summary = cleanSnippet.isEmpty ? (firstParagraph ?? blocks.first?.plainText ?? "") : cleanSnippet
             let resolvedTitle = cleanTitle.isEmpty ? "Untitled Newsletter" : cleanTitle
+            let resolvedAuthor = cleanSender.isEmpty ? sourceDomain : cleanSender
+
+            // Zone B/C private dedup: authorized email newsletter takes precedence over an unread public RSS duplicate in Inbox,
+            // while never overwriting user-curated Queue/Archive items.
+            let existingDedupPool: [InboxDedupCandidate] = items.map { existing in
+                InboxDedupCandidate(
+                    id: existing.id,
+                    title: existing.title,
+                    sourceDomain: existing.sourceDomain,
+                    authors: existing.authors,
+                    publishedAt: existing.publishedAt ?? existing.savedAt,
+                    isAuthorizedNewsletter: Self.isEmailNewsletterItem(existing),
+                    isUnreadInboxOnly: existing.state == .inbox && existing.progressRatio == 0 && existing.note.isEmpty
+                )
+            }
+            let incomingCandidate = InboxDedupCandidate(
+                id: articleID,
+                title: resolvedTitle,
+                sourceDomain: sourceDomain,
+                authors: [resolvedAuthor],
+                publishedAt: receivedDate,
+                isAuthorizedNewsletter: true,
+                isUnreadInboxOnly: true
+            )
+            var inheritedTags: [String] = ["Newsletter"]
+            var inheritedFavorite = false
+            switch InboxNewsletterDeduplicator.resolveIncomingNewsletter(incomingCandidate, existingItems: existingDedupPool) {
+            case .skipAlreadyPresent:
+                continue
+            case .supersedePublicInboxItem(let existingID):
+                if let dupIdx = items.firstIndex(where: { $0.id == existingID }) {
+                    let dupItem = items.remove(at: dupIdx)
+                    inheritedFavorite = dupItem.isFavorite
+                    for tag in dupItem.tags where !inheritedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                        inheritedTags.append(tag)
+                    }
+                    deletePersistedItem(id: dupItem.id)
+                }
+            case .insertFresh:
+                break
+            }
 
             if let heroRaw = dto.heroImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                let heroURL = URL(string: heroRaw),
@@ -1153,13 +1368,13 @@ public extension ReaderPodAppStore {
                 canonicalURL: canonicalURL,
                 sourceDomain: sourceDomain,
                 title: resolvedTitle,
-                authors: [cleanSender.isEmpty ? sourceDomain : cleanSender],
+                authors: [resolvedAuthor],
                 summary: summary,
                 state: .inbox,
                 queueOrder: 0,
                 isPinned: false,
-                isFavorite: false,
-                tags: ["Newsletter"],
+                isFavorite: inheritedFavorite,
+                tags: inheritedTags,
                 note: "",
                 accessState: .publicFull,
                 fallbackReason: nil,

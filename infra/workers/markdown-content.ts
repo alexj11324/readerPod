@@ -107,6 +107,7 @@ export interface ParseMarkdownOptions {
 export interface HtmlToCanonicalMarkdownOptions {
   figureCaptions?: Map<string, FigureCaptionEntry>;
   tightenCjkSpacing?: boolean;
+  preserveLeadingH1?: boolean;
 }
 
 export interface LegacyBlockInput {
@@ -268,7 +269,13 @@ export function computeCanonicalBlockLocator(
 export function normalizeImageLookupKey(urlStr: string): string {
   try {
     const u = new URL(urlStr);
-    return `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "")}`;
+    const path = u.pathname.replace(/\/+$/, "");
+    const key = u.hostname.toLowerCase().replace(/^www\./, "") + path;
+    // A single optimizer endpoint serves different images. Size and quality
+    // parameters describe renditions, while the source identifies the asset.
+    const source = path === "/.netlify/images" || path === "/_next/image"
+      ? u.searchParams.get("url") : null;
+    return source ? key + "?url=" + encodeURIComponent(source) : key;
   } catch {
     return urlStr.trim().toLowerCase();
   }
@@ -333,6 +340,31 @@ export function sanitizeMediaUrl(rawUrl: string | null | undefined, baseUrl?: st
       return parsed.toString();
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+// Figure metadata may follow a rendition of the same asset, not just another
+// image on the same CDN path. Keep all unrecognized query values and URL order.
+export function figureRenditionKey(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    const optimizer = url.pathname === "/.netlify/images" || url.pathname === "/_next/image";
+    const dimensions = optimizer ? ["w", "width", "h", "height", "q", "quality"] : ["w", "width", "h", "height"];
+    for (const name of dimensions) {
+      const values = url.searchParams.getAll(name);
+      if (values.length === 1 && /^[1-9][0-9]{0,5}$/.test(values[0])) url.searchParams.delete(name);
+    }
+    // Query residue like quality or output format does not identify the asset.
+    // Optimizers need their source URL, even when a rendition has extra options.
+    const selectors = optimizer ? ["url"] : ["asset", "id", "src", "url"];
+    const hasSource = selectors.some(name => {
+      const values = url.searchParams.getAll(name);
+      return values.length === 1 && values[0].trim().length > 0;
+    });
+    if (!hasSource && (optimizer || !/\.(?:avif|gif|jpe?g|png|svg|webp)$/i.test(url.pathname))) return null;
+    return url.href;
   } catch {
     return null;
   }
@@ -627,6 +659,24 @@ interface ParsedIntermediateBlock {
   md_fragment?: string;
 }
 
+interface CanonicalTableLinkCell {
+  row: number;
+  column: number;
+  links: Array<{ id: string; start: number; end: number; href: string }>;
+}
+
+function safeTableCellHttpHref(href: string | null): string | null {
+  if (!href || href.length > 2_048) return null;
+  try {
+    const url = new URL(href);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !url.hostname ||
+        url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 function parseTableTokens(
   tokens: Token[],
   startIndex: number,
@@ -638,6 +688,7 @@ function parseTableTokens(
   const headers: string[] = [];
   const rows: string[][] = [];
   const alignments: Array<"left" | "center" | "right" | null> = [];
+  const linkCells: CanonicalTableLinkCell[] = [];
 
   let inHead = false;
   let currentRow: string[] = [];
@@ -672,8 +723,23 @@ function parseTableTokens(
       }
       const next = tokens[idx + 1];
       if (next && next.type === "inline") {
-        const cellText = renderInlineChildren(next.children, baseUrl, false).plainText.trim();
-        currentRow.push(cellText);
+        const cell = renderInlineChildren(next.children, baseUrl, false);
+        const text = cell.plainText.trim();
+        const startTrim = cell.plainText.length - cell.plainText.trimStart().length;
+        const row = inHead && headers.length === 0 ? 0 : rows.length + (headers.length === 0 ? 0 : 1);
+        const column = currentRow.length;
+        const links: CanonicalTableLinkCell["links"] = [];
+        for (const span of cell.richSpans) {
+          if (span.kind !== "link") continue;
+          const href = safeTableCellHttpHref(span.href);
+          const start = Math.max(0, span.start - startTrim);
+          const end = Math.min(text.length, span.end - startTrim);
+          if (!href || end <= start || !text.slice(start, end).trim() ||
+              start < (links.at(-1)?.end ?? 0)) continue;
+          links.push({ id: `r${row}c${column}a${links.length}`, start, end, href });
+        }
+        if (links.length > 0) linkCells.push({ row, column, links });
+        currentRow.push(text);
         idx += 1;
       } else {
         currentRow.push("");
@@ -697,6 +763,7 @@ function parseTableTokens(
         headers,
         rows,
         alignments,
+        ...(linkCells.length > 0 ? { cell_links_v1: linkCells } : {}),
       },
       ...range,
     },
@@ -820,14 +887,94 @@ export function parseMarkdownToCanonicalDocument(
       }
     }
 
-    // Optional inline image splitting (for legacy third-party Markdown where images appear inline with prose)
+    // Optional inline image splitting (for HTML/Markdown where images appear inline with prose or side-by-side)
     if (
       splitInlineImages &&
       inlineToken.children &&
       inlineToken.children.some((c) => c.type === "image")
     ) {
+      const serializeSegmentMarkdown = (segTokens: Token[]): string => {
+        const stack: Array<{ type: string; href: string | null }> = [];
+        let md = "";
+        for (const tok of segTokens) {
+          switch (tok.type) {
+            case "text":
+            case "text_special":
+              md += tok.content.replace(/([\\`*_{}[\]()~|<>])/g, "\\$1");
+              break;
+            case "code_inline": {
+              const runs = tok.content.match(/`+/g);
+              const ticks = "`".repeat((runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1);
+              const pad = tok.content.startsWith("`") || tok.content.endsWith("`") ? " " : "";
+              md += `${ticks}${pad}${tok.content}${pad}${ticks}`;
+              break;
+            }
+            case "softbreak":
+              md += " ";
+              break;
+            case "hardbreak":
+              md += "\\\n";
+              break;
+            case "strong_open":
+              stack.push({ type: "strong", href: null });
+              md += "**";
+              break;
+            case "strong_close":
+              if (stack.at(-1)?.type === "strong") {
+                stack.pop();
+                md += "**";
+              }
+              break;
+            case "em_open":
+              stack.push({ type: "em", href: null });
+              md += "*";
+              break;
+            case "em_close":
+              if (stack.at(-1)?.type === "em") {
+                stack.pop();
+                md += "*";
+              }
+              break;
+            case "s_open":
+              stack.push({ type: "s", href: null });
+              md += "~~";
+              break;
+            case "s_close":
+              if (stack.at(-1)?.type === "s") {
+                stack.pop();
+                md += "~~";
+              }
+              break;
+            case "link_open": {
+              const safeHref = sanitizeLinkHref(getTokenAttrString(tok, "href"), baseUrl);
+              stack.push({ type: "link", href: safeHref });
+              if (safeHref) md += "[";
+              break;
+            }
+            case "link_close": {
+              const top = stack.at(-1);
+              if (top?.type === "link") {
+                stack.pop();
+                if (top.href) md += `](${top.href})`;
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+        return md.trim();
+      };
+
       let segmentTokens: Token[] = [];
       const flushSegment = (): void => {
+        // Trim dangling open/close link wrappers left around a linked image
+        while (segmentTokens.length > 0 && segmentTokens[segmentTokens.length - 1].type === "link_open") {
+          segmentTokens.pop();
+        }
+        while (segmentTokens.length > 0 && segmentTokens[0].type === "link_close") {
+          segmentTokens.shift();
+        }
         if (segmentTokens.length === 0) return;
         const rendered = renderInlineChildren(segmentTokens, baseUrl, tightenCjk);
         const trimmed = rendered.plainText.trim();
@@ -840,13 +987,16 @@ export function parseMarkdownToCanonicalDocument(
               end: Math.min(trimmed.length, s.end - leadingDelta),
             }))
             .filter((s) => s.end > s.start);
+          const segMd = serializeSegmentMarkdown(segmentTokens);
           intermediate.push({
             block_type: targetType,
             level,
             plain_text: trimmed,
             media_ref: null,
             rich_spans: sortRichSpans(shiftedSpans),
-            ...range,
+            md_start: range.md_start,
+            md_end: range.md_end,
+            ...(segMd ? { md_fragment: targetType === "list_item" ? formatListItemMarkdown(level ?? 1, segMd) : segMd } : {}),
           });
         }
         segmentTokens = [];
@@ -864,7 +1014,8 @@ export function parseMarkdownToCanonicalDocument(
               plain_text: alt,
               media_ref: safeSrc,
               rich_spans: [],
-              ...range,
+              md_start: range.md_start,
+              md_end: range.md_end,
               md_fragment: `![${escapeMdAltText(alt)}](${safeSrc})`,
             });
           }
@@ -1252,13 +1403,26 @@ export function parseMarkdownToCanonicalDocument(
 
     if (overlay) {
       const overlayType = normalizeBlockType(overlay.block_type);
-      if (overlayType === "cover" || overlayType === "video" || overlayType === "tweet") {
+      const canPromoteType =
+        (overlayType === "cover" && (raw.block_type === "image" || raw.block_type === "paragraph")) ||
+        (overlayType === "video" &&
+          (raw.block_type === "image" || raw.block_type === "paragraph" || raw.block_type === "blockquote")) ||
+        (overlayType === "tweet" && (raw.block_type === "blockquote" || raw.block_type === "paragraph"));
+      if (canPromoteType) {
         blockType = overlayType;
       }
-      if (overlay.level !== undefined && overlay.level !== null) {
+      if (
+        (blockType === "heading" || blockType === "list_item") &&
+        overlay.level !== undefined &&
+        overlay.level !== null
+      ) {
         level = overlay.level;
       }
-      if (typeof overlay.media_ref === "string" && overlay.media_ref.length > 0) {
+      if (
+        (blockType === "image" || blockType === "cover" || blockType === "video" || blockType === "tweet") &&
+        typeof overlay.media_ref === "string" &&
+        overlay.media_ref.length > 0
+      ) {
         mediaRef = overlay.media_ref;
       }
       if (
@@ -1272,14 +1436,21 @@ export function parseMarkdownToCanonicalDocument(
       if (typeof overlay.alt === "string") {
         altFromSidecar = overlay.alt;
       }
-      if (overlay.media_meta && typeof overlay.media_meta === "object") {
-        mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
-      }
-      if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
-        plainText = "";
-        richSpans = [];
-      } else if (richSpans.length === 0 && Array.isArray(overlay.rich_spans) && overlay.rich_spans.length > 0) {
-        richSpans = overlay.rich_spans;
+      // Canonical Markdown AST owns table structure and cell links; sidecar only preserves locators.
+      if (blockType !== "table") {
+        if (overlay.media_meta && typeof overlay.media_meta === "object") {
+          mediaMeta = { ...(mediaMeta || {}), ...overlay.media_meta };
+        }
+        if (mediaMeta?.empty_plain_text === true || plainText === EMPTY_PLAIN_TEXT_PLACEHOLDER) {
+          plainText = "";
+          richSpans = [];
+        } else if (
+          richSpans.length === 0 &&
+          Array.isArray(overlay.rich_spans) &&
+          overlay.rich_spans.length > 0
+        ) {
+          richSpans = overlay.rich_spans;
+        }
       }
       if (typeof overlay.legacy_v1_locator_id === "string" && overlay.legacy_v1_locator_id.trim()) {
         legacyLocatorId = overlay.legacy_v1_locator_id.trim();
@@ -1411,25 +1582,40 @@ function pickBestSrcsetCandidate(srcset: string | null | undefined, baseUrl: str
 }
 
 function resolveDomImageUrl(img: Element, baseUrl: string): string | null {
-  const parent = img.parentElement;
-  if (parent && parent.tagName.toLowerCase() === "picture") {
-    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
-      const srcset =
-        sourceEl.getAttribute("srcset") ||
-        sourceEl.getAttribute("srcSet") ||
-        sourceEl.getAttribute("data-srcset") ||
-        sourceEl.getAttribute("data-srcSet");
-      const best = pickBestSrcsetCandidate(srcset, baseUrl);
-      if (best) return best;
-    }
-  }
-  for (const attr of ["data-src", "data-original", "data-lazy-src", "src"]) {
+  for (const attr of ["data-src", "data-original", "data-lazy-src", "data-actualsrc", "data-url"]) {
     const val = img.getAttribute(attr);
     const resolved = sanitizeMediaUrl(val, baseUrl);
     if (resolved) return resolved;
   }
-  const imgSrcset = img.getAttribute("srcset") || img.getAttribute("srcSet");
-  return pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  const parent = img.closest("picture");
+  if (parent) {
+    let bestNonAvif: string | null = null;
+    let fallbackAvif: string | null = null;
+    for (const sourceEl of Array.from(parent.querySelectorAll("source"))) {
+      const typeAttr = (sourceEl.getAttribute("type") || "").toLowerCase();
+      const srcset =
+        sourceEl.getAttribute("data-srcset") ||
+        sourceEl.getAttribute("data-srcSet") ||
+        sourceEl.getAttribute("srcset") ||
+        sourceEl.getAttribute("srcSet");
+      const best = pickBestSrcsetCandidate(srcset, baseUrl);
+      if (!best) continue;
+      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(best)) {
+        bestNonAvif = bestNonAvif ?? best;
+      } else if (!fallbackAvif) {
+        fallbackAvif = best;
+      }
+    }
+    if (bestNonAvif || fallbackAvif) return bestNonAvif ?? fallbackAvif;
+  }
+  const imgSrcset =
+    img.getAttribute("data-srcset") ||
+    img.getAttribute("data-srcSet") ||
+    img.getAttribute("srcset") ||
+    img.getAttribute("srcSet");
+  const fromSrcset = pickBestSrcsetCandidate(imgSrcset, baseUrl);
+  if (fromSrcset) return fromSrcset;
+  return sanitizeMediaUrl(img.getAttribute("src"), baseUrl);
 }
 
 /**
@@ -1480,6 +1666,62 @@ export function runDefuddleCreateMarkdown(cleanedHtml: string, baseUrl: string):
  * Converts cleaned article HTML to canonical `markdown_v1` via Defuddle's official
  * `createMarkdownContent` + pre-Turndown `<figure>/<figcaption>` binding + `markdown-it`.
  */
+/**
+ * Inserts blank lines around standalone image / linked-image lines outside fenced code blocks
+ * so Defuddle/Turndown single-newline outputs after lists or consecutive images never collapse
+ * into lazy continuation lines or merged inline paragraphs.
+ */
+function separateStandaloneImagesOutsideFences(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let activeFenceChar: "`" | "~" | null = null;
+  let activeFenceLen = 0;
+
+  const isStandaloneImageLine = (line: string): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    // Matches `![alt](url)` or `[![alt](img)](href)` (with optional title)
+    return (
+      /^!\[[^\n]*\]\([^\s)]+(?:\s+"[^"\n]*")?\)$/.test(trimmed) ||
+      /^\[!\[[^\n]*\]\([^\s)]+(?:\s+"[^"\n]*")?\)\]\([^\s)]+(?:\s+"[^"\n]*")?\)$/.test(trimmed)
+    );
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0] as "`" | "~";
+      if (!activeFenceChar) {
+        activeFenceChar = ch;
+        activeFenceLen = marker.length;
+      } else if (activeFenceChar === ch && marker.length >= activeFenceLen && /^\s*$/.test(line.slice(fenceMatch[0].length))) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (!activeFenceChar && isStandaloneImageLine(line)) {
+      if (out.length > 0 && out[out.length - 1].trim() !== "") {
+        out.push("");
+      }
+      out.push(line.trim());
+      const nextLine = i + 1 < lines.length ? lines[i + 1] : "";
+      if (nextLine.trim() !== "") {
+        out.push("");
+      }
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function htmlToCanonicalMarkdown(
   cleanedHtml: string,
   baseUrl: string,
@@ -1498,6 +1740,23 @@ export function htmlToCanonicalMarkdown(
     }
   }
 
+  // Ensure every image (including `<picture><source srcset>`) has an explicit `src` BEFORE
+  // unwrapping any `<figure>` wrappers so parent `<picture>` elements remain intact during resolution.
+  for (const img of Array.from(workDoc.querySelectorAll("img"))) {
+    const resolved = resolveDomImageUrl(img, baseUrl);
+    if (resolved) {
+      img.setAttribute("src", resolved);
+      img.removeAttribute("srcset");
+      img.removeAttribute("srcSet");
+      const picture = img.closest("picture");
+      if (picture) {
+        for (const sourceEl of Array.from(picture.querySelectorAll("source"))) {
+          sourceEl.remove();
+        }
+      }
+    }
+  }
+
   // Bind short editorial <figcaption> directly onto its figure's <img alt> and remove the
   // detached <figcaption> node BEFORE Turndown so Defuddle outputs `![caption](url)` cleanly
   // without creating orphan caption paragraphs.
@@ -1513,34 +1772,73 @@ export function htmlToCanonicalMarkdown(
     }
   }
 
-  // Ensure every image inside `<picture>` has an explicit `src` for Turndown
-  for (const img of Array.from(workDoc.querySelectorAll("img"))) {
-    const resolved = resolveDomImageUrl(img, baseUrl);
-    if (resolved) {
-      img.setAttribute("src", resolved);
+  // Replace image-only <figure> wrappers (never containing video/audio/iframe/svg) with
+  // one <p> per <img> so Defuddle/Turndown emits separate standalone Markdown image blocks
+  // and never collapses multi-image galleries or list-adjacent images into paragraphs/list items.
+  for (const figure of Array.from(workDoc.querySelectorAll("figure"))) {
+    if (figure.querySelector("video, audio, iframe, svg")) continue;
+    const imgs = Array.from(figure.querySelectorAll("img"));
+    const remainingText = cleanWhitespace(figure.textContent || "");
+    if (imgs.length > 0 && remainingText.length === 0 && figure.parentNode) {
+      const fragment = workDoc.createDocumentFragment();
+      for (const img of imgs) {
+        const p = workDoc.createElement("p");
+        p.appendChild(img);
+        fragment.appendChild(p);
+      }
+      figure.parentNode.replaceChild(fragment, figure);
     }
   }
 
   const preparedHtml = workDoc.body ? workDoc.body.innerHTML : cleanedHtml;
-  const rawMarkdown = runDefuddleCreateMarkdown(preparedHtml, baseUrl);
+  // Pure alphanumeric sentinel (zero Markdown metacharacters like `_` that Turndown would escape)
+  const h1Sentinel = "RPXPRESERVELEADINGH1SENTINEL9F3A";
+  const defuddleInput = options?.preserveLeadingH1
+    ? `<p>${h1Sentinel}</p>${preparedHtml}`
+    : preparedHtml;
+  const rawMarkdown = runDefuddleCreateMarkdown(defuddleInput, baseUrl);
 
-  // Guard against Defuddle's Turndown error sentinel
-  const markdownBody = rawMarkdown.startsWith("Partial conversion completed with errors.")
+  // Guard against Defuddle's Turndown error sentinel, strip alphanumeric H1 sentinel cleanly,
+  // and separate standalone image lines outside fenced code blocks.
+  let cleanedMarkdown = rawMarkdown.startsWith("Partial conversion completed with errors.")
     ? ""
-    : rawMarkdown.trim();
+    : rawMarkdown;
+  if (options?.preserveLeadingH1 && cleanedMarkdown) {
+    cleanedMarkdown = cleanedMarkdown.replace(new RegExp(`^\\s*${h1Sentinel}\\s*`), "");
+  }
+  const markdownBody = cleanedMarkdown
+    ? separateStandaloneImagesOutsideFences(cleanedMarkdown)
+    : "";
 
   const parsed = parseMarkdownToCanonicalDocument(markdownBody, null, {
     baseUrl,
+    splitInlineImages: true,
     tightenCjkSpacing: options?.tightenCjkSpacing,
   });
+
+  // Index the exact original figure entries once, preserving legacy map aliases
+  // used by other consumers. A rendition shared by distinct figures is ambiguous.
+  const captionsByRendition = new Map<string, FigureCaptionEntry | null>();
+  for (const fig of new Set(figureMap.values())) {
+    const key = figureRenditionKey(fig.url);
+    if (!key) continue;
+    if (!captionsByRendition.has(key)) {
+      captionsByRendition.set(key, fig);
+    } else {
+      const previous = captionsByRendition.get(key);
+      if (previous && (previous.caption !== fig.caption || previous.alt !== fig.alt)) {
+        captionsByRendition.set(key, null);
+      }
+    }
+  }
 
   // Enrich image sidecar blocks with captured original `alt` / `caption` from `<figure>`
   for (let i = 0; i < parsed.blocks.length; i += 1) {
     const blk = parsed.blocks[i];
     const sb = parsed.sidecar.blocks[i];
     if (blk.block_type === "image" && blk.media_ref && sb) {
-      const fig =
-        figureMap.get(blk.media_ref) || figureMap.get(normalizeImageLookupKey(blk.media_ref));
+      const rendition = figureRenditionKey(blk.media_ref);
+      const fig = figureMap.get(blk.media_ref) || (rendition ? captionsByRendition.get(rendition) : null);
       if (fig) {
         if (fig.alt && fig.alt !== blk.plain_text) {
           sb.alt = fig.alt;
@@ -1663,17 +1961,26 @@ function serializeLegacyTableMarkdown(
   const padRow = (cells: string[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < colCount; i += 1) {
-      const val = (cells[i] ?? "")
-        .replace(/\\/g, "\\\\")
-        .replace(/\|/g, "\\|")
-        .replace(/\r?\n/g, " ");
+      // Legacy cells are plain strings, not publisher Markdown. Escaping all
+      // inline syntax prevents converting a visible [label](url) into a link.
+      const val = escapeLegacyInlineMarkdown((cells[i] ?? "").replace(/\r?\n/g, " "))
+        .replace(/&/g, "\\&");
       out.push(val);
     }
     return out;
   };
 
   const headerLine = `| ${padRow(headers).join(" | ")} |`;
-  const sepLine = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const rawAlignments = Array.isArray(mediaMeta?.alignments) ? mediaMeta.alignments : [];
+  const alignments = Array.from({ length: colCount }, (_, i) => {
+    switch (rawAlignments[i]) {
+      case "left": return ":---";
+      case "center": return ":---:";
+      case "right": return "---:";
+      default: return "---";
+    }
+  });
+  const sepLine = `| ${alignments.join(" | ")} |`;
   const bodyLines = rows.map((r) => `| ${padRow(r).join(" | ")} |`);
   return [headerLine, sepLine, ...bodyLines].join("\n");
 }
@@ -1684,8 +1991,12 @@ export function joinMarkdownFragments(
   let out = "";
   for (let i = 0; i < fragments.length; i += 1) {
     const current = fragments[i];
-    const frag = current.md_fragment.trim();
-    if (!frag) continue;
+    // Preserve leading list indentation for nested list items (`  - ...`) so markdown_body itself stays nested
+    const frag =
+      current.block_type === "list_item"
+        ? current.md_fragment.replace(/^\r?\n+/, "").trimEnd()
+        : current.md_fragment.trim();
+    if (!frag.trim()) continue;
     if (!out) {
       out = frag;
       continue;
@@ -1878,9 +2189,83 @@ export function convertLegacyBlocksToMarkdown(
   return parseMarkdownToCanonicalDocument(markdownBody, draftSidecar);
 }
 
+interface ParsedMarkdownIntegritySignals {
+  links: string[];
+  tables: Array<{ headerCols: number; bodyRows: number }>;
+  proseText: string;
+}
+
+function inspectMarkdownIntegrityAst(text: string): ParsedMarkdownIntegritySignals {
+  const tokens = CANONICAL_MD_PARSER.parse(text, {});
+  const links: string[] = [];
+  const tables: Array<{ headerCols: number; bodyRows: number }> = [];
+  const proseParts: string[] = [];
+
+  let inTable = false;
+  let inHead = false;
+  let currentHeaderCols = 0;
+  let currentBodyRows = 0;
+
+  const collectInline = (children: Token[] | null | undefined) => {
+    if (!children) return;
+    for (const child of children) {
+      if (child.type === "link_open") {
+        const href = getTokenAttrString(child, "href");
+        if (href !== null) {
+          links.push(href.trim());
+        }
+      } else if (child.type === "code_inline") {
+        // Inline code spans are validated separately and excluded from prose emphasis/math scans.
+      } else if (child.content) {
+        proseParts.push(child.content);
+      }
+    }
+  };
+
+  for (const tok of tokens) {
+    if (tok.type === "table_open") {
+      inTable = true;
+      inHead = false;
+      currentHeaderCols = 0;
+      currentBodyRows = 0;
+    } else if (tok.type === "table_close") {
+      if (inTable) {
+        tables.push({ headerCols: currentHeaderCols, bodyRows: currentBodyRows });
+      }
+      inTable = false;
+      inHead = false;
+    } else if (inTable && tok.type === "thead_open") {
+      inHead = true;
+    } else if (inTable && tok.type === "thead_close") {
+      inHead = false;
+    } else if (inTable && inHead && tok.type === "th_open") {
+      currentHeaderCols += 1;
+    } else if (inTable && !inHead && tok.type === "tr_open") {
+      currentBodyRows += 1;
+    } else if (tok.type === "inline") {
+      collectInline(tok.children);
+    }
+  }
+
+  return { links, tables, proseText: proseParts.join("\n") };
+}
+
 /**
- * Validates inline Markdown structural integrity on translated text (links, inline code,
- * math delimiters, and emphasis/strikethrough balance) before emitting or writing to R2 cache.
+ * Fast predicate detecting whether a source block contains inline Markdown markers or GFM table
+ * syntax that legacy plain-text `v1` translation cache entries cannot satisfy.
+ */
+export function hasMarkdownTranslationSyntax(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("](") || text.includes("`") || text.includes("**") || text.includes("~~") || text.includes("$$")) {
+    return true;
+  }
+  return /^\s*\|.+\|\s*\n\s*\|[\s:|-]+\|\s*$/m.test(text);
+}
+
+/**
+ * Validates Markdown structural integrity on translated text (links including nested parentheses
+ * and table cell links, GFM tables, inline code, math delimiters, and emphasis/strikethrough
+ * balance) using the canonical `markdown-it` AST before emitting or writing to R2 cache.
  */
 export function verifyMarkdownMarkerIntegrity(
   sourceText: string,
@@ -1909,47 +2294,93 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_code" };
   }
 
-  // Strip inline code spans before inspecting links, math, and emphasis markers
+  // Strip inline code spans before inspecting unclosed links, math, and emphasis markers
   const srcNoCode = src.replace(/`+[^`\n]+`+/g, "");
   const dstNoCode = dst.replace(/`+[^`\n]+`+/g, "");
 
-  // 2. Markdown link URL preservation & safety (reject broken links or unsafe schemes)
+  // 2. AST-based Markdown link URL & GFM table structural verification (markdown-it)
   if (/\]\([^)\n]*$/.test(dstNoCode)) {
     return { ok: false, reason: "unclosed_markdown_link" };
   }
-  const extractLinks = (text: string): string[] => {
-    const urls: string[] = [];
-    const linkRe = /(?<!!)\[[^\]]+\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = linkRe.exec(text)) !== null) {
-      urls.push(m[1].trim());
-    }
-    return urls;
-  };
 
-  const srcLinks = extractLinks(srcNoCode);
-  const dstLinks = extractLinks(dstNoCode);
-  for (const dstHref of dstLinks) {
+  const srcAst = inspectMarkdownIntegrityAst(src);
+  const dstAst = inspectMarkdownIntegrityAst(dst);
+
+  for (const dstHref of dstAst.links) {
     const lower = dstHref.replace(/\s+/g, "").toLowerCase();
     if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
       return { ok: false, reason: "unsafe_link_scheme" };
     }
   }
-  const safeSrcLinks = srcLinks.filter((u) => sanitizeLinkHref(u) !== null);
+
+  const safeSrcLinks = srcAst.links
+    .map((raw) => sanitizeLinkHref(raw))
+    .filter((href): href is string => href !== null);
   if (safeSrcLinks.length > 0) {
-    const dstLinkSet = new Set(dstLinks);
+    const dstSafeCounts = new Map<string, number>();
+    for (const rawDst of dstAst.links) {
+      const normalized = sanitizeLinkHref(rawDst);
+      if (normalized !== null) {
+        dstSafeCounts.set(normalized, (dstSafeCounts.get(normalized) ?? 0) + 1);
+      }
+    }
+    const srcSafeCounts = new Map<string, number>();
     for (const reqHref of safeSrcLinks) {
-      if (!dstLinkSet.has(reqHref)) {
+      srcSafeCounts.set(reqHref, (srcSafeCounts.get(reqHref) ?? 0) + 1);
+    }
+    for (const [reqHref, needed] of srcSafeCounts.entries()) {
+      if ((dstSafeCounts.get(reqHref) ?? 0) < needed) {
         return { ok: false, reason: "missing_or_corrupted_link_url" };
       }
     }
   }
 
-  // Strip link URL destinations before checking emphasis/math markers inside prose
-  const srcProse = srcNoCode.replace(/\]\([^)]*\)/g, "]");
-  const dstProse = dstNoCode.replace(/\]\([^)]*\)/g, "]");
+  // 3. GFM Markdown table preservation (table count, header column count, body row count)
+  if (srcAst.tables.length > 0) {
+    if (dstAst.tables.length !== srcAst.tables.length) {
+      return { ok: false, reason: "broken_markdown_table" };
+    }
+    for (let idx = 0; idx < srcAst.tables.length; idx += 1) {
+      const sTbl = srcAst.tables[idx];
+      const dTbl = dstAst.tables[idx];
+      if (dTbl.headerCols !== sTbl.headerCols || dTbl.bodyRows !== sTbl.bodyRows) {
+        return { ok: false, reason: "broken_markdown_table" };
+      }
+    }
+  }
 
-  // 3. Display & inline math delimiter balance
+  // Strip Markdown link destinations cleanly before checking emphasis/math markers inside prose
+  const stripLinkDestinations = (text: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+      if (text[i] === "]" && text[i + 1] === "(") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < text.length && depth > 0 && text[j] !== "\n") {
+          if (text[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (text[j] === "(") depth += 1;
+          else if (text[j] === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth === 0) {
+          out += "]";
+          i = j;
+          continue;
+        }
+      }
+      out += text[i];
+      i += 1;
+    }
+    return out;
+  };
+  const srcProse = stripLinkDestinations(srcNoCode);
+  const dstProse = stripLinkDestinations(dstNoCode);
+
+  // 4. Display & inline math delimiter balance
   const srcDisplayMath = (srcProse.match(/\$\$/g) || []).length;
   const dstDisplayMath = (dstProse.match(/\$\$/g) || []).length;
   if (srcDisplayMath % 2 === 0 && dstDisplayMath % 2 !== 0) {
@@ -1970,7 +2401,7 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_math" };
   }
 
-  // 4. Bold (`**`) and Strikethrough (`~~`) balance & preservation
+  // 5. Bold (`**`) and Strikethrough (`~~`) balance & preservation
   const srcBold = (srcProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   const dstBold = (dstProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   if (srcBold % 2 === 0 && dstBold % 2 !== 0) {

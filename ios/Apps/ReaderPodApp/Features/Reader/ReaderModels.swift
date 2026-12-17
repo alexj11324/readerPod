@@ -7,6 +7,14 @@ import SwiftUI
 
 // MARK: - 002 Discover Models
 
+
+struct ReaderEndScrollSnapshot: Equatable {
+    let isNearEnd: Bool
+    let overscroll: CGFloat
+    let isScrolledPastTop: Bool
+    let viewportHeight: CGFloat
+}
+
 public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
     case topPicks = "top_picks"
     case forYou = "for_you"
@@ -56,6 +64,7 @@ public enum DiscoverReasonKind: String, Sendable {
     case becauseYouRead = "because_you_read"
     case favoriteAuthor = "favorite_author"
     case topicMatch = "topic_match"
+    case lexicalInterestMatch = "lexical_interest_match"
     case timelessClassic = "timeless_classic"
 
     public var iconName: String {
@@ -66,6 +75,7 @@ public enum DiscoverReasonKind: String, Sendable {
         case .becauseYouRead: return "text.book.closed"
         case .favoriteAuthor: return "person.crop.circle"
         case .topicMatch: return "tag"
+        case .lexicalInterestMatch: return "text.magnifyingglass"
         case .timelessClassic: return "clock.arrow.circlepath"
         }
     }
@@ -121,6 +131,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let publisherLogoDarkURL: String?
     public let publisherLogoSVGURL: String?
     public let publisherIconURL: String?
+    public let bodyCompleteness: BodyCompleteness
+    public let contentVersion: Int
 
     public init(
         id: String,
@@ -155,7 +167,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         publisherLogoURL: String? = nil,
         publisherLogoDarkURL: String? = nil,
         publisherLogoSVGURL: String? = nil,
-        publisherIconURL: String? = nil
+        publisherIconURL: String? = nil,
+        bodyCompleteness: BodyCompleteness? = nil,
+        contentVersion: Int = 1
     ) {
         self.id = id
         self.articleID = articleID
@@ -190,6 +204,19 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
+        if let bodyCompleteness {
+            self.bodyCompleteness = bodyCompleteness
+        } else {
+            let proseCount = blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }.count
+            if proseCount >= 3 {
+                self.bodyCompleteness = .full
+            } else if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.bodyCompleteness = .summaryOnly
+            } else {
+                self.bodyCompleteness = .empty
+            }
+        }
+        self.contentVersion = max(1, contentVersion)
     }
 
     public var primaryAuthor: String {
@@ -1100,7 +1127,15 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
     public let articleTitle: String
     public let sourceDomain: String
     public let locatorID: String
+    public let utf16Start: Int?
+    public let utf16Length: Int?
     public let quotedText: String
+    public let prefixContext: String?
+    public let suffixContext: String?
+    public let track: HighlightTrack
+    public let isLegacyTrackInferred: Bool
+    public let contentVersion: Int
+    public var presentationStyle: HighlightPresentationStyle
     public var noteBody: String
     public var color: HighlightColor
     public let viewLanguage: String
@@ -1114,7 +1149,15 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
         articleTitle: String,
         sourceDomain: String,
         locatorID: String,
+        utf16Start: Int? = nil,
+        utf16Length: Int? = nil,
         quotedText: String,
+        prefixContext: String? = nil,
+        suffixContext: String? = nil,
+        track: HighlightTrack = .original,
+        isLegacyTrackInferred: Bool = false,
+        contentVersion: Int = 1,
+        presentationStyle: HighlightPresentationStyle = .highlight,
         noteBody: String = "",
         color: HighlightColor = .yellow,
         viewLanguage: String = "en",
@@ -1127,12 +1170,49 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
         self.articleTitle = articleTitle
         self.sourceDomain = sourceDomain
         self.locatorID = locatorID
+        if let start = utf16Start, let length = utf16Length, start >= 0, length > 0 {
+            self.utf16Start = start
+            self.utf16Length = length
+        } else {
+            self.utf16Start = nil
+            self.utf16Length = nil
+        }
         self.quotedText = quotedText
+        self.prefixContext = prefixContext?.isEmpty == true ? nil : prefixContext
+        self.suffixContext = suffixContext?.isEmpty == true ? nil : suffixContext
+        self.track = track
+        self.isLegacyTrackInferred = isLegacyTrackInferred
+        self.contentVersion = max(1, contentVersion)
+        self.presentationStyle = presentationStyle
         self.noteBody = noteBody
         self.color = color
         self.viewLanguage = viewLanguage
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    public func resolvedTrack(articleDetectedLanguage: String = "en") -> HighlightTrack {
+        if isLegacyTrackInferred {
+            return HighlightAnchorResolver.inferredLegacyTrack(
+                viewLanguage: viewLanguage,
+                articleDetectedLanguage: articleDetectedLanguage
+            )
+        }
+        return track
+    }
+
+    public func highlightAnchor(articleDetectedLanguage: String = "en") -> HighlightAnchor {
+        HighlightAnchor(
+            locatorID: locatorID,
+            utf16Start: utf16Start,
+            utf16Length: utf16Length,
+            quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: resolvedTrack(articleDetectedLanguage: articleDetectedLanguage),
+            viewLanguage: viewLanguage,
+            contentVersion: contentVersion
+        )
     }
 }
 
@@ -1279,6 +1359,17 @@ public final class ArticleDocumentProjectionCache {
 
     public func codeLanguage(for articleID: String, locatorID: String) -> String? {
         cachedDocument(for: articleID)?.codeLanguageByLocator[locatorID]
+    }
+
+    public func locatorAliases(for articleID: String) -> [String: String]? {
+        guard let aliases = cachedDocument(for: articleID)?.locatorAliases, !aliases.isEmpty else {
+            return nil
+        }
+        return aliases
+    }
+
+    public func contentVersion(for articleID: String) -> Int {
+        latestKeyByArticleID[articleID]?.contentVersion ?? 1
     }
 
     public func clearAll() {
@@ -1463,6 +1554,7 @@ public final class LiveTranslationCache {
 
     public static func isTranslatableBlock(_ block: ContentBlock) -> Bool {
         block.blockType != "code"
+            && block.blockType != "table"
             && block.blockType != "formula"
             && block.blockType != "divider"
             && block.blockType != "image"
@@ -1486,7 +1578,7 @@ public final class LiveTranslationCache {
     }
 
     public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
         return translations[key] ?? streamingTranslations[key]
     }
@@ -1494,7 +1586,7 @@ public final class LiveTranslationCache {
     /// Returns only finalized, committed translations (never partial streaming deltas),
     /// suitable for TTS playback and persisted lookups.
     public func committedTranslatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
     }
 
@@ -2220,7 +2312,7 @@ public enum ArticleTranslationHelper {
         for block: ContentBlock,
         targetLanguage: SupportedLanguage
     ) -> String {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" {
             return block.plainText
         }
         if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
@@ -2301,6 +2393,10 @@ public enum ArticleTranslationHelper {
             "只有当开放的 JSON 和 Markdown 导出随时可用时，个人知识档案才真正属于你。",
         "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.":
             "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。",
+        "Treat your to-read pile like a river, not a bucket":
+            "把待读清单当作河流，而非水桶",
+        "Most readers treat their list of saved articles and books like a bucket that demands to be emptied. Every new recommendation adds weight, until opening your reading app feels less like curiosity and more like overdue chores.":
+            "许多读者把收藏的文章和书籍清单当作一只必须清空的水桶。每一条新推荐都会增加重量，直到打开阅读应用时感觉不再像好奇探索，反而像处理逾期杂务。",
         "The healthier mental model is to treat your reading queue like a river: a stream that flows past you, from which you pluck a few intriguing pieces here and there, without any guilt about the rest flowing onward to the sea.":
             "更健康的心智模型是把你的待读清单当作一条河流：它从你面前缓缓流过，你只需随手掬起几篇打动你的文章，完全不必为流向大海的其余内容感到愧疚。",
         "Once you accept that you will never read everything worth reading, your attention shifts from throughput to resonance. You read what genuinely pulls at your curiosity today, archive what no longer fits, and leave room for deeper reflection.":
@@ -2454,6 +2550,28 @@ final class ReaderOpenTelemetryTracker {
         )
     }
 
+    func recordUnexpectedReplaceIfNeeded(
+        startedWithPlaceholder: Bool,
+        initialItem: LibraryItemViewModel,
+        updatedItem: LibraryItemViewModel,
+        preservedScrollAnchor: Bool,
+        isOffline: Bool
+    ) {
+        guard !startedWithPlaceholder, updatedItem.contentVersion != initialItem.contentVersion else { return }
+        LiveServicesManager.reliabilityTelemetry.recordReaderUnexpectedContentReplace(
+            operationID: UUID().uuidString.lowercased(),
+            sourceType: ReliabilitySourceType(sourceType: updatedItem.sourceType, isRSS: updatedItem.savedVia == .rss),
+            previousCompleteness: initialItem.bodyCompleteness,
+            newCompleteness: updatedItem.bodyCompleteness,
+            previousBlockCount: initialItem.blocks.count,
+            newBlockCount: updatedItem.blocks.count,
+            contentVersion: updatedItem.contentVersion,
+            preservedScrollAnchor: preservedScrollAnchor,
+            blockedDowngrade: false,
+            networkState: ReliabilityNetworkState(isOffline: isOffline)
+        )
+    }
+
     private func classifyBodyCompleteness(
         item: LibraryItemViewModel,
         blocks: [ContentBlock],
@@ -2461,6 +2579,9 @@ final class ReaderOpenTelemetryTracker {
     ) -> ReliabilityBodyCompleteness {
         if item.accessState == .paywallPreview {
             return .paywallPreview
+        }
+        if item.bodyCompleteness != .unknown {
+            return ReliabilityBodyCompleteness(bodyCompleteness: item.bodyCompleteness)
         }
         if blocks.isEmpty {
             return .empty

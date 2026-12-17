@@ -12,13 +12,27 @@ on:
       - "scripts/ai-eval-gate.mjs"
       - "scripts/contract-check.sh"
       - "scripts/django-migration-safety-guard.py"
+      - "scripts/readerpod-ordered-cloudflare-rollout.py"
+      - "scripts/readerpod-resume-worker*.py"
+      - "scripts/readerpod-paired-release.py"
+      - "scripts/readerpod-prelaunch-direct-smoke.py"
+      - "scripts/readerpod_current_capability.py"
+      - "scripts/readerpod_release_custody.py"
+      - "scripts/readerpod-release-custody-smoke.py"
+      - ".github/workflows/build-readerpod-release.yml"
+      - ".github/workflows/readerpod-release-eligibility.yml"
+      - "scripts/readerpod-release-eligibility.mjs"
+      - "scripts/readerpod-release-eligibility.test.mjs"
+      - "scripts/readerpod-current-capability-smoke.py"
+      - ".github/workflows/deploy-readerpod-paired-protected.yml"
+      - ".github/workflows/resume-readerpod-worker.yml"
       - ".github/workflows/backend-ci.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,20 +42,39 @@ jobs:
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.filter.outputs.should_run }}
+      should_publish: ${{ steps.filter.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: filter
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          APPLIED_MIGRATION_SOURCE: 62bf743f062c2a648e05e16e330c762f1e6e4f1a
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            if git diff --quiet "$PUSH_BEFORE" "$GITHUB_SHA" -- backend infra .github/workflows/backend-ci.yml; then
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            else
+              result=$?
+              if [ "$result" -ne 1 ]; then exit "$result"; fi
+              # A later ordinary merge must not carry a pending schema change.
+              if git diff --quiet "$APPLIED_MIGRATION_SOURCE" "$GITHUB_SHA" -- ':(glob)backend/**/migrations/**'; then
+                echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              else
+                result=$?
+                if [ "$result" -ne 1 ]; then exit "$result"; fi
+                echo "should_publish=false" >> "$GITHUB_OUTPUT"
+                echo "Backend has pending migration changes; use the separately approved PlanetScale change path." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
             exit 0
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if echo "$CHANGED" | grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|\.github/workflows/backend-ci\.yml)'; then
+          if grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|\.github/workflows/readerpod-release-eligibility\.yml|scripts/readerpod-release-eligibility\.mjs|scripts/readerpod-release-eligibility\.test\.mjs|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -89,6 +122,12 @@ jobs:
       - name: Full Cloudflare Edge Worker Test Suite
         working-directory: infra
         run: node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs
+      - name: Native Workerd R2 Related parity and bounded proof
+        timeout-minutes: 3
+        run: |
+          # shellcheck disable=SC2016
+          npm exec --yes --package=wrangler@4.173.1 --call 'node infra/scripts/check-related-native-r2.mjs "$(command -v wrangler)"'
+
       - name: Offline Golden Prompt AI Eval Gate (P1-3)
         run: node scripts/ai-eval-gate.mjs
 
@@ -96,27 +135,24 @@ jobs:
     name: Django Backend Lint, Postgres 16 Tests & Contract Gate
     needs: [changes]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: readerpod_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     defaults:
       run:
         working-directory: backend
     steps:
       - uses: actions/checkout@v7
+
+      - name: Start the runner's PostgreSQL 16 with pgvector
+        run: |
+          # The GitHub runner ships PG16 but does not start it or retain the PGDG source.
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends -t noble-pgdg postgresql-16-pgvector
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -p 5432 -c "ALTER ROLE postgres PASSWORD 'postgres'"
+          sudo -u postgres createdb -p 5432 readerpod_test
+          PGPASSWORD=postgres psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d readerpod_test -Atc \
+            "SELECT current_setting('server_version_num')::int / 10000 = 16 AND EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')" | grep -Fxq t
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -141,6 +177,18 @@ jobs:
         working-directory: infra
         run: npm ci --no-audit --no-fund
 
+      - name: Protected ReaderPod Worker-only resume offline gate
+        working-directory: .
+        run: python -B scripts/readerpod-resume-worker-smoke.py
+      - name: Protected ReaderPod direct replacement offline gate
+        working-directory: .
+        run: |
+          python -B scripts/readerpod-prelaunch-direct-smoke.py
+          python -B scripts/readerpod-current-capability-smoke.py
+          python -B scripts/readerpod-release-custody-smoke.py
+      - name: Protected ReaderPod Worker inventory offline gate
+        working-directory: .
+        run: python -B scripts/readerpod-ordered-cloudflare-rollout.py self-test
       - name: Ruff lint
         run: ruff check .
 
@@ -203,3 +251,55 @@ jobs:
             echo "| Worker Guard + Full Edge Tests + AI Eval | \`${{ needs.worker-guard.result }}\` |"
             echo "| Django Lint + Postgres 16 + Contract Gate | \`${{ needs.backend-test.result }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+
+  publish-backend:
+    name: Publish ReaderPod Backend
+    needs: [changes, backend-ci-gate]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository_id == '1486452289' && github.actor_id == '37929162' &&
+      github.run_attempt == 1 && !github.event.forced &&
+      needs.changes.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    concurrency:
+      group: deploy-cloudflare-production
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Install locked Worker dependencies and pinned Wrangler
+        working-directory: infra
+        run: |
+          npm ci
+          npm install --prefix "$RUNNER_TEMP/readerpod-wrangler" --no-audit --no-fund wrangler@4.173.1
+      - name: Skip an already superseded backend
+        id: current
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          if git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- backend infra .github/workflows/backend-ci.yml; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            result=$?
+            if [ "$result" -ne 1 ]; then exit "$result"; fi
+            echo "A newer backend is already on main; skipping this superseded release."
+          fi
+      - name: Publish Worker and Django to Cloudflare
+        if: steps.current.outputs.publish == 'true'
+        working-directory: infra
+        env:
+          CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/readerpod-wrangler/node_modules/.bin/wrangler" deploy --config wrangler.jsonc \
+            --containers-rollout immediate --durable-objects-code-update-mode immediate \
+            --message "ReaderPod backend $GITHUB_SHA"

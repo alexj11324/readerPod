@@ -1,6 +1,8 @@
 // ReaderPod — Release Build Configuration
 // Production App Store & External TestFlight archive configuration.
-// Production credentials MUST be injected via CI / Xcode Cloud secrets at archive time.
+// Production client keys MUST be injected via CI / Xcode Cloud environment variables
+// (or an optional gitignored Local.Release.xcconfig for local emergency Archives).
+#include? "Local.Release.xcconfig"
 
 READERPOD_ENVIRONMENT = production
 API_BASE_URL = https:/$()/getreaderpod.app/v1
@@ -14,3 +16,5 @@ DEBUG_INFORMATION_FORMAT = dwarf-with-dsym
 DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES
 ENABLE_NS_ASSERTIONS = NO
 SWIFT_OPTIMIZATION_LEVEL = -O
+
+#include "WorktreeCache.xcconfig"

@@ -1,3 +1,4 @@
+import { getContainer } from "@cloudflare/containers";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 
 export const RSS_POLL_QUEUE_NAME = "readerpod-rss-poll";
@@ -7,6 +8,8 @@ export const INGESTION_DLQ_NAME = "readerpod-ingestion-dlq";
 export const MAX_QUEUE_ATTEMPTS = 5;
 export const BASE_BACKOFF_SECONDS = 15;
 export const MAX_BACKOFF_SECONDS = 3600; // 1 hour cap for queue redelivery
+// Django container cold starts have exceeded the previous 30–45s step budgets in production.
+export const DJANGO_CONTAINER_STEP_TIMEOUT = "2 minutes" as const;
 
 export interface IngestionEnv {
   CONTENT_BUCKET: R2Bucket;
@@ -14,8 +17,10 @@ export interface IngestionEnv {
   RSS_QUEUE: Queue<RssPollQueueMessage>;
   INGESTION_DLQ: Queue<DeadLetterMessage>;
   RSS_INGESTION_WORKFLOW: Workflow<RssIngestionParams>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
+  WORKER_SHARED_SECRET?: string;
 }
 
 export interface RssPollQueueMessage {
@@ -59,23 +64,23 @@ export interface RssIngestionParams {
 
 interface DueFeedDescriptor {
   id: string;
-  canonicalFeedUrl: string;
+  canonical_feed_url: string;
   etag?: string;
-  lastModified?: string;
+  last_modified?: string;
 }
 
 interface PollFeedOutcome {
-  feedId: string;
+  feed_id: string;
   status: "ok" | "not_modified" | "error";
-  entriesCreated: number;
-  entriesSkipped: number;
-  newImportJobs?: Array<{
-    jobId: string;
+  entries_created: number;
+  entries_skipped: number;
+  new_import_jobs?: Array<{
+    job_id: string;
     url: string;
-    userId?: string;
-    sourceType?: string;
+    user_id?: string;
+    source_type?: string;
   }>;
-  errorCode?: string;
+  error_code?: string;
 }
 
 export interface RssWorkflowSummary {
@@ -159,17 +164,44 @@ function buildBackendHeaders(env: IngestionEnv, idempotencyKey: string): Headers
     Accept: "application/json",
     "Idempotency-Key": idempotencyKey,
   };
-  if (env.INTERNAL_WORKER_SECRET) {
-    headers["X-ReaderPod-Worker-Secret"] = env.INTERNAL_WORKER_SECRET;
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (workerSecret) {
+    headers["X-Worker-Secret"] = workerSecret;
   }
   return headers;
 }
 
 function requireBackendOrigin(env: IngestionEnv): string {
   if (!env.BACKEND_ORIGIN) {
-    throw new RetryableIngestionError("BACKEND_ORIGIN binding not configured", 503);
+    throw new RetryableIngestionError("DJANGO_BACKEND or BACKEND_ORIGIN binding not configured", 503);
   }
   return env.BACKEND_ORIGIN.replace(/\/+$/, "");
+}
+
+async function fetchBackend(
+  env: IngestionEnv,
+  path: string,
+  init: {
+    method: "GET" | "POST";
+    idempotencyKey: string;
+    body?: unknown;
+  }
+): Promise<Response> {
+  const requestInit: RequestInit = {
+    method: init.method,
+    headers: buildBackendHeaders(env, init.idempotencyKey),
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  };
+
+  // Workflows run outside the edge request path but still receive the Worker's bindings.
+  // Use the existing container binding rather than looping back through the public edge endpoint.
+  if (env.DJANGO_BACKEND) {
+    const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+    return container.fetch(new Request(`https://django.readerpod.internal${path}`, requestInit));
+  }
+
+  const origin = requireBackendOrigin(env);
+  return fetch(`${origin}${path}`, requestInit);
 }
 
 async function postBackendJson<TResponse>(
@@ -178,11 +210,10 @@ async function postBackendJson<TResponse>(
   payload: unknown,
   idempotencyKey: string
 ): Promise<TResponse> {
-  const origin = requireBackendOrigin(env);
-  const response = await fetch(`${origin}${path}`, {
+  const response = await fetchBackend(env, path, {
     method: "POST",
-    headers: buildBackendHeaders(env, idempotencyKey),
-    body: JSON.stringify(payload),
+    idempotencyKey,
+    body: payload,
   });
 
   if (response.ok) {
@@ -355,22 +386,21 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
           delay: "10 seconds",
           backoff: "exponential",
         },
-        timeout: "30 seconds",
+        timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
       },
       async (): Promise<DueFeedDescriptor[]> => {
         if (params.kind === "poll_feed" && params.feedId) {
           return [
             {
               id: params.feedId,
-              canonicalFeedUrl: params.feedUrl || "",
+              canonical_feed_url: params.feedUrl || "",
             },
           ];
         }
 
-        const origin = requireBackendOrigin(this.env);
-        const response = await fetch(`${origin}/v1/internal/feeds/due`, {
+        const response = await fetchBackend(this.env, "/v1/internal/feeds/due", {
           method: "GET",
-          headers: buildBackendHeaders(this.env, `${idempotencyKey}:due`),
+          idempotencyKey: `${idempotencyKey}:due`,
         });
         if (!response.ok) {
           throw new RetryableIngestionError(
@@ -399,7 +429,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               delay: "15 seconds",
               backoff: "exponential",
             },
-            timeout: "45 seconds",
+            timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
           },
           async (): Promise<PollFeedOutcome> => {
             return postBackendJson<PollFeedOutcome>(
@@ -407,9 +437,9 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,
               {
                 feed_id: feed.id,
-                canonical_feed_url: feed.canonicalFeedUrl,
+                canonical_feed_url: feed.canonical_feed_url,
                 etag: feed.etag,
-                last_modified: feed.lastModified,
+                last_modified: feed.last_modified,
                 triggered_at: params.triggeredAt,
               },
               feedIdempotencyKey
@@ -419,7 +449,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
 
         feedsSucceeded += 1;
 
-        if (outcome.newImportJobs && outcome.newImportJobs.length > 0) {
+        if (outcome.new_import_jobs && outcome.new_import_jobs.length > 0) {
           const enqueuedCount = await step.do(
             `enqueue-feed-imports-${feed.id}`,
             {
@@ -431,21 +461,23 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               timeout: "20 seconds",
             },
             async (): Promise<number> => {
-              const jobs = outcome.newImportJobs ?? [];
-              await this.env.IMPORT_QUEUE.sendBatch(
-                jobs.map((job) => ({
-                  body: {
-                    kind: "import_job" as const,
-                    jobId: job.jobId,
-                    url: job.url,
-                    userId: job.userId,
-                    sourceType: job.sourceType,
-                    idempotencyKey: `rss-import:${feed.id}:${job.jobId}`,
-                    enqueuedAt: new Date().toISOString(),
-                  },
-                  contentType: "json" as const,
-                }))
-              );
+              const jobs = outcome.new_import_jobs ?? [];
+              const messages = jobs.map((job) => ({
+                body: {
+                  kind: "import_job" as const,
+                  jobId: job.job_id,
+                  url: job.url,
+                  userId: job.user_id,
+                  sourceType: job.source_type,
+                  idempotencyKey: `rss-import:${feed.id}:${job.job_id}`,
+                  enqueuedAt: new Date().toISOString(),
+                },
+                contentType: "json" as const,
+              }));
+              // Cloudflare Queues sendBatch accepts at most 100 messages per batch.
+              for (let offset = 0; offset < messages.length; offset += 100) {
+                await this.env.IMPORT_QUEUE.sendBatch(messages.slice(offset, offset + 100));
+              }
               return jobs.length;
             }
           );
@@ -475,7 +507,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               failedAt: new Date().toISOString(),
               payload: {
                 feedId: feed.id,
-                canonicalFeedUrl: feed.canonicalFeedUrl,
+                canonical_feed_url: feed.canonical_feed_url,
                 triggeredAt: params.triggeredAt,
               },
             });

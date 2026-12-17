@@ -8,16 +8,6 @@ import UIKit
 // MARK: - Author Detail View (Figma `03C_author_detail`)
 
 public struct AuthorDetailView: View {
-    private struct AuthorEssayRowModel: Identifiable, Equatable {
-        let essay: DiscoverCardItem
-        let rowDomain: String
-        let rowSource: String
-        let artworkURL: URL?
-        let metadataLine: String
-        let canonicalURLKey: String
-        var id: String { essay.id }
-    }
-
     private enum AuthorAlert: String, Identifiable {
         case notificationsDisabled = "Notifications Disabled"
         case mailUnavailable = "Mail Unavailable"
@@ -29,6 +19,7 @@ public struct AuthorDetailView: View {
     public let sourceArticleURLHint: String?
     public let authorID: String?
     public let authorAvatarURLHint: String?
+    public let feedURLHint: String?
     public let onAvatarResolved: ((URL) -> Void)?
     @Bindable var store: ReaderPodAppStore
 
@@ -58,6 +49,8 @@ public struct AuthorDetailView: View {
     @State private var filterHasMore: [AuthorWorkFilter: Bool] = [:]
     @State private var filterNextCursor: [AuthorWorkFilter: String?] = [:]
     @State private var paginationTask: Task<Void, Never>? = nil
+    @State private var paginationRetryTask: Task<Void, Never>? = nil
+    @State private var paginationRetryAt: Date? = nil
 
     // Precomputed display state — ZERO heavy scans, lock reads, or date formatting inside `body`/`ForEach`.
     @State private var displayEssays: [AuthorEssayRowModel] = []
@@ -83,6 +76,7 @@ public struct AuthorDetailView: View {
         sourceArticleURL: String? = nil,
         authorID: String? = nil,
         authorAvatarURL: String? = nil,
+        feedURLHint: String? = nil,
         store: ReaderPodAppStore,
         onAvatarResolved: ((URL) -> Void)? = nil
     ) {
@@ -91,6 +85,7 @@ public struct AuthorDetailView: View {
         self.sourceArticleURLHint = sourceArticleURL
         self.authorID = authorID
         self.authorAvatarURLHint = authorAvatarURL
+        self.feedURLHint = feedURLHint
         self.store = store
         self.onAvatarResolved = onAvatarResolved
 
@@ -161,15 +156,18 @@ public struct AuthorDetailView: View {
         if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
             return profileFeed
         }
+        if let hintFeed = feedURLHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hintFeed.isEmpty {
+            return hintFeed
+        }
         // Fail-closed: NEVER fabricate a guessed `https://<domain>/feed` URL on the client.
-        // Verified personal/author feeds come exclusively from Edge `/v1/authors/resolve` or RSS discovery.
         return nil
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
         AuthorDirectory.findExistingSubscription(
             in: store.subscriptions, resolvedFeedURL: resolvedFeedURL, isMultiAuthorHost: cachedIsMultiAuthorHost,
-            normalizedDomain: cachedNormalizedDomain, displayAuthorName: displayAuthorName, authorName: authorName
+            normalizedDomain: cachedNormalizedDomain, displayAuthorName: displayAuthorName, authorName: authorName,
+            authorID: effectiveAuthorID
         )
     }
 
@@ -194,12 +192,15 @@ public struct AuthorDetailView: View {
     }
 
     private static func matchesCard(
-        _ card: DiscoverCardItem, authorNames: Set<String>, normDomain: String, xHandle: String?, multiAuthor: Bool
+        _ card: DiscoverCardItem, authorNames: Set<String>, normDomain: String, xHandle: String?,
+        multiAuthor: Bool, targetAuthorID: String?, knownDomains: Set<String>
     ) -> Bool {
         AuthorIdentityMatcher.matchesArticle(
             targetAuthorNames: authorNames, targetDomain: normDomain, targetXHandle: xHandle,
             isMultiAuthorHost: multiAuthor, itemAuthors: card.authors, itemAuthorsDisplay: card.primaryAuthor,
-            itemDomain: card.sourceDomain, itemCanonicalURL: card.canonicalURL
+            itemDomain: card.sourceDomain, itemCanonicalURL: card.canonicalURL,
+            targetAuthorID: targetAuthorID, itemAuthorID: card.primaryAuthorID,
+            knownTargetDomains: knownDomains, requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
         )
     }
 
@@ -250,11 +251,16 @@ public struct AuthorDetailView: View {
             return collapsed.isEmpty ? nil : collapsed
         }()
 
+        let verifiedDomains = Set(AuthorDirectory.distinctSourceDomains(primaryDomain: normDomain, profileDomains: profile?.resolvedSourceDomains, essays: liveEssays))
         let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
+            let effectiveDomain = item.effectivePublisherDomain
+            let byline = item.effectiveBylineDisplay
             guard AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: authorNames, targetDomain: normDomain, targetXHandle: xHandle,
-                isMultiAuthorHost: multiAuthor, itemAuthors: item.authors, itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain, itemCanonicalURL: item.canonicalURL
+                isMultiAuthorHost: multiAuthor, itemAuthors: item.authors, itemAuthorsDisplay: byline,
+                itemDomain: effectiveDomain, itemCanonicalURL: item.canonicalURL,
+                targetAuthorID: effectiveID, itemAuthorID: item.authorID,
+                knownTargetDomains: verifiedDomains, requireDomainScopeWhenIDMissing: !verifiedDomains.isEmpty
             ) else { return nil }
             let itemContentKind: String = switch item.sourceType {
             case .podcast: "podcast"
@@ -264,8 +270,8 @@ public struct AuthorDetailView: View {
             }
             return DiscoverCardItem(
                 id: "local-\(item.id)", articleID: item.articleID, canonicalURL: item.canonicalURL,
-                sourceName: item.authorsDisplay.isEmpty ? displayName : item.authorsDisplay,
-                sourceDomain: item.sourceDomain, authors: item.authors.isEmpty ? [displayName] : item.authors,
+                sourceName: byline.isEmpty ? displayName : byline,
+                sourceDomain: effectiveDomain, authors: item.authors.isEmpty ? [displayName] : item.authors,
                 primaryAuthorID: item.authorID ?? effectiveID, authorAvatarURL: item.authorAvatarURL ?? avatarURL?.absoluteString,
                 title: item.title, summary: item.summary, detectedLanguage: "en",
                 translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, item.estimatedMinutes),
@@ -277,8 +283,8 @@ public struct AuthorDetailView: View {
         }
 
         let discoverPool = store.liveDiscoverSections.flatMap(\.items) + store.discoverCatalog.flatMap(\.items)
-        let discoverMatches = discoverPool.filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) }
-        let staticMatches = ArticleEditorialMetadata.authorEssays(for: displayName).filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) }
+        let discoverMatches = discoverPool.filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) }
+        let staticMatches = ArticleEditorialMetadata.authorEssays(for: displayName).filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) }
 
         var urlToIndex: [String: Int] = [:]
         var titleToIndex: [String: Int] = [:]
@@ -317,7 +323,7 @@ public struct AuthorDetailView: View {
                     authorID: essay.primaryAuthorID ?? effectiveID, itemID: essay.articleID,
                     authorName: essay.primaryAuthor, domain: rowDomain
                 ) { return cachedRowAvatar }
-                return Self.matchesCard(essay, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) ? avatarURL : nil
+                return Self.matchesCard(essay, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) ? avatarURL : nil
             }()
 
             return AuthorEssayRowModel(
@@ -406,6 +412,9 @@ public struct AuthorDetailView: View {
     private func resetPaginationState(resetFilter: Bool = false) {
         paginationTask?.cancel()
         paginationTask = nil
+        paginationRetryTask?.cancel()
+        paginationRetryTask = nil
+        paginationRetryAt = nil
         isLoadingMoreArticles = false
         if resetFilter {
             isBioExpanded = false
@@ -479,7 +488,12 @@ public struct AuthorDetailView: View {
             syncNotificationPreference()
             if hasPreparedInitialState { refreshSavedStates() }
         }
-        .onDisappear { paginationTask?.cancel(); paginationTask = nil }
+        .onDisappear {
+            paginationTask?.cancel()
+            paginationTask = nil
+            paginationRetryTask?.cancel()
+            paginationRetryTask = nil
+        }
         .onChange(of: store.items.count) { _, _ in if hasPreparedInitialState { rebuildDerivedState() } }
         .onChange(of: pushedArticle == nil) { _, isDismissed in if isDismissed && hasPreparedInitialState { refreshSavedStates() } }
         .task(id: "\(authorID ?? "")|\(authorName)|\(sourceDomainHint ?? "")") {
@@ -537,10 +551,13 @@ public struct AuthorDetailView: View {
     // MARK: - Subviews
 
     private var authorHeaderView: some View {
-        VStack(spacing: DesignTokens.Spacing.md) {
+        let isOrg = compatibleResolvedProfile?.isPersonalSite == false
+            && AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: cachedPrimaryDomain)
+        return VStack(spacing: DesignTokens.Spacing.md) {
             AuthorPortraitAvatarView(
                 authorName: displayAuthorName, domain: cachedPrimaryDomain, avatarURL: cachedAvatarURL,
-                isPersonalSite: !cachedIsMultiAuthorHost, size: 82, cornerRadius: DesignTokens.Radius.xl
+                authorID: effectiveAuthorID, isPersonalSite: !cachedIsMultiAuthorHost, isOrganization: isOrg,
+                size: 82, cornerRadius: DesignTokens.Radius.xl
             )
 
             VStack(spacing: DesignTokens.Spacing.xs) {
@@ -552,9 +569,10 @@ public struct AuthorDetailView: View {
                 if !headerSubtitleText.isEmpty {
                     Text(headerSubtitleText)
                         .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
+                        .accessibilityLabel(headerSubtitleText.contains(" ") ? headerSubtitleText : "Published on \(headerSubtitleText.replacingOccurrences(of: ".", with: " dot "))")
                         .accessibilityIdentifier("author.header.subtitle")
                 }
 
@@ -735,7 +753,12 @@ public struct AuthorDetailView: View {
                     }
                 } else {
                     ForEach(visibleEssays) { row in
-                        essayRowView(for: row)
+                        AuthorEssayRowView(
+                            row: row,
+                            isSaved: isEssaySaved(row),
+                            onOpen: { pushedArticle = store.makePreviewItem(from: row.essay) },
+                            onToggleSaved: { toggleSaved(row.essay) }
+                        )
                             .onAppear {
                                 if paginationTriggerIDs.contains(row.id) { triggerLoadMoreIfNeeded() }
                             }
@@ -749,85 +772,6 @@ public struct AuthorDetailView: View {
                         paginationLoadMoreButtonView
                     }
                 }
-            }
-        }
-    }
-
-    private func essayRowView(for row: AuthorEssayRowModel) -> some View {
-        let essay = row.essay
-        let isSaved = isEssaySaved(row)
-
-        return HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
-            Button { pushedArticle = store.makePreviewItem(from: essay) } label: {
-                HStack(alignment: .top, spacing: 14) {
-                    SourceFaviconView(
-                        domain: row.rowDomain, fallbackTitle: row.rowSource, artworkURL: row.artworkURL,
-                        size: 44, cornerRadius: 10, preferSiteIconOnly: true
-                    )
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(essay.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        if !essay.summary.isEmpty {
-                            Text(essay.summary)
-                                .font(.system(.subheadline, design: .serif))
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            if !row.rowDomain.isEmpty {
-                                SourceFaviconView(
-                                    domain: row.rowDomain, fallbackTitle: row.rowSource, artworkURL: nil,
-                                    size: 14, cornerRadius: 3, preferSiteIconOnly: true
-                                )
-                            }
-
-                            if essay.isPodcast {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "headphones").font(.caption2.weight(.semibold))
-                                    Text("Podcast").font(DesignTokens.Typography.captionSemibold)
-                                }
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(DesignTokens.Colors.groupedSurface, in: Capsule())
-                                .overlay(hairlineCapsuleOverlay())
-                                .fixedSize()
-                            }
-
-                            Text(row.metadataLine)
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.top, 2)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button { toggleSaved(essay) } label: {
-                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                    .font(DesignTokens.Typography.subheadlineSemibold)
-                    .foregroundStyle(isSaved ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textSecondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isSaved ? "Remove \(essay.title) from Queue" : "Save \(essay.title) to Queue")
-        }
-        .contextMenu {
-            Button { toggleSaved(essay) } label: {
-                Label(isSaved ? "Remove from Queue" : "Save to Queue", systemImage: isSaved ? "bookmark.slash" : "bookmark")
             }
         }
     }
@@ -878,6 +822,11 @@ public struct AuthorDetailView: View {
         return (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
     }
 
+    private func isIncompletePartialProfile(_ profile: AuthorEntityProfile?) -> Bool {
+        guard let profile, profile.enrichmentStatus == "partial" || profile.enrichmentStatus == "completed", profile.hasMore != true, profile.bibliographyExhausted != true else { return false }
+        return profile.writtenWorkCount < 20 || profile.avatarURL == nil
+    }
+
     @MainActor
     private func loadAuthorProfileAndFeed(forceRefresh: Bool = false) async {
         feedErrorMessage = nil
@@ -891,10 +840,7 @@ public struct AuthorDetailView: View {
             applyResolvedProfile(local)
             if !local.articles.isEmpty {
                 let cachedDomain = AuthorDirectory.normalizedDomain(from: local.domain.isEmpty ? cachedPrimaryDomain : local.domain)
-                liveEssays = AuthorDirectory.makeDiscoverCards(
-                    from: local.articles, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain,
-                    authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint
-                )
+                liveEssays = AuthorDirectory.makeDiscoverCards(from: local.articles, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain, authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint)
             }
         } else {
             profile = nil; resolvedProfile = nil
@@ -912,6 +858,7 @@ public struct AuthorDetailView: View {
             || (profile?.bio == nil && profile?.enrichmentStatus != "completed")
             || (profile?.articles.isEmpty ?? true) || profile?.staleWhileRevalidate == true
             || profile?.enrichmentStatus == "pending" || profile?.enrichmentStatus == "stale_refreshing"
+            || isIncompletePartialProfile(profile)
 
         let lookupID = effectiveAuthorID
         if needsRemoteResolve && (lookupID != nil || !initialDomain.isEmpty) {
@@ -930,39 +877,38 @@ public struct AuthorDetailView: View {
         let fallbackDomain = AuthorDirectory.normalizedDomain(from: compatibleResolvedProfile?.domain ?? cachedPrimaryDomain)
 
         if let resolvedArticles = compatibleResolvedProfile?.articles, !resolvedArticles.isEmpty {
-            liveEssays = AuthorDirectory.makeDiscoverCards(
-                from: resolvedArticles, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain,
-                authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString
-            )
+            liveEssays = AuthorDirectory.makeDiscoverCards(from: resolvedArticles, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString)
             feedErrorMessage = nil
         }
         rebuildDerivedState()
 
-        let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true
-            || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
+        let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
         let isPendingEnrichment = compatibleResolvedProfile?.enrichmentStatus == "pending"
+        let isIncompletePartial = isIncompletePartialProfile(compatibleResolvedProfile)
 
-        if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing && !isPendingEnrichment {
+        if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing && !isPendingEnrichment && !isIncompletePartial {
             feedErrorMessage = nil; return
         }
 
-        if (isStaleRefreshing || isPendingEnrichment) && (!liveEssays.isEmpty || resolvedFeedURL == nil) {
+        if (isStaleRefreshing || isPendingEnrichment || isIncompletePartial) && (!liveEssays.isEmpty || resolvedFeedURL == nil) {
             isLoadingFeed = false; isRefreshingInBackground = true
-            try? await Task.sleep(for: .milliseconds(2500))
-            guard !Task.isCancelled else { return }
-            if let refreshed = await AuthorDirectory.resolveRemote(
-                domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID,
-                xHandle: cachedTargetXHandle, articleURL: sourceArticleURLHint, refresh: false
-            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
-                applyResolvedProfile(refreshed)
-                if !refreshed.articles.isEmpty {
-                    let refreshedDomain = AuthorDirectory.normalizedDomain(from: refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
-                    liveEssays = AuthorDirectory.makeDiscoverCards(
-                        from: refreshed.articles, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain,
-                        authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? cachedAvatarURL?.absoluteString
-                    )
+            let retryDelaysMs = isIncompletePartial && !isStaleRefreshing && !isPendingEnrichment ? [2500, 5000, 10000] : [2500]
+            for delayMs in retryDelaysMs {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled else { return }
+                if let refreshed = await AuthorDirectory.resolveRemote(
+                    domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID,
+                    xHandle: cachedTargetXHandle, articleURL: sourceArticleURLHint, refresh: false
+                ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
+                    applyResolvedProfile(refreshed)
+                    if !refreshed.articles.isEmpty {
+                        let refreshedDomain = AuthorDirectory.normalizedDomain(from: refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
+                        liveEssays = AuthorDirectory.makeDiscoverCards(from: refreshed.articles, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain, authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? cachedAvatarURL?.absoluteString)
+                    }
+                    rebuildDerivedState()
                 }
-                rebuildDerivedState()
+                let stillRevalidating = compatibleResolvedProfile?.staleWhileRevalidate == true || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing" || compatibleResolvedProfile?.enrichmentStatus == "pending" || isIncompletePartialProfile(compatibleResolvedProfile)
+                if !stillRevalidating { break }
             }
             return
         }
@@ -1028,6 +974,10 @@ public struct AuthorDetailView: View {
     private func triggerLoadMoreIfNeeded() {
         guard activeHasMore, !isLoadingMoreArticles, !isLoadingFeed,
               let resolvedAuthorID = effectiveAuthorID, !resolvedAuthorID.isEmpty else { return }
+        if let paginationRetryAt, paginationRetryAt > Date() {
+            schedulePaginationRetry()
+            return
+        }
         let filter = selectedFilter
         let requestCursor = activeNextCursor ?? String(visibleEssays.count)
         isLoadingMoreArticles = true
@@ -1035,6 +985,20 @@ public struct AuthorDetailView: View {
         paginationTask?.cancel()
         paginationTask = Task { @MainActor in
             await loadMoreArticlesIfNeeded(authorID: resolvedAuthorID, cursor: requestCursor, filter: filter)
+        }
+    }
+
+    private func schedulePaginationRetry() {
+        guard paginationRetryTask == nil, let paginationRetryAt else { return }
+        let retryDelay = max(0, paginationRetryAt.timeIntervalSinceNow)
+        paginationRetryTask = Task { @MainActor in
+            if retryDelay > 0 {
+                try? await Task.sleep(for: .milliseconds(Int(retryDelay * 1000)))
+            }
+            guard !Task.isCancelled else { return }
+            self.paginationRetryTask = nil
+            self.paginationRetryAt = nil
+            triggerLoadMoreIfNeeded()
         }
     }
 
@@ -1074,7 +1038,14 @@ public struct AuthorDetailView: View {
         let rawNext = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextCursorValue = (rawNext?.isEmpty == false) ? rawNext : nil
         let advancedCursor = (nextCursorValue != nil && nextCursorValue != cursor)
-        let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor)
+        let retryableContinuation = page.continuationIncomplete == true
+        let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor || retryableContinuation)
+        if retryableContinuation && appendedCount == 0 && page.articles.isEmpty {
+            paginationRetryAt = Date().addingTimeInterval(TimeInterval(max(page.retryAfterSeconds ?? 60, 1)))
+            schedulePaginationRetry()
+        } else {
+            paginationRetryAt = nil
+        }
 
         if filter == .all {
             hasMoreArticles = effectiveHasMore
@@ -1129,7 +1100,13 @@ public struct AuthorDetailView: View {
         do {
             let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: candidateURL, maxEntries: 12)
             discoveredFeedURL = resolvedURL.absoluteString
-            if store.subscribeFeed(urlString: resolvedURL.absoluteString, title: displayAuthorName) { return true }
+            if store.subscribeFeed(
+                urlString: resolvedURL.absoluteString,
+                title: displayAuthorName,
+                sourceKind: .writer,
+                authorID: effectiveAuthorID,
+                authorAvatarURL: cachedAvatarURL?.absoluteString
+            ) { return true }
             showNoFeedToast()
             return false
         } catch {

@@ -1,21 +1,28 @@
+import { servingFixture } from "./fixtures/serving-authority.mjs";
+import { existingOwnerReceipt, useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
-import worker from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests as setRawContainerFetchForTests } from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
+  allocateDiscoverSourceCandidateBudgets,
   applyPublisherDiversityCap,
+  applySignalToProfile,
   buildSectionItems,
+  handleDiscoverFeed,
+  handleDiscoverRelated,
+  handleDiscoverSectionPage,
   canonicalizeUrl,
   classifyNonEssayDiscoverReason,
   extractImageUrl,
+  fetchWithoutCleartextRedirects,
   hasQualifiedDiscoverCover,
   isDailyDiscoverRunDue,
-  isDiscoverSourcePermitted,
   isLowResOrRejectedCoverUrl,
   isNonEssayDiscoverCandidate,
   isPlaceholderRssDescription,
@@ -24,10 +31,14 @@ import {
   parseImageDimensionsFromBytes,
   parseRssOrAtomFeed,
   parseXWorkMindRankingsHtml,
+  mergeBackendPersonalizedDiscoverFeed,
+  mergeDiscoverSourceDirectories,
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
+  stableArticleId,
 } from "../discover.ts";
+import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import {
   extractXPostOrArticleViaFxTwitter,
   handleWebExtract,
@@ -36,15 +47,31 @@ import {
   resolveFirecrawlLocalScrapeUrl,
 } from "../extract.ts";
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
+import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
 
+// Keep synthetic owner admission separate from the selection response under test.
+const setContainerFetchForTests = backend => setRawContainerFetchForTests(backend===null ? null :
+  async request => existingOwnerReceipt(request,request.headers.get("Authorization")) ?? backend(request));
+
+// Internal editorial algorithms remain testable; these fixtures are not a public HTTP guest view.
+function editorialOnly(request, env, ctx) {
+  const path = new URL(request.url).pathname;
+  if (path === "/v1/discover/feed") return handleDiscoverFeed(request,env,ctx);
+  if (path === "/v1/discover/related") return handleDiscoverRelated(request,env,ctx);
+  assert.ok(path.startsWith("/v1/discover/sections/"));
+  return handleDiscoverSectionPage(request,path.slice("/v1/discover/sections/".length),env,ctx);
+}
 function makeMemoryR2Bucket() {
   const store = new Map();
+  const etags = new Map();
+  let counter = 0;
   return {
     store,
     async get(key) {
       if (!store.has(key)) return null;
       const raw = store.get(key);
       return {
+        etag: etags.get(key),
         async text() {
           return raw;
         },
@@ -53,8 +80,13 @@ function makeMemoryR2Bucket() {
         },
       };
     },
-    async put(key, value) {
+    async put(key, value, {onlyIf} = {}) {
+      if (onlyIf?.etagMatches && etags.get(key) !== onlyIf.etagMatches) return null;
+      if (onlyIf?.etagDoesNotMatch === "*" && store.has(key)) return null;
+      const etag=String(++counter);
+      etags.set(key,etag);
       store.set(key, typeof value === "string" ? value : String(value));
+      return {etag};
     },
   };
 }
@@ -116,6 +148,7 @@ function buildSyntheticSnapshot() {
   const now = Date.now();
   const mk = (overrides) => ({
     id: `id-${overrides.slug}`,
+    jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
     canonical_url: `https://${overrides.domain}/articles/${overrides.slug}`,
     title: overrides.title,
     summary: overrides.summary || `Detailed essay about ${overrides.title}.`,
@@ -160,12 +193,51 @@ function buildSyntheticSnapshot() {
 }
 
 describe("Cloudflare Edge Discover Recommendation API", () => {
+  it("allocates configured raw candidate budgets fairly within the 420-700 daily ceiling", () => {
+    const sources = Array.from({ length: 40 }, (_, index) => ({
+      slug: `source-${index}`,
+      name: `Source ${index}`,
+      domain: `source-${index}.example.com`,
+      feedUrl: `https://source-${index}.example.com/feed`,
+      topics: ["tech"],
+      kind: "publisher",
+      qualityWeight: 0.8,
+      typicalReadMinutes: 8,
+      dailyCandidateBudget: index < 10 ? 35 : 20,
+    }));
+    const allocations = allocateDiscoverSourceCandidateBudgets(sources);
+    const total = Array.from(allocations.values()).reduce((sum, value) => sum + value, 0);
+    assert.equal(total, 700);
+    assert.ok(Math.min(...allocations.values()) >= 1);
+    assert.ok(allocations.get("source-0") >= allocations.get("source-20"));
+
+    const withXWorkMind = [
+      ...sources,
+      {
+        ...sources[0],
+        slug: "xworkmind-overseas",
+        adapter: "xworkmind_ranking",
+        dailyCandidateBudget: 100,
+      },
+    ];
+    const xAllocations = allocateDiscoverSourceCandidateBudgets(withXWorkMind);
+    assert.equal(xAllocations.get("xworkmind-overseas"), 100);
+    assert.equal(Array.from(xAllocations.values()).reduce((sum, value) => sum + value, 0), 700);
+
+    const smallSources = sources.slice(0, 10);
+    const smallTotal = Array.from(allocateDiscoverSourceCandidateBudgets(smallSources).values()).reduce(
+      (sum, value) => sum + value,
+      0
+    );
+    assert.equal(smallTotal, 350);
+  });
+
   beforeEach(() => {
     resetDiscoverCacheForTests();
   });
 
-  it("curates at least 20 flagship sources with unique slugs and valid URLs", () => {
-    assert.ok(CURATED_DISCOVER_SOURCES.length >= 20, `Expected >= 20 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
+  it("curates at least 120 verified free-first sources with unique slugs and valid URLs", () => {
+    assert.ok(CURATED_DISCOVER_SOURCES.length >= 120, `Expected >= 120 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
     const slugs = new Set();
     for (const src of CURATED_DISCOVER_SOURCES) {
       assert.equal(slugs.has(src.slug), false, `Duplicate source slug: ${src.slug}`);
@@ -173,6 +245,119 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(src.feedUrl.startsWith("http://") || src.feedUrl.startsWith("https://"));
       assert.ok(src.topics.length >= 1);
     }
+  });
+
+
+  it("includes the Issue 12 Matter regression sources in the Worker source directory", () => {
+    const slugs = new Set(CURATED_DISCOVER_SOURCES.map((source) => source.slug));
+    for (const slug of [
+      "wait-but-why",
+      "slate-star-codex",
+      "astral-codex-ten",
+      "after-babel",
+      "wired",
+      "lesswrong",
+      "rootsofprogress",
+      "the-substack-post",
+    ]) {
+      assert.ok(slugs.has(slug), `Missing Issue 12 regression source ${slug}`);
+    }
+
+    const bySlug = new Map(CURATED_DISCOVER_SOURCES.map((source) => [source.slug, source]));
+    assert.equal(bySlug.get("rootsofprogress")?.kind, "publisher");
+    assert.equal(bySlug.get("rootsofprogress")?.defaultAuthor, undefined);
+    assert.equal(bySlug.get("lesswrong")?.kind, "publisher");
+    assert.equal(bySlug.get("after-babel")?.kind, "newsletter");
+  });
+
+  it("displays ordinary source candidates without fabricating validation evidence", () => {
+    const registry = buildCompleteDiscoverSourceAccessRegistry(CURATED_DISCOVER_SOURCES);
+    const bySlug = new Map(registry.map((entry) => [entry.slug, entry]));
+    for (const source of CURATED_DISCOVER_SOURCES) {
+      const entry = bySlug.get(source.slug);
+      assert.ok(entry, `Missing access audit for active source ${source.slug}`);
+      assert.equal(entry.entrance_url, source.feedUrl);
+      assert.equal(entry.observed_request_cost_usd, 0);
+      assert.ok(entry.public_fields.includes("canonical_url"));
+      assert.ok(entry.reuse_condition.includes("no paywall bypass"));
+    }
+
+    for (const slug of ["nytimes-homepage", "new-yorker-everything"]) {
+      assert.equal(bySlug.get(slug)?.status, "active_validated_free_public");
+      assert.equal(bySlug.get(slug)?.last_verified_at, "2026-12-10");
+    }
+    for (const slug of ["fortune", "index-reuters", "index-ap"]) {
+      assert.equal(bySlug.get(slug)?.status, "active_legacy_unrevalidated");
+    }
+    for (const slug of [
+      "bbc-news-top",
+      "medium-topic-technology",
+      "mediagazer",
+      "sunday-long-read",
+      "hacker-news-algolia-evergreen",
+    ]) {
+      assert.equal(bySlug.get(slug)?.status, "active_validated_free_public", `${slug} should carry live free-entry validation state`);
+    }
+
+    for (const slug of [
+      "mediumapi",
+      "letterstats",
+      "longreads-weekly-top-5",
+      "xworkmind-paid-api",
+      "firecrawl-cloud-discovery",
+      "paid-search-apify-exa-alexandria",
+    ]) {
+      assert.equal(bySlug.get(slug)?.status, "excluded_paid_or_membership", `${slug} must remain excluded`);
+    }
+    assert.equal(bySlug.get("the-browser")?.status, "active_validated_free_public");
+    assert.ok(
+      registry.filter((entry) => entry.status === "active_validated_free_public").length >= 120,
+      "validated free public source matrix must cover at least 120 active entrances"
+    );
+    assert.equal(bySlug.get("the-electric-typewriter")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("dan-luu")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("3-am-magazine")?.status, "candidate_unverified");
+  });
+
+
+  it("blocks HTTPS feed redirects that downgrade through plaintext HTTP", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (target) => {
+      const value = String(target);
+      calls.push(value);
+      if (value === "https://publisher.example/feed.xml") {
+        return new Response("", { status: 302, headers: { location: "http://feeds.example/feed.xml" } });
+      }
+      throw new Error("plaintext fetch should never execute");
+    };
+    try {
+      await assert.rejects(fetchWithoutCleartextRedirects("https://publisher.example/feed.xml"), /cleartext_redirect_blocked/);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml"]);
+
+      calls.length = 0;
+      globalThis.fetch = async (target) => {
+        const value = String(target);
+        calls.push(value);
+        if (value === "https://publisher.example/feed.xml") {
+          return new Response("", { status: 302, headers: { location: "https://feeds.example/feed.xml" } });
+        }
+        return new Response("<rss />", { status: 200 });
+      };
+      const response = await fetchWithoutCleartextRedirects("https://publisher.example/feed.xml");
+      assert.equal(response.status, 200);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml", "https://feeds.example/feed.xml"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses TLS for every active source entrance", () => {
+    const insecure = CURATED_DISCOVER_SOURCES.filter(
+      (source) => source.isActive !== false && !source.feedUrl.startsWith("https://")
+    ).map((source) => `${source.slug}:${source.feedUrl}`);
+    assert.deepEqual(insecure, []);
   });
 
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
@@ -194,6 +379,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(atomItems[0].author_name, "Simon Willison");
     assert.ok(atomItems[0].topics.includes("ai"));
     assert.equal(canonicalizeUrl("https://example.com/a/?utm_source=x&fbclid=1#top"), "https://example.com/a");
+    assert.equal(
+      canonicalizeUrl("HTTPS://Example.COM:443/a/../post/hello/?z=2&id=42&utm_source=x#top"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
+    assert.equal(
+      canonicalizeUrl("https://example.com/post/hello?z=2&empty=&id=42"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
   });
 
   it("applyPublisherDiversityCap enforces max 2 items per source_domain", () => {
@@ -209,6 +402,94 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       capped.map((i) => i.id),
       ["1", "2", "4", "5"]
     );
+  });
+
+  it("merges PostgreSQL source-directory rows over the embedded fallback catalog", () => {
+    const fallback = [{
+      slug: "fallback-newsletter",
+      name: "Fallback Newsletter",
+      domain: "newsletter.example.com",
+      feedUrl: "https://newsletter.example.com/feed",
+      topics: ["fallback"],
+      kind: "publisher",
+      qualityWeight: 0.97,
+      typicalReadMinutes: 25,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [
+      {
+        slug: "postgres-newsletter",
+        name: "PostgreSQL Newsletter",
+        domain: "newsletter.example.com",
+        feed_url: "https://newsletter.example.com/feed",
+        adapter: "rss",
+        source_category: "substack",
+        topics: ["technology"],
+        default_author: "Example Writer",
+        kind: "newsletter",
+        daily_candidate_budget: 12,
+        is_active: true,
+        is_withdrawn: false,
+      },
+      {
+        slug: "backend-only-author",
+        name: "Backend Only Author",
+        domain: "author.example.com",
+        feed_url: "https://author.example.com/feed",
+        adapter: "rss",
+        source_category: "independent_blog",
+        topics: ["essays"],
+        default_author: "Backend Author",
+        kind: "author",
+        is_active: false,
+        is_withdrawn: true,
+      },
+    ]);
+
+    assert.equal(merged.length, 2);
+    const overlapping = merged.find((source) => source.feedUrl === "https://newsletter.example.com/feed");
+    assert.equal(overlapping.slug, "fallback-newsletter", "feed identity must remain stable for conditional source state");
+    assert.equal(overlapping.name, "PostgreSQL Newsletter");
+    assert.equal(overlapping.defaultAuthor, "Example Writer");
+    assert.equal(overlapping.kind, "newsletter");
+    assert.equal(overlapping.sourceCategory, "substack");
+    assert.deepEqual(overlapping.topics, ["technology"]);
+    assert.equal(overlapping.qualityWeight, 0.97, "fallback supplies metadata PostgreSQL does not model yet");
+    const backendOnly = merged.find((source) => source.feedUrl === "https://author.example.com/feed");
+    assert.equal(backendOnly.slug, "backend-only-author");
+    assert.equal(backendOnly.isActive, false);
+  });
+
+  it("does not let an Edge-created PostgreSQL row reactivate an embedded invalidated source", () => {
+    const fallback = [{
+      slug: "blocked-personal-feed",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feedUrl: "https://blocked.example.com/feed",
+      topics: ["essays"],
+      kind: "author",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 12,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+      isActive: false,
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [{
+      slug: "blocked-personal-feed-db",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feed_url: "https://blocked.example.com/feed",
+      adapter: "rss",
+      source_category: "independent_blog",
+      topics: ["essays"],
+      kind: "author",
+      is_active: true,
+      is_withdrawn: false,
+    }]);
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].isActive, false);
   });
 
   it("refreshDiscoverCatalog hydrates from mocked RSS/Atom feeds and persists snapshot into R2", async () => {
@@ -238,11 +519,497 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
-  it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
+
+  it("retains the full lawful catalog past 2500 during a conditional refresh", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
+    const originalFetch = globalThis.fetch;
+    const feed = request => (typeof request === "string" ? request : request.url ?? request.href);
+    const options = { enrichCovers: false };
+    globalThis.fetch = async (input) => {
+      if (feed(input) === source.feedUrl) {
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml", "ETag": '"initial"' } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+    try {
+      const seed = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
+      assert.ok(seed.items.length > 0, "seed an existing source identity");
+      const older = "2019-01-01T12:00:00.000Z";
+      const newest = "2026-01-01T12:00:00.000Z";
+      const retained = Array.from({ length: 2503 }, (_, i) => ({
+        ...seed.items[0], id: `retained-${i}`,
+        canonical_url: `https://www.quantamagazine.org/archive-story-${i}/`,
+        published_at: i === 2 ? newest : older,
+        discovered_at: older,
+      }));
+      const withdrawn = { ...retained[0], id: "inactive-previous", source_slug: "withdrawn-fixture",
+        canonical_url: "https://www.quantamagazine.org/withdrawn-fixture/" };
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ ...seed, items: [...retained, withdrawn] }));
+      resetDiscoverCacheForTests();
+      globalThis.fetch = async input => feed(input) === source.feedUrl
+        ? new Response(null, { status: 304 }) : new Response("Not Found", { status: 404 });
+      const result = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
+      const expected = [retained[2], ...retained.filter((_, i) => i !== 2)].map(x => x.id);
+      assert.deepEqual(result.items.map(x => x.id), expected, "newest first, stable ties, lawful old tail preserved, unusable lineage removed");
+      const saved = await (await bucket.get("discover/catalog_v1.json")).json();
+      assert.deepEqual(saved.items.map(x => x.id), expected);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("does not poll Edge sources whose PostgreSQL lifecycle state is paused or withdrawn", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalFetch = globalThis.fetch;
+    let quantaFeedFetches = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === "https://django.example.internal/v1/discover/catalog/source-states") {
+        return Response.json({ ok: true, sources: [{
+          feed_url: CURATED_DISCOVER_SOURCES.find((source) => source.slug === "quanta-magazine").feedUrl,
+          is_active: false,
+          is_withdrawn: false,
+        }] });
+      }
+      if (target.includes("quantamagazine")) {
+        quantaFeedFetches += 1;
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+      }
+      if (target.includes("simonwillison")) {
+        return new Response(SAMPLE_ATOM_XML, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const subset = CURATED_DISCOVER_SOURCES.filter(
+        (source) => source.slug === "quanta-magazine" || source.slug === "simon-willison"
+      );
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        undefined,
+        subset
+      );
+      assert.equal(quantaFeedFetches, 0);
+      assert.equal(snapshot.synced_sources, 1);
+      assert.equal(snapshot.item_count, 2);
+      assert.deepEqual(snapshot.skipped_inactive_sources, ["quanta-magazine"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalPut = bucket.put;
+    bucket.put = async (key, value, options) => {
+      if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
+      return originalPut(key, value, options);
+    };
+    const queue = { messages: [], async send(body) { this.messages.push({ body }); } };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+    try {
+      const source = CURATED_DISCOVER_SOURCES.find((entry) => entry.slug === "quanta-magazine");
+      await assert.rejects(
+        refreshDiscoverCatalog(
+          { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+          undefined,
+          [source],
+          { dailyRunDate: "2026-12-10", enrichCovers: false }
+        ),
+        /discover_catalog_pg_sync_outbox_write_failed/
+      );
+      assert.equal(bucket.store.has("discover/catalog_v1.json"), false, "failed durable replication setup must not publish a rotatable snapshot");
+      assert.equal(bucket.store.has("discover/daily-run/v1/2026-12-10.json"), false, "failed durable replication setup must not mark the daily run complete");
+      assert.equal(
+        queue.messages.filter((message) => message.body?.kind === "discover_catalog_pg_sync").length,
+        0,
+        "failed durable replication setup must not enqueue PostgreSQL catalog sync"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("daily refresh carries forward recovered origin metadata for recurring sparse feed entries", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const canonicalUrl = "https://www.quantamagazine.org/recovered-origin-story-20261209";
+    const priorItem = {
+      id: "prior-1",
+      canonical_url: canonicalUrl,
+      title: "Recovered Origin Title",
+      summary: "Recovered publisher description from the origin page.",
+      author_name: "Jane Reporter",
+      author_slug: "jane-reporter",
+      source_slug: "quanta-magazine",
+      source_name: "Quanta Magazine",
+      source_domain: "quantamagazine.org",
+      cover_image_url: "https://www.quantamagazine.org/images/recovered.jpg",
+      cover_image_width: 1200,
+      cover_image_height: 675,
+      cover_image_aspect_ratio: 1.778,
+      cover_image_probed: true,
+      metadata_enrichment_state: "succeeded",
+      metadata_enriched_at: "2026-12-09T05:00:00.000Z",
+      metadata_next_retry_at: "2027-01-08T05:00:00.000Z",
+      detected_language: "en",
+      topics: ["science"],
+      reading_time_minutes: 9,
+      word_count: 2025,
+      published_at: "2026-12-08T10:00:00.000Z",
+      curation_at: "2026-12-09T04:00:00.000Z",
+      discovered_at: "2026-12-09T04:00:00.000Z",
+      quality_weight: 0.93,
+      content_kind: "article",
+      rights_state: "metadata_only",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ version: 1, generated_at: "2026-12-09T04:00:00.000Z", items: [priorItem] }));
+    const source = {
+      ...CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine"),
+      feedUrl: "https://www.quantamagazine.org/test-feed.xml",
+    };
+    const sparseFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Quanta</title>
+      <item><title>Feed title without origin metadata</title><link>${canonicalUrl}</link><description></description></item>
+      </channel></rss>`;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(sparseFeed, { status: 200, headers: { "content-type": "application/rss+xml" } });
+    try {
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket },
+        undefined,
+        [source],
+        { dailyRunDate: "2026-12-10", enrichCovers: false }
+      );
+      assert.equal(snapshot.item_count, 1);
+      const item = snapshot.items[0];
+      assert.equal(item.summary, priorItem.summary);
+      assert.equal(item.author_name, priorItem.author_name);
+      assert.equal(item.published_at, priorItem.published_at);
+      assert.equal(item.curation_at, priorItem.curation_at);
+      assert.equal(item.metadata_enrichment_state, "succeeded");
+      assert.equal(item.cover_image_url, priorItem.cover_image_url);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("hydrates matching canonical authors without writing copies and still repairs stale keys", async () => {
+    const { authorRegistryByCompositeKey, authorRegistryByIdKey, lookupAuthorRegistryBatch } =
+      await import("../author-registry.ts");
+    const bucket = makeMemoryR2Bucket();
+    const domain = "example.org";
+    const authorName = "Test Writer";
+    const key = authorRegistryByCompositeKey(domain, authorName);
+    const record = {
+      schema_version: 2, author_id: "11111111-1111-4111-8111-111111111111",
+      display_name: authorName, domain, updated_at: "2026-12-12T00:00:00Z",
+      avatar_source_url: "https://example.org/avatar.jpg", articles: [],
+    };
+    const canonical = authorRegistryByIdKey(record.author_id);
+    bucket.store.set(key, JSON.stringify(record));
+    bucket.store.set(canonical, JSON.stringify(record));
+    const writes = [];
+    const put = bucket.put;
+    bucket.put = async (k, body) => { writes.push(k); await put(k, body); };
+    const resolve = async () => {
+      const pair = {domain, authorName};
+      const hits = await lookupAuthorRegistryBatch({CONTENT_BUCKET: bucket}, [pair, pair]);
+      assert.equal(hits.size, 1);
+      return [...hits.values()][0].record;
+    };
+    assert.equal((await resolve()).avatar_source_url, record.avatar_source_url);
+    assert.deepEqual(writes, []);
+    // A timestamp tie does not imply identical metadata; the live ID still wins.
+    const changed = {...record, avatar_source_url: "https://example.org/new.jpg"};
+    bucket.store.set(canonical, JSON.stringify(changed));
+    assert.equal((await resolve()).avatar_source_url, changed.avatar_source_url);
+    assert.deepEqual(writes, [key]);
+    assert.deepEqual(JSON.parse(bucket.store.get(key)), changed);
+    await resolve();
+    assert.deepEqual(writes, [key]);
+    const winner = {...changed, author_id: "22222222-2222-4222-8222-222222222222"};
+    bucket.store.set(canonical, JSON.stringify({alias_of: winner.author_id}));
+    bucket.store.set(authorRegistryByIdKey(winner.author_id), JSON.stringify(winner));
+    assert.equal((await resolve()).author_id, winner.author_id);
+    assert.deepEqual(writes, [key, key]);
+  });
+
+  it("keeps at most twelve author reads in flight without waiting for a whole wave", async () => {
+    const { lookupAuthorRegistryBatch } = await import("../author-registry.ts");
+    const pairs = Array.from({length: 25}, (_, i) => ({domain: "example.org", authorName: "Writer " + i}));
+    const first = Promise.withResolvers();
+    let active = 0, peak = 0, started = 0;
+    const bucket = {async get() {
+      peak = Math.max(peak, ++active);
+      if (++started === 1) await first.promise;
+      else await Promise.resolve();
+      active--;
+      return null;
+    }};
+    const pending = lookupAuthorRegistryBatch({CONTENT_BUCKET: bucket}, pairs);
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeRelease = started;
+    first.resolve();
+    assert.equal((await pending).size, pairs.length);
+    assert.equal(beforeRelease, pairs.length);
+    assert.equal(peak, 12);
+  });
+
+  it("authenticated GET /v1/discover/feed merges Django PostgreSQL recall without losing Edge sections", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildVariedSnapshot()));
+    const backendCanonical = "https://example.com/evergreen-ai-classic";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendCard = {
+      id: "11111111-1111-4111-8111-111111111111",
+      article_id: "11111111-1111-4111-8111-111111111111",
+      catalog_item_id: "11111111-1111-4111-8111-111111111111",
+      canonical_url: backendCanonical,
+      title: "Evergreen AI Classic",
+      summary: "A historical high-quality article recalled through BM25.",
+      authors: [{ name: "Historical Author", slug: "historical-author" }],
+      source_name: "Example Archive",
+      source_domain: "example.com",
+      detected_language: "en",
+      topics: ["ai"],
+      reading_time_minutes: 24,
+      published_at: "2021-04-12T00:00:00Z",
+      score: 0.91,
+      reason: { reason_type: "lexical_interest_match", label: "Matches AI", is_external_signal: false },
+      is_saved: false,
+    };
+    const djangoFeedPayload = {
+      personalization_state: "personalized",
+      generated_at: "2026-12-10T00:00:00Z",
+      dismissed_article_urls: ["https://quantamagazine.org/articles/ai-models-1"],
+      sections: [
+        {
+          section_key: "for_you",
+          title: "For You",
+          subtitle: "PostgreSQL BM25 recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [backendCard],
+        },
+        {
+          section_key: "because_you_read",
+          title: "Because You Read",
+          subtitle: "Historical recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [
+            {
+              ...backendCard,
+              canonical_url: "https://example.com/related-evergreen-systems",
+              title: "Related Evergreen Systems",
+            },
+          ],
+        },
+      ],
+    };
+    const djangoSectionPayload = {
+      section_key: "for_you",
+      title: "For You",
+      subtitle: "PostgreSQL BM25 recall",
+      total_count: 1,
+      next_cursor: null,
+      cards: [backendCard],
+    };
+    const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
+    try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
+      setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
+        const path = new URL(request.url).pathname;
+        seen.push({
+          path,
+          authorization: request.headers.get("Authorization"),
+          projection: request.headers.get("X-ReaderPod-Discover-Projection"),
+          secret: request.headers.get("X-Worker-Secret"),
+          forwardedUser: request.headers.get("X-ReaderPod-Api-User-Id"),
+        });
+        return path.includes("/sections/") ? privateSelectionFixture(djangoSectionPayload)
+          : Response.json(djangoFeedPayload, { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: {
+            Authorization: "Bearer clerk-test-token",
+            "X-ReaderPod-Discover-Projection": "spoofed",
+            "X-ReaderPod-Api-User-Id": "spoofed",
+          },
+        }),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "test-worker" },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(resp.headers.get("Vary"), "Authorization");
+      const merged = await resp.json();
+      assert.equal(merged.personalization_state, "personalized");
+      assert.equal(merged.ranking_engine, "postgres_bm25_sql_hybrid");
+      assert.deepEqual(
+        merged.sections.map((section) => section.section_key),
+        ["top_picks", "for_you", "because_you_read", "deep_reads", "five_min_reads", "rising", "topics"]
+      );
+      const forYou = merged.sections.find((section) => section.section_key === "for_you");
+      assert.equal(forYou.cards[0].canonical_url, backendCanonical);
+      assert.equal(forYou.cards[0].catalog_item_id, backendStableId);
+      assert.equal(forYou.cards[0].article_id, backendStableId);
+      assert.ok(merged.sections.some((section) => section.section_key === "deep_reads"));
+      assert.equal(
+        merged.sections.some((section) =>
+          (section.cards || []).some((card) => card.canonical_url === "https://quantamagazine.org/articles/ai-models-1")
+        ),
+        false,
+        "PostgreSQL article dismissals must filter cards retained from Edge browsing sections"
+      );
+      assert.equal(seen[0]?.path, "/v1/discover/feed");
+      assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
+      assert.equal(seen[0]?.projection, "personalized");
+      assert.equal(seen[0]?.secret, null);
+      assert.equal(seen[0]?.forwardedUser, null);
+
+      const sectionResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/sections/for_you?topics=ai", {
+          headers: {
+            Authorization: "Bearer clerk-test-token",
+            "X-ReaderPod-Discover-Projection": "spoofed",
+            "X-ReaderPod-Api-User-Id": "spoofed",
+          },
+        }),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "test-worker" },
+        { waitUntil() {} }
+      );
+      assert.equal(sectionResp.status, 200);
+      const sectionPayload = await sectionResp.json();
+      assert.equal(sectionPayload.cards[0].catalog_item_id, backendStableId);
+      assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
+      assert.equal(seen[1]?.projection, null);
+
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 503);
+      assert.equal(fallbackResp.headers.get("Cache-Control"), "private, no-store");
+      assert.deepEqual(await fallbackResp.json(), { code: "discover_selection_unavailable" });
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+
+  it("authenticated GET /v1/discover/related uses Django PostgreSQL recall with stable client identity", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const backendCanonical = "https://example.com/historical-related-systems";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendPayload = {
+      anchor_article_id: "11111111-1111-4111-8111-111111111111",
+      ranking_engine: "postgres_bm25_sql_hybrid",
+      cards: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          article_id: "22222222-2222-4222-8222-222222222222",
+          catalog_item_id: "22222222-2222-4222-8222-222222222222",
+          canonical_url: backendCanonical,
+          title: "Historical Related Systems",
+          summary: "A long-term catalog article recalled through PostgreSQL BM25.",
+          authors: [{ name: "Historical Author", slug: "historical-author" }],
+          source_name: "Example Archive",
+          source_domain: "example.com",
+          detected_language: "en",
+          topics: ["systems"],
+          reading_time_minutes: 18,
+          published_at: "2020-04-12T00:00:00Z",
+          score: 0.91,
+          reason: { reason_type: "because_you_read", label: "Because you read CHIP Act", is_external_signal: false },
+          is_saved: false,
+        },
+      ],
+    };
+    const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
+    try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
+      setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
+        seen.push({ path: new URL(request.url).pathname, search: new URL(request.url).search });
+        return privateSelectionFixture(backendPayload);
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&title=CHIP%20Act&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-Discover-Ranking-Engine"), "postgres_bm25_sql_hybrid");
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(resp.headers.has("X-ReaderPod-Discover-Policy"), false);
+      const payload = await resp.json();
+      assert.equal(payload.cards[0].canonical_url, backendCanonical);
+      assert.equal(payload.cards[0].catalog_item_id, backendStableId);
+      assert.equal(payload.items[0].article_id, backendStableId);
+      assert.equal(seen[0]?.path, "/v1/discover/related");
+      assert.ok(seen[0]?.search.includes("url=https"));
 
-    const feedResp = await worker.fetch(
+      setContainerFetchForTests(async request =>
+        ownerReceipt(request) ?? privateSelectionFixture({ ...backendPayload, cards: [], items: [] }));
+      const emptyResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(emptyResp.status, 200);
+      const emptyPayload = await emptyResp.json();
+      assert.deepEqual(emptyPayload.cards, [], "an authoritative empty PostgreSQL result must not fall back to undismissed R2 cards");
+
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 503);
+      assert.equal(fallbackResp.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(fallbackResp.headers.get("Vary"), "Authorization");
+      assert.deepEqual(await fallbackResp.json(), {code:"discover_selection_unavailable"});
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildVariedSnapshot()));
+
+    const feedResp = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/feed?topics=ai,science"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -272,7 +1039,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.ok(fiveMinSection.cards[0].reading_time_minutes <= 6);
 
     // Section pagination + 404 on unknown slug
-    const page1 = await worker.fetch(
+    const page1 = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/sections/deep_reads?limit=3&cursor=0"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -280,9 +1047,9 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(page1.status, 200);
     const page1Json = await page1.json();
     assert.equal(page1Json.cards.length, 3);
-    assert.equal(page1Json.next_cursor, "3");
+    assert.match(page1Json.next_cursor, /^edge[.]1[.]/);
 
-    const badSection = await worker.fetch(
+    const badSection = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/sections/nonexistent"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -293,68 +1060,572 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   it("POST /v1/discover/signals records feedback into R2 and personalizes subsequent feeds", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
-
-    const dismissResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: "user_abc",
-          item_url: "https://quantamagazine.org/articles/ai-models-1",
-          signal: "dismiss",
-          section: "top_picks",
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-user-abc-token" ? { ok: true, sub: "user_abc" } : { ok: false, reason: "invalid" }
+      );
+      const authHeaders = {
+        "Content-Type": "application/json",
+        Authorization: "Bearer clerk-user-abc-token",
+      };
+      const own = request => existingOwnerReceipt(request, authHeaders.Authorization);
+      setContainerFetchForTests(async request => own(request) ??
+        (new URL(request.url).pathname === "/v1/discover/signals"
+          ? new Response(null,{status:202}) : new Response(null,{status:503})));
+      const dismissResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://quantamagazine.org/articles/ai-models-1",
+            signal: "dismiss",
+            section: "top_picks",
+          }),
         }),
-      }),
-      { CONTENT_BUCKET: bucket },
-      { waitUntil() {} }
-    );
-    assert.equal(dismissResp.status, 202);
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(dismissResp.status, 202);
 
-    const saveResp = await worker.fetch(
+      const saveResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://aeon.co/articles/deep-phil-1",
+            signal: "save",
+            topics: ["philosophy"],
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(saveResp.status, 202);
+
+      const offlineFeed = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", { headers: authHeaders }),
+        { CONTENT_BUCKET: bucket }, { waitUntil() {} },
+      );
+      assert.equal(offlineFeed.status, 503, "no silent missing-backend downgrade");
+      assert.equal(offlineFeed.headers.get("Cache-Control"), "private, no-store");
+      setContainerFetchForTests(async request => own(request) ?? Response.json({ sections: [], personalization_state: "personalized" },
+        { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } }));
+      const feedResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=spoofed_user", {
+          headers: { Authorization: "Bearer clerk-user-abc-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      const feed = await feedResp.json();
+      assert.equal(feed.personalization_state, "personalized");
+
+      const allCards = feed.sections.flatMap((s) => s.cards);
+      assert.equal(
+        allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
+        false,
+        "Dismissed article should be suppressed"
+      );
+      const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
+      assert.ok(savedCard, "Saved article should appear in feed");
+      assert.equal(savedCard.is_saved, true);
+      assert.ok(bucket.store.has("discover/signals/user_abc.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed_user.json"), false);
+
+      // Invalid signal returns 400
+      const badSig = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(badSig.status, 400);
+    } finally {
+      setContainerFetchForTests(null);
+      setClerkJwtVerifierForTests(null);
+    }
+  });
+
+
+
+  it("serves stale R2 snapshots without user-triggered upstream crawls", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const staleSnapshot = {
+      ...buildSyntheticSnapshot(),
+      generated_at: "2020-01-01T00:00:00.000Z",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(staleSnapshot));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const response = await editorialOnly(
+        new Request("https://api.readerpod.app/v1/discover/feed"),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("X-Discover-Cache"), "STALE");
+      assert.equal(upstreamCalls, 0, "stale interactive reads must not trigger a background supply crawl");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("production-bound cold and ordinary pull Refresh never collect, and secret GET force is retired", async (t) => {
+    resetDiscoverCacheForTests();
+    t.after(resetDiscoverCacheForTests);
+    t.mock.method(globalThis, "fetch", async () => assert.fail("interactive cold read cannot collect"));
+    const bucket = makeMemoryR2Bucket();
+    const env = {CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "synthetic-worker",
+      IMPORT_QUEUE: {async send() { assert.fail("interactive read cannot enqueue"); }}};
+    const auth={"Authorization":"Bearer fixture-cold-reader"};
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-cold-reader",sub:"fixture-cold-owner"}));
+    setContainerFetchForTests(async ()=>new Response(null,{status:503}));
+    t.after(()=>{setClerkJwtVerifierForTests(null);setContainerFetchForTests(null);});
+    for (const enabled of ["false", "true"]) {
+      env.DISCOVER_AUTOMATIC_READING = enabled;
+      for (const path of ["/v1/discover/feed", "/v1/discover/feed?refresh=1", "/v1/discover/sections/top_picks"]) {
+        const guest = await worker.fetch(new Request("https://api.readerpod.app"+path),env,{waitUntil(){}});
+        assert.equal(guest.status,401);
+        const res = await worker.fetch(new Request("https://api.readerpod.app"+path,{headers:auth}),env,{waitUntil(){}});
+        assert.equal(res.status,503);
+        assert.match(res.headers.get("Cache-Control"),/no-store/);
+      }
+      const forced = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/feed?refresh=catalog",
+        {headers:{"X-Worker-Secret":env.WORKER_SHARED_SECRET}}),env,{waitUntil(){}});
+      assert.equal(forced.status,410);
+      assert.equal((await forced.json()).code,"discover_force_sync_retired");
+    }
+    assert.equal(bucket.store.size,0);
+  });
+
+  it("requires worker authorization for expensive Discover catalog force sync", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const publicResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?force_sync=1"),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(publicResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+
+      const invalidResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?refresh=catalog", {
+          headers: { "X-Worker-Secret": "wrong" },
+        }),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(invalidResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("unauthenticated user_id cannot create or read a server-side Discover profile", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const resp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/signals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: "user_abc",
+          user_id: "forged_user",
           item_url: "https://aeon.co/articles/deep-phil-1",
           signal: "save",
-          topics: ["philosophy"],
         }),
       }),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(saveResp.status, 202);
+    assert.equal(resp.status, 401);
+    assert.equal(bucket.store.has("discover/signals/forged_user.json"), false);
 
     const feedResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/feed?user_id=user_abc"),
+      new Request("https://api.readerpod.app/v1/discover/feed?user_id=forged_user"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
     const feed = await feedResp.json();
-    assert.equal(feed.personalization_state, "personalized");
+    assert.equal(feedResp.status,401);
+    assert.equal(feed.sections,undefined);
+    assert.equal(feedResp.headers.get("Cache-Control"),"private, no-store");
 
-    const allCards = feed.sections.flatMap((s) => s.cards);
-    assert.equal(
-      allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
-      false,
-      "Dismissed article should be suppressed"
-    );
-    const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
-    assert.ok(savedCard, "Saved article should appear in feed");
-    assert.equal(savedCard.is_saved, true);
-
-    // Invalid signal returns 400
-    const badSig = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
-      }),
+    const relatedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(badSig.status, 400);
+    assert.equal(relatedResp.status, 401);
+    assert.equal(relatedResp.headers.get("Vary"), "Authorization");
+  });
+
+  it("D-F01: authenticated Undo goes through Edge, persists on the verified profile and reaches replication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = [];
+    const env = {
+      CONTENT_BUCKET: bucket,
+      DJANGO_BACKEND: {},
+      IMPORT_QUEUE: { async send(message) { queue.push(message); } },
+    };
+    const canonical = "https://example.org/read-later";
+    const timestamp = "2026-12-10T00:01:00Z";
+    const send = (signal) => worker.fetch(new Request("https://api.readerpod.app/v1/discover/signals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer clerk-test-token" },
+      body: JSON.stringify({
+        signal, item_url: canonical + "?utm_source=feed", timestamp,
+        topics: ["ai"], user_id: "ignored-client-identity", section: "for_you",
+      }),
+    }), env, { waitUntil() {} });
+    const profile = () => JSON.parse(bucket.store.get("discover/signals/clerk-user-1.json"));
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-test-token" ? { ok: true, sub: "clerk-user-1" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async () => assert.fail("Queue replication must not call another backend"));
+      assert.equal((await send("thumbs_down")).status, 202);
+      assert.deepEqual(profile().dismissed_urls, [canonical]);
+      const undo = await send("undo_not_interested");
+      assert.equal(undo.status, 202);
+      assert.equal((await undo.json()).item_url, canonical);
+      const restored = profile();
+      assert.deepEqual(restored.dismissed_urls, []);
+      assert.equal(restored.topic_weights.ai, 0);
+      assert.equal(restored.source_weights["example.org"], 0);
+      assert.deepEqual(queue.map((event) => event.signal), ["thumbs_down", "undo_not_interested"]);
+      assert.ok(queue.every((event) => event.api_user_id === "clerk-user-1" && event.timestamp === timestamp));
+      assert.equal(bucket.store.has("discover/signals/ignored-client-identity.json"), false);
+      assert.equal((await send("undo_not_interested")).status, 202);
+      assert.equal((await send("thumbs_down")).status, 202);
+      assert.deepEqual(profile(), restored, "retries must not re-hide or boost an article after a tied undo");
+      const queueLength = queue.length;
+      assert.equal((await send("invented_signal")).status, 400);
+      assert.equal(queue.length, queueLength);
+      assert.deepEqual(profile(), restored);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("D-F01: Undo never invents a restoration when the old debit is absent or expires", () => {
+    const event = (signal, index, url = "target", topics = ["ai", "AI"]) => ({
+      item_url: "https://example.org/" + url, signal, topics,
+      source_domain: url === "target" ? "example.org" : "other.org",
+      recorded_at: new Date(Date.UTC(2026, 11, 10) + index * 1000).toISOString(),
+    });
+    const apply = (profile, ...args) => applySignalToProfile(profile, "reader", event(...args));
+    const original = apply(null, "thumbs_down", 1);
+    assert.equal(original.topic_weights.ai, -1.4, "duplicate topic aliases charge once");
+    const legacy = JSON.parse(JSON.stringify(original));
+    delete legacy.recent_signals[0].applied_penalty;
+    const undone = apply(legacy, "undo_not_interested", 2);
+    assert.deepEqual(undone.dismissed_urls, []);
+    assert.deepEqual(undone.topic_weights, legacy.topic_weights);
+    assert.deepEqual(undone.source_weights, legacy.source_weights);
+    let full = original;
+    for (let n = 2; n <= 100; n += 1) full = apply(full, "open", n, "other-" + n, ["art"]);
+    assert.equal(full.recent_signals.length, 100);
+    const lastMatch = apply(full, "undo_not_interested", 101);
+    assert.equal(lastMatch.topic_weights.ai, 0);
+    assert.equal(lastMatch.source_weights["example.org"], 0);
+    const expired = apply(full, "open", 101, "other-101", ["art"]);
+    const noReceipt = apply(expired, "undo_not_interested", 102);
+    assert.equal(noReceipt.recent_signals.length, 100);
+    assert.deepEqual(noReceipt.dismissed_urls, []);
+    assert.deepEqual(noReceipt.topic_weights, expired.topic_weights);
+    assert.deepEqual(noReceipt.source_weights, expired.source_weights);
+  });
+
+  it("D-F01: Undo is not a positive signal, including without a recent negative or after clipping", () => {
+    const event = (signal, second, topic = "ai") => ({
+      item_url: "https://example.org/read-later", signal, source_domain: "example.org", topics: [topic],
+      recorded_at: "2026-12-10T00:00:" + String(second).padStart(2, "0") + "Z",
+    });
+    const apply = (profile, ...args) => applySignalToProfile(profile, "reader", event(...args));
+    const restored = apply(null, "undo_not_interested", 3);
+    assert.deepEqual(restored.topic_weights, {});
+    assert.deepEqual(restored.source_weights, {});
+    assert.deepEqual(apply(restored, "dismiss", 2), restored);
+    const dismissed = apply(restored, "thumbs_down", 4);
+    assert.deepEqual(apply(dismissed, "thumbs_down", 4), dismissed);
+    assert.deepEqual(apply(dismissed, "undo_not_interested", 3), dismissed);
+    const secondUndo = apply(dismissed, "undo_not_interested", 5, "other");
+    assert.deepEqual(secondUndo.topic_weights, { ai: 0 });
+    assert.deepEqual(secondUndo.source_weights, { "example.org": 0 });
+    assert.deepEqual(secondUndo.dismissed_urls, []);
+    const atFloor = { ...restored, topic_weights: { ai: -4.8 }, source_weights: { "example.org": -4 } };
+    const clipped = apply(atFloor, "thumbs_down", 6);
+    const legacy = JSON.parse(JSON.stringify(clipped));
+    delete legacy.recent_signals[0].applied_penalty;
+    const legacyUndo = apply(legacy, "undo_not_interested", 7);
+    assert.deepEqual(legacyUndo.dismissed_urls, []);
+    assert.deepEqual(legacyUndo.topic_weights, legacy.topic_weights);
+    assert.deepEqual(legacyUndo.source_weights, legacy.source_weights);
+    const neutral = apply(clipped, "undo_not_interested", 7);
+    assert.deepEqual(neutral.topic_weights, atFloor.topic_weights);
+    assert.deepEqual(neutral.source_weights, atFloor.source_weights);
+    assert.deepEqual(apply(neutral, "undo_not_interested", 8).topic_weights, atFloor.topic_weights);
+  });
+
+  it("undo_not_interested removes Edge dismissal and reverses the matching negative signal weight", () => {
+    const url = "https://example.com/evergreen-ai-classic";
+    const dismissed = applySignalToProfile(null, "user-1", {
+      item_url: url,
+      signal: "thumbs_down",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:00:00Z",
+    });
+    assert.deepEqual(dismissed.dismissed_urls, [url]);
+    assert.equal(dismissed.topic_weights.ai, -1.4);
+    assert.equal(dismissed.source_weights["example.com"], -0.84);
+
+    const restored = applySignalToProfile(dismissed, "user-1", {
+      item_url: url,
+      signal: "undo_not_interested",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:01:00Z",
+    });
+    assert.deepEqual(restored.dismissed_urls, []);
+    assert.equal(restored.topic_weights.ai, 0);
+    assert.equal(restored.source_weights["example.com"], 0);
+    assert.equal(
+      restored.recent_signals.some((record) => record.signal === "thumbs_down" && record.item_url === url),
+      false
+    );
+  });
+
+  it("authenticated POST /v1/discover/signals replicates canonical URL activity to Django PostgreSQL", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const replicationSeen = [];
+    try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("Authorization"),
+          body: await request.text(),
+        });
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "clerk-user-1",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "open",
+            section: "for_you",
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(replicationSeen.length, 1);
+      assert.equal(replicationSeen[0].path, "/v1/discover/signals");
+      assert.equal(replicationSeen[0].authorization, "Bearer clerk-test-token");
+      const replicatedBody = JSON.parse(replicationSeen[0].body);
+      assert.equal(replicatedBody.signal, "open");
+      assert.match(replicatedBody.item_url, /evergreen-ai-classic/);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("keeps first-party Discover feedback while Edge never emits client signal analytics", async () => {
+    const sent = [], queued = [], tasks = [];
+    const realFetch = globalThis.fetch;
+    const bucket = makeMemoryR2Bucket();
+    const env = {
+      CONTENT_BUCKET: bucket,
+      DJANGO_BACKEND: {},
+      IMPORT_QUEUE: { async send(m) { queued.push(m); } },
+      POSTHOG_PROJECT_TOKEN: "synthetic",
+      POSTHOG_HOST: "https://telemetry.invalid",
+    };
+    try {
+      globalThis.fetch = async (url, init) => {
+        sent.push([String(url), JSON.parse(init.body)]);
+        return new Response(null, { status: 204 });
+      };
+      setClerkJwtVerifierForTests(async () => ({ ok: true, sub: "test-reader-only" }));
+      setContainerFetchForTests(async () => { throw Error("no secondary sync"); });
+      for (const section of ["top_picks", "because_you_read", "custom-author-label", null]) {
+        const response = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/signals", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer clerk-test-token" },
+            body: JSON.stringify({
+              item_url: "https://article.example/first-party-path", source_domain: "source.example",
+              topics: ["sensitive-label"], signal: "save", section,
+            }),
+          }),
+          env, { waitUntil(t) { tasks.push(t); } }
+        );
+        assert.equal(response.status, 202);
+        assert.match((await response.json()).item_url, /first-party-path/);
+        await Promise.all(tasks);
+        assert.equal(sent.length, 0);
+        assert.equal(queued.at(-1).api_user_id, "test-reader-only");
+        assert.match(queued.at(-1).item_url, /first-party-path/);
+        assert.equal(queued.at(-1).source_domain, "source.example");
+        assert.deepEqual(queued.at(-1).topics, ["sensitive-label"]);
+      }
+      const guest = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ signal: "open", item_url: "https://article.example/guest" }),
+        }),
+        env, { waitUntil(t) { tasks.push(t); } }
+      );
+      assert.equal(guest.status, 401);
+      await Promise.all(tasks);
+      assert.equal(sent.length, 0);
+      assert.equal(queued.length, 4);
+      assert.match(bucket.store.get("discover/signals/test-reader-only.json"), /first-party-path/);
+    } finally {
+      globalThis.fetch = realFetch;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("authenticated POST /v1/discover/signals durably queues verified user activity for PostgreSQL replication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queuedMessages = [];
+    const replicationSeen = [];
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-test-token" ? { ok: true, sub: "clerk-user-1" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push(new URL(request.url).pathname);
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "spoofed-user-id",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "save",
+            section: "for_you",
+          }),
+        }),
+        {
+          CONTENT_BUCKET: bucket,
+          DJANGO_BACKEND: {},
+          IMPORT_QUEUE: {
+            async send(message) {
+              queuedMessages.push(message);
+            },
+          },
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      assert.equal(queuedMessages.length, 1);
+      assert.equal(queuedMessages[0].kind, "discover_user_signal");
+      assert.equal(queuedMessages[0].api_user_id, "clerk-user-1");
+      assert.ok(bucket.store.has("discover/signals/clerk-user-1.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed-user-id.json"), false);
+      assert.equal(queuedMessages[0].signal, "save");
+      assert.match(queuedMessages[0].item_url, /evergreen-ai-classic/);
+      assert.equal(replicationSeen.length, 0, "durable queueing must not duplicate via immediate forwarding");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("discover user signal queue posts worker-authenticated canonical activity and retries backend failure", async () => {
+    const requests = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), init });
+      return Response.json({ accepted: true }, { status: 202 });
+    };
+    const events = [];
+    const message = {
+      body: {
+        kind: "discover_user_signal",
+        queued_at: new Date().toISOString(),
+        api_user_id: "clerk-user-1",
+        item_url: "https://example.com/evergreen-ai-classic",
+        signal: "open",
+        section: "for_you",
+      },
+      ack() {
+        events.push("ack");
+      },
+      retry() {
+        events.push("retry");
+      },
+    };
+    try {
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["ack"]);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, "https://django.internal/v1/discover/signals");
+      assert.equal(requests[0].init.headers["X-ReaderPod-Api-User-Id"], "clerk-user-1");
+      assert.equal(requests[0].init.headers["X-Worker-Secret"], "worker-secret");
+      const firstBody = JSON.parse(requests[0].init.body);
+      assert.equal(firstBody.item_url, "https://example.com/evergreen-ai-classic");
+      assert.equal(firstBody.timestamp, message.body.queued_at);
+
+      globalThis.fetch = async () => Response.json({ accepted: false }, { status: 202 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"], "unsynced catalog items must be retried instead of acked");
+
+      globalThis.fetch = async () => new Response("backend unavailable", { status: 503 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("GET /v1/discover/related ranks related articles by lexical/topic overlap and excludes the anchor URL", async () => {
@@ -362,7 +1633,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const snapshot = buildSyntheticSnapshot();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
 
-    const resp = await worker.fetch(
+    const resp = await editorialOnly(
       new Request(
         "https://api.readerpod.app/v1/discover/related?url=https://quantamagazine.org/articles/ai-models-1&title=AI+models+reasoning&limit=4"
       ),
@@ -381,6 +1652,9 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       data.items[0].topics.includes("ai"),
       `Top related item should be AI-related, got: ${data.items[0].title}`
     );
+
+    // Searching for a similar article proves no reading history.
+    assert.ok(data.items.every(c => ["topic_match", "lexical_interest_match"].includes(c.reason.reason_type)));
 
     // Direct unit check on rankRelatedArticles
     const direct = rankRelatedArticles(snapshot.items, { title: "AI models", limit: 3 });
@@ -428,7 +1702,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
     try {
       // 1. Even with Google credentials set, Google Ranking API MUST NOT be invoked
-      const rulesResp = await worker.fetch(
+      const rulesResp = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
           CONTENT_BUCKET: bucket,
@@ -445,7 +1719,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
       // 2. When opted into Jev personalized rerank with native env.AI binding, routes via readerpod-ai-gateway
       //    using ONE single batched shortlist request (not N separate requests)
-      const jevResp = await worker.fetch(
+      const jevResp = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
           AI: mockAiBinding,
@@ -461,7 +1735,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(jevData.ranking_engine, "jev_system_one");
       assert.equal(jevCalls, 1, "Shortlist rerank must pack candidates into ONE single Jev request");
       assert.equal(bindingCalls[0].model, "typesafe/jev-1.14.0");
-      assert.deepEqual(bindingCalls[0].options, { gateway: { id: "readerpod-ai-gateway" } });
+      assert.equal(bindingCalls[0].options.gateway.id, "readerpod-ai-gateway");
+      assert.deepEqual(bindingCalls[0].options.gateway.metadata, {
+        action: "discover:jev_personalized_rerank",
+        trigger: "system_discover_jev",
+        surface: "edge_worker",
+      });
       const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
       assert.equal(ledger.calls, 1);
       assert.ok(ledger.estimated_cost_usd > 0 && ledger.estimated_cost_usd < 0.01);
@@ -470,11 +1749,17 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
-  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async () => {
+  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async (t) => {
+    const authorization = useProductFixture(t);
     const xwm = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "xworkmind-overseas");
     assert.ok(xwm, "XWorkMind should be registered in source catalog");
     assert.equal(xwm.isActive, true);
-    assert.equal(isDiscoverSourcePermitted(xwm), true);
+    assert.equal(Object.hasOwn(xwm, "licenseStatus"), false);
+    assert.equal(
+      CURATED_DISCOVER_SOURCES.some((source) => Object.hasOwn(source, "licenseStatus")),
+      false,
+      "Discover sources must not carry license metadata or license gates"
+    );
     assert.equal(DISCOVER_CADENCE_HOURS, 24);
 
     const sampleXwmHtml = `
@@ -540,7 +1825,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const searchResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discovery/search", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...authorization, "Content-Type": "application/json" },
           body: JSON.stringify({ query: "robotics essays" }),
         }),
         { EXA_API_KEY: "exa_test", APIFY_API_TOKEN: "apify_test" },
@@ -565,6 +1850,15 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   it("extracts X Long Articles via free FxTwitter server adapter and blocks paid cloud fallbacks by default", async () => {
     assert.deepEqual(parseXStatusUrl("https://x.com/0xMovez/status/2129225587289890865"), {
       screenName: "0xMovez",
+      statusId: "2129225587289890865",
+    });
+    assert.deepEqual(parseXStatusUrl("https://x.com/0xMovez/article/2129225587289890865"), {
+      screenName: "0xMovez",
+      statusId: "2129225587289890865",
+    });
+    assert.equal(parseXStatusUrl("https://x.com/i/article/2128139610777645056"), null);
+    assert.deepEqual(parseXStatusUrl("https://x.com/article/status/2129225587289890865"), {
+      screenName: "article",
       statusId: "2129225587289890865",
     });
     assert.equal(isFirecrawlCloudEndpoint("https://api.firecrawl.dev/v1/scrape"), true);
@@ -615,9 +1909,16 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(direct.x_content_kind, "x_article");
       assert.equal(direct.x_identity, "article:art_9001");
       assert.equal(direct.title, "How to become a Robotics Engineer");
+      assert.equal(direct.canonical_url, "https://x.com/0xMovez/article/2129225587289890865");
       assert.equal(direct.blocks.some((b) => b.block_type === "cover"), true);
       assert.equal(direct.blocks.some((b) => b.block_type === "heading"), true);
       assert.equal(direct.blocks.some((b) => b.block_type === "image"), true);
+
+      const canonicalArticle = await extractXPostOrArticleViaFxTwitter("https://x.com/0xMovez/article/2129225587289890865");
+      assert.ok(canonicalArticle);
+      assert.equal(canonicalArticle.extractor_provider, "fxtwitter");
+      assert.equal(canonicalArticle.x_content_kind, "x_article");
+      assert.equal(canonicalArticle.canonical_url, "https://x.com/0xMovez/article/2129225587289890865");
 
       // Failure on FxTwitter MUST NOT escalate to paid Exa / Firecrawl Cloud / Apify even if keys are set
       const failResp = await handleWebExtract(
@@ -733,6 +2034,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const bucket = makeMemoryR2Bucket();
     const nowIso = new Date().toISOString();
     const makeItem = (idx, title) => ({
+      jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
       id: `item_${idx}`,
       article_id: `art_${idx}`,
       canonical_url: `https://example.com/article-${idx}`,
@@ -775,7 +2077,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
     try {
       // Warm isolate memory first
-      const r1 = await worker.fetch(
+      const r1 = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai"),
         { CONTENT_BUCKET: bucket }
       );
@@ -797,7 +2099,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
 
       // End-user pull-to-refresh (?refresh=1) bypasses isolate memory, reads fresh R2, never crawls upstream, sets no-store
-      const r2 = await worker.fetch(
+      const r2 = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai&refresh=1"),
         { CONTENT_BUCKET: bucket }
       );
@@ -870,7 +2172,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(alItems[0].source_domain, "evankindley.substack.com");
   });
 
-  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, and excludes no-image articles from Discover", () => {
+  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, while keeping no-cover articles eligible as text cards", () => {
     const guardianBlock = `
       <media:content width="140" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=140&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=833f" />
       <media:content width="460" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=460&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=999a" />
@@ -902,12 +2204,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     pngHeader.set([0x00, 0x00, 0x04, 0xb0, 0x00, 0x00, 0x01, 0xe0], 16);
     assert.deepEqual(parseImageDimensionsFromBytes(pngHeader), { width: 1200, height: 480 });
 
-    // Strict visual gate excludes plain-text (no-cover) essays when >= 4 illustrated items exist
+    // Cover absence is not an article-quality gate: text cards stay eligible, while qualified covers only receive a ranking bonus.
     const nowMs = Date.now();
     const mixedCatalog = [
       ...buildSyntheticSnapshot().items.slice(0, 6),
       {
         id: "no-cover-pg",
+        jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
         canonical_url: "https://paulgraham.com/ace.html",
         title: "Billionaires Build",
         summary: "No cover artwork essay",
@@ -933,8 +2236,121 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     });
     assert.equal(
       ranked.some((r) => r.item.canonical_url === "https://paulgraham.com/ace.html"),
+      true,
+      "Articles without qualified high-res cover images must remain eligible as text cards"
+    );
+    assert.equal(
+      ranked[0].item.canonical_url === "https://paulgraham.com/ace.html",
       false,
-      "Articles without qualified high-res cover images must be excluded from Discover visual sections"
+      "Qualified illustrated articles should outrank otherwise comparable no-cover articles"
+    );
+  });
+
+  it("uses Jev timeliness so evergreen essays remain competitive across years", () => {
+    const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const oldIso = new Date(nowMs - 5 * 365 * 24 * 3600_000).toISOString();
+    const base = {
+      id: "timeliness-test",
+      title: "A deep systems essay",
+      summary: "Enduring technical analysis with concrete evidence.",
+      author_name: "Essay Author",
+      author_slug: "essay-author",
+      source_slug: "essay-source",
+      source_name: "Essay Source",
+      source_domain: "essays.example.org",
+      cover_image_url: null,
+      detected_language: "en",
+      topics: ["engineering"],
+      reading_time_minutes: 18,
+      word_count: 4200,
+      published_at: oldIso,
+      discovered_at: oldIso,
+      quality_weight: 0.9,
+      jev_assessed: true, jev_assessed_at: new Date().toISOString(),
+      jev_intel_version: "article_intel_v3",
+      jev_content_format: "standalone_essay_or_report",
+      jev_standalone_prob: 0.94,
+      jev_composite_score: 0.82,
+      jev_triage_action: "pass",
+    };
+    const timelyOld = {
+      ...base,
+      id: "timely-old",
+      canonical_url: "https://essays.example.org/timely-old",
+      jev_timeliness_type: "timely_discussion",
+    };
+    const evergreenOld = {
+      ...base,
+      id: "evergreen-old",
+      canonical_url: "https://essays.example.org/evergreen-old",
+      jev_timeliness_type: "evergreen_deep",
+    };
+
+    const ranked = buildSectionItems("top_picks", [timelyOld, evergreenOld], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+
+    assert.equal(ranked[0].item.id, "evergreen-old");
+    assert.ok(
+      ranked[0].score - ranked[1].score > 0.2,
+      `evergreen score should not collapse with age: ${ranked[0].score} vs ${ranked[1].score}`
+    );
+  });
+
+
+
+  it("uses the 48-hour breaking-news half-life instead of the longer section half-life", () => {
+    const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const weekOldIso = new Date(nowMs - 7 * 24 * 3600_000).toISOString();
+    const base = {
+      id: "breaking-test",
+      title: "Industry breaking news analysis",
+      summary: "A current news event with substantive context.",
+      author_name: "News Author",
+      author_slug: "news-author",
+      source_slug: "news-source",
+      source_name: "News Source",
+      source_domain: "news.example.org",
+      cover_image_url: null,
+      detected_language: "en",
+      topics: ["news"],
+      reading_time_minutes: 8,
+      word_count: 1800,
+      published_at: weekOldIso,
+      discovered_at: weekOldIso,
+      quality_weight: 0.9,
+      jev_assessed: true, jev_assessed_at: new Date().toISOString(),
+      jev_intel_version: "article_intel_v3",
+      jev_content_format: "standalone_essay_or_report",
+      jev_standalone_prob: 0.94,
+      jev_composite_score: 0.82,
+      jev_triage_action: "pass",
+    };
+    const breakingOld = {
+      ...base,
+      id: "breaking-old",
+      canonical_url: "https://news.example.org/breaking-old",
+      jev_timeliness_type: "breaking_news",
+    };
+    const timelyOld = {
+      ...base,
+      id: "timely-old",
+      canonical_url: "https://news.example.org/timely-old",
+      jev_timeliness_type: "timely_discussion",
+    };
+
+    const ranked = buildSectionItems("top_picks", [breakingOld, timelyOld], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+
+    assert.equal(ranked[0].item.id, "timely-old");
+    assert.ok(
+      ranked[0].score - ranked[1].score > 0.2,
+      `week-old breaking news must not retain section-level freshness: ${ranked[0].score} vs ${ranked[1].score}`
     );
   });
 
@@ -1089,14 +2505,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         word_count: 2400,
         published_at: nowIso,
         quality_weight: 0.99,
-        jev_assessed: true,
+        jev_assessed: true, jev_assessed_at: new Date().toISOString(),
         jev_triage_action: "suppress_from_discover",
       }
     );
     snapshot.item_count = snapshot.items.length;
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
 
-    const resp = await worker.fetch(
+    const resp = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/feed?topics=science,psychology"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -1137,6 +2553,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const nowIso = new Date().toISOString();
 
     // Generate 30 RSS items (> old 24 cap) from two mocked feeds + 1 Open Thread + 1 sneaky housekeeping post
+    let revisedExcerpt = false;
     const makeRss = (prefix, count, includeSpecials) => {
       const entries = [];
       if (includeSpecials) {
@@ -1161,7 +2578,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         entries.push(`
           <item>
             <title><![CDATA[${prefix} Deep Engineering Essay ${i}]]></title>
-            <description><![CDATA[Detailed analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
+            <description><![CDATA[${revisedExcerpt && prefix==="alpha" && i===1 ? "Revised" : "Detailed"} analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
             <link>https://${prefix}.example.org/essays/essay-${i}</link>
             <pubDate>${new Date(Date.now() - i * 3600_000).toUTCString()}</pubDate>
             <media:content url="https://${prefix}.example.org/img/essay-${i}_1200x675.jpg" width="1200" height="675" />
@@ -1215,6 +2632,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
             choice: "engineering",
             confidence: 0.88,
             probabilities: { engineering: 0.88, tech: 0.24 },
+          };
+          answers[`${key}_timeliness_type`] = {
+            type: "choice",
+            choice: "timely_discussion",
+            confidence: 0.86,
+            probabilities: { timely_discussion: 0.86, evergreen_deep: 0.1 },
           };
           answers[`${key}_substantive_depth_score`] = {
             type: "score",
@@ -1278,7 +2701,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(communityNote);
       assert.equal(communityNote.jev_triage_action, "suppress_from_discover");
 
-      // Second sync with identical URLs must reuse persisted article_intel_v2 assessments (0 extra Jev calls)
+      // Second sync with identical URLs must reuse persisted article_intel_v3 assessments (0 extra Jev calls)
       jevBatchCalls = 0;
       const snap2 = await refreshDiscoverCatalog(
         { AI: mockAiBinding, CONTENT_BUCKET: bucket },
@@ -1286,8 +2709,24 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         twoSources,
         { enrichCovers: false }
       );
-      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v2 items must not be re-scored on next sync");
+      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v3 items must not be re-scored on next sync");
       assert.equal(snap2.jev_total_assessed_count, 33);
+      const reusedDecisionItem = snap2.items.find((i) => i.jev_assessed === true);
+      assert.ok(reusedDecisionItem);
+      assert.equal(typeof reusedDecisionItem.jev_evidence_hash, "string");
+      assert.equal(reusedDecisionItem.jev_evidence_hash.length, 64);
+      assert.equal(reusedDecisionItem.jev_answers?.content_format?.type, "choice");
+      assert.equal(typeof reusedDecisionItem.jev_request_correlation_id, "string");
+
+      revisedExcerpt = true;
+      const snap3 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket }, undefined, twoSources, { enrichCovers: false }
+      );
+      assert.equal(jevBatchCalls, 1, "one changed excerpt must invalidate the prior score even at the same URL");
+      assert.equal(snap3.jev_enriched_count, 1);
+      const revised = snap3.items.find(i => i.summary.startsWith("Revised analysis"));
+      assert.ok(revised);
+      assert.notEqual(revised.jev_evidence_hash, snap2.items.find(i=>i.canonical_url===revised.canonical_url).jev_evidence_hash);
 
       // Fail-closed gating: inject an unaudited high-weight item into a catalog with >=10 Jev-audited items;
       // Discover sections MUST hold back the unaudited item rather than letting it leak fail-open.
@@ -1330,6 +2769,1646 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("unwraps Mediagazer headline links and Longreads editor picks to original publisher articles", () => {
+    const mediagazerSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "mediagazer");
+    assert.ok(mediagazerSource);
+    const mediagazerXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+      <title>OpenAI expands its Axios deal to fund 14 new local markets (Sara Fischer/Axios)</title>
+      <link>https://mediagazer.com/261209/p23#a261209p23</link>
+      <description><![CDATA[<A HREF="https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets"><IMG SRC="http://mediagazer.com/261209/i23.jpg"></A>
+      <P>Sara Fischer / <A HREF="https://www.axios.com/">Axios</A>:<BR><SPAN><B><A HREF="https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets">OpenAI expands its Axios deal</A></B></SPAN> &mdash; OpenAI is funding the launch.</P>]]></description>
+      <pubDate>Wed, 09 Dec 2026 19:55:01 -0500</pubDate>
+    </item></channel></rss>`;
+    const mediaItems = parseRssOrAtomFeed(mediagazerXml, mediagazerSource);
+    assert.equal(mediaItems.length, 1);
+    assert.equal(mediaItems[0].canonical_url, "https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets");
+    assert.equal(mediaItems[0].source_domain, "axios.com");
+    assert.equal(mediaItems[0].author_name, "Sara Fischer");
+    assert.equal(mediaItems[0].source_name, "Axios");
+
+    const longreadsSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "longreads");
+    assert.ok(longreadsSource);
+    const longreadsXml = `<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>
+      <title>What Can We Learn From the Absurdity of Boltzmann Brains?</title>
+      <link>https://longreads.com/2026/12/09/boltzmann-brains-quanta/</link>
+      <dc:creator><![CDATA[Peter Rubin]]></dc:creator>
+      <pubDate>Wed, 09 Dec 2026 13:00:00 +0000</pubDate>
+      <description><![CDATA[“Statistical mechanics suggests that we could be disembodied brains at the end of the universe.”]]></description>
+      <content:encoded><![CDATA[<p>Curator note about the article.</p><div><a class="wp-block-button__link" href="https://www.quantamagazine.org/what-can-we-learn-from-the-absurdity-of-boltzmann-brains-20261207/?src=longreads">Read the story</a></div>]]></content:encoded>
+    </item></channel></rss>`;
+    const longreadItems = parseRssOrAtomFeed(longreadsXml, longreadsSource);
+    assert.equal(longreadItems.length, 1);
+    assert.equal(longreadItems[0].canonical_url, "https://www.quantamagazine.org/what-can-we-learn-from-the-absurdity-of-boltzmann-brains-20261207");
+    assert.equal(longreadItems[0].source_domain, "quantamagazine.org");
+    assert.equal(longreadItems[0].published_at, null);
+    assert.equal(longreadItems[0].curation_at, "2026-12-09T13:00:00.000Z");
+    assert.notEqual(longreadItems[0].author_name, "Peter Rubin", "Curator byline must not be misrepresented as original author");
+  });
+
+  it("hydrates HN Algolia historical best articles as free evergreen supply", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const hnSource = {
+      slug: "hn-algolia-test",
+      name: "HN Algolia Test",
+      domain: "news.ycombinator.com",
+      feedUrl: "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=2&numericFilters=points%3E500",
+      topics: ["tech"],
+      kind: "curator",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 7,
+      adapter: "hn_algolia",
+      sourceCategory: "tech_community",
+      isActive: true,
+      isLinkAggregator: true,
+      dailyCandidateBudget: 2,
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      assert.ok(String(url).startsWith("https://hn.algolia.com/api/v1/search"));
+      return new Response(JSON.stringify({
+        hits: [
+          {
+            objectID: "16582136",
+            title: "Stephen Hawking has died",
+            url: "https://www.bbc.com/news/uk-43396008?utm_source=hn",
+            author: "Cogito",
+            points: 6015,
+            created_at_i: 1520999430,
+          },
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      const snapshot = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [hnSource], { enrichCovers: false });
+      assert.equal(snapshot.item_count, 1);
+      assert.equal(snapshot.items[0].canonical_url, "https://www.bbc.com/news/uk-43396008");
+      assert.equal(snapshot.items[0].source_domain, "bbc.com");
+      assert.equal(snapshot.items[0].external_guid, "hn:16582136");
+      assert.equal(snapshot.items[0].external_bookmarks, 6015);
+      assert.equal(snapshot.items[0].published_at, null);
+      assert.equal(snapshot.items[0].curation_at, "2018-03-14T03:50:30.000Z");
+      assert.equal(snapshot.items[0].author_name, "", "HN submitters must not be presented as publisher bylines");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prevents cross-section duplicate articles when the catalog has enough distinct qualified candidates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const now = Date.now();
+    const items = [];
+    for (let i = 0; i < 72; i += 1) {
+      const minutes = i % 2 === 0 ? 14 + (i % 5) : 3 + (i % 3);
+      items.push({
+        id: `dedup-${i}`,
+        canonical_url: `https://publisher-${i}.example.com/articles/story-${i}`,
+        title: `Distinct high quality public essay number ${i}`,
+        summary: `Detailed reporting and analysis for essay ${i}.`,
+        author_name: `Author ${i}`,
+        author_slug: `author-${i}`,
+        source_slug: `source-${i}`,
+        source_name: `Publisher ${i}`,
+        source_domain: `publisher-${i}.example.com`,
+        cover_image_url: `https://publisher-${i}.example.com/cover-${i}.jpg`,
+        cover_image_width: 1200,
+        cover_image_height: 675,
+        cover_image_probed: true,
+        detected_language: "en",
+        topics: [i % 3 === 0 ? "ai" : i % 3 === 1 ? "science" : "culture"],
+        reading_time_minutes: minutes,
+        word_count: minutes * 225,
+        published_at: new Date(now - (i + 1) * 3_600_000).toISOString(),
+        quality_weight: 0.95,
+      });
+    }
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: new Date(now).toISOString(),
+      items,
+    }));
+    const response = await editorialOnly(
+      new Request("https://api.readerpod.app/v1/discover/feed"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    const seen = new Map();
+    for (const section of body.sections) {
+      for (const card of section.cards) {
+        assert.equal(
+          seen.has(card.canonical_url),
+          false,
+          `${card.canonical_url} duplicated in ${seen.get(card.canonical_url)} and ${section.slug}`
+        );
+        seen.set(card.canonical_url, section.slug);
+      }
+    }
+  });
+
+});
+
+it("applies public eligibility before ranking without modifying the source catalog", async () => {
+  resetDiscoverCacheForTests();
+  const {readingKey} = await import("../public-reading.ts");
+  const bucket = makeMemoryR2Bucket();
+  const catalog = buildSyntheticSnapshot();
+  const url = "https://aeon.co/essays/verified-public-article";
+  catalog.items[0].canonical_url = url;
+  await bucket.put("discover/catalog_v1.json", JSON.stringify(catalog));
+  bucket.list = async () => ({objects:[{key:readingKey(url),uploaded:new Date()}],truncated:false});
+  const env = {CONTENT_BUCKET:bucket, DISCOVER_PUBLIC_READING:"true"};
+  const response = await editorialOnly(new Request("https://api.readerpod.app/v1/discover/feed"),env,{waitUntil(){}});
+  const payload = await response.json();
+  const cards = payload.sections.flatMap(s=>s.cards);
+  assert.equal(payload.item_count,1);
+  assert.deepEqual([...new Set(cards.map(c=>c.canonical_url))],[url]);
+  assert.equal((await (await bucket.get("discover/catalog_v1.json")).json()).items.length,catalog.items.length);
+  resetDiscoverCacheForTests();
+});
+
+// Reserve the original 12-item fixture for strict sparse-feed tests. Six distinct
+// shelves of four or more cards require more than twelve canonical stories.
+function buildVariedSnapshot(count = 84) {
+  const original = buildSyntheticSnapshot();
+  const items = Array.from({ length: count }, (_, i) => {
+    if (count >= 60 && i === 0) return original.items[0];
+    const domain = "journal-" + i + ".example.org";
+    const item = original.items[i % original.items.length];
+    return { ...item, id: "story-" + i, source_domain: domain, source_slug: "journal-" + i,
+      canonical_url: "https://" + domain + "/articles/" + i,
+      title: item.title + " " + i, topics: i % 3 === 0 ? ["ai"] : ["history"],
+      reading_time_minutes: i % 2 ? 4 : 18 };
+  });
+  return { ...original, items, item_count: items.length };
+}
+
+async function syntheticFeed(snapshot, tail, extra = {}) {
+  resetDiscoverCacheForTests();
+  const bucket = makeMemoryR2Bucket();
+  await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+  const response = await worker.fetch(
+    new Request("https://api.readerpod.app/v1/discover/" + tail, extra),
+    { CONTENT_BUCKET: bucket }, { waitUntil() {} }
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+async function syntheticEditorial(snapshot, tail) {
+  resetDiscoverCacheForTests();
+  const bucket=makeMemoryR2Bucket();
+  await bucket.put("discover/catalog_v1.json",JSON.stringify(snapshot));
+  const response=await editorialOnly(new Request("https://api.readerpod.app/v1/discover/"+tail),
+    {CONTENT_BUCKET:bucket},{waitUntil(){}});
+  return {status:response.status,body:await response.json()};
+}
+
+describe("D-S01 • truthful selection and continuation", () => {
+  it("keeps other subjects eligible at either side of the four-match cliff and explains each match", () => {
+    const seed = buildVariedSnapshot(6).items;
+    const options = { profile: null, preferredTopics: new Set(["ai", "ethics"]), nowMs: Date.now() };
+    for (const n of [3, 4]) {
+      const articles = seed.map((item, i) => ({ ...item, topics: i < n ? ["ai"] : ["history"] }));
+      for (const slug of ["for_you", "topics"]) {
+        const result = buildSectionItems(slug, articles, options);
+        assert.equal(result.length, 6, "an affinity is not an only-this-topic filter");
+        for (const row of result) {
+          const matches = row.item.topics.includes("ai");
+          if (!matches) assert.notEqual(row.reasonType, "topic_match");
+          if (slug === "for_you" && matches) assert.match(row.reasonLabel, /ai/i);
+          if (!matches) assert.doesNotMatch(row.reasonLabel, /matches|your interests|artificial intelligence/i);
+          assert.doesNotMatch(row.reasonLabel, /ethics/i);
+        }
+      }
+      const shared = buildSectionItems("top_picks", articles, options);
+      const neutral = buildSectionItems("top_picks", articles, { ...options, preferredTopics: new Set() });
+      assert.deepEqual(shared, neutral, "shared rank should not use an inferred profile");
+    }
+  });
+
+  it("never borrows a long read for a quick shelf, a short read for a deep shelf, or an episode for either", () => {
+    const seed = buildVariedSnapshot(8).items;
+    const articles = seed.map((item, i) => ({ ...item, reading_time_minutes: [0, 1, 6, 7, 9, 10, 23, 4][i],
+      ...(i === 6 ? { content_kind: "podcast_episode" } : {}),
+      ...(i === 7 ? { canonical_url: "https://www.youtube.com/watch?v=12345" } : {}),
+    }));
+    const opts = { nowMs: Date.now(), preferredTopics: new Set(), profile: null };
+    const minutes = (slug, pool) => buildSectionItems(slug, pool, opts).map(s => s.item.reading_time_minutes).sort((a,b) => a-b);
+    assert.deepEqual(minutes("five_min_reads", articles), [1, 6]);
+    assert.deepEqual(minutes("deep_reads", articles), [10]);
+    assert.deepEqual(minutes("deep_reads", articles.slice(0, 3)), []);
+    assert.deepEqual(minutes("five_min_reads", articles.slice(5)), []);
+  });
+
+  it("does not pad sparse shelves or resurrect a disabled article through a canonical alias", async () => {
+    const snap = buildVariedSnapshot(3);
+    const a = snap.items[0];
+    snap.items.push({ ...a, id: "same", canonical_url: a.canonical_url + "/?utm_source=feed#read" });
+    snap.item_count = 4;
+    const { status, body } = await syntheticEditorial(snap, "feed?topics=ai");
+    assert.equal(status, 200);
+    const keys = body.sections.flatMap(s => s.cards.map(c => canonicalizeUrl(c.canonical_url)));
+    assert.equal(keys.length, 3);
+    assert.equal(new Set(keys).size, 3);
+    const result = buildSectionItems("top_picks", snap.items, {
+      nowMs: Date.now(), preferredTopics: new Set(), profile: null, excludeUrls: new Set([a.canonical_url]),
+    });
+    assert.equal(result.length, 2);
+  });
+
+  it("keeps the hybrid overlay, explicit dismissals and late shared shelves disjoint", () => {
+    const [a,b,c,d,e] = buildVariedSnapshot(5).items;
+    const shelf = (section_key, cards) => ({ section_key, cards, has_more: false });
+    const alias = { ...a, canonical_url: a.canonical_url + "?utm_source=mail#same" };
+    const feed = { sections: [shelf("top_picks", [a]), shelf("for_you", [b]), shelf("deep_reads", [c,d,e])] };
+    const merge = cards => mergeBackendPersonalizedDiscoverFeed(feed, {
+      sections: [shelf("for_you", cards), shelf("because_you_read", [c,d])],
+      dismissed_article_urls: [d.canonical_url],
+    });
+    for (const cards of [[alias], [alias, c, d]]) {
+      const selected = merge(cards).sections.flatMap(s => s.cards.map(c => canonicalizeUrl(c.canonical_url)));
+      assert.deepEqual(new Set(selected), new Set([a,b,c,e].map(c => c.canonical_url)));
+      assert.equal(selected.length, 4);
+    }
+  });
+
+  it("defers publisher overflow instead of dropping it, and rejects stale continuations rather than replaying page one", async () => {
+    const snap = buildVariedSnapshot(5);
+    snap.items = snap.items.map((a, i) => ({ ...a, source_domain: "single.example.org",
+      canonical_url: "https://single.example.org/articles/" + i }));
+    const feed = await syntheticEditorial(snap, "feed");
+    const top = feed.body.sections.find(s => s.slug === "top_picks");
+    assert.equal(top.cards.length, 1);
+    assert.equal(top.has_more, true);
+    const path = "sections/top_picks?limit=6";
+    const walk = async () => {
+      const ids = [], seen = new Set();
+      let cursor = "", first;
+      for (let n = 0; n < 5; n += 1) {
+        const page = await syntheticEditorial(snap, path + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
+        assert.equal(page.status, 200);
+        assert.equal(page.body.total_count, 5);
+        assert.ok(page.body.cards.length > 0 && page.body.cards.length <= 2);
+        for (const card of page.body.cards) {
+          assert.ok(!seen.has(card.canonical_url));
+          seen.add(card.canonical_url); ids.push(card.canonical_url);
+        }
+        cursor = page.body.next_cursor;
+        if (n === 0) first = cursor;
+        if (cursor == null) break;
+      }
+      assert.equal(cursor, null);
+      assert.equal(ids.length, 5);
+      return { ids, first };
+    };
+    const original = await walk();
+    assert.deepEqual(await walk(), original);
+    const changed = { ...snap, items: snap.items.filter(i => i.canonical_url !== original.ids[0]) };
+    assert.equal((await syntheticEditorial(changed, path + "&cursor=" + encodeURIComponent(original.first))).status, 400);
+    assert.equal((await syntheticEditorial(snap, path + "&cursor=1junk")).status, 400);
+    for (const legacy of ["5", "2", Buffer.from(JSON.stringify({offset: 2})).toString("base64url")]) {
+      const refused = await syntheticEditorial(snap, path + "&cursor=" + legacy);
+      assert.equal(refused.status, 400);
+      assert.equal(refused.body.code, "invalid_cursor");
+      assert.equal(refused.body.cards, undefined);
+    }
+  });
+
+  it("requires an explicit refresh for offsets from another generation or provider", async () => {
+    const snap = buildVariedSnapshot(8);
+    const auth = { headers: { Authorization: "Bearer clerk-test-token" } };
+    const old = [
+      "2",
+      Buffer.from(JSON.stringify({offset: 2})).toString("base64url"),
+      Buffer.from(JSON.stringify({offset: 2, edition: "0123456789abcdef01234567"})).toString("base64url"),
+    ];
+    let calls = 0;
+    try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
+      setContainerFetchForTests(async () => { calls++; return Response.json({cards:[]}); });
+      const refused = async (slug, token, opts = auth) => {
+        const result = await syntheticFeed(snap, "sections/" + slug + "?limit=2&cursor=" + token, opts);
+        assert.equal(result.status, opts.headers?.Authorization ? 400 : 401);
+        if (opts.headers?.Authorization) assert.equal(result.body.code, "invalid_cursor");
+        assert.equal(result.body.cards, undefined);
+      };
+      for (const slug of ["top_picks", "for_you", "because_you_read"]) {
+        for (const token of old) await refused(slug, token);
+      }
+      await refused("for_you", "pg.1.0123456789abcdef01234567.2", {});
+      await refused("top_picks", "pg.1.0123456789abcdef01234567.2");
+      await refused("because_you_read", "edge.1.0123456789abcdef01234567.2");
+      assert.equal(calls, 0);
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
+  });
+
+  it("does not turn a successful empty Django page, invalid continuation or upstream failure into unrelated stories", async () => {
+    const snap = buildSyntheticSnapshot();
+    const auth = { headers: { Authorization: "Bearer clerk-test-token" } };
+    const cursor = "pg.1.0123456789abcdef01234567.3";
+    const get = slug => syntheticFeed(snap, "sections/" + slug + "?limit=3&cursor=" + cursor, auth);
+    try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
+      setContainerFetchForTests(async req => privateSelectionFixture({
+        section_key: new URL(req.url).pathname.split("/").at(-1),
+        title: "Finished", cards: [], next_cursor: null,
+      }));
+      for (const slug of ["for_you", "because_you_read"]) {
+        const page = await get(slug);
+        assert.equal(page.status, 200);
+        assert.deepEqual(page.body.cards, []);
+        assert.equal(page.body.next_cursor, null);
+      }
+      setContainerFetchForTests(async () => Response.json({code:"invalid_cursor"}, {status:400}));
+      assert.equal((await get("for_you")).status, 400);
+      setContainerFetchForTests(async () => Response.json({code:"cold"}, {status:503}));
+      assert.equal((await get("for_you")).status, 503);
+      const unavailable = await syntheticFeed(snap, "sections/for_you?limit=3", auth);
+      assert.equal(unavailable.status, 503);
+      assert.equal(unavailable.body.next_cursor, undefined);
+      assert.equal((await syntheticFeed(snap,"sections/for_you?limit=3")).status,401);
+      const fallback = await syntheticEditorial(snap, "sections/for_you?limit=3");
+      assert.equal(fallback.status, 200);
+      const continuation = fallback.body.next_cursor;
+      assert.ok(continuation);
+      let unexpected = 0;
+      setContainerFetchForTests(async () => { unexpected += 1; return Response.json({cards:[]}); });
+      const resume = "sections/for_you?limit=3&cursor=" + encodeURIComponent(continuation);
+      assert.equal((await syntheticFeed(snap, resume, auth)).status, 400, "do not carry a guest selection across login");
+      assert.equal((await syntheticFeed(snap,resume)).status,401);
+      const next = await syntheticEditorial(snap, resume);
+      assert.equal(next.status, 200);
+      assert.equal(unexpected, 0, "an Edge continuation stays on Edge");
+      assert.ok(next.body.cards.every(c => !fallback.body.cards.some(f => c.canonical_url === f.canonical_url)));
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
+  });
+});
+
+describe("D-O02 • one terminal observation per reviewed Discover request", () => {
+  const anonymousId = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+  const ordinary = ["ordinary", "ordinary-guest", "ordinary-disabled",
+    "ordinary-interrupted", "ordinary-cycle", "ordinary-missing", "ordinary-expired"];
+  const allowed = new Set([
+    "$lib", "$process_person_profile", "$geoip_disable", "schema_version", "request_kind",
+    "outcome", "response_path", "response_grade", "status_class", "catalog_cache", "public_proof",
+    "projection", "proof_list_attempts", "proof_list_rows", "projection_calls", "candidate_window",
+    "authorized_count", "card_count", "reserve_count", "wall_ms", "duration_capped", "count_capped",
+    "catalog_ms", "proof_ms", "projection_ms", "rerank_ms", "registry_ms",
+  ]);
+  const call = async (mode = "normal") => {
+    const { createReaderPodWorker } = await import("../index.ts");
+    const { reviewPostHogSink } = await import("../discover-observability.ts");
+    const { PUBLISHED_READING_KEY, readingKey } = await import("../public-reading.ts");
+    const tasks = [], captured = [];
+    const reset = globalThis.fetch;
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildVariedSnapshot(mode === "empty" ? 0 : 12);
+    snapshot.items = snapshot.items.map((item, i) => ({
+      ...item, title: "PRIVATE-FIXTURE-title-" + i, author_name: "PRIVATE-FIXTURE-writer-" + i,
+      content_kind: "article", jev_assessed: true, jev_assessed_at: snapshot.generated_at,
+      jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
+    }));
+    snapshot.automated = true;
+    snapshot.run_completed_at = snapshot.generated_at;
+    const grant = servingFixture(snapshot.items);
+    await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snapshot));
+    if (mode === "exception" || mode === "timeout") {
+      bucket.get = async () => {
+        throw new DOMException("PRIVATE-FIXTURE-error", mode === "timeout" ? "TimeoutError" : "NetworkError");
+      };
+    }
+    const objects = snapshot.items.map(row => ({
+      key: readingKey(row.canonical_url), uploaded: new Date(Date.now() - 60_000),
+    }));
+    const byKey = new Map(objects.map(obj => [obj.key, obj]));
+    let headIdx = 0;
+    bucket.list = async () => {
+      throw Error("PRIVATE-FIXTURE-home-must-not-list");
+    };
+    bucket.head = async key => {
+      headIdx++;
+      if (mode === "ordinary-interrupted" && headIdx > 3) throw Error("PRIVATE-FIXTURE-proof");
+      if (mode === "ordinary-cycle") return { key: "PRIVATE-FIXTURE-wrong-key", uploaded: new Date(Date.now() - 60_000) };
+      if (mode === "ordinary-missing") return { key, uploaded: "invalid-date" };
+      if (mode === "ordinary-expired") return { key, uploaded: new Date(0) };
+      if (mode === "failed-proof" || mode === "proof-timeout") {
+        throw new DOMException("PRIVATE-FIXTURE-proof", mode === "proof-timeout" ? "TimeoutError" : "NetworkError");
+      }
+      return byKey.get(key) ?? null;
+    };
+    const env = { CONTENT_BUCKET: bucket, DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
+    Object.assign(env, grant.env);
+    if (mode === "legacy" || ordinary.includes(mode)) Object.assign(env, {
+      POSTHOG_PROJECT_TOKEN: "legacy-test", POSTHOG_HOST: "https://legacy.invalid",
+    });
+    const health = [];
+    const sink = mode === "broken-sink" ? () => { throw Error("telemetry"); } :
+      reviewPostHogSink(async (event, signal) => {
+        captured.push(["mock-review", event]);
+        if (mode === "late-sink") await barrier;
+        if (mode === "lost-sink") throw Error("PRIVATE-FIXTURE-transport");
+        if (mode === "rejected-sink") return new Response("PRIVATE-FIXTURE-rejected", { status: 429 });
+        if (mode === "fault-sink") return new Response("PRIVATE-FIXTURE-fault", { status: 503 });
+        if (mode === "timeout-sink") await new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(Error("PRIVATE-FIXTURE-abort")), { once: true });
+        });
+        return new Response(null, { status: 204 });
+      }, code => health.push(code));
+    const gateway = ordinary.includes(mode) ? worker : createReaderPodWorker(sink);
+    let release;
+    const barrier = new Promise(resolve => { release = resolve; });
+    let outcome, body;
+    try {
+      resetDiscoverCacheForTests();
+      setClerkJwtVerifierForTests(async () => ({ ok: true, sub: "PRIVATE-FIXTURE-reader" }));
+      setContainerFetchForTests(async () => {
+        if (mode === "denied") return Response.json({}, { status: 403 });
+        if (mode === "unavailable") return Response.json({}, { status: 503 });
+        if (mode === "upstream-timeout") return Response.json({}, { status: 504 });
+        if (mode === "malformed") return Response.json({});
+        const headers = { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "0" };
+        return Response.json({ sections: [], ...(mode === "ordinary-disabled"
+          ? { personalization_state: "personalization_disabled" } : {}) }, { headers });
+      });
+      globalThis.fetch = async (url, init) => {
+        if (String(url).startsWith(grant.env.BACKEND_ORIGIN + "/")) return grant.verify(url, init);
+        captured.push([String(url), JSON.parse(init.body)]);
+        return new Response("PRIVATE-FIXTURE-legacy-error", { status: 429 });
+      };
+      const query = mode === "operator" ? "force_sync=1" : "refresh=1&top_reserve=1&limit_per_section=4";
+      const path = mode === "health" ? "/health" : "/v1/discover/feed?" + query + "&diagnostic=PRIVATE-FIXTURE-query";
+      const request = new Request("https://api.readerpod.app" + path, {
+        headers: mode === "guest" || mode === "ordinary-guest" ? {} : { Authorization: "Bearer PRIVATE-FIXTURE-token" },
+      });
+      try {
+        const response = await gateway.fetch(request, env, { waitUntil(t) { tasks.push(t); } });
+        outcome = response.status;
+        body = await response.json();
+        if (outcome === 503) {
+          assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+          assert.equal(response.headers.get("Vary"), "Authorization");
+          assert.deepEqual(body, { code: "discover_selection_unavailable" });
+        }
+      } catch (err) {
+        if (!["exception", "timeout"].includes(mode)) throw err;
+        outcome = err.name;
+      }
+      if (mode === "late-sink") {
+        assert.equal(outcome, 200);
+        assert(tasks.length > 0, "transport is registered without blocking the response");
+      }
+      release();
+      await Promise.allSettled(tasks);
+      const terminal = captured.filter(([url]) => url === "mock-review");
+      assert.equal(captured.filter(([url]) => url !== "mock-review").length, 0, "no real transport");
+      const expected = ordinary.includes(mode) || ["broken-sink", "health"].includes(mode) ? 0 : 1;
+      assert.equal(terminal.length, expected);
+      const healthCode = {
+        "lost-sink": "unreachable", "rejected-sink": "http_rejected",
+        "fault-sink": "http_rejected", "timeout-sink": "timeout",
+      }[mode] ?? "http_2xx";
+      assert.deepEqual(health, expected ? [healthCode] : []);
+      const event = terminal[0]?.[1];
+      if (event) {
+        assert.equal(event.event, "discover_feed_response_v1");
+        assert.match(event.distinct_id, anonymousId);
+        assert.equal(event.properties.$process_person_profile, false);
+        assert.equal(event.properties.$geoip_disable, true);
+        assert(Object.keys(event.properties).every(k => allowed.has(k)));
+        assert.doesNotMatch(JSON.stringify(event), /PRIVATE-FIXTURE|https?:|articles\/|eyJ|\.example\./i);
+        assert.equal(event.properties.schema_version, 1);
+        if (body?.sections) {
+          assert.equal(event.properties.card_count, body.sections.reduce((n, row) => n + row.cards.length, 0));
+          assert.equal(event.properties.reserve_count, body.top_pick_refill?.cards.length ?? 0);
+        }
+      }
+      return { outcome, body, fields: event?.properties, key: event?.distinct_id };
+    } finally {
+      release();
+      globalThis.fetch = reset;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  };
+
+  it("counts the finished payload with zero full-directory proof lists; default deployments send no new event", async () => {
+    const signed = await call("legacy");
+    assert.equal(signed.outcome, 200);
+    assert.equal(signed.fields.authorized_count, 12);
+    assert.equal(signed.fields.card_count, 11);
+    assert.equal(signed.fields.projection, "merged");
+    assert.equal(signed.fields.request_kind, "pull");
+    assert.equal(signed.fields.public_proof, "available");
+    assert.equal(signed.fields.proof_list_attempts, 0);
+    assert.equal(signed.fields.proof_list_rows, 0);
+    assert.equal(signed.fields.projection_calls, 1);
+    assert.equal(signed.fields.candidate_window, 12);
+    assert.equal(signed.fields.rerank_ms, undefined);
+    assert.equal(signed.fields.outcome, "success");
+    assert.equal(signed.fields.response_grade, "complete");
+    for (const name of ["catalog_ms", "proof_ms", "projection_ms", "registry_ms"]) {
+      assert(signed.fields[name] >= 0 && signed.fields.wall_ms >= signed.fields[name]);
+    }
+    const guest = await call("guest");
+    assert.equal(guest.fields.projection_calls, 0);
+    assert.equal(guest.fields.projection_ms, undefined);
+    assert.equal(guest.outcome,401);
+    assert.equal(guest.fields.card_count,undefined);
+    assert.notEqual(guest.key, signed.key);
+    assert.notEqual((await call("legacy")).key, signed.key);
+    for (const mode of ["ordinary", "ordinary-guest", "ordinary-disabled"]) {
+      const result = await call(mode);
+      assert.equal(result.fields, undefined);
+      assert.equal(result.outcome, mode === "ordinary-guest" ? 401 : 200);
+      if (mode === "ordinary-disabled") assert.equal(result.body.personalization_state, "personalization_disabled");
+    }
+    assert.equal((await call("health")).fields, undefined);
+  });
+
+  it("keeps genuine empty, missing proof, early refusal, upstream error and timeout distinct", async () => {
+    for (const [mode, status, outcome, grade, path] of [
+      ["empty", 200, "empty", "complete", "final"],
+      ["failed-proof", 503, "error", "failed", "early"],
+      ["proof-timeout", 503, "timeout", "failed", "early"],
+      ["operator", 401, "error", "failed", "early"],
+      ["denied", 403, "error", "failed", "early"],
+      ["unavailable", 503, "error", "failed", "early"],
+      ["malformed", 503, "error", "failed", "early"],
+      ["upstream-timeout", 503, "timeout", "failed", "early"],
+      ["exception", "NetworkError", "error", "failed", "exception"],
+      ["timeout", "TimeoutError", "timeout", "failed", "exception"],
+    ]) {
+      const result = await call(mode);
+      assert.equal(result.outcome, status, mode);
+      assert.equal(result.fields.outcome, outcome, mode);
+      assert.equal(result.fields.response_grade, grade, mode);
+      assert.equal(result.fields.response_path, path, mode);
+      if (path !== "final") assert.equal(result.fields.card_count, undefined);
+      if (mode === "failed-proof" || mode === "proof-timeout") {
+        assert.equal(result.fields.projection_calls, 0);
+        assert.equal(result.fields.authorized_count, undefined);
+      }
+      if (mode === "upstream-timeout") assert.equal(result.fields.projection, "timeout");
+      if (mode === "operator") assert.equal(result.fields.catalog_ms, undefined);
+    }
+  });
+
+  it("does not turn a partial, broken or cyclic proof listing into an empty edition", async () => {
+    for (const mode of ["ordinary-missing", "ordinary-interrupted", "ordinary-cycle"]) {
+      const result = await call(mode);
+      assert.equal(result.outcome, 503, mode);
+      assert.deepEqual(result.body, { code: "discover_selection_unavailable" });
+    }
+    const expired = await call("ordinary-expired");
+    assert.equal(expired.outcome, 200);
+    assert.equal(expired.body.sections.flatMap(s => s.cards).length, 0);
+    const retry = await call("ordinary");
+    assert.equal(retry.outcome, 200);
+    assert.equal(retry.body.sections.flatMap(s => s.cards).length, 11);
+  });
+
+  it("does not block, retry, change success or send a second terminal event on capture failure", async () => {
+    for (const mode of ["late-sink", "lost-sink", "broken-sink", "rejected-sink", "fault-sink", "timeout-sink"]) {
+      const result = await call(mode);
+      assert.equal(result.outcome, 200);
+      assert.equal(result.body.sections.reduce((n, row) => n + row.cards.length, 0), 11);
+    }
+  });
+
+  it("projects only bounded allowlisted values at the actual review transport boundary", async () => {
+    const { reviewPostHogSink, DiscoverResponseObservation } = await import("../discover-observability.ts");
+    const sent = [], tasks = [];
+    const realFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return new Response(null, { status: 204 });
+      };
+      const health = [];
+      const sink = reviewPostHogSink(async envelope => {
+        sent.push(envelope);
+        return new Response(null, { status: 202 });
+      }, status => health.push(status));
+      const context = { waitUntil(t) { tasks.push(t); } };
+      let fields;
+      const observer = new DiscoverResponseObservation(record => { fields = record; }, "pull");
+      observer.serialized(1, 0);
+      observer.finish(context, 200);
+      sink({ ...fields, wall_ms: 41, catalog_ms: 8, distinct_id: "unwanted", url: "https://example.invalid/path", title: "unwanted" }, context);
+      sink({ ...fields, projection: "unwanted" }, context);
+      sink({ ...fields, wall_ms: Infinity }, context);
+      sink({ ...fields, proof_list_rows: -1 }, context);
+      sink({ ...fields, outcome: "no-raw-reasons" }, context);
+      await Promise.allSettled(tasks);
+      assert.equal(sent.length, 1);
+      assert.doesNotMatch(JSON.stringify(sent[0]), /unwanted|https?:|no-raw-reasons/);
+      assert.match(sent[0].distinct_id, anonymousId);
+      assert.deepEqual(health, ["http_2xx"]);
+      sink(fields, { waitUntil() { throw Error("PRIVATE-FIXTURE"); } });
+      await Promise.resolve();
+      assert.equal(sent.length, 1);
+      assert.deepEqual(health, ["http_2xx", "unregistered"]);
+      assert.equal(sent[0].properties.wall_ms, 50);
+      assert.equal(sent[0].properties.catalog_ms, 25);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("prefers unlinked, allowlisted Worker metrics over an ingestion transport", async () => {
+    const { reviewWorkerMetricsSink, DiscoverResponseObservation } = await import("../discover-observability.ts");
+    const local = [], pending = [];
+    const sink = reviewWorkerMetricsSink((id, fields) => local.push([id, fields]));
+    const context = { waitUntil(t) { pending.push(t); } };
+    const observer = new DiscoverResponseObservation((fields, ctx) => {
+      sink({ ...fields, url: "PRIVATE-FIXTURE", token: "PRIVATE-FIXTURE", distinct_id: "PRIVATE-FIXTURE" }, ctx);
+    }, "pull");
+    observer.serialized(0, 0);
+    observer.finish(context, 200);
+    observer.finish(context, 500);
+    assert.equal(local.length, 1);
+    assert.equal(local[0][0], "discover_feed_response_v1");
+    assert.equal(local[0][1].outcome, "empty");
+    assert.equal(pending.length, 0);
+    assert.doesNotMatch(JSON.stringify(local), /PRIVATE-FIXTURE|distinct_id|process_person|geoip|token|url/i);
+  });
+
+  it("bounds monotonic wall time and counts, never fabricates a CPU measurement or two terminal states", async () => {
+    const { DiscoverResponseObservation } = await import("../discover-observability.ts");
+    const events = [];
+    let now = 100;
+    const a = new DiscoverResponseObservation(fields => events.push(fields), "pull", () => now);
+    await a.time("catalog", async () => { now = 140; });
+    await a.time("proof", async () => { now = 102; });
+    a.listStarted();
+    a.listed(300_000);
+    a.serialized(7, 2);
+    now = 221_000;
+    a.finish({}, 200);
+    a.finish({}, 503);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].wall_ms, 120_000);
+    assert.equal(events[0].duration_capped, true);
+    assert.equal(events[0].catalog_ms, 40);
+    assert.equal(events[0].proof_ms, 0);
+    assert.equal(events[0].proof_list_rows, 100_000);
+    assert.equal(events[0].count_capped, true);
+    assert(!Object.keys(events[0]).some(k => /cpu|sort/i.test(k)));
+  });
+});
+
+function privateSelectionFixture(payload) {
+  return Response.json(payload, {headers: {"X-ReaderPod-Discover-Policy": "completed-v3"}});
+}
+
+describe("D-A16 • honest personal pagination", () => {
+  it("tracks actual public projection, not upstream count or raw page length", async () => {
+    const snap = buildVariedSnapshot(12);
+    const path = "sections/for_you?limit=4";
+    const auth = {headers:{ Authorization:"Bearer clerk-local-fixture" }};
+    const token = "pg.1.0123456789abcdef01234567.4";
+    const older = "pg.1.0123456789abcdef01234567.2";
+    const rows = snap.items.slice(0, 4);
+    for (const item of rows) item.jev_assessed_at = new Date(Date.now() - 15 * 86400_000).toISOString();
+    const page = (body, cursor="") => {
+      setContainerFetchForTests(async () => privateSelectionFixture(body));
+      return syntheticFeed(snap, path + (cursor ? "&cursor=" + cursor : ""), auth);
+    };
+    try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
+      const base = {total_count:12,has_more:true,cards:rows};
+      const start = await page({...base,next_cursor:token});
+      assert.equal(start.status, 200);
+      assert.equal(start.body.cards.length, 0);
+      assert.equal(start.body.next_cursor, token);
+      assert.equal(start.body.continuation_state, "scan");
+      assert.equal(start.body.has_more, undefined);
+      assert.equal(start.body.total_count, undefined);
+      const done = {...base, cards:snap.items.slice(4,7),next_cursor:null};
+      const last = await page(done, token);
+      assert.equal(last.body.cards.length, 3);
+      assert.equal(last.body.continuation_state, "end");
+      assert.equal(last.body.has_more, false);
+      assert.equal(last.body.total_count, undefined);
+      assert.equal((await page(done)).body.total_count, 3);
+      for (const invalid of [undefined, older, token]) {
+        const refused = await page({...base,next_cursor:invalid},token);
+        assert.equal(refused.status, 503);
+        assert.equal(refused.body.next_cursor, undefined);
+      }
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
+  });
+});
+
+describe("D-A15 • private completion stays effective beyond Home and Top Picks", () => {
+  const policy = "X-ReaderPod-Discover-Policy";
+  const sealed = { [policy]: "completed-v3" };
+  const window = "X-ReaderPod-Discover-Window";
+  const completed = "X-ReaderPod-Discover-Completed-V3";
+  const signed = { headers: { Authorization: "Bearer clerk-local-fixture", ...sealed,
+    "X-ReaderPod-Discover-Projection-Version": "2", "X-ReaderPod-Discover-Completed": "-", [completed]: "-" } };
+  const verify = async token => token === "clerk-local-fixture"
+    ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" };
+
+  for (const slug of ["deep_reads", "five_min_reads", "rising", "topics"]) {
+    it("checks a private bounded window for " + slug + " and never degrades to unchecked", async () => {
+      const snap = buildVariedSnapshot(95);
+      const path = "sections/" + slug + "?limit=4";
+      const lookup = () => syntheticFeed(snap, path, signed);
+      let requests = 0, mode = "all";
+      try {
+        setClerkJwtVerifierForTests(verify);
+        setContainerFetchForTests(async req => {
+          requests++;
+          assert.equal(req.headers.has(policy), false);
+          assert.equal(req.headers.has(completed), false);
+          assert.equal(req.headers.has("X-ReaderPod-Discover-Completed"), false);
+          assert.equal(req.headers.get("X-ReaderPod-Discover-Projection-Version"), "3");
+          assert.equal(new URL(req.url).pathname, "/v1/discover/sections/top_picks");
+          assert.equal(new URL(req.url).search, "");
+          assert.equal(req.headers.get("X-ReaderPod-Discover-Projection"), "completed");
+          const cohort = req.headers.get(window).split(",");
+          assert.ok(cohort.length > 0 && cohort.length <= 96);
+          if (mode === "down") return new Response(null, { status: 503 });
+          if (mode === "old") return Response.json({ cards: [] });
+          if (mode === "denied") return new Response(null, { status: 403 });
+          if (mode === "legacy") return new Response(null, { status: 204, headers: { [policy]: "completed-v2", "X-ReaderPod-Discover-Completed": "-" } });
+          if (mode === "oldPolicy") return new Response(null, { status: 204, headers: { [policy]: "completed-v2", [completed]: "-" } });
+          if (mode === "oldOrdinals") return new Response(null, { status: 204, headers: { ...sealed, "X-ReaderPod-Discover-Completed": "-" } });
+          return new Response(null, { status: 204, headers: {
+            "X-ReaderPod-Discover-Policy": "completed-v3", [completed]: mode === "all" ? cohort.map((_, i) => i).join(",") : "-",
+          } });
+        });
+        const result = await lookup();
+        assert.equal(requests, 1);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body.cards, []);
+        assert.equal(result.body.total_count, 0);
+        assert.equal(result.body.continuation_state, "end");
+        assert.equal(result.body.next_cursor, null);
+        mode = "none";
+        const unseen = await lookup();
+        assert.equal(unseen.status, 200);
+        assert.ok(unseen.body.cards.length > 0);
+        assert.equal(requests, 2);
+        const guest = await syntheticFeed(snap, path);
+        assert.equal(guest.status, 401);
+        assert.equal(requests, 2, "guest does not query the reading account");
+        for (const [state, status] of [["down",503], ["old",503], ["legacy",503], ["oldPolicy",503], ["oldOrdinals",503], ["denied",403]]) {
+          mode = state;
+          const failed = await lookup();
+          assert.equal(failed.status, status);
+          assert.equal(failed.body.cards, undefined);
+          assert.equal(failed.body.next_cursor, undefined);
+        }
+      } finally {
+        setClerkJwtVerifierForTests(null);
+        setContainerFetchForTests(null);
+      }
+    });
+  }
+
+  for (const path of ["sections/for_you?limit=4", "sections/because_you_read?limit=4", "related?topics=ai&limit=4"]) {
+    it("refuses first-page fallback and old " + path + " even when a legacy 200 looks healthy", async () => {
+      const snap = buildVariedSnapshot(10);
+      const cards = snap.items.slice(0, 2);
+      const lookup = () => syntheticFeed(snap, path, signed);
+      try {
+        setClerkJwtVerifierForTests(verify);
+        for (const [status, headers, expected] of [
+          [503, {}, 503], [401, {}, 401], [403, {}, 403], [200, {}, 503],
+          [200, { [policy]: "not-supported" }, 503], [200, { [policy]: "completed-v1" }, 503],
+          [200, sealed, 200],
+        ]) {
+          setContainerFetchForTests(async req => {
+            assert.equal(req.headers.has(policy), false);
+            return Response.json({cards,...(path.startsWith("sections/") ? {next_cursor:null} : {})}, {status,headers});
+          });
+          const page = await lookup();
+          assert.equal(page.status, expected);
+          assert.equal(page.body.cards?.length, expected === 200 ? 2 : undefined);
+          assert.equal(page.body.next_cursor, expected === 200 && path.startsWith("sections/") ? null : undefined);
+        }
+        setContainerFetchForTests(async () => Response.json({wrong:true}, {headers:sealed}));
+        assert.equal((await lookup()).status, 503);
+        if (path.startsWith("sections/")) {
+          setContainerFetchForTests(async () =>
+            Response.json({cards,next_cursor:"eyJvZmZzZXQiOjJ9"}, {headers:sealed}));
+          assert.equal((await lookup()).status, 503, "do not issue a cursor this Worker cannot resume");
+        }
+        setContainerFetchForTests(null);
+        assert.equal((await lookup()).status, 503, "no binding is not anonymous success");
+      } finally {
+        setClerkJwtVerifierForTests(null);
+        setContainerFetchForTests(null);
+      }
+    });
+  }
+
+  it("keeps guest controls separate, binds filter to continuation and reaches a late unread item", async () => {
+    const snap = buildVariedSnapshot(213);
+    const path = "sections/topics?limit=4";
+    const get = (cursor, auth = signed, more = "") =>
+      syntheticFeed(snap, path + "&cursor=" + encodeURIComponent(cursor) + more, auth);
+    const seen = [];
+    let mask = false;
+    try {
+      setClerkJwtVerifierForTests(verify);
+      setContainerFetchForTests(async req => {
+        const keys = req.headers.get(window).split(",");
+        seen.push(keys);
+        const done = mask ? keys.map((_,i) => i).filter(i => keys.length === 96 || i > 0) : [];
+        return new Response(null,{status:204,headers:{"X-ReaderPod-Discover-Policy": "completed-v3", [completed]:done.join(",") || "-"}});
+      });
+      const first = await get("0");
+      const guest = await get("0", {});
+      assert.ok(first.body.next_cursor);
+      assert.equal(guest.status,401);
+      assert.equal(guest.body.next_cursor,undefined);
+      assert.equal((await get(first.body.next_cursor, {})).status, 401);
+      assert.equal((await get(first.body.next_cursor, signed, "&topics=ai")).status, 400);
+      assert.equal((await get(first.body.next_cursor, signed, "&preferred_lang=zh")).status, 400);
+      assert.equal((await get(first.body.next_cursor)).status, 200);
+      seen.length = 0;
+      mask = true;
+      let cursor = "0";
+      for (const count of [96, 96, 21]) {
+        const page = await get(cursor);
+        assert.equal(page.status, 200);
+        assert.equal(page.body.cards.length, count === 21 ? 1 : 0);
+        assert.equal(page.body.continuation_state, count === 21 ? "end" : "scan");
+        assert.equal(page.body.total_count, undefined);
+        assert.equal(seen.at(-1).length, count);
+        cursor = page.body.next_cursor;
+      }
+      assert.equal(cursor, null);
+      assert.equal(seen.length, 3);
+      assert.equal(new Set(seen.flat()).size, 213);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("never converts unavailable publication proof to empty, stale cursor or a successful advancement", async () => {
+    const { PUBLISHED_READING_KEY, readingKey } = await import("../public-reading.ts");
+    const snap = buildVariedSnapshot(32);
+    snap.automated = true;
+    // Make one exact nominated article genuinely eligible for a keyed proof read.
+    snap.items[0].content_kind = "article";
+    const headCalls = [];
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
+    bucket.list = async () => { throw new Error("synthetic"); };
+    bucket.head = async key => {
+      headCalls.push(key);
+      throw new Error("synthetic");
+    };
+    try {
+      setClerkJwtVerifierForTests(verify);
+      setContainerFetchForTests(async () => Response.json({cards:snap.items.slice(0,4),
+        next_cursor:"pg.1.0123456789abcdef01234567.4"}, {headers:sealed}));
+      for (const path of ["sections/top_picks", "sections/top_picks?cursor=edge.1.0123456789abcdef01234567.4",
+        "sections/deep_reads", "sections/for_you", "related?topics=ai"]) {
+        headCalls.length = 0;
+        resetDiscoverCacheForTests();
+        const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/" + path, signed),
+          {CONTENT_BUCKET:bucket, DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
+        assert.equal(response.status, 503, path);
+        if (path.startsWith("related") || path === "sections/for_you" || path.includes("cursor=")) {
+          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)], path);
+        }
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        assert.equal(response.headers.has(policy), false);
+        const error = await response.json();
+        assert.equal(error.cards, undefined);
+        assert.equal(error.next_cursor, undefined);
+      }
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+});
+
+describe("D-A14 • signed-in home cohort membership", () => {
+  const scan = "X-ReaderPod-Discover-Scan";
+  const field = "X-ReaderPod-Discover-Window";
+  const receipt = "X-ReaderPod-Discover-Completed-V3";
+  const headers = { Authorization: "Bearer clerk-local-fixture" };
+  const verify = async token => token === "clerk-local-fixture"
+    ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" };
+  const path = "feed?limit_per_section=4&top_reserve=1";
+  const cards = response => response.body.sections.flatMap(s => s.cards);
+
+  for (const count of [95, 96, 97, 213]) {
+    it("never promotes the first unchecked of " + count + " completed articles", async () => {
+      const { readingDigest } = await import("../public-reading.ts");
+      const snap = buildVariedSnapshot(count);
+      const done = new Set(snap.items.map(item => readingDigest(canonicalizeUrl(item.canonical_url))));
+      const lookedUp = [];
+      let calls = 0;
+      try {
+        setClerkJwtVerifierForTests(verify);
+        setContainerFetchForTests(async req => {
+          calls++;
+          assert.equal(req.headers.has(scan), false);
+          const keys = req.headers.get(field).split(",");
+          assert.ok(keys.length <= 96 && keys.every(k => done.has(k)));
+          lookedUp.push(...keys);
+          // Even an out-of-window remote duplicate must not re-enter a later or earlier rail.
+          return Response.json({ sections: [{ section_key: "for_you", cards: [
+            snap.items[0], snap.items.at(-1),
+          ] }] }, { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [receipt]: keys.map((_, i) => i).join(",") } });
+        });
+        const guest = await syntheticFeed(snap, path);
+        assert.equal(guest.status, 401);
+        assert.equal(guest.body.home_scan, undefined);
+        assert.equal(calls, 0);
+        let token = "start";
+        for (let i = 0; i < Math.ceil(count / 96); i++) {
+          const r = await syntheticFeed(snap, path, { headers: { ...headers, [scan]: token } });
+          assert.equal(r.status, 200);
+          assert.equal(calls, i + 1, "one existing private projection per request");
+          assert.equal(cards(r).length, 0);
+          assert.deepEqual(r.body.top_pick_refill, { order: [], cards: [] });
+          assert.equal(r.body.item_count, count);
+          assert.equal(r.body.home_scan.state, lookedUp.length < count ? "more" : "end");
+          token = r.body.home_scan.next_cursor;
+          if (lookedUp.length < count) assert.match(token, /^home\.1\.[0-9a-f]{24}\.[1-9][0-9]*$/);
+          else assert.equal(token, null);
+          assert.ok(!JSON.stringify(r.body).includes("user_fixture"));
+        }
+        assert.equal(lookedUp.length, count);
+        assert.deepEqual(new Set(lookedUp), done);
+        const oldClient = await syntheticFeed(snap, path, { headers });
+        assert.equal(oldClient.status, count > 96 ? 503 : 200);
+        if (count > 96) assert.deepEqual(oldClient.body, { code: "discover_selection_unavailable" });
+      } finally {
+        setClerkJwtVerifierForTests(null);
+        setContainerFetchForTests(null);
+      }
+    });
+  }
+
+  it("reaches sparse later work once; rejects new editions, withdrawals and changed preferences", async () => {
+    const { readingDigest } = await import("../public-reading.ts");
+    const snap = buildVariedSnapshot(213);
+    const windows = [];
+    let disabled = false;
+    const visit = (token, edition = snap, url = path) =>
+      syntheticFeed(edition, url, { headers: { ...headers, [scan]: token } });
+    try {
+      setClerkJwtVerifierForTests(verify);
+      setContainerFetchForTests(async req => {
+        const keys = req.headers.get(field).split(",");
+        windows.push(keys);
+        const completed = keys.flatMap((_, i) => i === keys.length - 1 ? [] : [i]);
+        return Response.json({ sections: [], personalization_state: disabled ? "personalization_disabled" : "personalized" },
+          { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [receipt]: completed.join(",") || "-" } });
+      });
+      const first = await visit("start");
+      const firstCursor = first.body.home_scan.next_cursor;
+      const second = await visit(firstCursor);
+      const third = await visit(second.body.home_scan.next_cursor);
+      assert.deepEqual(windows.map(x => x.length), [96, 96, 21]);
+      assert.equal(new Set(windows.flat()).size, 213);
+      for (const [i, r] of [first, second, third].entries()) {
+        assert.equal(r.status, 200);
+        assert.deepEqual(cards(r).map(c => readingDigest(canonicalizeUrl(c.canonical_url))), [windows[i].at(-1)]);
+      }
+      assert.equal(third.body.home_scan.next_cursor, null);
+      assert.equal((await visit(firstCursor, snap, path + "&topics=ai")).status, 400);
+      assert.equal((await visit(firstCursor, snap, path + "&preferred_lang=zh-Hans")).status, 400);
+      assert.equal((await visit(firstCursor, snap, path.replace("limit_per_section=4","limit_per_section=5"))).status, 400);
+      assert.equal((await visit(firstCursor, snap, path + "&refresh=1")).status, 400);
+      assert.equal((await visit(firstCursor, { ...snap, generated_at: new Date(Date.now() - 1000).toISOString() })).status, 400);
+      assert.equal((await visit(firstCursor, { ...snap, items: snap.items.slice(1) })).status, 400);
+      assert.equal((await visit(firstCursor.replace(/\.96$/, ".192"))).status, 400);
+      assert.equal((await visit("0")).status, 400);
+      disabled = true;
+      assert.equal((await visit(firstCursor)).status, 400);
+      const guest = await syntheticFeed(snap, path, { headers: { [scan]: firstCursor } });
+      assert.equal(guest.status, 401);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+});
+
+describe("D-A08 • signed-in Top Picks continuation", () => {
+  const auth = { headers: { Authorization: "Bearer clerk-local-fixture" } };
+  const path = "sections/top_picks?limit=17";
+  const field = "X-ReaderPod-Discover-Window";
+  const receipt = "X-ReaderPod-Discover-Completed-V3";
+  const answer = value => new Response(null, { status: 204, headers: value === null ? {} : { "X-ReaderPod-Discover-Policy": "completed-v3", [receipt]: value } });
+  const verify = async token => token === "clerk-local-fixture"
+    ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" };
+
+  it("continues through two fully completed windows and reaches every unread item only once", async () => {
+    const { readingDigest } = await import("../public-reading.ts");
+    const snap = buildVariedSnapshot(213);
+    const expected = new Set(snap.items.map(i => readingDigest(canonicalizeUrl(i.canonical_url))));
+    const windows = new Map();
+    let read = new Set();
+    let calls = 0;
+    try {
+      setClerkJwtVerifierForTests(verify);
+      setContainerFetchForTests(async req => {
+        const proof=existingOwnerReceipt(req,auth.headers.Authorization);
+        if (proof) return proof;
+        calls++;
+        assert.equal(req.headers.get("X-ReaderPod-Discover-Projection"), "completed");
+        assert.equal(req.headers.has(receipt), false);
+        assert.equal(new URL(req.url).search, "");
+        const keys = req.headers.get(field).split(",");
+        assert(keys.length > 0 && keys.length <= 96 && keys.every(k => expected.has(k)));
+        assert.equal(new Set(keys).size, keys.length);
+        windows.set(keys.join(), keys);
+        return answer(keys.flatMap((key, i) => read.has(key) ? [i] : []).join(",") || "-");
+      });
+      const guest = await syntheticFeed(snap, path);
+      assert.equal(calls, 0);
+      assert.equal(guest.status, 401);
+      assert.equal(guest.body.cards, undefined);
+      const walk = async () => {
+        const pages = [];
+        const found = [];
+        let next = "";
+        do {
+          assert(pages.length < 18);
+          const before = calls;
+          const r = await syntheticFeed(snap, path + (next ? "&cursor=" + next : ""), auth);
+          assert.equal(r.status, 200);
+          assert.equal(calls - before, 1);
+          const { cards, next_cursor, continuation_state, total_count, has_more } = r.body;
+          assert.equal(total_count, undefined);
+          assert.equal(has_more, continuation_state === "scan" ? undefined : continuation_state === "ready");
+          assert.equal(next_cursor === null, continuation_state === "end");
+          assert.notEqual(next_cursor, next);
+          next = next_cursor;
+          found.push(...cards.map(c => readingDigest(canonicalizeUrl(c.canonical_url))));
+          pages.push([cards.length, continuation_state]);
+        } while (next);
+        assert.equal(new Set(found).size, found.length);
+        assert.deepEqual(new Set(found), new Set([...expected].filter(key => !read.has(key))));
+        return pages;
+      };
+      await walk();
+      const order = [...windows.values()].flat();
+      assert.equal(order.length, 213);
+      read = new Set(order.slice(0, 192));
+      assert.deepEqual(await walk(), [[0, "scan"], [0, "scan"], [17, "ready"], [4, "end"]]);
+      read = new Set([...order.slice(0, 95), ...order.slice(96, 160), order[191], order[192]]);
+      assert.equal((await walk())[0][0], 1);
+      read = new Set(order);
+      assert.deepEqual(await walk(), [[0, "scan"], [0, "scan"], [0, "end"]]);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("rechecks completion on continuation and never replaces a failed private check with a public page", async () => {
+    const snap = buildVariedSnapshot(25);
+    const get = (cursor = "") => syntheticFeed(snap, path + (cursor ? "&cursor=" + cursor : ""), auth);
+    try {
+      setClerkJwtVerifierForTests(verify);
+      setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? answer("-"));
+      const initial = await get();
+      assert.equal(initial.body.total_count, 25);
+      const token = initial.body.next_cursor;
+      const initialSecond = await get(token);
+      assert.equal(initialSecond.body.cards.length, 8);
+      setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? answer("0"));
+      assert.equal((await get(token)).status, 400);
+      const fresh = await get();
+      assert.equal(fresh.body.total_count, 24);
+      assert.equal(fresh.body.cards[0].canonical_url, initial.body.cards[1].canonical_url);
+      for (const issue of [401, 403, 503, 200, null, "", "oops", "99", "0,0", "1,0"]) {
+        setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? (typeof issue === "number"
+          ? Response.json({ detail: "unknown" }, { status: issue }) : answer(issue)));
+        const r = await get();
+        assert.equal(r.status, issue === 401 || issue === 403 ? issue : 503);
+        assert.deepEqual(Object.keys(r.body), ["code"]);
+      }
+      setContainerFetchForTests(null);
+      assert.equal((await get()).status, 503);
+      const refused = await syntheticFeed(snap, path, { headers: { Authorization: "Bearer invalid-token" } });
+      assert.equal(refused.status, 401);
+      assert.equal(refused.body.cards, undefined);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+});
+
+describe("D-R02 • private refresh", () => {
+  const windowHeader = "X-ReaderPod-Discover-Window";
+  const completedHeader = "X-ReaderPod-Discover-Completed-V3";
+  async function refresh(snapshot, projection, suffix = "") {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+    let calls = 0;
+    const requests = [];
+    try {
+      setClerkJwtVerifierForTests(async token =>
+        token === "clerk-local-fixture" ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" });
+      setContainerFetchForTests(async request => {
+        calls++;
+        requests.push(request);
+        return projection(request);
+      });
+      const response = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=4&topics=ai" + suffix,
+          { headers: { Authorization: "Bearer clerk-local-fixture" } }),
+        { CONTENT_BUCKET: bucket }, { waitUntil() {} }
+      );
+      assert.equal(calls, 1, "no second library request");
+      assert.equal(response.headers.has(windowHeader), false);
+      assert.equal(response.headers.has(completedHeader), false);
+      assert.equal(response.headers.has("X-ReaderPod-Discover-Completed"), false);
+      assert.equal(response.headers.has("X-ReaderPod-Discover-Policy"), false);
+      assert.equal(response.headers.has("X-ReaderPod-Discover-Projection-Version"), false);
+      assert.equal(requests[0].headers.get("X-ReaderPod-Discover-Projection-Version"), "3");
+      return { response, request: requests[0], payload: await response.json() };
+    } finally {
+      setContainerFetchForTests(null);
+      setClerkJwtVerifierForTests(null);
+    }
+  }
+
+  it("keeps a refused session distinct from successful recommendations", async () => {
+    for (const status of [401, 403]) {
+      const { response, payload } = await refresh(buildVariedSnapshot(), () =>
+        Response.json({ detail: "fixture diagnostic" }, { status }));
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(payload.sections, undefined);
+      assert.ok(!JSON.stringify(payload).includes("fixture diagnostic"));
+    }
+  });
+
+  it("keeps shared recommendations, but no inferred rail or explanations, when opt-out is authoritative", async () => {
+    const { payload } = await refresh(buildVariedSnapshot(), () =>
+      Response.json({ personalization_state: "personalization_disabled", sections: [] },
+        { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [completedHeader]: "-" } }));
+    assert.equal(payload.personalization_state, "personalization_disabled");
+    assert.ok(payload.sections.some(s => s.slug === "top_picks" && s.cards.length));
+    assert.ok(!payload.sections.some(s => ["for_you", "because_you_read"].includes(s.slug)));
+    assert.ok(!payload.sections.flatMap(s => s.cards).some(c => c.reason?.reason_type === "topic_match"));
+  });
+
+  it("rejects cross-generation and unpaired completion receipts, even with valid ordinals", async () => {
+    const policy = "X-ReaderPod-Discover-Policy";
+    const old = "X-ReaderPod-Discover-Completed";
+    for (const headers of [
+      { [old]: "-", [policy]: "completed-v2" },
+      { [completedHeader]: "-" },
+      { [completedHeader]: "-", [policy]: "completed-v2" },
+      { [old]: "-", [policy]: "completed-v3" },
+    ]) {
+      const { response, payload } = await refresh(buildVariedSnapshot(2), () =>
+        Response.json({ personalization_state: "personalized", sections: [] }, { headers }));
+      assert.equal(response.status, 503);
+      assert.deepEqual(payload, { code: "discover_selection_unavailable" });
+    }
+  });
+
+  it("refuses unconfirmed, stale-version or inconsistent home receipts without reviving read stories", async () => {
+    for (const receipt of [undefined, "", "0,0", "-1", "1,0", "01", "2", "0,3", "1,", "9".repeat(288)]) {
+      const headers = receipt === undefined ? {} : { "X-ReaderPod-Discover-Policy": "completed-v3", [completedHeader]: receipt };
+      const { response, payload } = await refresh(buildVariedSnapshot(2), () =>
+        Response.json({ personalization_state: "personalized", sections: [] }, { headers }));
+      assert.equal(response.status, 503);
+      assert.deepEqual(payload, { code: "discover_selection_unavailable" });
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(response.headers.get("Vary"), "Authorization");
+    }
+  });
+
+  it("uses public shortlist completion before diversity, not open or raw history; no receipt leaves the request", async () => {
+    const { readingDigest } = await import("../public-reading.ts");
+    const snapshot = buildVariedSnapshot(2);
+    const [a, b] = snapshot.items;
+    b.source_domain = a.source_domain;
+    b.canonical_url = "https://" + a.source_domain + "/articles/other";
+    const duplicate = { ...a, id: "duplicate", canonical_url: a.canonical_url + "/?utm_source=feed#again" };
+    snapshot.items.push(duplicate);
+    snapshot.item_count = 3;
+    const digest = readingDigest(canonicalizeUrl(a.canonical_url));
+    for (const suffix of ["", "&refresh=1"]) {
+      const { response, request, payload } = await refresh(snapshot, req => {
+        const hashes = (req.headers.get(windowHeader) || "").split(",");
+        const index = hashes.indexOf(digest);
+        return Response.json({
+          personalization_state: "personalized",
+          sections: [{ section_key: "for_you", cards: [a, duplicate] }],
+        }, { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [completedHeader]: String(index) } });
+      }, suffix);
+      assert.equal(response.status, 200);
+      const sent = request.headers.get(windowHeader);
+      assert.ok(sent && sent.split(",").length === 2);
+      assert.ok(sent.split(",").every(v => /^[0-9a-f]{64}$/.test(v)));
+      assert.equal(request.headers.has("X-Worker-Secret"), false);
+      assert.equal(request.headers.has("X-ReaderPod-Api-User-Id"), false);
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      const cards = payload.sections.flatMap(s => s.cards);
+      assert.deepEqual(cards.map(c => c.canonical_url), [b.canonical_url]);
+      assert.equal(payload.sections[0].slug, "top_picks");
+      assert.ok(!JSON.stringify(payload).includes(digest));
+      assert.ok(!JSON.stringify(payload).includes("completed"));
+      assert.ok(!JSON.stringify(payload).includes(a.canonical_url));
+    }
+  });
+
+  it("refills locally completed Top Picks from pre-cap alternatives without duplicating card payloads", async () => {
+    const snapshot = buildVariedSnapshot(24);
+    snapshot.items.forEach((item, index) => {
+      item.source_domain = "weekly.example.org";
+      item.canonical_url = "https://weekly.example.org/work-" + index;
+    });
+    const project = () => Response.json({ personalization_state: "personalized", sections: [] },
+      { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [completedHeader]: "-" } });
+    const normal = (await refresh(snapshot, project)).payload;
+    assert.ok(!("top_pick_refill" in normal));
+    const { payload } = await refresh(snapshot, project, "&top_reserve=1");
+    const picks = payload.sections.find(s => s.slug === "top_picks").cards;
+    assert.equal(picks.length, 1);
+    const { order, cards } = payload.top_pick_refill;
+    assert.equal(order.length, 8);
+    assert.equal(new Set(order).size, 8);
+    assert.ok(!order.includes(picks[0].canonical_url));
+    const visible = payload.sections.flatMap(s => s.cards);
+    const all = [...visible, ...cards].map(c => c.canonical_url);
+    assert.equal(new Set(all).size, all.length);
+    assert.ok(order.every(url => all.includes(url)));
+    assert.ok(order.some(url => visible.some(c => c.canonical_url === url)));
+  });
+
+  it("bounds the private intersection and requires a real negative receipt", async () => {
+    const { payload, request } = await refresh(buildVariedSnapshot(160), () =>
+      Response.json({ personalization_state: "cold_start_new_user", sections: [] },
+        { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [completedHeader]: "-" } }));
+    assert.equal(request.headers.get(windowHeader)?.split(",").length, 96);
+    assert.ok(payload.sections[0].cards.length > 0);
+    assert.ok(!JSON.stringify(payload).includes("read_window"));
+  });
+});
+
+describe("D-A02 • review is not a user-specific threshold", () => {
+  function reviewCases(count = 10) {
+    const snap = buildVariedSnapshot(count + 1);
+    snap.items = snap.items.map((item, i) => ({
+      ...item,
+      content_kind: "article",
+      topics: ["ai"],
+      author_name: "Writer " + i,
+      author_slug: "writer-" + i,
+      jev_assessed: i < count,
+      jev_triage_action: i < count ? "pass" : "unassessed",
+      jev_content_format: "standalone_essay_or_report",
+    }));
+    return snap;
+  }
+
+  async function reviewResult(snap, hide, path, extras = {}, reply, guest = false) {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snap));
+    const reset = globalThis.fetch;
+    const grant = extras.DISCOVER_AUTOMATIC_READING === "true" ? servingFixture(snap.items) : null;
+    if (extras.DISCOVER_AUTOMATIC_READING === "true") {
+      const { readingKey, PUBLISHED_READING_KEY } = await import("../public-reading.ts");
+      await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
+      const bodyProof = snap.items.map((row, i) => ({
+        key: readingKey(row.canonical_url),
+        uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
+      }));
+      bucket.list = async () => ({ truncated: false, objects: bodyProof });
+      bucket.head = async key => bodyProof.find(proof => proof.key === key) ?? null;
+    }
+    if (hide) {
+      await bucket.put("discover/signals/user_fixture.json", JSON.stringify({
+        user_id: "user_fixture",
+        dismissed_urls: [snap.items[0].canonical_url],
+        saved_urls: [],
+        topic_weights: {},
+        source_weights: {},
+        author_weights: {},
+        event_count: 1,
+        recent_signals: [],
+      }));
+    }
+    let calls = 0;
+    try {
+      if (grant) globalThis.fetch = grant.verify;
+      setClerkJwtVerifierForTests(async token =>
+        token === "clerk-local-fixture" ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async request => {
+        calls++;
+        if (!reply && path.startsWith("feed")) {
+          return Response.json({ sections: [] }, { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } });
+        }
+        if (!reply && request.headers.get("X-ReaderPod-Discover-Projection") === "completed") {
+          return new Response(null, { status: 204, headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } });
+        }
+        return reply ? reply(request) : Response.json({}, { status: 503 });
+      });
+      const response = await (guest ? editorialOnly : worker.fetch.bind(worker))(
+        new Request("https://api.readerpod.app/v1/discover/" + path, {
+          headers: guest ? {} : { Authorization: "Bearer clerk-local-fixture" },
+        }),
+        { CONTENT_BUCKET: bucket, ...extras, ...grant?.env },
+        { waitUntil() {} }
+      );
+      const body = await response.json();
+      const cards = body.sections?.flatMap(s => s.cards) ?? body.cards ?? [];
+      const urls = new Set(cards.map(c => c.canonical_url));
+      return {
+        status: response.status,
+        calls,
+        visible: cards.length,
+        pending: urls.has(snap.items.at(-1).canonical_url),
+        first: urls.has(snap.items[0].canonical_url),
+        distinct: urls.size,
+        total: body.total_count ?? body.item_count,
+      };
+    } finally {
+      globalThis.fetch = reset;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  }
+
+  for (const count of [10, 9, 3, 0]) {
+    it("screens before reader exclusions even with " + count + " approvals", async () => {
+      const snap = reviewCases(count);
+      for (const hide of count > 0 ? [false, true] : [false]) {
+        const desired = count - Number(hide);
+        const expected = snap.items.slice(Number(hide), count).map(row => row.canonical_url).sort();
+        const picked = buildSectionItems("top_picks", snap.items, {
+          nowMs: Date.now(),
+          preferredTopics: new Set(),
+          profile: null,
+          excludeUrls: hide ? new Set([snap.items[0].canonical_url]) : new Set(),
+        });
+        assert.deepEqual(picked.map(row => row.item.canonical_url).sort(), expected);
+        for (const path of [
+          "feed?limit_per_section=15", "sections/top_picks?limit=20",
+          "sections/for_you?limit=20", "related?topics=ai&limit=20",
+        ]) {
+          const signedProjection = path.startsWith("sections/for_you") || path.startsWith("related");
+          const result = await reviewResult(snap, hide, path, {}, signedProjection
+            ? () => privateSelectionFixture({cards: snap.items, next_cursor:null}) : undefined);
+          assert.equal(result.status, 200, path);
+          if (signedProjection || path.startsWith("feed") || (path.startsWith("sections/top_picks") && desired > 0)) {
+            const unavailable = await reviewResult(snap, hide, path, {}, () => Response.json({}, { status: 503 }));
+            assert.equal(unavailable.status, 503);
+            assert.equal(unavailable.visible, 0);
+            assert.equal(unavailable.pending, false);
+          }
+          assert.equal(result.calls, path.startsWith("sections/top_picks") && !desired ? 0 : 1, path);
+          assert.equal(result.pending, false, path);
+          assert.equal(result.distinct, desired, path);
+          assert.equal(result.first, !hide && count > 0, path);
+          if (path.startsWith("feed")) assert.equal(result.total, count, "same global count");
+          if (path.startsWith("sections")) assert.equal(result.total, desired, "reachable personal count");
+        }
+      }
+    });
+  }
+
+  it("does not revive a disputed canonical URL through a second alias or an unresolved anchor", async () => {
+    const snap = reviewCases(2);
+    snap.items[2].canonical_url = snap.items[0].canonical_url + "?utm_source=alias#old";
+    const anchor = encodeURIComponent(snap.items[0].canonical_url);
+    for (const path of ["feed", "sections/top_picks", "related?topics=ai"]) {
+      const result = await reviewResult(snap, false, path, {}, undefined, path.startsWith("related"));
+      assert.equal(result.status, 200);
+      assert.equal(result.first, false);
+      assert.equal(result.visible, 1);
+    }
+    const related = await reviewResult(snap, false, "related?url=" + anchor, {}, undefined, true);
+    assert.equal(related.visible, 0);
+  });
+
+  it("does not describe an unrelated fallback as a related recommendation", async () => {
+    const result=await reviewResult(reviewCases(2),false,"related?topics=archeomycology&limit=20",{},undefined,true);
+    assert.equal(result.status,200);
+    assert.equal(result.distinct,0);
+  });
+
+  it("honors a successful empty related result even in automatic mode; stale proof and refusal never fill a gap", async () => {
+    const snapshot = reviewCases(4);
+    snapshot.automated = true;
+    const flags = { DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
+    const path = "related?topics=ai";
+    const empty = await reviewResult(snapshot, false, path, flags, () => privateSelectionFixture({cards: []}));
+    assert.equal(empty.status, 200);
+    assert.equal(empty.visible, 0);
+    const refused = await reviewResult(snapshot, true, path, flags, () => Response.json({}, {status: 403}));
+    assert.equal(refused.status, 403);
+    assert.equal(refused.visible, 0);
+    const outage = await reviewResult(snapshot, true, path, flags);
+    assert.equal(outage.status, 503);
+    assert.equal(outage.visible, 0);
+    const confirmed = await reviewResult(snapshot, true, path, flags, () => privateSelectionFixture({cards:snapshot.items}));
+    // First URL hidden, second proof expired, last pending, 2 eligible.
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.visible, 2);
+    assert.equal(confirmed.pending, false);
+    assert.equal(confirmed.first, false);
+  });
+
+  it("a valid projection cannot restore a pending or hidden row or treat viewing as an approval", async () => {
+    const snapshot = reviewCases(3);
+    const [dismissed, ok, expired, pending] = snapshot.items;
+    expired.jev_assessed_at = new Date(Date.now() - 8 * 86400_000).toISOString();
+    const alias = {...dismissed, canonical_url: dismissed.canonical_url + "?utm_source=test#top"};
+    const answer = () => privateSelectionFixture({cards: [alias, ok, expired, pending], next_cursor:null});
+    for (const path of ["related?topics=ai", "sections/for_you"]) {
+      const result = await reviewResult(snapshot, true, path, {}, answer);
+      assert.equal(result.status, 200);
+      assert.equal(result.visible, 1);
+      assert.equal(result.pending, false);
+    }
+    const candidates = buildSectionItems("for_you", snapshot.items, {
+      nowMs: Date.now(), profile: null, preferredTopics: new Set(["ai"]),
+      excludeUrls: new Set([dismissed.canonical_url]),
+    });
+    assert.deepEqual(candidates.map(r => r.item.canonical_url), [ok.canonical_url]);
+  });
+
+  it("no completed signal alters the number of globally approved articles", async () => {
+    const snapshot = reviewCases(10);
+    const {readingDigest} = await import("../public-reading.ts");
+    const first = readingDigest(snapshot.items[0].canonical_url);
+    const result = await reviewResult(snapshot, false, "feed?limit_per_section=15", {}, request => {
+      const ids = request.headers.get("X-ReaderPod-Discover-Window").split(",");
+      assert.equal(ids.length, 10);
+      const done = ids.indexOf(first);
+      assert.ok(done >= 0);
+      return Response.json({sections: []}, {headers: {"X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": String(done)}});
+    });
+    assert.equal(result.total, 10);
+    assert.equal(result.visible, 9);
+    assert.equal(result.first, false);
+    assert.equal(result.pending, false);
+  });
+});
+
+describe("D-A20 • unsaved reading reaches the right work, never via display UUID", () => {
+  it("forwards a current published card projection, not its body, URL, display ID or another reader", async () => {
+    const { PUBLISHED_READING_KEY, readingDigest, readingKey, READING_TTL } = await import("../public-reading.ts");
+    const bucket = makeMemoryR2Bucket();
+    const env = { CONTENT_BUCKET: bucket, DISCOVER_PUBLIC_READING: "true", DISCOVER_AUTOMATIC_READING: "true",
+      WORKER_SHARED_SECRET: "only-a-synthetic-fixture" };
+    const snap = { ...buildVariedSnapshot(3), automated: true, run_completed_at: new Date().toISOString() };
+    const article = { ...snap.items[0], content_kind: "article", rights_state: "metadata_only" };
+    article.canonical_url += "/";
+    const grant = servingFixture([article], env.WORKER_SHARED_SECRET);
+    Object.assign(env, grant.env);
+    const reset = globalThis.fetch;
+    const publish = async (...items) => bucket.put(PUBLISHED_READING_KEY, JSON.stringify({ ...snap, items }));
+    await publish(article);
+    let access = "current", receipts = 0, lists = 0;
+    const key = readingKey(article.canonical_url);
+    bucket.list = async () => {
+      ++lists;
+      return { objects: [{ key, uploaded: new Date() }], truncated: false };
+    };
+    const get = bucket.get.bind(bucket);
+    bucket.head = async asked => (asked === key ? { key, uploaded: new Date() } : null);
+    bucket.get = async asked => {
+      if (asked !== key) return get(asked);
+      ++receipts;
+      if (access === "offline") throw Error("offline fixture");
+      if (access === "deleted") return null;
+      const articleText = {
+        canonical_url: access === "alias" ? article.canonical_url.slice(0, -1) : article.canonical_url,
+        access_state: access === "preview" ? "paywall_preview" : access === "personal" ? "authorized_full" : "public_full",
+        quality_signals: {word_count: access === "teaser" ? 40 : 300},
+        markdown_body: access === "empty" ? "" : "prose ".repeat(300),
+        blocks: Array.from({length: access === "few" ? 1 : 3}, () => ({plain_text:"prose ".repeat(100)})),
+      };
+      return { key: access === "wrong" ? "unrelated" : key,
+        size: access === "oversized" ? 20_000_000 : 4096,
+        uploaded: new Date(Date.now() - (access === "expired" ? READING_TTL : access === "future" ? -100000 : 1000)),
+        json: async () => {
+          if (access === "malformed") throw Error("bad fixture format");
+          return articleText;
+        } };
+    };
+    const url = "https://api.readerpod.app/v1/discover/";
+    const requests = [];
+    const post = async (payload, token = "validated-reader", config = env) => {
+      const response = await worker.fetch(new Request(url + "reading-events?user_id=untrusted-identity", {
+        method: "POST", headers: { ...(token ? {Authorization: "Bearer " + token} : {}),
+          "Content-Type": "application/json", "X-ReaderPod-Api-User-Id": "wrong-user",
+          "X-ReaderPod-Discover-Window":"wrong-window", "X-Worker-Secret":"untrusted",
+          "X-ReaderPod-Discover-Projection-Version":"1" }, body: JSON.stringify(payload)
+      }), config, {waitUntil(){throw Error("no background events");}});
+      assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(response.headers.get("Vary"), "Authorization");
+      for (const name of ["X-Worker-Secret", "X-ReaderPod-Discover-Policy", "X-ReaderPod-Discover-Window",
+         "X-ReaderPod-Api-User-Id"]) assert.equal(response.headers.has(name), false);
+      return {status:response.status, body:await response.json()};
+    };
+    try {
+      resetDiscoverCacheForTests();
+      globalThis.fetch = grant.verify;
+      const shelf = await editorialOnly(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
+      assert.equal(shelf.status, 200);
+      assert.equal(lists, 0, "sections/top_picks must use bounded HEAD, not R2 LIST");
+      const card = (await shelf.json()).cards[0];
+      assert.equal(card.canonical_url, article.canonical_url);
+      bucket.head = async () => { throw Error("HEAD is not full body proof"); };
+      const listStart = lists;
+      setClerkJwtVerifierForTests(async token => token === "validated-reader"
+        ? {ok:true, sub:"bound-reader"} : {ok:false, reason:"invalid"});
+      let mode = "positive";
+      setContainerFetchForTests(async request => {
+        const body = await request.json();
+        requests.push({body,headers:request.headers,url:new URL(request.url)});
+        if (mode === "outage") throw Error("offline");
+        return Response.json({accepted:mode !== "refused", event_type:mode === "swapped" ? "valid_read" : body.event_type,
+          session_id: mode === "lost-session" ? undefined : body.session_id,
+          content_source: mode === "no-source" ? undefined : "published_public_prose_v1", extra: "must-vanish"}, {status:mode === "legacy" ? 200 : 202,
+          headers: mode === "no-pair" ? {} : {"X-ReaderPod-Discover-Policy":"completed-v3"}});
+      });
+      const sample = { item_url:card.canonical_url, event_type:"completion", dwell_seconds:42 };
+      for (const event_type of ["completion", "valid_read"]) {
+        assert.deepEqual(await post({...sample,event_type}), {status:202,body:{accepted:true,event_type}});
+        const last = requests.at(-1);
+        assert.equal(last.url.search, "");
+        assert.equal(last.url.pathname, "/v1/discover/reading-receipts-v1");
+        assert.equal(last.headers.get("X-ReaderPod-Api-User-Id"), "bound-reader");
+        assert.equal(last.headers.get("X-Worker-Secret"), env.WORKER_SHARED_SECRET);
+        assert.equal(last.headers.get("X-ReaderPod-Discover-Window"), readingDigest(canonicalizeUrl(card.canonical_url)));
+        assert.equal(last.headers.get("X-ReaderPod-Discover-Projection-Version"), "3");
+        assert.deepEqual(last.body, {event_type, dwell_seconds:42});
+      }
+      assert.equal(requests.length,2);
+      assert.equal(receipts,2);
+      for (const extra of [{dwell_seconds:14}, {dwell_seconds:86401}, {dwell_seconds:"18"},
+        {event_type:"open"}, {catalog_item_id:card.catalog_item_id}, {item_url:"a".repeat(5000)}]) {
+        assert.equal((await post({...sample,...extra})).status,422);
+      }
+      assert.equal((await post(sample, "")).status,401);
+      assert.equal((await post(sample, "invalid-token")).status,401);
+      for (const value of [{DISCOVER_PUBLIC_READING:"false"},{DISCOVER_AUTOMATIC_READING:"false"},
+        {WORKER_SHARED_SECRET:""}]) assert.equal((await post(sample, "validated-reader", {...env,...value})).status,503);
+      assert.equal((await post({...sample,item_url:sample.item_url.slice(0,-1)})).status,409);
+      await publish(article,{...article,canonical_url:sample.item_url.slice(0,-1),jev_triage_action:"uncertain"});
+      assert.equal((await post(sample)).status,409);
+      await publish({...article,content_kind:"podcast_episode"});
+      assert.equal((await post(sample)).status,409);
+      await publish();
+      assert.equal((await post(sample)).status,409);
+      assert.equal(receipts,2);
+      for (const run_completed_at of ["", new Date(Date.now() - READING_TTL).toISOString(),
+        new Date(Date.now() + 100000).toISOString()]) {
+        await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({...snap, run_completed_at, items:[article]}));
+        assert.equal((await post(sample)).status,409);
+      }
+      assert.equal(receipts,2);
+      await publish(article);
+      for (access of ["deleted","wrong","expired","future","offline","alias","preview","personal",
+        "teaser","empty","few","malformed","oversized"]) {
+        assert.equal((await post(sample)).status,["offline","malformed"].includes(access) ? 503 : 409);
+      }
+      assert.equal(requests.length,2);
+      access = "current";
+      for (mode of ["legacy","swapped","no-pair","no-source","outage","refused"]) {
+        assert.equal((await post(sample)).status,mode === "refused" ? 409 : 503);
+      }
+      assert.equal(requests.length,8);
+      assert.equal(lists,listStart);
+      mode = "positive";
+      const session_id = "71ea0eb4-5129-41c0-a5b3-e2904c3501e4";
+      const occurred_at = "2026-12-13T09:00:00Z";
+      assert.equal((await post({...sample,session_id})).status,422);
+      assert.equal((await post({...sample,session_id,occurred_at:"yesterday"})).status,422);
+      const event = {...sample,session_id,occurred_at};
+      assert.deepEqual(await post(event),{status:202,body:{accepted:true,event_type:"completion",session_id}});
+      assert.deepEqual(requests.at(-1).body,{event_type:"completion",dwell_seconds:42,session_id,occurred_at});
+      mode = "lost-session";
+      assert.equal((await post(event)).status,503);
+    } finally {
+      globalThis.fetch = reset;
+      setContainerFetchForTests(null);
+      setClerkJwtVerifierForTests(null);
+      resetDiscoverCacheForTests();
     }
   });
 });

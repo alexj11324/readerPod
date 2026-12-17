@@ -34,3 +34,21 @@ Populate during `T026` before locking hard production SLAs:
 | Local offline cold-open latency | *TBD in T026* | 20 real EN articles | iPhone & iPad |
 | Offline full-text search latency | *TBD in T026* | 500 cached articles | EN + `zh-Hans` |
 | Average R2 payload size / article | *TBD in T026* | 20 real EN articles | JSON blocks + cached images |
+
+## Joined reading lifecycle
+
+Run the [joint scenarios](../002-discover-and-cold-start/verification-plan.md) against saved, offline and unsaved paths. Verify actual second-device readback, not just optimistic state.
+
+## Reuse of an existing readable save (#9)
+
+Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ordinary Clerk import replay must return the exact saved receipt with no origin request, provider call or new Library/job row; an internal miss preserves normal extraction. Verify empty body, wrong owner, recognized wrapper, private capture and unsupported backend have no new positive path. The same owner’s stored article metadata and content keys remain unchanged on replay; a wrapper follows normal resolution and final-publisher checks. These tests do not authorize a live import or provider replay.
+
+Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
+
+Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
+
+## Confirm a readable article save (#354)
+
+Run `backend/apps/library/tests/test_library_api.py` and `backend/apps/library/tests/test_import_processing.py` against isolated migrated PostgreSQL. Check metadata-only or unsupported web results (including canonical article metadata persistence), image-only blocks/Markdown, missing/corrupt or stale-edition stored Markdown/sidecar/JSON payloads, ordinary first save of already captured readable public content, exact same-owner body reopen, and other-owner refusal. The stored-pointer case must not call the publisher. Existing queued/fallback rows are not completed saves; HTTP 201 acknowledges submission only.
+
+Separately on an eligible native candidate, exercise two signed test owners, no confirmed Saved state or link-only fallback save on denial/storage failure, unchanged existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), actual reopened article bytes, and an authorized offline cache reopen without an extra origin request or Library insert solely from reading.

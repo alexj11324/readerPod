@@ -39,6 +39,7 @@ from typesafe_sdk import (
     TypeSafeRateLimitError,
 )
 
+from apps.core.ai_gateway import cloudflare_ai_gateway_metadata
 from apps.discovery.jev.questions import (
     ARTICLE_INTEL_QUESTION_SET_VERSION,
     PAIR_DEDUP_QUESTION_SET_VERSION,
@@ -111,6 +112,17 @@ class _CloudflareUnifiedAIRunTransport(httpx2.BaseTransport):
         raw_model = str(payload.pop("model", DEFAULT_JEV_MODEL))
         cf_model = raw_model if "/" in raw_model else f"typesafe/{raw_model}"
         wrapped_body = json.dumps({"model": cf_model, "input": payload}).encode("utf-8")
+        question_keys = set((payload.get("questions") or {}).keys()) if isinstance(payload, dict) else set()
+        if any(key == "pair_relationship" or key.endswith("_pair_relationship") for key in question_keys):
+            action = "discover:jev_pair_dedup"
+        elif any(key == "topical_relevance" or key.endswith("_topical_relevance") for key in question_keys):
+            action = "discover:jev_related_value"
+        elif any(key == "matches_reader_interests" or key.endswith("_matches_reader_interests") for key in question_keys):
+            action = "discover:jev_personalized_rerank"
+        elif any(key == "content_format" or key.endswith("_content_format") for key in question_keys):
+            action = "discover:jev_article_intel"
+        else:
+            action = "discover:jev_system_one"
 
         forwarded = httpx2.Request(
             method="POST",
@@ -118,6 +130,10 @@ class _CloudflareUnifiedAIRunTransport(httpx2.BaseTransport):
             headers={
                 "Authorization": f"Bearer {self._cf_token}",
                 "cf-aig-gateway-id": self._gateway_id,
+                "cf-aig-metadata": cloudflare_ai_gateway_metadata(
+                    action=action,
+                    trigger="system_discover_jev",
+                ),
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },
@@ -300,6 +316,7 @@ class JevDecisionClient:
         self._consecutive_failures = 0
         self._circuit_open_until = 0.0
         self._single_flight_locks: dict[str, threading.Lock] = {}
+        self._inflight_spend_usd: dict[tuple[str, str], float] = {}
         self._sdk_client = sdk_client
         self._transport = transport
 
@@ -396,9 +413,50 @@ class JevDecisionClient:
         cap = self._budget_cap_for_bucket(budget_bucket)
         if cap <= 0:
             return False
-        spent = self.get_monthly_spend_usd(budget_bucket=budget_bucket, now=now)
+        month = (now or timezone.now()).strftime("%Y-%m")
+        with self._lock:
+            spent = self.get_monthly_spend_usd(budget_bucket=budget_bucket, now=now)
+            inflight = self._inflight_spend_usd.get((budget_bucket, month), 0.0)
+            projected = estimate_jev_cost_usd(projected_input_tokens)
+            return (spent + inflight + projected) <= cap
+
+    def _reserve_budget_slot(
+        self,
+        *,
+        budget_bucket: str,
+        projected_input_tokens: int,
+        month: str,
+        now: datetime | None = None,
+    ) -> float | None:
+        cap = self._budget_cap_for_bucket(budget_bucket)
+        if cap <= 0:
+            return None
         projected = estimate_jev_cost_usd(projected_input_tokens)
-        return (spent + projected) <= cap
+        key = (budget_bucket, month)
+        with self._lock:
+            spent = self.get_monthly_spend_usd(budget_bucket=budget_bucket, now=now)
+            inflight = self._inflight_spend_usd.get(key, 0.0)
+            if (spent + inflight + projected) > cap:
+                return None
+            self._inflight_spend_usd[key] = inflight + projected
+            return projected
+
+    def _release_budget_slot(
+        self,
+        *,
+        budget_bucket: str,
+        month: str,
+        reserved_usd: float,
+    ) -> None:
+        if reserved_usd <= 0:
+            return
+        key = (budget_bucket, month)
+        with self._lock:
+            remaining = self._inflight_spend_usd.get(key, 0.0) - reserved_usd
+            if remaining <= 1e-12:
+                self._inflight_spend_usd.pop(key, None)
+            else:
+                self._inflight_spend_usd[key] = remaining
 
     def evaluate_state(
         self,
@@ -411,6 +469,14 @@ class JevDecisionClient:
         now: datetime | None = None,
     ) -> JevCallResult:
         correlation_id = uuid.uuid4().hex[:16]
+        if os.environ.get("READERPOD_COST_KILL_SWITCH", "").strip().lower() == "true":
+            return JevCallResult(
+                ok=False,
+                model_id=self.model,
+                request_correlation_id=correlation_id,
+                unavailable_reason="kill_switch_active",
+            )
+
         if not self.is_configured:
             return JevCallResult(
                 ok=False,
@@ -436,11 +502,14 @@ class JevDecisionClient:
                 unavailable_reason="circuit_open",
             )
 
-        if not self._check_budget_available(
+        month = (now or timezone.now()).strftime("%Y-%m")
+        reserved_usd = self._reserve_budget_slot(
             budget_bucket=budget_bucket,
             projected_input_tokens=projected_input_tokens,
+            month=month,
             now=now,
-        ):
+        )
+        if reserved_usd is None:
             return JevCallResult(
                 ok=False,
                 model_id=self.model,
@@ -448,91 +517,102 @@ class JevDecisionClient:
                 unavailable_reason="budget_exceeded",
             )
 
-        month = (now or timezone.now()).strftime("%Y-%m")
         started = time.monotonic()
-        with self._semaphore:
-            try:
-                client = self._get_sdk_client()
-                response = client.system_one(state=state, questions=questions, model=self.model)
-                latency_ms = max(1, int((time.monotonic() - started) * 1000))
-                input_tokens = int(getattr(response.usage, "input_tokens", 0) or 0)
-                output_tokens = int(getattr(response.usage, "output_tokens", 0) or 0)
-                cost = estimate_jev_cost_usd(input_tokens)
-                model_used = str(getattr(response, "model", None) or self.model)
-                answers = _serialize_answers(response)
+        try:
+            with self._semaphore:
+                try:
+                    client = self._get_sdk_client()
+                    response = client.system_one(state=state, questions=questions, model=self.model)
+                    latency_ms = max(1, int((time.monotonic() - started) * 1000))
+                    raw_input_tokens = int(getattr(response.usage, "input_tokens", 0) or 0)
+                    input_tokens = (
+                        raw_input_tokens
+                        if raw_input_tokens > 0
+                        else max(1, int(projected_input_tokens))
+                    )
+                    output_tokens = int(getattr(response.usage, "output_tokens", 0) or 0)
+                    cost = estimate_jev_cost_usd(input_tokens)
+                    model_used = str(getattr(response, "model", None) or self.model)
+                    answers = _serialize_answers(response)
 
-                with self._lock:
-                    self._consecutive_failures = 0
+                    with self._lock:
+                        self._consecutive_failures = 0
 
-                ProviderCallLedger.objects.create(
-                    provider="typesafe_jev",
-                    model_id=model_used,
-                    task_kind=task_kind,
-                    budget_bucket=budget_bucket,
-                    billing_month=month,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    estimated_cost_usd=cost,
-                    latency_ms=latency_ms,
-                    http_status=200,
-                    succeeded=True,
-                    request_correlation_id=correlation_id,
-                )
-                return JevCallResult(
-                    ok=True,
-                    model_id=model_used,
-                    answers=answers,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    estimated_cost_usd=cost,
-                    latency_ms=latency_ms,
-                    request_correlation_id=correlation_id,
-                )
-            except TypeSafeRateLimitError as exc:
-                return self._record_error(
-                    task_kind=task_kind,
-                    budget_bucket=budget_bucket,
-                    month=month,
-                    started=started,
-                    correlation_id=correlation_id,
-                    http_status=429,
-                    error_code="rate_limited",
-                    exc=exc,
-                )
-            except (TypeSafeAPITimeoutError, TypeSafeAPIConnectionError) as exc:
-                return self._record_error(
-                    task_kind=task_kind,
-                    budget_bucket=budget_bucket,
-                    month=month,
-                    started=started,
-                    correlation_id=correlation_id,
-                    http_status=504,
-                    error_code="timeout_or_connection",
-                    exc=exc,
-                )
-            except TypeSafeAPIError as exc:
-                status_code = int(getattr(exc, "status_code", 502) or 502)
-                return self._record_error(
-                    task_kind=task_kind,
-                    budget_bucket=budget_bucket,
-                    month=month,
-                    started=started,
-                    correlation_id=correlation_id,
-                    http_status=status_code,
-                    error_code=f"http_{status_code}",
-                    exc=exc,
-                )
-            except Exception as exc:
-                return self._record_error(
-                    task_kind=task_kind,
-                    budget_bucket=budget_bucket,
-                    month=month,
-                    started=started,
-                    correlation_id=correlation_id,
-                    http_status=500,
-                    error_code="unexpected_error",
-                    exc=exc,
-                )
+                    ProviderCallLedger.objects.create(
+                        provider="typesafe_jev",
+                        model_id=model_used,
+                        task_kind=task_kind,
+                        budget_bucket=budget_bucket,
+                        billing_month=month,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        estimated_cost_usd=cost,
+                        latency_ms=latency_ms,
+                        http_status=200,
+                        succeeded=True,
+                        request_correlation_id=correlation_id,
+                    )
+                    return JevCallResult(
+                        ok=True,
+                        model_id=model_used,
+                        answers=answers,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        estimated_cost_usd=cost,
+                        latency_ms=latency_ms,
+                        request_correlation_id=correlation_id,
+                    )
+                except TypeSafeRateLimitError as exc:
+                    return self._record_error(
+                        task_kind=task_kind,
+                        budget_bucket=budget_bucket,
+                        month=month,
+                        started=started,
+                        correlation_id=correlation_id,
+                        http_status=429,
+                        error_code="rate_limited",
+                        exc=exc,
+                    )
+                except (TypeSafeAPITimeoutError, TypeSafeAPIConnectionError) as exc:
+                    return self._record_error(
+                        task_kind=task_kind,
+                        budget_bucket=budget_bucket,
+                        month=month,
+                        started=started,
+                        correlation_id=correlation_id,
+                        http_status=504,
+                        error_code="timeout_or_connection",
+                        exc=exc,
+                    )
+                except TypeSafeAPIError as exc:
+                    status_code = int(getattr(exc, "status_code", 502) or 502)
+                    return self._record_error(
+                        task_kind=task_kind,
+                        budget_bucket=budget_bucket,
+                        month=month,
+                        started=started,
+                        correlation_id=correlation_id,
+                        http_status=status_code,
+                        error_code=f"http_{status_code}",
+                        exc=exc,
+                    )
+                except Exception as exc:
+                    return self._record_error(
+                        task_kind=task_kind,
+                        budget_bucket=budget_bucket,
+                        month=month,
+                        started=started,
+                        correlation_id=correlation_id,
+                        http_status=500,
+                        error_code="unexpected_error",
+                        exc=exc,
+                    )
+        finally:
+            self._release_budget_slot(
+                budget_bucket=budget_bucket,
+                month=month,
+                reserved_usd=reserved_usd,
+            )
 
     def _record_error(
         self,
@@ -721,82 +801,84 @@ class JevDecisionClient:
         pair_key = (
             f"dedup:{first.id}:v{first.content_version}:{second.id}:v{second.content_version}:{question_set_version}"
         )
-        existing = ArticlePairRelation.objects.filter(pair_key=pair_key).first()
-        if existing is not None:
-            ev = evaluate_pair_relation(existing.answers_json)
-            return existing, ev, True
+        lock = self._get_single_flight_lock(pair_key)
+        with lock:
+            existing = ArticlePairRelation.objects.filter(pair_key=pair_key).first()
+            if existing is not None:
+                ev = evaluate_pair_relation(existing.answers_json)
+                return existing, ev, True
 
-        state = build_pair_state(
-            article_a={
-                "title": first.title,
-                "source_name": first.source_name,
-                "source_domain": first.source_domain,
-                "detected_language": first.detected_language,
-                "published_at": first.published_at.isoformat() if first.published_at else None,
-                "topics": first.topics,
-                "summary": first.summary,
-            },
-            article_b={
-                "title": second.title,
-                "source_name": second.source_name,
-                "source_domain": second.source_domain,
-                "detected_language": second.detected_language,
-                "published_at": second.published_at.isoformat() if second.published_at else None,
-                "topics": second.topics,
-                "summary": second.summary,
-            },
-        )
-        result = self.evaluate_state(
-            state=state,
-            questions=build_pair_dedup_questions(),
-            task_kind="semantic_dedup",
-            budget_bucket="discover_shared",
-            projected_input_tokens=2000,
-        )
-        if not result.ok:
-            return None, None, False
+            state = build_pair_state(
+                article_a={
+                    "title": first.title,
+                    "source_name": first.source_name,
+                    "source_domain": first.source_domain,
+                    "detected_language": first.detected_language,
+                    "published_at": first.published_at.isoformat() if first.published_at else None,
+                    "topics": first.topics,
+                    "summary": first.summary,
+                },
+                article_b={
+                    "title": second.title,
+                    "source_name": second.source_name,
+                    "source_domain": second.source_domain,
+                    "detected_language": second.detected_language,
+                    "published_at": second.published_at.isoformat() if second.published_at else None,
+                    "topics": second.topics,
+                    "summary": second.summary,
+                },
+            )
+            result = self.evaluate_state(
+                state=state,
+                questions=build_pair_dedup_questions(),
+                task_kind="semantic_dedup",
+                budget_bucket="discover_shared",
+                projected_input_tokens=2000,
+            )
+            if not result.ok:
+                return None, None, False
 
-        ev = evaluate_pair_relation(result.answers)
-        try:
-            with transaction.atomic():
-                rel, _ = ArticlePairRelation.objects.update_or_create(
-                    pair_key=pair_key,
-                    defaults={
-                        "source_item": first,
-                        "target_item": second,
-                        "direction_mode": ArticlePairRelation.DirectionMode.UNDIRECTED_DEDUP,
-                        "relation_choice": ev.relation_choice,
-                        "same_event_prob": ev.same_event_prob,
-                        "adds_new_info_prob": ev.adds_new_info_prob,
-                        "insufficient_evidence_prob": ev.insufficient_evidence_prob,
-                        "relation_confidence": ev.relation_confidence,
-                        "validated_duplicate": ev.validated_duplicate,
-                        "model_id": result.model_id,
-                        "question_set_version": question_set_version,
-                        "input_tokens": result.input_tokens,
-                        "estimated_cost_usd": result.estimated_cost_usd,
-                        "answers_json": result.answers,
-                    },
-                )
-                # Fold ONLY validated high-precision duplicates; NEVER perform transitive A-B-C merging!
-                if ev.validated_duplicate and not first.canonical_duplicate_of_id and not second.canonical_duplicate_of_id:
-                    # Keep the earlier-published or higher-composite-score item as canonical display lead
-                    first_score = first.quality_score or 0.5
-                    second_score = second.quality_score or 0.5
-                    canonical, dup = (first, second) if first_score >= second_score else (second, first)
-                    dup.canonical_duplicate_of = canonical
-                    dup.save(update_fields=["canonical_duplicate_of", "updated_at"])
-                elif ev.relation_choice == "same_event":
-                    cluster = first.event_cluster_id or second.event_cluster_id or f"evt_{str(first.id)[:8]}"
-                    if not first.event_cluster_id:
-                        first.event_cluster_id = cluster
-                        first.save(update_fields=["event_cluster_id", "updated_at"])
-                    if not second.event_cluster_id:
-                        second.event_cluster_id = cluster
-                        second.save(update_fields=["event_cluster_id", "updated_at"])
-        except IntegrityError:
-            rel = ArticlePairRelation.objects.get(pair_key=pair_key)
-        return rel, ev, False
+            ev = evaluate_pair_relation(result.answers)
+            try:
+                with transaction.atomic():
+                    rel, _ = ArticlePairRelation.objects.update_or_create(
+                        pair_key=pair_key,
+                        defaults={
+                            "source_item": first,
+                            "target_item": second,
+                            "direction_mode": ArticlePairRelation.DirectionMode.UNDIRECTED_DEDUP,
+                            "relation_choice": ev.relation_choice,
+                            "same_event_prob": ev.same_event_prob,
+                            "adds_new_info_prob": ev.adds_new_info_prob,
+                            "insufficient_evidence_prob": ev.insufficient_evidence_prob,
+                            "relation_confidence": ev.relation_confidence,
+                            "validated_duplicate": ev.validated_duplicate,
+                            "model_id": result.model_id,
+                            "question_set_version": question_set_version,
+                            "input_tokens": result.input_tokens,
+                            "estimated_cost_usd": result.estimated_cost_usd,
+                            "answers_json": result.answers,
+                        },
+                    )
+                    # Fold ONLY validated high-precision duplicates; NEVER perform transitive A-B-C merging!
+                    if ev.validated_duplicate and not first.canonical_duplicate_of_id and not second.canonical_duplicate_of_id:
+                        # Keep the earlier-published or higher-composite-score item as canonical display lead
+                        first_score = first.quality_score or 0.5
+                        second_score = second.quality_score or 0.5
+                        canonical, dup = (first, second) if first_score >= second_score else (second, first)
+                        dup.canonical_duplicate_of = canonical
+                        dup.save(update_fields=["canonical_duplicate_of", "updated_at"])
+                    elif ev.relation_choice == "same_event":
+                        cluster = first.event_cluster_id or second.event_cluster_id or f"evt_{str(first.id)[:8]}"
+                        if not first.event_cluster_id:
+                            first.event_cluster_id = cluster
+                            first.save(update_fields=["event_cluster_id", "updated_at"])
+                        if not second.event_cluster_id:
+                            second.event_cluster_id = cluster
+                            second.save(update_fields=["event_cluster_id", "updated_at"])
+            except IntegrityError:
+                rel = ArticlePairRelation.objects.get(pair_key=pair_key)
+            return rel, ev, False
 
     def evaluate_and_persist_related_pair(
         self,
@@ -909,7 +991,12 @@ class JevDecisionClient:
                 projected_input_tokens=800,
             )
             if not res.ok:
-                if res.unavailable_reason in {"budget_exceeded", "circuit_open", "rate_limited"}:
+                if res.unavailable_reason in {
+                    "budget_exceeded",
+                    "kill_switch_active",
+                    "circuit_open",
+                    "rate_limited",
+                }:
                     break
                 continue
             rel = res.answers.get("matches_reader_interests", {})

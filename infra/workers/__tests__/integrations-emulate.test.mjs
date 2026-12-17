@@ -1,9 +1,9 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 
 import {
-  extractNotionDatabaseId,
   resetClerkJwksCacheForTests,
   resolveAuthenticatedTokenOwner,
   sanitizeReadwiseSourceUrl,
@@ -113,9 +113,7 @@ async function readRequestBody(req) {
 
 function startLocalIntegrationsEmulator(jwksKeys = []) {
   const recorded = {
-    kindle: [],
     gmail: [],
-    notion: [],
     readwise: [],
     jwks: [],
   };
@@ -260,19 +258,6 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
       return sendJson(200, { keys: jwksKeys });
     }
 
-    // 1. Kindle SMTP/HTTP Relay Emulator
-    if (method === "POST" && pathname === "/kindle/relay") {
-      const auth = req.headers["authorization"] || "";
-      if (auth === "Bearer bad-relay-token") {
-        return sendJson(401, { error: "invalid_relay_token" });
-      }
-      if (jsonBody?.to === "rate-limited@kindle.com") {
-        return sendJson(429, { error: "too_many_requests" }, { "Retry-After": "45" });
-      }
-      recorded.kindle.push({ headers: req.headers, body: jsonBody });
-      return sendJson(202, { delivery_id: `emu_kdl_${recorded.kindle.length}`, status: "queued" });
-    }
-
     // 2. Gmail OAuth2 Token Exchange & Refresh + REST API Emulator
     if (method === "POST" && pathname === "/gmail/v1/oauth2/v4/token") {
       const form = new URLSearchParams(rawBody);
@@ -390,106 +375,6 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
       return sendJson(200, found);
     }
 
-    // 3. Notion Databases & Pages API Emulator
-    if (method === "GET" && pathname.startsWith("/v1/databases/") && !pathname.endsWith("/query")) {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      const dbId = decodeURIComponent(pathname.slice("/v1/databases/".length));
-      if (dbId === "db_cjk_title") {
-        return sendJson(200, {
-          object: "database",
-          id: dbId,
-          properties: {
-            "标题": { id: "title", type: "title", title: {} },
-            "URL": { id: "url", type: "url", url: {} },
-          },
-        });
-      }
-      if (dbId === "db_readerpod_articles" || dbId === "83a1b2c3-d4e5-4f67-8901-23456789abcd") {
-        return sendJson(200, {
-          object: "database",
-          id: dbId,
-          properties: {
-            Title: { id: "title", type: "title", title: {} },
-            Source: { id: "url", type: "url", url: {} },
-          },
-        });
-      }
-      return sendJson(404, { object: "error", code: "object_not_found", message: "Database not found" });
-    }
-
-    if (method === "POST" && pathname.startsWith("/v1/databases/") && pathname.endsWith("/query")) {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      if (auth === "Bearer throttled-notion-key") {
-        return sendJson(429, { object: "error", code: "rate_limited", message: "Rate limited" }, { "Retry-After": "12" });
-      }
-      recorded.notion.push({ path: pathname, headers: req.headers, body: jsonBody });
-      return sendJson(200, {
-        object: "list",
-        has_more: false,
-        next_cursor: null,
-        results: [
-          {
-            id: "notion-import-1",
-            url: "https://www.notion.so/notion-import-1",
-            created_time: "2026-12-01T10:00:00.000Z",
-            last_edited_time: "2026-12-05T12:30:00.000Z",
-            properties: {
-              "标题": {
-                type: "title",
-                title: [{ plain_text: "Local-First Software Architecture" }],
-              },
-              Source: {
-                type: "url",
-                url: "https://www.inkandswitch.com/local-first/",
-              },
-              Tags: {
-                type: "multi_select",
-                multi_select: [{ name: "architecture" }, { name: "local-first" }],
-              },
-              Notes: {
-                type: "rich_text",
-                rich_text: [{ plain_text: "Seven ideals for local-first software." }],
-              },
-            },
-          },
-        ],
-      });
-    }
-
-    if (method === "POST" && pathname === "/v1/pages") {
-      const auth = req.headers["authorization"] || "";
-      const notionVersion = req.headers["notion-version"] || "";
-      if (!notionVersion) {
-        return sendJson(400, { object: "error", code: "missing_version", message: "Notion-Version header required" });
-      }
-      if (auth === "Bearer invalid-notion-key") {
-        return sendJson(401, { object: "error", code: "unauthorized", message: "API token is invalid." });
-      }
-      if (auth === "Bearer throttled-notion-key") {
-        return sendJson(429, { object: "error", code: "rate_limited", message: "Rate limited" }, { "Retry-After": "15" });
-      }
-      recorded.notion.push({ headers: req.headers, body: jsonBody });
-      return sendJson(200, {
-        object: "page",
-        id: `notion-page-${recorded.notion.length}`,
-        url: `https://www.notion.so/readerpod-page-${recorded.notion.length}`,
-      });
-    }
-
     // 4. Readwise Highlights v2 API Emulator
     if (method === "POST" && pathname === "/api/v2/highlights/") {
       const auth = req.headers["authorization"] || "";
@@ -532,9 +417,7 @@ function startLocalIntegrationsEmulator(jwksKeys = []) {
         baseUrl,
         recorded,
         reset() {
-          recorded.kindle.length = 0;
           recorded.gmail.length = 0;
-          recorded.notion.length = 0;
           recorded.readwise.length = 0;
           recorded.jwks.length = 0;
         },
@@ -575,10 +458,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       CLERK_ISSUER: emulator.baseUrl,
       CLERK_JWKS_URL: `${emulator.baseUrl}/.well-known/jwks.json`,
       WORKER_SHARED_SECRET: "test-worker-shared-secret",
-      KINDLE_SMTP_RELAY_URL: `${emulator.baseUrl}/kindle/relay`,
-      KINDLE_SMTP_RELAY_TOKEN: "valid-relay-token",
       GMAIL_API_BASE_URL: `${emulator.baseUrl}/gmail/v1`,
-      NOTION_API_BASE_URL: emulator.baseUrl,
       READWISE_API_BASE_URL: emulator.baseUrl,
       ...overrides,
     };
@@ -595,142 +475,16 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     });
   }
 
-  // --------------------------------------------------------------------------
-  // 1. Send-to-Kindle
-  // --------------------------------------------------------------------------
+  async function fetchAsClerkFixture(request, env, ctx) {
+    const authorization = "Bearer " + await signValidClerkJwt("fixture-emulator-reader");
+    setContainerFetchForTests(async proof => existingOwnerReceipt(proof,authorization) ??
+      assert.fail("Unexpected private backend work during provider algorithm fixture"));
+    const headers = new Headers(request.headers);
+    headers.set("Authorization", authorization);
+    return worker.fetch(new Request(request,{headers}), env, ctx);
+  }
 
-  it("POST /v1/integrations/kindle/send delivers formatted HTML attachment via SMTP relay emulator", async () => {
-    const env = buildEnv();
-    const req = new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        to: "alex_reader@free.kindle.com",
-        title: "How to Think for Yourself",
-        author: "Paul Graham",
-        url: "https://paulgraham.com/think.html",
-        blocks: [
-          { kind: "heading", heading_level: 2, plain_text: "Independent Mindedness" },
-          { kind: "paragraph", plain_text: "There are some kinds of work that you can't do well without thinking differently from your peers." },
-        ],
-      }),
-    });
-
-    const resp = await worker.fetch(req, env, createFakeCtx());
-    assert.equal(resp.status, 200);
-    const data = await resp.json();
-    assert.equal(data.ok, true);
-    assert.equal(data.to, "alex_reader@free.kindle.com");
-    assert.equal(data.mode, "smtp_relay");
-    assert.equal(data.delivery_id, "emu_kdl_1");
-    assert.equal(data.filename, "how-to-think-for-yourself.html");
-    assert.ok(data.bytes > 100);
-
-    assert.equal(emulator.recorded.kindle.length, 1);
-    const delivered = emulator.recorded.kindle[0].body;
-    assert.equal(delivered.to, "alex_reader@free.kindle.com");
-    assert.equal(delivered.attachments.length, 1);
-    const decodedHtml = Buffer.from(delivered.attachments[0].content_base64, "base64").toString("utf8");
-    assert.ok(decodedHtml.includes("<h1>How to Think for Yourself</h1>"));
-    assert.ok(decodedHtml.includes("<h2>Independent Mindedness</h2>"));
-    assert.ok(decodedHtml.includes("By Paul Graham"));
-  });
-
-  it("POST /v1/integrations/kindle/send falls back to Cloudflare env.EMAIL binding when relay URL is unset", async () => {
-    const sentEmails = [];
-    const env = buildEnv({
-      KINDLE_SMTP_RELAY_URL: undefined,
-      EMAIL: {
-        async send(message) {
-          sentEmails.push(message);
-          return { messageId: "cf_msg_991" };
-        },
-      },
-    });
-
-    const req = new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kindle_email: "reader@kindle.com",
-        title: "Cloudflare Email Delivery",
-        html_content: "<p>Direct delivery via Cloudflare Email binding.</p>",
-      }),
-    });
-
-    const resp = await worker.fetch(req, env, createFakeCtx());
-    assert.equal(resp.status, 200);
-    const data = await resp.json();
-    assert.equal(data.ok, true);
-    assert.equal(data.mode, "cloudflare_email");
-    assert.equal(data.delivery_id, "cf_msg_991");
-    assert.equal(sentEmails.length, 1);
-    assert.equal(sentEmails[0].to, "reader@kindle.com");
-    assert.ok(sentEmails[0].html.includes("Direct delivery via Cloudflare Email binding."));
-    assert.ok(Array.isArray(sentEmails[0].attachments), "env.EMAIL.send must include attachments array");
-    assert.equal(sentEmails[0].attachments.length, 1);
-    assert.equal(sentEmails[0].attachments[0].filename, "cloudflare-email-delivery.html");
-    assert.equal(sentEmails[0].attachments[0].type, "text/html");
-    assert.equal(sentEmails[0].attachments[0].disposition, "attachment");
-    assert.ok(sentEmails[0].attachments[0].content instanceof Uint8Array);
-    const decodedAttachment = new TextDecoder().decode(sentEmails[0].attachments[0].content);
-    assert.ok(decodedAttachment.includes("Direct delivery via Cloudflare Email binding."));
-  });
-
-  it("POST /v1/integrations/kindle/send rejects non-Kindle emails and propagates 401/429 relay errors", async () => {
-    const env = buildEnv();
-
-    // Invalid email domain
-    const badEmailResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: "alex@gmail.com", title: "Test", html_content: "<p>Hello</p>" }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(badEmailResp.status, 400);
-    const badEmailData = await badEmailResp.json();
-    assert.equal(badEmailData.code, "INVALID_KINDLE_EMAIL");
-
-    // 401 from relay
-    const unauthResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: "alex@kindle.com", title: "Test", html_content: "<p>Hello</p>" }),
-      }),
-      buildEnv({ KINDLE_SMTP_RELAY_TOKEN: "bad-relay-token" }),
-      createFakeCtx()
-    );
-    assert.equal(unauthResp.status, 401);
-
-    // 429 from relay with Retry-After
-    const rateLimitResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: "rate-limited@kindle.com", title: "Test", html_content: "<p>Hello</p>" }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(rateLimitResp.status, 429);
-    assert.equal(rateLimitResp.headers.get("Retry-After"), "45");
-
-    // 503 when neither relay nor env.EMAIL configured
-    const unconfiguredResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/kindle/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: "alex@kindle.com", title: "Test", html_content: "<p>Hello</p>" }),
-      }),
-      buildEnv({ KINDLE_SMTP_RELAY_URL: undefined, EMAIL: undefined }),
-      createFakeCtx()
-    );
-    assert.equal(unconfiguredResp.status, 503);
-  });
+  // Retired Kindle routes are covered by retired-integrations.test.mjs.
 
   // --------------------------------------------------------------------------
   // 2. Gmail Connect & Sync
@@ -738,7 +492,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("GET /v1/integrations/gmail/connect supports Google OAuth2, Emulator, and Unconfigured modes", async () => {
     // Google OAuth2 mode
-    const oauthResp = await worker.fetch(
+    const oauthResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect?redirect_uri=readerpod://oauth/gmail&state=st_123"),
       buildEnv({ GMAIL_CLIENT_ID: "12345.apps.googleusercontent.com" }),
       createFakeCtx()
@@ -752,7 +506,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.ok(oauthData.auth_url.includes("state=st_123"));
 
     // Emulator mode (no GMAIL_CLIENT_ID, has GMAIL_API_BASE_URL)
-    const emuResp = await worker.fetch(
+    const emuResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect"),
       buildEnv({ GMAIL_CLIENT_ID: undefined }),
       createFakeCtx()
@@ -764,7 +518,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.ok(emuData.auth_url.startsWith(`${emulator.baseUrl}/gmail/v1/oauth2/v2/auth?`));
 
     // Unconfigured mode
-    const noneResp = await worker.fetch(
+    const noneResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect"),
       buildEnv({ GMAIL_CLIENT_ID: undefined, GMAIL_API_BASE_URL: undefined }),
       createFakeCtx()
@@ -775,7 +529,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(noneData.auth_url, null);
 
     // Invalid redirect_uri rejected
-    const badRedirect = await worker.fetch(
+    const badRedirect = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect?redirect_uri=javascript:alert(1)"),
       buildEnv(),
       createFakeCtx()
@@ -941,7 +695,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("POST /v1/integrations/gmail/sync fetches and normalizes English + CJK newsletters from Gmail emulator", async () => {
     const env = buildEnv();
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -979,7 +733,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
   it("POST /v1/integrations/gmail/sync handles missing token (401), expired token (401), and 429 rate limit", async () => {
     const env = buildEnv();
 
-    const missingResp = await worker.fetch(
+    const missingResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -990,7 +744,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(missingResp.status, 401);
 
-    const expiredResp = await worker.fetch(
+    const expiredResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1001,7 +755,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(expiredResp.status, 401);
 
-    const throttledResp = await worker.fetch(
+    const throttledResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1018,7 +772,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     const env = buildEnv();
 
     // Missing token (even with empty body) returns 401 GMAIL_TOKEN_REQUIRED
-    const missingResp = await worker.fetch(
+    const missingResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", { method: "POST" }),
       env,
       createFakeCtx()
@@ -1026,7 +780,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(missingResp.status, 401);
     assert.equal((await missingResp.json()).code, "GMAIL_TOKEN_REQUIRED");
 
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1077,7 +831,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     });
 
     // 1. Expired access_token triggers refresh on 401 in /gmail/senders
-    const sendersResp = await worker.fetch(
+    const sendersResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/senders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1104,7 +858,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // 2. Empty access_token + valid refresh_token proactively refreshes in /gmail/sync
     emulator.reset();
-    const syncResp = await worker.fetch(
+    const syncResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1126,7 +880,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(syncData.items[0].sender_email, "lenny@substack.com");
 
     // 3. Revoked refresh_token returns 401 GMAIL_UNAUTHORIZED
-    const revokedResp = await worker.fetch(
+    const revokedResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1144,7 +898,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
   it("POST /v1/integrations/gmail/sync filters by followed_senders and parses clean structured HTML blocks", async () => {
     const env = buildEnv();
-    const resp = await worker.fetch(
+    const resp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/gmail/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1198,17 +952,177 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     });
   });
 
-  it("Cloudflare Email Routing email() ingests forwarded newsletters to R2 and serves GET /v1/integrations/forwarding/inbox", async () => {
-    const bucket = createMemoryR2Bucket();
-    const env = buildEnv({ CONTENT_BUCKET: bucket });
+  it("Cloudflare Email Routing email() and GET /v1/integrations/forwarding/inbox enforce authoritative owner-scoped NewsletterAlias lifecycle across two synthetic accounts", async () => {
+    const rawBucket = createMemoryR2Bucket();
+    // Seed a legacy unowned R2 object to prove the Worker NEVER reads or lists forwarding/inbox/*
+    rawBucket.store.set(
+      "forwarding/inbox/a7f2/1765276200000-fwd_legacy.json",
+      JSON.stringify({ id: "fwd_legacy", title: "Legacy Unowned Secret", plain_text: "NEVER_READ" })
+    );
+    let legacyR2Touches = 0;
+    const bucket = {
+      store: rawBucket.store,
+      async get(key) {
+        if (String(key).startsWith("forwarding/")) legacyR2Touches += 1;
+        return rawBucket.get(key);
+      },
+      async put(key, value) {
+        if (String(key).startsWith("forwarding/")) legacyR2Touches += 1;
+        return rawBucket.put(key, value);
+      },
+      async delete(key) {
+        return rawBucket.delete(key);
+      },
+      async list(options) {
+        if (String(options?.prefix || "").startsWith("forwarding/")) legacyR2Touches += 1;
+        return rawBucket.list(options);
+      },
+    };
 
-    const boundary = "----=_Part_ReaderPod_001";
-    const rawMime = [
-      "From: =?UTF-8?B?U3RyYXRlY2hlcnkgRGlzcGF0Y2g=?= <dispatch@stratechery.com>",
-      "To: reader-a7f2@mail.getreaderpod.app",
+    const emailSecret = "synthetic-email-worker-secret-edge-421";
+    const internalSecret = "synthetic-internal-support-secret-421";
+    const sentSupportEmails = [];
+    const env = buildEnv({
+      CONTENT_BUCKET: bucket,
+      EMAIL_WORKER_SECRET: emailSecret,
+      INTERNAL_WORKER_SECRET: internalSecret,
+      EMAIL: {
+        async send(msg) {
+          sentSupportEmails.push(msg);
+        },
+      },
+    });
+
+    const aliceJwt = await signValidClerkJwt("user_alice_synth_421");
+    const bobJwt = await signValidClerkJwt("user_bob_synth_421");
+
+    // Authoritative synthetic Django NewsletterAlias + Zone C private store
+    const aliases = new Map([
+      ["rp-alice11111", { owner: "user_alice_synth_421", domain: "mail.getreaderpod.app", status: "active" }],
+      ["rp-alice99999", { owner: "user_alice_synth_421", domain: "mail.getreaderpod.app", status: "disabled" }],
+      ["rp-bob22222", { owner: "user_bob_synth_421", domain: "mail.getreaderpod.app", status: "active" }],
+    ]);
+    const privateMailboxes = new Map([
+      ["user_alice_synth_421", []],
+      ["user_bob_synth_421", []],
+    ]);
+    let backendCalls = 0;
+    let privateBodyReads = 0;
+
+    setContainerFetchForTests(async (req) => {
+      backendCalls += 1;
+      const u = new URL(req.url);
+      // Minting Alice's scoped CLI token still requires an existing owner.
+      const admission = existingOwnerReceipt(req, `Bearer ${aliceJwt}`);
+      if (admission) return admission;
+
+      if (req.method === "POST" && u.pathname === "/v1/extended/internal/newsletters/inbound") {
+        assert.equal(req.headers.get("Authorization"), `Bearer ${emailSecret}`);
+        assert.equal(req.headers.get("X-ReaderPod-Api-User-Id"), null);
+        const payload = await req.json();
+        const alias = aliases.get(payload.recipient_local_part);
+        if (!alias || alias.status !== "active" || (!payload.spf_pass && !payload.dkim_pass)) {
+          return Response.json({ status: "rejected_blocked_sender", job_id: null }, { status: 202 });
+        }
+        const ownerItems = privateMailboxes.get(alias.owner);
+        ownerItems.push({
+          id: `art_${ownerItems.length + 1}`,
+          thread_id: payload.message_id,
+          title: payload.subject,
+          sender_name: payload.sender_name || payload.sender_email,
+          sender_email: payload.sender_email,
+          list_id: payload.list_id ?? null,
+          received_at: payload.received_at,
+          snippet: payload.snippet || "",
+          html_content: null,
+          plain_text: (payload.blocks || []).map((b) => b.plain_text).join("\n\n"),
+          blocks: payload.blocks || [],
+          hero_image_url: payload.hero_image_url ?? null,
+          word_count: 18,
+          estimated_read_minutes: 1,
+          source: "forwarding",
+          url: `newsletter://synth.invalid/${encodeURIComponent(payload.message_id)}`,
+        });
+        return Response.json({ status: "queued", job_id: "00000000-0000-4000-8000-000000000421" }, { status: 202 });
+      }
+
+      if (req.method === "GET" && u.pathname === "/v1/extended/newsletters/inbox") {
+        // Untrusted client hint must never reach Django
+        assert.equal(req.headers.get("X-ReaderPod-User-Id"), null);
+
+        let owner = null;
+        if (
+          req.headers.get("X-Worker-Secret") === env.WORKER_SHARED_SECRET &&
+          req.headers.get("X-ReaderPod-Api-User-Id")
+        ) {
+          owner = req.headers.get("X-ReaderPod-Api-User-Id");
+        } else {
+          const auth = req.headers.get("Authorization") || "";
+          if (auth === `Bearer ${aliceJwt}`) owner = "user_alice_synth_421";
+          else if (auth === `Bearer ${bobJwt}`) owner = "user_bob_synth_421";
+        }
+        if (!owner) {
+          return Response.json({ detail: "Unauthorized" }, { status: 401 });
+        }
+
+        const requested = (u.searchParams.get("token") || u.searchParams.get("address") || "").trim().toLowerCase();
+        let resolvedLocal = null;
+        let resolvedAlias = null;
+        if (requested) {
+          const localOnly = requested.includes("@") ? requested.split("@")[0] : requested;
+          const requestedDomain = requested.includes("@") ? requested.split("@")[1] : null;
+          const found = aliases.get(localOnly);
+          if (!found || found.owner !== owner || (requestedDomain && requestedDomain !== found.domain)) {
+            return Response.json(
+              { ok: false, code: "FORWARDING_ALIAS_FORBIDDEN", error_code: "FORWARDING_ALIAS_FORBIDDEN", message: "Forbidden" },
+              { status: 403 }
+            );
+          }
+          if (found.status === "disabled") {
+            return Response.json(
+              { ok: false, code: "FORWARDING_ALIAS_DISABLED", error_code: "FORWARDING_ALIAS_DISABLED", message: "Disabled" },
+              { status: 403 }
+            );
+          }
+          resolvedLocal = localOnly;
+          resolvedAlias = found;
+        } else {
+          for (const [local, entry] of aliases.entries()) {
+            if (entry.owner === owner && entry.status === "active") {
+              resolvedLocal = local;
+              resolvedAlias = entry;
+              break;
+            }
+          }
+          if (!resolvedAlias) {
+            return Response.json(
+              { ok: false, code: "FORWARDING_ALIAS_INACTIVE", error_code: "FORWARDING_ALIAS_INACTIVE", message: "Inactive" },
+              { status: 403 }
+            );
+          }
+        }
+
+        privateBodyReads += 1;
+        const items = privateMailboxes.get(owner) || [];
+        return Response.json({
+          ok: true,
+          token: resolvedLocal,
+          forwarding_address: `${resolvedLocal}@${resolvedAlias.domain}`,
+          count: items.length,
+          items,
+        });
+      }
+
+      throw new Error(`Unexpected Django container call: ${req.method} ${u.pathname}`);
+    });
+
+    const boundary = "----=_Part_ReaderPod_421";
+    const aliceRawMime = [
+      "From: =?UTF-8?B?U3RyYXRlY2hlcnkgRGlzcGF0Y2g=?= <dispatch@stratechery.invalid>",
+      "To: rp-alice11111@mail.getreaderpod.app",
       "Subject: Fwd: =?UTF-8?B?5Y+M6K+t6ZiF6K+75ZGo5YiK?=",
       "Date: Tue, 09 Dec 2025 10:30:00 +0000",
-      "Message-ID: <fwd-msg-001@stratechery.com>",
+      "Message-ID: <fwd-alice-001@stratechery.invalid>",
       `Content-Type: multipart/alternative; boundary="${boundary}"`,
       "",
       `--${boundary}`,
@@ -1222,393 +1136,310 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       "",
       '<div style=3D"display:none">Hidden preheader</div>',
       "<h2>Edge Reading Pipelines</h2>",
-      "<p>Cloudflare Email Routing delivers forwarded issues directly into R2 =E2=80=94 zero polling latency.</p>",
-      '<img src=3D"https://cdn.example.com/pixel.gif" width=3D"1" height=3D"1" />',
-      '<img src=3D"https://cdn.example.com/architecture.png" width=3D"800" height=3D"420" alt=3D"Pipeline diagram" />',
+      "<p>Alice private newsletter delivered via authoritative alias.</p>",
+      '<img src=3D"https://cdn.synth.invalid/pixel.gif" width=3D"1" height=3D"1" />',
+      '<img src=3D"https://cdn.synth.invalid/architecture.png" width=3D"800" height=3D"420" alt=3D"Pipeline diagram" />',
       "<blockquote><p>Own your reading inbox with zero lock-in.</p></blockquote>",
       '<footer><p>Unsubscribe from this list at any time.</p></footer>',
       `--${boundary}--`,
     ].join("\r\n");
 
-    const rawStream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(rawMime));
-        controller.close();
-      },
-    });
+    const toStream = (text) =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
 
-    let rejectedReason = null;
+    // 1. Inbound email to Alice's active rp-* alias succeeds via Django EMAIL_WORKER_SECRET (NEVER writes to R2 forwarding/)
+    let aliceReject = null;
     await worker.email(
       {
-        from: "alex@gmail.com",
-        to: "reader-a7f2@mail.getreaderpod.app",
+        from: "alice-forwarder@synth.invalid",
+        to: "rp-alice11111@mail.getreaderpod.app",
         headers: new Headers({
-          from: "=?UTF-8?B?U3RyYXRlY2hlcnkgRGlzcGF0Y2g=?= <dispatch@stratechery.com>",
+          "authentication-results": "mx.cloudflare.net; spf=pass; dkim=pass",
+          from: "=?UTF-8?B?U3RyYXRlY2hlcnkgRGlzcGF0Y2g=?= <dispatch@stratechery.invalid>",
           subject: "Fwd: =?UTF-8?B?5Y+M6K+t6ZiF6K+75ZGo5YiK?=",
           date: "Tue, 09 Dec 2025 10:30:00 +0000",
         }),
-        raw: rawStream,
-        rawSize: rawMime.length,
+        raw: toStream(aliceRawMime),
+        rawSize: aliceRawMime.length,
         setReject(reason) {
-          rejectedReason = reason;
+          aliceReject = reason;
         },
       },
       env,
       createFakeCtx()
     );
+    assert.equal(aliceReject, null);
 
-    assert.equal(rejectedReason, null);
-    const storedKeys = Array.from(bucket.store.keys()).filter((k) => k.startsWith("forwarding/inbox/a7f2/"));
-    assert.equal(storedKeys.length, 1, "Forwarded email must be persisted under forwarding/inbox/<token>/");
+    // Inbound email to Bob's active rp-* alias delivers ONLY to Bob
+    let bobReject = null;
+    await worker.email(
+      {
+        from: "bob-forwarder@synth.invalid",
+        to: "rp-bob22222@mail.getreaderpod.app",
+        headers: new Headers({
+          "authentication-results": "mx.cloudflare.net; spf=pass; dkim=pass",
+          from: "Beta Weekly <beta@synth.invalid>",
+          subject: "Bob Private Dispatch",
+          date: "Tue, 09 Dec 2025 11:00:00 +0000",
+        }),
+        raw: "From: Beta Weekly <beta@synth.invalid>\r\nSubject: Bob Private Dispatch\r\nMessage-ID: <bob-001@synth.invalid>\r\n\r\nBob-only private text.",
+        setReject(reason) {
+          bobReject = reason;
+        },
+      },
+      env,
+      createFakeCtx()
+    );
+    assert.equal(bobReject, null);
 
-    // Fetch via bare token, reader- prefix, AND full email address
-    for (const tokenQuery of ["a7f2", "reader-a7f2", "reader-a7f2@mail.getreaderpod.app"]) {
-      const inboxResp = await worker.fetch(
-        new Request(`https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=${encodeURIComponent(tokenQuery)}`),
+    // Inbound to disabled alias, legacy unowned reader-* address, admin@, missing SPF/DKIM, or missing EMAIL_WORKER_SECRET -> rejected!
+    for (const [toAddr, authHeader, overrideEnv] of [
+      ["rp-alice99999@mail.getreaderpod.app", "mx.cloudflare.net; spf=pass; dkim=pass", env],
+      ["reader-a7f2@mail.getreaderpod.app", "mx.cloudflare.net; spf=pass; dkim=pass", env],
+      ["admin@mail.getreaderpod.app", "mx.cloudflare.net; spf=pass; dkim=pass", env],
+      ["rp-alice11111@mail.getreaderpod.app", "mx.cloudflare.net; spf=fail; dkim=fail", env],
+      ["rp-alice11111@mail.getreaderpod.app", "mx.cloudflare.net; spf=pass; dkim=pass", { ...env, EMAIL_WORKER_SECRET: "" }],
+    ]) {
+      let rejected = null;
+      await worker.email(
+        {
+          from: "sender@synth.invalid",
+          to: toAddr,
+          headers: new Headers({ "authentication-results": authHeader }),
+          raw: "Subject: Rejected\r\n\r\nShould not ingest",
+          setReject(reason) {
+            rejected = reason;
+          },
+        },
+        overrideEnv,
+        createFakeCtx()
+      );
+      assert.ok(rejected, `Expected rejection for ${toAddr} (${authHeader})`);
+    }
+    assert.equal(legacyR2Touches, 0, "Inbound email must NEVER touch legacy unowned R2 forwarding/ prefix");
+
+    // 2. Alice reads ONLY Alice's mail via ?token=, ?address=, omitted token, and /v1/extended/newsletters/inbox
+    for (const url of [
+      "https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111",
+      "https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?address=rp-alice11111@mail.getreaderpod.app",
+      "https://edge.getreaderpod.app/v1/integrations/forwarding/inbox",
+      "https://edge.getreaderpod.app/v1/extended/newsletters/inbox?token=rp-alice11111",
+    ]) {
+      const resp = await worker.fetch(
+        new Request(url, { headers: { Authorization: `Bearer ${aliceJwt}` } }),
         env,
         createFakeCtx()
       );
-      assert.equal(inboxResp.status, 200);
-      const inboxData = await inboxResp.json();
-      assert.equal(inboxData.ok, true);
-      assert.equal(inboxData.token, "a7f2");
-      assert.equal(inboxData.forwarding_address, "reader-a7f2@mail.getreaderpod.app");
-      assert.equal(inboxData.count, 1);
-      assert.equal(inboxData.items.length, 1);
-
-      const item = inboxData.items[0];
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(resp.headers.get("Vary"), "Authorization");
+      const data = await resp.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.token, "rp-alice11111");
+      assert.equal(data.forwarding_address, "rp-alice11111@mail.getreaderpod.app");
+      assert.equal(data.count, 1);
+      const item = data.items[0];
       assert.equal(item.source, "forwarding");
       assert.equal(item.title, "双语阅读周刊");
       assert.equal(item.sender_name, "Stratechery Dispatch");
-      assert.equal(item.sender_email, "dispatch@stratechery.com");
-      assert.equal(item.hero_image_url, "https://cdn.example.com/architecture.png");
-      assert.ok(item.blocks.some((b) => b.block_type === "heading" && b.plain_text === "Edge Reading Pipelines"));
-      assert.ok(item.blocks.some((b) => b.block_type === "paragraph" && b.plain_text.includes("zero polling latency")));
-      assert.ok(item.blocks.some((b) => b.block_type === "blockquote" && b.plain_text.includes("zero lock-in")));
-      assert.ok(item.blocks.some((b) => b.block_type === "image" && b.media_ref === "https://cdn.example.com/architecture.png"));
+      assert.equal(item.sender_email, "dispatch@stratechery.invalid");
+      assert.equal(item.hero_image_url, "https://cdn.synth.invalid/architecture.png");
       const joinedText = item.blocks.map((b) => b.plain_text).join(" ");
       assert.equal(joinedText.includes("Hidden preheader"), false);
       assert.equal(joinedText.toLowerCase().includes("unsubscribe"), false);
+      assert.equal(joinedText.includes("Bob-only"), false);
     }
 
-    // Invalid recipient address is rejected cleanly and not persisted
-    let spamReject = null;
-    await worker.email(
-      {
-        from: "spammer@evil.example",
-        to: "admin@mail.getreaderpod.app",
-        headers: new Headers(),
-        raw: "Subject: Spam\r\n\r\nBuy now",
-        setReject(reason) {
-          spamReject = reason;
-        },
-      },
+    // Bob reads ONLY Bob's mail
+    const bobResp = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-bob22222", {
+        headers: { Authorization: `Bearer ${bobJwt}` },
+      }),
       env,
       createFakeCtx()
     );
-    assert.ok(spamReject, "Non-reader-* recipient must be rejected");
-    assert.equal(bucket.store.size, 1);
+    assert.equal(bobResp.status, 200);
+    const bobData = await bobResp.json();
+    assert.equal(bobData.count, 1);
+    assert.equal(bobData.items[0].title, "Bob Private Dispatch");
+
+    // 3. Anonymous, forged JWT, bare service secrets, and spoofed X-ReaderPod-User-Id MUST fail 401 with ZERO backend/R2 reads
+    const callsBeforeUnauth = backendCalls;
+    const readsBeforeDenied = privateBodyReads;
+    for (const headers of [
+      {},
+      { "X-ReaderPod-User-Id": "user_alice_synth_421" },
+      { Authorization: "Bearer forged-unsigned-token-123456" },
+      { "X-Worker-Secret": env.WORKER_SHARED_SECRET },
+      { "X-Worker-Secret": env.WORKER_SHARED_SECRET, "X-ReaderPod-User-Id": "user_alice_synth_421" },
+      { Authorization: `Bearer ${emailSecret}` },
+    ]) {
+      for (const path of ["/v1/integrations/forwarding/inbox", "/v1/integrations/forwarding/%69nbox"]) {
+        const denied = await worker.fetch(
+          new Request(`https://edge.getreaderpod.app${path}?token=rp-alice11111`, { headers }),
+          env,
+          createFakeCtx()
+        );
+        assert.equal(denied.status, 401);
+        assert.equal(denied.headers.get("Cache-Control"), "private, no-store");
+      }
+    }
+    assert.equal(backendCalls, callsBeforeUnauth, "Unauthenticated requests must fail at Edge before hitting Django");
+
+    // 3b. External HTTP traffic MUST NEVER reach internal-only /v1/extended/internal/* routes (even with empty {} or secrets)
+    for (const internalPath of [
+      "/v1/extended/internal/newsletters/inbound",
+      "/v1/extended/internal/newsletters/inbound/",
+      "/v1/extended/%69nternal/newsletters/inbound",
+    ]) {
+      for (const headers of [
+        { "Content-Type": "application/json" },
+        { "Content-Type": "application/json", Authorization: `Bearer ${emailSecret}` },
+      ]) {
+        const blockedInternal = await worker.fetch(
+          new Request(`https://edge.getreaderpod.app${internalPath}`, {
+            method: "POST",
+            headers,
+            body: "{}",
+          }),
+          env,
+          createFakeCtx()
+        );
+        assert.equal(blockedInternal.status, 404);
+        assert.equal(blockedInternal.headers.get("Cache-Control"), "private, no-store");
+      }
+    }
+    assert.equal(backendCalls, callsBeforeUnauth, "External /v1/extended/internal/* probes must be blocked at Edge");
+
+    // 4. Cross-account (Bob -> Alice with spoofed X-ReaderPod-User-Id), disabled alias, unowned legacy token -> 403 with 0 body reads & 0 legacy R2 touches
+    const bobCross = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
+        headers: {
+          Authorization: `Bearer ${bobJwt}`,
+          "X-ReaderPod-User-Id": "user_alice_synth_421",
+        },
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(bobCross.status, 403);
+    assert.equal((await bobCross.json()).code, "FORWARDING_ALIAS_FORBIDDEN");
+
+    const disabledRead = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice99999", {
+        headers: { Authorization: `Bearer ${aliceJwt}` },
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(disabledRead.status, 403);
+    assert.equal((await disabledRead.json()).code, "FORWARDING_ALIAS_DISABLED");
+
+    for (const legacyQuery of ["?token=a7f2", "?token=reader-a7f2", "?address=alice@synth.invalid"]) {
+      const legacyResp = await worker.fetch(
+        new Request(`https://edge.getreaderpod.app/v1/integrations/forwarding/inbox${legacyQuery}`, {
+          headers: { Authorization: `Bearer ${aliceJwt}` },
+        }),
+        env,
+        createFakeCtx()
+      );
+      assert.equal(legacyResp.status, 403);
+      assert.equal((await legacyResp.json()).code, "FORWARDING_ALIAS_FORBIDDEN");
+    }
 
     // Invalid/traversal token rejected with 400
     const badTokenResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=../secret"),
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=../secret", {
+        headers: { Authorization: `Bearer ${aliceJwt}` },
+      }),
       env,
       createFakeCtx()
     );
     assert.equal(badTokenResp.status, 400);
     assert.equal((await badTokenResp.json()).code, "INVALID_FORWARDING_TOKEN");
+
+    assert.equal(privateBodyReads, readsBeforeDenied, "Denied reads must NEVER read private bodies");
+    assert.equal(legacyR2Touches, 0, "Worker must NEVER read or list legacy unowned R2 forwarding/inbox/*");
+
+    // 5. Personal API tokens (rp_live_*) obey scope & owner isolation
+    const mintInboxToken = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Inbox CLI", scopes: ["inbox"] }),
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(mintInboxToken.status, 201);
+    const inboxPat = await mintInboxToken.json();
+
+    const patOk = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
+        headers: { Authorization: `Bearer ${inboxPat.secret}` },
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(patOk.status, 200);
+    assert.equal((await patOk.json()).count, 1);
+
+    const mintWriteOnlyToken = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Write Only", scopes: ["write"] }),
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(mintWriteOnlyToken.status, 201);
+    const writePat = await mintWriteOnlyToken.json();
+
+    const patDeniedScope = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
+        headers: { Authorization: `Bearer ${writePat.secret}` },
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(patDeniedScope.status, 403);
+    assert.equal((await patDeniedScope.json()).code, "INSUFFICIENT_SCOPE");
+
+    // 6. Distinct support transactional email auth (INTERNAL_WORKER_SECRET) remains intact
+    const supportResp = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/email/send-template", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": internalSecret,
+        },
+        body: JSON.stringify({
+          to: "synth-support@example.invalid",
+          template: "support_receipt",
+          data: { ticketId: "RP-4210", topic: "Forwarding", messagePreview: "Synthetic receipt check" },
+        }),
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(supportResp.status, 200);
+    assert.equal(sentSupportEmails.length, 1);
   });
 
   // --------------------------------------------------------------------------
-  // 3. Notion & Readwise Sync
-  // --------------------------------------------------------------------------
-
-  it("POST /v1/integrations/sync/notion creates a structured page via Notion API emulator and handles 401/429", async () => {
-    const env = buildEnv();
-
-    const okResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "db_readerpod_articles",
-          article: {
-            title: "Designing Data-Intensive Reading Systems",
-            author: "Martin Kleppmann",
-            url: "https://example.com/reading-systems",
-            summary: "A concise overview of local-first sync and durable storage.",
-            tags: ["systems", "reading"],
-            highlights: [
-              { text: "Local-first apps make offline reading instant.", note: "Core ReaderPod principle" },
-            ],
-          },
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-
-    assert.equal(okResp.status, 200);
-    const okData = await okResp.json();
-    assert.equal(okData.ok, true);
-    assert.equal(okData.provider, "notion");
-    assert.equal(okData.page_id, "notion-page-1");
-    assert.ok(okData.blocks_synced >= 5);
-    assert.equal(emulator.recorded.notion.length, 1);
-    assert.equal(emulator.recorded.notion[0].headers["notion-version"], "2022-06-28");
-    assert.equal(emulator.recorded.notion[0].body.parent.database_id, "db_readerpod_articles");
-    assert.ok(
-      emulator.recorded.notion[0].body.properties.Title,
-      "Should dynamically discover 'Title' property from GET /v1/databases/:id"
-    );
-
-    // Non-ASCII custom title property ("标题") discovery
-    const cjkDbResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "db_cjk_title",
-          title: "深入理解分布式阅读系统",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(cjkDbResp.status, 200);
-    assert.equal(emulator.recorded.notion.length, 2);
-    assert.equal(
-      emulator.recorded.notion[1].body.properties["标题"].title[0].text.content,
-      "深入理解分布式阅读系统"
-    );
-
-    // Top-level notes alongside highlights are appended as Notion callout blocks (P0 #10)
-    const withNotesResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "db_readerpod_articles",
-          title: "Local-First Notes Export",
-          url: "https://example.com/local-first-notes",
-          author: "Alex Reader",
-          highlights: ["Highlight one from the essay."],
-          notes: ["Key takeaway: never drop user notes.", "Follow up with team next week."],
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(withNotesResp.status, 200);
-    const withNotesPayload = emulator.recorded.notion[2].body;
-    const notesHeading = withNotesPayload.children.find(
-      (b) => b.type === "heading_2" && b.heading_2?.rich_text?.[0]?.text?.content === "Notes"
-    );
-    assert.ok(notesHeading, "Expected a 'Notes' heading_2 block when top-level notes are provided");
-    const calloutBlocks = withNotesPayload.children.filter((b) => b.type === "callout");
-    assert.equal(calloutBlocks.length, 2, "Expected one Notion callout block per top-level note");
-    assert.equal(
-      calloutBlocks[0].callout.rich_text[0].text.content,
-      "Key takeaway: never drop user notes."
-    );
-    assert.equal(
-      calloutBlocks[1].callout.rich_text[0].text.content,
-      "Follow up with team next week."
-    );
-
-    // P1 #10 Edge: Full Notion database URLs (including ?v=<view-id>) are normalized to UUID in sync & import
-    assert.equal(
-      extractNotionDatabaseId(
-        "https://www.notion.so/myworkspace/Reading-List-83a1b2c3d4e54f67890123456789abcd?v=11112222333344445555666677778888&pvs=4"
-      ),
-      "83a1b2c3-d4e5-4f67-8901-23456789abcd"
-    );
-    assert.equal(
-      extractNotionDatabaseId("https://workspace.notion.site/83A1B2C3-D4E5-4F67-8901-23456789ABCD#section"),
-      "83a1b2c3-d4e5-4f67-8901-23456789abcd"
-    );
-    assert.equal(
-      extractNotionDatabaseId("83a1b2c3d4e54f67890123456789abcd"),
-      "83a1b2c3-d4e5-4f67-8901-23456789abcd"
-    );
-    assert.equal(extractNotionDatabaseId("https://www.notion.so/myworkspace/no-id-here"), "");
-
-    const fullUrlSyncResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id:
-            "https://www.notion.so/myworkspace/Reading-List-83a1b2c3d4e54f67890123456789abcd?v=99998888777766665555444433332222",
-          title: "Pasted Full Notion URL Export",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(fullUrlSyncResp.status, 200);
-    const fullUrlNotionReq = emulator.recorded.notion[emulator.recorded.notion.length - 1];
-    assert.equal(
-      fullUrlNotionReq.body.parent.database_id,
-      "83a1b2c3-d4e5-4f67-8901-23456789abcd",
-      "Sync must extract database UUID and ignore ?v= view query param"
-    );
-    assert.ok(fullUrlNotionReq.body.properties.Title, "Normalized UUID must also be used for title property discovery");
-
-    // 401 unauthorized
-    const unauthResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "invalid-notion-key",
-          database_id: "db_1",
-          title: "Test",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(unauthResp.status, 401);
-
-    // 429 rate limited
-    const rateResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "throttled-notion-key",
-          database_id: "db_1",
-          title: "Test",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(rateResp.status, 429);
-    assert.equal(rateResp.headers.get("Retry-After"), "15");
-  });
-
-  it("POST /v1/integrations/sync/notion/import queries Notion database and normalizes items", async () => {
-    const env = buildEnv();
-
-    const okResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "db_cjk_title",
-          page_size: 5,
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(okResp.status, 200);
-    const data = await okResp.json();
-    assert.equal(data.ok, true);
-    assert.equal(data.provider, "notion");
-    assert.equal(data.imported_count, 1);
-    assert.equal(data.items.length, 1);
-    assert.equal(data.items[0].id, "notion-import-1");
-    assert.equal(data.items[0].title, "Local-First Software Architecture");
-    assert.equal(data.items[0].url, "https://www.notion.so/notion-import-1");
-    assert.equal(data.items[0].source_url, "https://www.inkandswitch.com/local-first/");
-    assert.deepEqual(data.items[0].tags, ["architecture", "local-first"]);
-    assert.equal(data.items[0].summary, "Seven ideals for local-first software.");
-    assert.equal(data.items[0].created_at, "2026-12-01T10:00:00.000Z");
-    assert.equal(data.items[0].last_edited_at, "2026-12-05T12:30:00.000Z");
-    assert.equal(data.items[0].source, "notion");
-
-    // Multi-page pagination: forwards start_cursor and supports page_size up to 100
-    const pagedResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "db_cjk_title",
-          page_size: 50,
-          start_cursor: "cursor_page_2",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(pagedResp.status, 200);
-    const lastNotionQuery = emulator.recorded.notion[emulator.recorded.notion.length - 1];
-    assert.equal(lastNotionQuery.body.page_size, 50);
-    assert.equal(lastNotionQuery.body.start_cursor, "cursor_page_2");
-
-    // P1 #10 Edge: Notion import also normalizes pasted full database URLs (ignoring ?v= view param)
-    const fullUrlImportResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id:
-            "https://www.notion.so/alex/83a1b2c3d4e54f67890123456789abcd?v=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(fullUrlImportResp.status, 200);
-    const fullUrlImportQuery = emulator.recorded.notion[emulator.recorded.notion.length - 1];
-    assert.equal(fullUrlImportQuery.path, "/v1/databases/83a1b2c3-d4e5-4f67-8901-23456789abcd/query");
-
-    // Invalid URL without a 32-hex ID fails cleanly with 400
-    const invalidNotionUrlResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          api_key: "secret_valid_notion_key",
-          database_id: "https://www.notion.so/alex/not-a-valid-database",
-        }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(invalidNotionUrlResp.status, 400);
-
-    // 401 unauthorized
-    const unauthResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: "invalid-notion-key", database_id: "db_cjk_title" }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(unauthResp.status, 401);
-    assert.equal((await unauthResp.json()).code, "NOTION_UNAUTHORIZED");
-
-    // 429 rate limited
-    const rateResp = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/sync/notion/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: "throttled-notion-key", database_id: "db_cjk_title" }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(rateResp.status, 429);
-    assert.equal(rateResp.headers.get("Retry-After"), "12");
-  });
+  // 3. Readwise Sync
+  // Retired Notion routes are covered by retired-integrations.test.mjs.
 
   it("POST /v1/integrations/sync/readwise syncs highlights with Token auth via Readwise emulator and handles 401/429", async () => {
     const env = buildEnv();
 
-    const okResp = await worker.fetch(
+    const okResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1640,7 +1471,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(emulator.recorded.readwise[0].body.highlights[0].source_type, "readerpod");
 
     // P1 #8: Coerce numeric string locations ("42" -> 42), zero ("0" -> 0), block locators, and numeric values
-    const locResp = await worker.fetch(
+    const locResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1676,7 +1507,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(sanitizeReadwiseSourceUrl("readwise://book/99"), null);
     assert.equal(sanitizeReadwiseSourceUrl("javascript:alert(1)"), null);
 
-    const schemeResp = await worker.fetch(
+    const schemeResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1706,7 +1537,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(schemeHighlights[4].source_url, "https://stratechery.com/2026/edge-reading/");
 
     // 400 empty highlights
-    const emptyResp = await worker.fetch(
+    const emptyResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1718,7 +1549,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(emptyResp.status, 400);
 
     // 401 unauthorized
-    const unauthResp = await worker.fetch(
+    const unauthResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1730,7 +1561,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(unauthResp.status, 401);
 
     // 429 rate limited
-    const rateResp = await worker.fetch(
+    const rateResp = await fetchAsClerkFixture(
       new Request("https://edge.getreaderpod.app/v1/integrations/sync/readwise", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1942,7 +1773,14 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(noAuthOwner.ok, false);
     if (!noAuthOwner.ok) assert.equal(noAuthOwner.response.status, 401);
 
-    // 2. Spoofed X-ReaderPod-User-Id NEVER overrides cryptographically verified JWT sub claim
+    const existingClerkOwners = async request => {
+      const authorization = request.headers.get("Authorization");
+      assert.ok([aliceJwt, bobJwt].some(jwt => authorization === `Bearer ${jwt}`));
+      return existingOwnerReceipt(request,authorization) ?? assert.fail("Unexpected origin call");
+    };
+    setContainerFetchForTests(existingClerkOwners);
+
+    // 2. A request-supplied owner hint never changes the verified JWT identity.
     const createResp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/integrations/tokens", {
         method: "POST",
@@ -2025,6 +1863,12 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     // 4c. With Django container mock: GET /v1/library forwards to /v1/library/items with X-Worker-Secret + verified X-ReaderPod-Api-User-Id
     const capturedForwardRequests = [];
     setContainerFetchForTests(async (forwardedReq) => {
+      const receipt=existingOwnerReceipt(forwardedReq,`Bearer ${created.secret}`);
+      if(receipt){
+        assert.equal(forwardedReq.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
+        assert.equal(forwardedReq.headers.get("X-Worker-Secret"),env.WORKER_SHARED_SECRET);
+        return receipt;
+      }
       capturedForwardRequests.push(forwardedReq);
       return Response.json(
         {
@@ -2056,7 +1900,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(capturedForwardRequests[0].headers.get("X-Worker-Secret"), env.WORKER_SHARED_SECRET);
 
     // 4d. P1 #8: NEVER swallow Django 401 into fake HTTP 200 { items: [] }!
-    setContainerFetchForTests(async () => Response.json({ detail: "Unauthorized" }, { status: 401 }));
+    setContainerFetchForTests(async req => existingOwnerReceipt(req,`Bearer ${created.secret}`) ??
+      Response.json({ detail: "Unauthorized" }, { status: 401 }));
     const upstream401Resp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/library", {
         headers: { Authorization: `Bearer ${created.secret}` },
@@ -2085,7 +1930,14 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(badLib.status, 401);
 
-    // Valid rp_live_* also authenticates /v1/integrations/tokens isolated to Alice (ignoring spoofed X-ReaderPod-User-Id)
+    // Token management still requires the existing authenticated owner.
+    setContainerFetchForTests(async request => {
+      if (request.headers.get("Authorization") === `Bearer ${created.secret}`) {
+        assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
+        return existingOwnerReceipt(request,`Bearer ${created.secret}`) ?? assert.fail("Unexpected origin call");
+      }
+      return existingClerkOwners(request);
+    });
     const tokenListWithApiKey = await worker.fetch(
       new Request("https://getreaderpod.app/v1/integrations/tokens", {
         headers: {
@@ -2158,6 +2010,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // Real RS256-signed Clerk JWT succeeds up to rate limit, then 429
     const validJwt = await signValidClerkJwt("user_rate_limit_1");
+    setContainerFetchForTests(async req=>existingOwnerReceipt(req,`Bearer ${validJwt}`) ??
+      assert.fail("Unexpected Django request in rate limit fixture"));
     const authedReq = () =>
       new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
         headers: {

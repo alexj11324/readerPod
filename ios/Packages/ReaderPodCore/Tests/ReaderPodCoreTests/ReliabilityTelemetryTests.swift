@@ -422,4 +422,72 @@ struct ReliabilityTelemetryTests {
         #expect(coreEvents.count == 3)
         #expect(emitter.diagnosticsSnapshot().droppedForRateLimitCount == 9)
     }
+
+    @Test func closedEnumDiagnosticSummaryAndRequestIDAndUnexpectedContentReplace() {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+
+        // Closed enum: arbitrary raw error strings MUST collapse to redacted_diagnostic (never leak raw text)
+        #expect(ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary("CustomInternalServerName: failed parsing customer secret") == "redacted_diagnostic")
+        #expect(ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary("HTTP 403 Forbidden from cdnfile") == "http_403")
+        #expect(ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary("HTTP 429 rate limit exceeded") == "http_429")
+
+        // Fine-grained HTTP status buckets
+        #expect(ReliabilityErrorCategory.fromHTTPStatus(403) == .http403)
+        #expect(ReliabilityErrorCategory.fromHTTPStatus(404) == .http404)
+        #expect(ReliabilityErrorCategory.fromHTTPStatus(429) == .http429)
+        #expect(ReliabilityErrorCategory.httpStatusBucket(for: 403) == "403")
+
+        // Request-ID validation rejects URLs and JWTs, accepts safe opaque Edge IDs
+        #expect(ReliabilityPrivacySanitizer.sanitizeRequestID("req_sspai_120244") == "req_sspai_120244")
+        #expect(ReliabilityPrivacySanitizer.sanitizeRequestID("https://sspai.com/feed?secret=1") == nil)
+        #expect(ReliabilityPrivacySanitizer.sanitizeRequestID("eyJhbGciOiJIUzI1NiJ9.abc.def") == nil)
+
+        // Unexpected content replacement event records blocked downgrade + valid request_id
+        let emitted = emitter.recordReaderUnexpectedContentReplace(
+            operationID: "op-replace-1",
+            sourceType: .rss,
+            previousCompleteness: .full,
+            newCompleteness: .summaryOnly,
+            previousBlockCount: 32,
+            newBlockCount: 1,
+            contentVersion: 2,
+            preservedScrollAnchor: true,
+            blockedDowngrade: true,
+            networkState: .online,
+            requestID: "req_sspai_120244"
+        )
+        #expect(emitted == true)
+        #expect(sink.events.count == 1)
+        #expect(sink.events[0].event == "reader_unexpected_content_replace")
+        #expect(sink.events[0].properties["blocked_downgrade"] == .bool(true))
+        #expect(sink.events[0].properties["request_id"] == .string("req_sspai_120244"))
+    }
+
+    @Test func asynchronousCaptureEventuallyEmitsWithoutSynchronousCallerDrain() async {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: false)
+        )
+
+        #expect(emitter.recordReaderOpen(
+            operationID: "op-async-1",
+            sourceType: .rss,
+            cacheHit: .memory,
+            networkState: .online
+        ) == true)
+
+        for _ in 0..<100 where sink.events.isEmpty {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(sink.events.map(\.event) == ["reader_open"])
+        #expect(sink.events.first?.properties["operation_id"] == .string("op-async-1"))
+    }
 }

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -9,8 +10,6 @@ from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Sum
@@ -25,15 +24,23 @@ from apps.audio.models import (
     AudioTrack,
     Highlight,
 )
+from apps.audio.tts_providers import (
+    build_voice_preview_url,
+    is_cantonese_voice,
+    is_retired_voice_id,
+    normalize_voice_language,
+)
 from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import apply_reading_change
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
     assert_can_read_article,
     content_store,
 )
+from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
 NON_SPOKEN_BLOCK_TYPES = frozenset({"cover", "video", "image", "divider"})
 
@@ -138,6 +145,7 @@ class DeterministicMockTTSProvider:
             language="en",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_en_aria"),
         ),
         TTSVoiceInfo(
             voice_id="voice_en_02",
@@ -145,6 +153,7 @@ class DeterministicMockTTSProvider:
             language="en",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_en_guy"),
         ),
         TTSVoiceInfo(
             voice_id="voice_zh_01",
@@ -152,6 +161,7 @@ class DeterministicMockTTSProvider:
             language="zh-Hans",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_zh_xiaoxiao"),
         ),
         TTSVoiceInfo(
             voice_id="voice_zh_02",
@@ -159,6 +169,7 @@ class DeterministicMockTTSProvider:
             language="zh-Hans",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_zh_yunxi"),
         ),
         TTSVoiceInfo(
             voice_id="voice_ja_01",
@@ -166,14 +177,21 @@ class DeterministicMockTTSProvider:
             language="ja",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_ja_nanami"),
         ),
     )
 
     def list_voices(self, language: str | None = None) -> list[TTSVoiceInfo]:
         if not language:
             return list(self._VOICES)
-        lang_norm = language.strip().lower()
-        return [v for v in self._VOICES if v.language.lower() == lang_norm]
+        lang_base = normalize_voice_language(language)
+        if lang_base == "yue":
+            return []
+        return [
+            v
+            for v in self._VOICES
+            if normalize_voice_language(v.language) == lang_base
+        ]
 
     def synthesize_segment(
         self,
@@ -267,6 +285,8 @@ class AudioBinaryStore:
         )
 
     def _client(self) -> Any:
+        import boto3
+
         return boto3.client(
             "s3",
             endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
@@ -288,6 +308,8 @@ class AudioBinaryStore:
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read()
@@ -326,6 +348,19 @@ class AudioBinaryStore:
             hashlib.sha256,
         ).hexdigest()[:24]
         return f"https://r2.readerpod.local/{key}?uid={user_id}&exp={exp_ts}&sig={sig}", expires_at
+
+    def list_local_prefix(self, prefix: str) -> list[str]:
+        if self._r2_enabled():
+            return []
+        return sorted(k for k in self._memory if k.startswith(prefix))
+
+    def delete_local_prefix(self, prefix: str) -> int:
+        if self._r2_enabled():
+            return 0
+        keys = [k for k in self._memory if k.startswith(prefix)]
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
 
     def clear_memory(self) -> None:
         self._memory.clear()
@@ -530,23 +565,129 @@ def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> 
     return valid
 
 
+_TTS_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？；\n])[\"”’)\]]*\s*")
+
+
+def split_oversized_text_for_tts(
+    text: str,
+    max_chars: int,
+    *,
+    first_chunk_max_chars: int | None = None,
+) -> list[str]:
+    """Split an oversized paragraph along natural sentence (then word/char) boundaries without dropping text."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    steady_limit = max(1, int(max_chars))
+    first_limit = (
+        max(1, min(int(first_chunk_max_chars), steady_limit))
+        if first_chunk_max_chars is not None
+        else steady_limit
+    )
+    if len(cleaned) <= first_limit:
+        return [cleaned]
+
+    raw_sentences = [s.strip() for s in _TTS_SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+    if not raw_sentences:
+        raw_sentences = [cleaned]
+
+    parts: list[str] = []
+    current = ""
+
+    def _active_limit() -> int:
+        return first_limit if not parts else steady_limit
+
+    def _flush() -> None:
+        nonlocal current
+        if current:
+            parts.append(current)
+            current = ""
+
+    def _split_long_sentence(sentence: str) -> None:
+        remaining = sentence.strip()
+        while remaining:
+            lim = _active_limit()
+            if len(remaining) <= lim:
+                parts.append(remaining)
+                return
+            window = remaining[:lim]
+            cut = window.rfind(" ")
+            if cut < max(1, lim // 2):
+                cut = lim
+            piece = remaining[:cut].strip()
+            if not piece:
+                piece = remaining[:lim]
+                cut = len(piece)
+            parts.append(piece)
+            remaining = remaining[cut:].strip()
+
+    for sentence in raw_sentences:
+        lim = _active_limit()
+        if len(sentence) > lim:
+            _flush()
+            _split_long_sentence(sentence)
+            continue
+        sep = "" if (not current or re.search(r"[\u3400-\u9fff。！？；]$", current)) else " "
+        candidate = f"{current}{sep}{sentence}" if current else sentence
+        if len(candidate) <= lim:
+            current = candidate
+        else:
+            _flush()
+            current = sentence
+    _flush()
+    return parts
+
+
 def chunk_blocks_for_tts(
     blocks: list[TTSSynthesisBlock],
     *,
     max_chars_per_segment: int = DEFAULT_MAX_CHARS_PER_SEGMENT,
-    start_locator_id: str | None = None,
+    first_segment_max_chars: int | None = None,
+    start_locator_id: str | None = None,  # Kept for signature compatibility; logical order stays monotonic
 ) -> list[list[TTSSynthesisBlock]]:
-    """Group ordered blocks into deterministic segments, optionally prioritizing start_locator_id."""
+    """Group ordered blocks into deterministic, document-ordered segments.
+
+    Oversized single blocks are split cleanly on sentence boundaries while keeping their `locator_id`.
+    Logical segment order ALWAYS stays strictly monotonic (`0..N-1`); callers starting mid-article
+    use `resolve_start_segment_index(...)` to synthesize from `start_locator_id` first without
+    scrambling persisted `segment_index` ordering.
+    """
+    _ = start_locator_id
     if not blocks:
         return []
+
+    steady_limit = max(1, int(max_chars_per_segment))
+    first_limit = (
+        max(1, min(int(first_segment_max_chars), steady_limit))
+        if first_segment_max_chars is not None
+        else steady_limit
+    )
 
     chunks: list[list[TTSSynthesisBlock]] = []
     current: list[TTSSynthesisBlock] = []
     current_chars = 0
 
+    def _active_limit() -> int:
+        return first_limit if not chunks else steady_limit
+
     for block in blocks:
+        limit = _active_limit()
+        if len(block.text) > limit:
+            if current:
+                chunks.append(current)
+                current = []
+                current_chars = 0
+            sub_texts = split_oversized_text_for_tts(
+                block.text,
+                steady_limit,
+                first_chunk_max_chars=first_limit if not chunks else None,
+            )
+            for sub in sub_texts:
+                chunks.append([TTSSynthesisBlock(locator_id=block.locator_id, text=sub)])
+            continue
+
         block_len = len(block.text)
-        if current and current_chars + block_len > max_chars_per_segment:
+        if current and current_chars + block_len > limit:
             chunks.append(current)
             current = [block]
             current_chars = block_len
@@ -557,19 +698,41 @@ def chunk_blocks_for_tts(
     if current:
         chunks.append(current)
 
-    if start_locator_id:
-        for idx, chunk in enumerate(chunks):
-            if any(b.locator_id == start_locator_id for b in chunk):
-                # Keep logical segment order intact, but return chunks so synthesis can start here
-                # Caller synthesizes starting at target_idx if desired.
-                return chunks[idx:] + chunks[:idx]
-
     return chunks
 
 
+def resolve_start_segment_index(
+    chunks: list[list[TTSSynthesisBlock]],
+    start_locator_id: str | None,
+) -> int:
+    """Return the first segment index containing `start_locator_id`, or 0 when absent."""
+    if not start_locator_id:
+        return 0
+    for idx, chunk in enumerate(chunks):
+        if any(b.locator_id == start_locator_id for b in chunk):
+            return idx
+    return 0
+
+
 def _resolve_default_voice(provider: TTSProvider, language: str, voice_id: str | None) -> str:
+    if normalize_voice_language(language) == "yue" or is_cantonese_voice(
+        locale=language, voice_id=voice_id
+    ):
+        raise AudioValidationError("Cantonese voices are not supported.")
+
     if voice_id and voice_id.strip():
-        return voice_id.strip()
+        candidate = voice_id.strip()
+        if is_retired_voice_id(candidate):
+            raise AudioValidationError(
+                f"Voice '{candidate}' has been retired. Select an active catalog voice."
+            )
+        all_voices = provider.list_voices()
+        if all_voices and not any(v.voice_id == candidate for v in all_voices):
+            raise AudioValidationError(
+                f"Voice '{candidate}' is not in the active catalog."
+            )
+        return candidate
+
     voices = provider.list_voices(language=language)
     if voices:
         return voices[0].voice_id
@@ -579,6 +742,13 @@ def _resolve_default_voice(provider: TTSProvider, language: str, voice_id: str |
     return f"voice_{language}_default"
 
 
+def _is_track_or_segment_cancelled(track_id: UUID, segment_id: UUID) -> bool:
+    return (
+        AudioTrack.objects.filter(id=track_id, status=AudioTrack.Status.CANCELLED).exists()
+        or AudioSegment.objects.filter(id=segment_id, status=AudioSegment.Status.CANCELLED).exists()
+    )
+
+
 def _synthesize_single_segment(
     *,
     user: UserProfile,
@@ -586,7 +756,12 @@ def _synthesize_single_segment(
     segment: AudioSegment,
     blocks: list[TTSSynthesisBlock],
     provider: TTSProvider,
+    respect_cancellation: bool = True,
 ) -> AudioSegment:
+    if respect_cancellation and _is_track_or_segment_cancelled(track.id, segment.id):
+        segment.refresh_from_db()
+        return segment
+
     period, _ = _current_billing_period()
     segment.status = AudioSegment.Status.SYNTHESIZING
     segment.save(update_fields=["status", "updated_at"])
@@ -599,16 +774,27 @@ def _synthesize_single_segment(
             audio_format=segment.audio_format,
         )
     except TTSSynthesisError as exc:
+        if respect_cancellation and _is_track_or_segment_cancelled(track.id, segment.id):
+            segment.refresh_from_db()
+            return segment
         segment.status = AudioSegment.Status.FAILED
         segment.retry_count += 1
         segment.error_code = exc.error_code
         segment.save(update_fields=["status", "retry_count", "error_code", "updated_at"])
         return segment
     except Exception:  # noqa: BLE001
+        if respect_cancellation and _is_track_or_segment_cancelled(track.id, segment.id):
+            segment.refresh_from_db()
+            return segment
         segment.status = AudioSegment.Status.FAILED
         segment.retry_count += 1
         segment.error_code = "provider_error"
         segment.save(update_fields=["status", "retry_count", "error_code", "updated_at"])
+        return segment
+
+    # If the user cancelled while synthesis was in flight, discard bytes (0 R2 writes, 0 quota charge).
+    if respect_cancellation and _is_track_or_segment_cancelled(track.id, segment.id):
+        segment.refresh_from_db()
         return segment
 
     r2_key = build_r2_audio_key(
@@ -701,6 +887,7 @@ def request_audio_track(
     start_locator_id: str | None = None,
     idempotency_key: str | None = None,
     max_chars_per_segment: int = DEFAULT_MAX_CHARS_PER_SEGMENT,
+    first_segment_max_chars: int | None = None,
     provider: TTSProvider | None = None,
 ) -> tuple[AudioTrack, bool]:
     """Request Original or Translated TTS track; serves R2 cache hit or synthesizes segments."""
@@ -773,8 +960,9 @@ def request_audio_track(
     chunks = chunk_blocks_for_tts(
         blocks,
         max_chars_per_segment=max_chars_per_segment,
-        start_locator_id=start_locator_id,
+        first_segment_max_chars=first_segment_max_chars,
     )
+    start_idx = resolve_start_segment_index(chunks, start_locator_id)
 
     if existing is None:
         track = AudioTrack.objects.create(
@@ -822,16 +1010,28 @@ def request_audio_track(
                     char_count=sum(len(b.text) for b in chunk_blocks),
                     status=AudioSegment.Status.QUEUED,
                 )
+            elif seg.status == AudioSegment.Status.CANCELLED:
+                seg.status = AudioSegment.Status.QUEUED
+                seg.save(update_fields=["status", "updated_at"])
             if seg.status != AudioSegment.Status.READY:
                 segments.append((seg, chunk_blocks))
 
-    for seg, chunk_blocks in segments:
+    # Synthesize starting from `start_idx` first (fast TTFB for mid-article tap-to-listen)
+    # while keeping DB `segment_index` strictly monotonic in canonical document order.
+    prioritized_segments = [
+        pair for pair in segments if pair[0].segment_index >= start_idx
+    ] + [pair for pair in segments if pair[0].segment_index < start_idx]
+
+    for seg, chunk_blocks in prioritized_segments:
+        if _is_track_or_segment_cancelled(track.id, seg.id):
+            break
         _synthesize_single_segment(
             user=user,
             track=track,
             segment=seg,
             blocks=chunk_blocks,
             provider=tts,
+            respect_cancellation=True,
         )
 
     track = _recompute_track_status(track)
@@ -871,8 +1071,15 @@ def retry_audio_segment(
     blocks, _ = load_article_blocks(
         track.article, user=user, audio_mode=track.audio_mode, language=track.language
     )
-    block_map = {b.locator_id: b for b in blocks}
-    seg_blocks = [block_map[loc] for loc in segment.locator_ids if loc in block_map]
+    chunks = chunk_blocks_for_tts(blocks)
+    if (
+        0 <= segment.segment_index < len(chunks)
+        and [b.locator_id for b in chunks[segment.segment_index]] == list(segment.locator_ids or [])
+    ):
+        seg_blocks = chunks[segment.segment_index]
+    else:
+        block_map = {b.locator_id: b for b in blocks}
+        seg_blocks = [block_map[loc] for loc in segment.locator_ids if loc in block_map]
     if not seg_blocks:
         raise AudioValidationError("Cannot resolve blocks for segment retry.")
 
@@ -886,6 +1093,7 @@ def retry_audio_segment(
         segment=segment,
         blocks=seg_blocks,
         provider=tts,
+        respect_cancellation=False,
     )
     _recompute_track_status(track)
     return segment
@@ -1109,23 +1317,35 @@ def list_notebook_entries(
     return page, next_cursor
 
 
+@transaction.atomic
 def update_reading_progress(
     *,
     user: UserProfile,
     library_item_id: UUID,
     progress_locator_id: str,
     progress_ratio: float,
+    read_revision: int | None = None,
     audio_track_id: UUID | None = None,
     audio_offset_ms: int | None = None,
 ) -> tuple[LibraryItem, int | None]:
     validate_locator_id(progress_locator_id)
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    lock_change_stream(user)
+    item = LibraryItem.objects.select_for_update().filter(id=library_item_id, user=user).first()
     if item is None:
         raise AudioNotFoundError("Library item not found.")
 
-    item.progress_locator_id = progress_locator_id
-    item.progress_ratio = progress_ratio
-    item.save(update_fields=["progress_locator_id", "progress_ratio"])
+    before = reading_projection(item)
+    fields = apply_reading_change(
+        item,
+        {
+            "progress_locator_id": progress_locator_id,
+            "progress_ratio": progress_ratio,
+            "read_revision": read_revision,
+        },
+        positional=True,
+    )
+    item.save(update_fields=fields)
+    append_direct_progress(item, before)
 
     if audio_offset_ms is not None or audio_track_id is not None:
         queue_item = AudioPlaybackQueueItem.objects.filter(user=user, library_item=item).first()

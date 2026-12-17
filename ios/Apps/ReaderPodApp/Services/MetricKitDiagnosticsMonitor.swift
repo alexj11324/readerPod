@@ -31,7 +31,7 @@ public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
     private static let scrollHitchGreenCeilingMSPerSec: Double = 5.0
     private static let scrollHitchFailThresholdMSPerSec: Double = 10.0
 
-    private let stateLock = NSLock()
+    private let stateLock = OSAllocatedUnfairLock()
     private var isStarted = false
 
     private override init() {

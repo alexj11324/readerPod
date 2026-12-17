@@ -525,7 +525,7 @@
     "firecrawl:cloud": {
       "sku_id": "firecrawl:cloud",
       "provider": "firecrawl",
-      "model_id": "firecrawl-v1-scrape",
+      "model_id": "firecrawl-v2-scrape",
       "capability": "extraction",
       "legacy_policy_modality": "extraction",
       "include_in_provider_policies": true,

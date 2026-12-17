@@ -223,8 +223,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let quote: String
         let range: NSRange
         let color: HighlightColor
-        let fillColor: UIColor?
-        let underlineColor: UIColor?
+        let style: HighlightPresentationStyle
+        let hasNote: Bool
+        let backend: TextKit2HighlightPresentation.RenderBackend
     }
 
     let text: String
@@ -233,15 +234,19 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     let lineSpacing: CGFloat
     let primaryColor: UIColor
     let dimmedColor: UIColor
-    let searchQuery: String
-    var isCurrentSearchMatch: Bool = false
-    let noteUnderlineColor: UIColor?
-    var highlightedQuote: String? = nil
-    var highlightFillColor: UIColor? = nil
+    var locatorID: String = ""
+    var track: HighlightTrack = .original
+    var viewLanguage: String = "en"
+    var articleDetectedLanguage: String = "en"
+    var contentVersion: Int = 1
+    var locatorAliases: [String: String]? = nil
+    var isDarkSurface: Bool = false
+    var searchMatchRanges: [NSRange] = []
+    var activeSearchMatchRange: NSRange? = nil
     let isAudioPlayingBlock: Bool
     let audioTickState: AudioPlaybackTickState?
-    var onHighlightSelection: ((String, HighlightColor) -> Void)? = nil
-    var onNoteSelection: ((String) -> Void)? = nil
+    var onHighlightSelection: ((HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void)? = nil
+    var onNoteSelection: ((HighlightAnchor?, String) -> Void)? = nil
     var onAskFolioSelection: ((String) -> Void)? = nil
     var onCopyHighlight: (() -> Void)? = nil
     var onRemoveHighlight: (() -> Void)? = nil
@@ -250,53 +255,103 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var paragraphAnnotations: [ReaderAnnotation] = []
     var richSpans: [RichSpan] = []
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
+    var onChangeHighlightStyle: ((ReaderAnnotation, HighlightPresentationStyle) -> Void)? = nil
     var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
 
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
-        struct HighlightHitRegion {
-            let annotation: ReaderAnnotation?
-            let quote: String
-            let path: CGPath
-        }
-
         var lastBaseSignature: Int = 0
         var lastSpokenRange: NSRange?
         var lastResolvedHighlights: [ResolvedHighlight] = []
-        var lastLineSpacing: CGFloat = 0
-        var lastHighlightedQuote: String?
-        var highlightLayers: [CAShapeLayer] = []
-        var highlightHitRegions: [HighlightHitRegion] = []
+        var lastIsDarkSurface: Bool = false
+        var lastSearchMatchRanges: [NSRange] = []
+        var lastActiveSearchMatchRange: NSRange?
+        var lastLocatorID: String = ""
+        var lastTrack: HighlightTrack = .original
+        var lastViewLanguage: String = "en"
+        var lastArticleDetectedLanguage: String = "en"
+        var lastContentVersion: Int = 1
+        /// Single reusable minimal backdrop layer used ONLY when `.yellow` highlights exist
+        /// (Apple's iOS 18 `TextHighlightColorScheme` omits yellow; `.blue`/`.green`/`.pink`
+        /// render 100% natively with zero `CAShapeLayer`s).
+        var yellowBackdropLayer: CAShapeLayer?
         var activeTappedAnnotation: ReaderAnnotation?
         var activeTappedQuote: String?
+        var activeTappedHighlight: ResolvedHighlight?
         var editMenuInteraction: UIEditMenuInteraction?
-        var onHighlightSelection: ((String, HighlightColor) -> Void)?
-        var onNoteSelection: ((String) -> Void)?
+        var onHighlightSelection: ((HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void)?
+        var onNoteSelection: ((HighlightAnchor?, String) -> Void)?
         var onAskFolioSelection: ((String) -> Void)?
         var onCopyHighlight: (() -> Void)?
         var onRemoveHighlight: (() -> Void)?
         var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)?
+        var onChangeHighlightStyle: ((ReaderAnnotation, HighlightPresentationStyle) -> Void)?
         var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)?
         var onListenFromHere: (() -> Void)?
         var onTap: (() -> Void)?
 
+        /// Zero-allocation on-demand TextKit 2 hit-test (no persistent `CGPath` arrays during scroll).
         @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended,
                   let textView = recognizer.view as? UITextView,
                   textView.selectedRange.length == 0 else {
                 return
             }
-            if !highlightHitRegions.isEmpty, let interaction = editMenuInteraction {
+            if !lastResolvedHighlights.isEmpty,
+               let interaction = editMenuInteraction {
                 let point = recognizer.location(in: textView)
-                if let hit = highlightHitRegions.reversed().first(where: { $0.path.contains(point) }) {
+                if let hit = hitTestHighlight(at: point, in: textView) {
                     activeTappedAnnotation = hit.annotation
                     activeTappedQuote = hit.quote
+                    activeTappedHighlight = hit
                     let config = UIEditMenuConfiguration(identifier: "readerpod.highlightMenu", sourcePoint: point)
                     interaction.presentEditMenu(with: config)
                     return
                 }
             }
             onTap?()
+        }
+
+        private func hitTestHighlight(at point: CGPoint, in textView: UITextView) -> ResolvedHighlight? {
+            guard let textLayoutManager = textView.textLayoutManager,
+                  let contentManager = textLayoutManager.textContentManager else {
+                return nil
+            }
+            let docStart = contentManager.documentRange.location
+            let hitPadding: CGFloat = 4.0
+            var matched: [ResolvedHighlight] = []
+
+            for item in lastResolvedHighlights {
+                guard item.range.location != NSNotFound,
+                      item.range.length > 0,
+                      let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
+                      let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
+                      let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+                    continue
+                }
+                textLayoutManager.ensureLayout(for: textRange)
+                var didHit = false
+                textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
+                    if segmentFrame.insetBy(dx: -hitPadding, dy: -hitPadding).contains(point) {
+                        didHit = true
+                        return false
+                    }
+                    return true
+                }
+                if didHit {
+                    matched.append(item)
+                }
+            }
+
+            // For overlapping highlights, pick the narrowest range (or most recently created on tie).
+            return matched.min { lhs, rhs in
+                if lhs.range.length != rhs.range.length {
+                    return lhs.range.length < rhs.range.length
+                }
+                let lhsDate = lhs.annotation?.createdAt ?? .distantPast
+                let rhsDate = rhs.annotation?.createdAt ?? .distantPast
+                return lhsDate > rhsDate
+            }
         }
 
         nonisolated func editMenuInteraction(
@@ -306,74 +361,65 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         ) -> UIMenu? {
             MainActor.assumeIsolated {
                 let tappedAnnotation = activeTappedAnnotation
-                let quote = activeTappedQuote ?? tappedAnnotation?.quotedText ?? lastHighlightedQuote ?? ""
-                var actions: [UIMenuElement] = []
+                let tappedHighlight = activeTappedHighlight
+                let quote = activeTappedQuote ?? tappedAnnotation?.quotedText ?? ""
+                let currentColor = tappedAnnotation?.color ?? tappedHighlight?.color ?? .yellow
+                let currentStyle = tappedAnnotation?.presentationStyle ?? tappedHighlight?.style ?? .highlight
 
-                if let onNote = onNoteSelection {
-                    actions.append(UIAction(title: "Note", image: UIImage(systemName: "square.and.pencil")) { _ in
-                        onNote(quote)
-                    })
-                }
-
-                if onChangeHighlightColor != nil || onHighlightSelection != nil {
-                    let colorActions = HighlightColor.allCases.map { color -> UIAction in
-                        let swatch = UIImage(systemName: "circle.fill")?
-                            .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
-                        let isSelected = tappedAnnotation?.color == color
-                        return UIAction(
-                            title: color.label,
-                            image: swatch,
-                            state: isSelected ? .on : .off
-                        ) { _ in
-                            HighlightColorPreference.lastSelected = color
-                            if let tappedAnnotation, let onChange = self.onChangeHighlightColor {
-                                onChange(tappedAnnotation, color)
-                            } else if let onHighlight = self.onHighlightSelection, !quote.isEmpty {
-                                onHighlight(quote, color)
-                            }
+                let handlers = TextKit2SelectionMenuBuilder.HighlightTapMenuHandlers(
+                    currentColor: currentColor,
+                    currentStyle: currentStyle,
+                    onNote: onNoteSelection.map { callback in
+                        { [weak self] in
+                            let detected = self?.lastArticleDetectedLanguage ?? "en"
+                            callback(tappedAnnotation?.highlightAnchor(articleDetectedLanguage: detected), quote)
                         }
-                    }
-                    actions.append(
-                        UIMenu(
-                            title: "Color",
-                            image: UIImage(systemName: "paintpalette"),
-                            children: colorActions
-                        )
-                    )
-                }
-
-                if onCopyHighlight != nil || !quote.isEmpty {
-                    actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    },
+                    onSelectColor: (onChangeHighlightColor != nil || onHighlightSelection != nil) ? { [weak self] color in
+                        guard let self else { return }
+                        HighlightColorPreference.lastSelected = color
+                        if let tappedAnnotation, let onChange = self.onChangeHighlightColor {
+                            onChange(tappedAnnotation, color)
+                        } else if let tappedHighlight, let onHighlight = self.onHighlightSelection {
+                            let anchor = HighlightAnchor(
+                                locatorID: self.lastLocatorID,
+                                utf16Start: tappedHighlight.range.location,
+                                utf16Length: tappedHighlight.range.length,
+                                quotedText: quote,
+                                track: self.lastTrack,
+                                viewLanguage: self.lastViewLanguage,
+                                contentVersion: self.lastContentVersion
+                            )
+                            onHighlight(anchor, color, currentStyle)
+                        }
+                    } : nil,
+                    onToggleStyle: (tappedAnnotation != nil && onChangeHighlightStyle != nil) ? { [weak self] nextStyle in
+                        guard let self, let tappedAnnotation else { return }
+                        self.onChangeHighlightStyle?(tappedAnnotation, nextStyle)
+                    } : nil,
+                    onCopy: (onCopyHighlight != nil || !quote.isEmpty) ? { [weak self] in
                         if !quote.isEmpty {
                             UIPasteboard.general.string = quote
                             ClipboardLinkPromptModifier.markInternalCopyHandled()
                         } else {
-                            self.onCopyHighlight?()
+                            self?.onCopyHighlight?()
                         }
-                    })
-                }
-
-                if let onAsk = onAskFolioSelection {
-                    actions.append(UIAction(title: "Ask", image: UIImage(systemName: "bubble.left")) { _ in
-                        onAsk(quote)
-                    })
-                }
-
-                if onRemoveSpecificHighlight != nil || onRemoveHighlight != nil {
-                    actions.append(
-                        UIAction(title: "Remove", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
-                            if let tappedAnnotation, let onRemoveSpecific = self.onRemoveSpecificHighlight {
-                                onRemoveSpecific(tappedAnnotation)
-                            } else if let tappedAnnotation, let store = ReaderPodAppStore.current {
-                                store.deleteAnnotation(id: tappedAnnotation.id)
-                            } else {
-                                self.onRemoveHighlight?()
-                            }
+                    } : nil,
+                    onAskFolio: onAskFolioSelection.map { callback in
+                        { callback(quote) }
+                    },
+                    onRemove: (onRemoveSpecificHighlight != nil || onRemoveHighlight != nil) ? { [weak self] in
+                        guard let self else { return }
+                        if let tappedAnnotation, let onRemoveSpecific = self.onRemoveSpecificHighlight {
+                            onRemoveSpecific(tappedAnnotation)
+                        } else if let tappedAnnotation, let store = ReaderPodAppStore.current {
+                            store.deleteAnnotation(id: tappedAnnotation.id)
+                        } else {
+                            self.onRemoveHighlight?()
                         }
-                    )
-                }
-
-                return UIMenu(children: actions)
+                    } : nil
+                )
+                return TextKit2SelectionMenuBuilder.buildHighlightTapMenu(handlers: handlers)
             }
         }
 
@@ -390,99 +436,57 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
             guard range.length > 0,
-                  let text = textView.text,
-                  let swiftRange = Range(range, in: text) else {
+                  let fullText = textView.text,
+                  let anchor = HighlightAnchorResolver.makeAnchor(
+                      locatorID: lastLocatorID,
+                      in: fullText,
+                      selectedUTF16Range: UTF16TextRange(nsRange: range),
+                      track: lastTrack,
+                      viewLanguage: lastViewLanguage,
+                      contentVersion: lastContentVersion
+                  ) else {
                 return UIMenu(children: suggestedActions)
             }
-            let selected = String(text[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !selected.isEmpty else {
-                return UIMenu(children: suggestedActions)
-            }
+            let selected = anchor.quotedText
+            let defaultColor = HighlightColorPreference.lastSelected
 
-            var customActions: [UIMenuElement] = []
-            if let onHighlight = onHighlightSelection {
-                let defaultColor = HighlightColorPreference.lastSelected
-                let quickHighlight = UIAction(
-                    title: "Highlight",
-                    image: UIImage(systemName: "highlighter")
-                ) { [weak textView] _ in
-                    onHighlight(selected, defaultColor)
+            let handlers = TextKit2SelectionMenuBuilder.SelectionMenuHandlers(
+                onHighlight: onHighlightSelection.map { callback in
+                    { [weak textView] color, style in
+                        HighlightColorPreference.lastSelected = color
+                        callback(anchor, color, style)
+                        textView?.selectedTextRange = nil
+                    }
+                },
+                onNote: onNoteSelection.map { callback in
+                    { [weak textView] in
+                        callback(anchor, selected)
+                        textView?.selectedTextRange = nil
+                    }
+                },
+                onAskFolio: onAskFolioSelection.map { callback in
+                    { [weak textView] in
+                        callback(selected)
+                        textView?.selectedTextRange = nil
+                    }
+                },
+                onListenFromHere: onListenFromHere.map { callback in
+                    { [weak textView] in
+                        callback()
+                        textView?.selectedTextRange = nil
+                    }
+                },
+                onCopy: { [weak textView] in
+                    UIPasteboard.general.string = selected
+                    ClipboardLinkPromptModifier.markInternalCopyHandled()
                     textView?.selectedTextRange = nil
                 }
-                customActions.append(quickHighlight)
-
-                let colorActions = HighlightColor.allCases.map { color -> UIAction in
-                    let swatch = UIImage(systemName: "circle.fill")?
-                        .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
-                    return UIAction(
-                        title: color.label,
-                        image: swatch,
-                        state: color == defaultColor ? .on : .off
-                    ) { [weak textView] _ in
-                        HighlightColorPreference.lastSelected = color
-                        onHighlight(selected, color)
-                        textView?.selectedTextRange = nil
-                    }
-                }
-                customActions.append(
-                    UIMenu(
-                        title: "Highlight Color",
-                        image: UIImage(systemName: "paintpalette"),
-                        children: colorActions
-                    )
-                )
-            }
-            if let onNote = onNoteSelection {
-                customActions.append(
-                    UIAction(
-                        title: "Note",
-                        image: UIImage(systemName: "square.and.pencil")
-                    ) { [weak textView] _ in
-                        onNote(selected)
-                        textView?.selectedTextRange = nil
-                    }
-                )
-            }
-            if let onAsk = onAskFolioSelection {
-                customActions.append(
-                    UIAction(
-                        title: "Ask",
-                        image: UIImage(systemName: "bubble.left")
-                    ) { [weak textView] _ in
-                        onAsk(selected)
-                        textView?.selectedTextRange = nil
-                    }
-                )
-            }
-            if let onListen = onListenFromHere {
-                customActions.append(
-                    UIAction(
-                        title: "Play from here",
-                        image: UIImage(systemName: "play.fill")
-                    ) { [weak textView] _ in
-                        onListen()
-                        textView?.selectedTextRange = nil
-                    }
-                )
-            }
-
-            // Replace UIKit's 1-item `.standardEdit` horizontal strip (which renders as a weirdly centered
-            // tall "Copy" block in read-only UITextViews on iOS 26) with a clean vertical Copy row.
-            let copyAction = UIAction(
-                title: "Copy",
-                image: UIImage(systemName: "doc.on.doc")
-            ) { [weak textView] _ in
-                UIPasteboard.general.string = selected
-                ClipboardLinkPromptModifier.markInternalCopyHandled()
-                textView?.selectedTextRange = nil
-            }
-            let filteredSuggested = suggestedActions.filter { element in
-                guard let menu = element as? UIMenu else { return true }
-                return menu.identifier != .standardEdit
-            }
-            let primarySection = UIMenu(title: "", options: .displayInline, children: customActions)
-            let editSection = UIMenu(title: "", options: .displayInline, children: [copyAction])
-            return UIMenu(children: [primarySection, editSection] + filteredSuggested)
+            )
+            return TextKit2SelectionMenuBuilder.buildSelectionMenu(
+                defaultColor: defaultColor,
+                suggestedActions: suggestedActions,
+                handlers: handlers
+            )
         }
     }
 
@@ -527,12 +531,19 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         context.coordinator.onCopyHighlight = onCopyHighlight
         context.coordinator.onRemoveHighlight = onRemoveHighlight
         context.coordinator.onChangeHighlightColor = onChangeHighlightColor
+        context.coordinator.onChangeHighlightStyle = onChangeHighlightStyle
         context.coordinator.onRemoveSpecificHighlight = onRemoveSpecificHighlight
         context.coordinator.onListenFromHere = onListenFromHere
         context.coordinator.onTap = onTap
-        context.coordinator.lastHighlightedQuote = highlightedQuote
+        context.coordinator.lastLocatorID = locatorID
+        context.coordinator.lastTrack = track
+        context.coordinator.lastViewLanguage = viewLanguage
+        context.coordinator.lastArticleDetectedLanguage = articleDetectedLanguage
+        context.coordinator.lastContentVersion = contentVersion
+        context.coordinator.lastSearchMatchRanges = searchMatchRanges
+        context.coordinator.lastActiveSearchMatchRange = activeSearchMatchRange
 
-        let effectiveAnnotations = resolvedAnnotationsForParagraph()
+        let sortedAnnotations = paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
         let spokenRange: NSRange? = isAudioPlayingBlock ? audioTickState?.activeSpokenRange : nil
 
         var hasher = Hasher()
@@ -544,23 +555,32 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         hasher.combine(lineSpacing)
         hasher.combine(primaryColor)
         hasher.combine(dimmedColor)
-        hasher.combine(searchQuery)
-        hasher.combine(isCurrentSearchMatch)
-        hasher.combine(noteUnderlineColor)
-        hasher.combine(highlightedQuote)
-        hasher.combine(highlightFillColor)
+        hasher.combine(locatorID)
+        hasher.combine(track)
+        hasher.combine(viewLanguage)
+        hasher.combine(isDarkSurface)
         hasher.combine(isAudioPlayingBlock)
+        for range in searchMatchRanges {
+            hasher.combine(range.location)
+            hasher.combine(range.length)
+        }
+        hasher.combine(activeSearchMatchRange?.location)
+        hasher.combine(activeSearchMatchRange?.length)
         for span in richSpans {
             hasher.combine(span.start)
             hasher.combine(span.end)
             hasher.combine(span.kind)
             hasher.combine(span.href)
         }
-        for ann in effectiveAnnotations {
+        for ann in sortedAnnotations {
             hasher.combine(ann.id)
+            hasher.combine(ann.utf16Start)
+            hasher.combine(ann.utf16Length)
             hasher.combine(ann.quotedText)
             hasher.combine(ann.noteBody)
             hasher.combine(ann.color.rawValue)
+            hasher.combine(ann.presentationStyle.rawValue)
+            hasher.combine(ann.track.rawValue)
         }
         let baseSignature = hasher.finalize()
 
@@ -588,8 +608,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             if !richSpans.isEmpty {
                 applyRichSpans(to: attributed, baseFont: font)
             }
-            let resolvedHighlights = resolveHighlights(in: attributed.string, annotations: effectiveAnnotations)
-            applyInlineHighlights(to: attributed, highlights: resolvedHighlights)
+            let resolvedHighlights = resolveHighlights(in: attributed.string, annotations: sortedAnnotations)
+            applyNativeHighlights(to: attributed, highlights: resolvedHighlights)
             if isAudioPlayingBlock {
                 applySpokenColors(
                     to: attributed,
@@ -598,7 +618,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     dimmedColor: dimmedColor
                 )
             }
-            applySearchHighlights(to: attributed, query: searchQuery)
+            TextKit2HighlightPresentation.applyFindMatchHighlights(
+                to: attributed,
+                matchRanges: searchMatchRanges,
+                activeMatchRange: activeSearchMatchRange
+            )
             textView.attributedText = attributed
             if let savedSelection {
                 let maxLength = attributed.length
@@ -609,12 +633,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             context.coordinator.lastBaseSignature = baseSignature
             context.coordinator.lastSpokenRange = spokenRange
             context.coordinator.lastResolvedHighlights = resolvedHighlights
-            context.coordinator.lastLineSpacing = lineSpacing
-            updateSeamlessHighlightLayers(
+            context.coordinator.lastIsDarkSurface = isDarkSurface
+            updateMinimalYellowBackdropLayer(
                 on: textView,
                 coordinator: context.coordinator,
                 highlights: resolvedHighlights,
-                lineSpacing: lineSpacing
+                isDarkSurface: isDarkSurface
             )
             return
         }
@@ -631,7 +655,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 primaryColor: primaryColor,
                 dimmedColor: dimmedColor
             )
-            applySearchHighlights(to: storage, query: searchQuery)
+            TextKit2HighlightPresentation.applyFindMatchHighlights(
+                to: storage,
+                matchRanges: searchMatchRanges,
+                activeMatchRange: activeSearchMatchRange
+            )
             storage.endEditing()
             context.coordinator.lastSpokenRange = spokenRange
         }
@@ -648,11 +676,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
         if let textLayoutManager = textView.textLayoutManager {
             textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
-            updateSeamlessHighlightLayers(
+            updateMinimalYellowBackdropLayer(
                 on: textView,
                 coordinator: context.coordinator,
                 highlights: context.coordinator.lastResolvedHighlights,
-                lineSpacing: context.coordinator.lastLineSpacing
+                isDarkSurface: context.coordinator.lastIsDarkSurface
             )
             let bounds = textLayoutManager.usageBoundsForTextContainer
             let height = max(ceil(bounds.height), ceil(font.lineHeight))
@@ -662,226 +690,124 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         return CGSize(width: targetWidth, height: ceil(fitted.height))
     }
 
-    /// Resolves all annotations belonging to this paragraph: prefers explicitly passed `paragraphAnnotations`,
-    /// and when callers pass only the legacy single `highlightedQuote`, falls back to matching sibling
-    /// annotations on the same `(itemID, locatorID)` in `ReaderPodAppStore.current` so multi-highlight
-    /// paragraphs and 4-color palettes render accurately even before callers adopt `paragraphAnnotations`.
-    @MainActor
-    private func resolvedAnnotationsForParagraph() -> [ReaderAnnotation] {
-        if !paragraphAnnotations.isEmpty {
-            return paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
-        }
-        guard let quote = highlightedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !quote.isEmpty,
-              let store = ReaderPodAppStore.current else {
-            return []
-        }
-        guard let seed = store.annotations.first(where: {
-            $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(quote) == .orderedSame
-        }) else {
-            return []
-        }
-        return store.annotations
-            .filter { $0.itemID == seed.itemID && $0.locatorID == seed.locatorID }
-            .sorted { $0.createdAt < $1.createdAt }
-    }
-
-    /// Computes all highlighted text ranges and their respective 4-color tints for this paragraph.
+    /// Deterministically resolves each annotation against this paragraph's text and track via
+    /// `HighlightAnchorResolver`. Unresolved anchors are skipped cleanly (NEVER expanded to
+    /// the whole paragraph and NEVER blindly bound to the first duplicate occurrence).
     private func resolveHighlights(
         in fullText: String,
         annotations: [ReaderAnnotation]
     ) -> [ResolvedHighlight] {
-        let totalRange = NSRange(location: 0, length: fullText.utf16.count)
-        guard totalRange.length > 0 else { return [] }
+        guard !fullText.isEmpty, !annotations.isEmpty else { return [] }
+        let effectiveLocatorID = locatorID.isEmpty ? (annotations.first?.locatorID ?? "") : locatorID
 
-        if !annotations.isEmpty {
-            var results: [ResolvedHighlight] = []
-            for ann in annotations {
-                let trimmedQuote = ann.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let range: NSRange
-                if !trimmedQuote.isEmpty,
-                   let swiftRange = fullText.range(of: trimmedQuote, options: [.caseInsensitive]) {
-                    range = NSRange(swiftRange, in: fullText)
-                } else if annotations.count == 1 {
-                    range = totalRange
-                } else {
-                    continue
-                }
-                let fill = UIColor(ann.color.fillColor)
-                let underlineAlpha: CGFloat = ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.72 : 0.95
-                let underline = UIColor(ann.color.tintColor).withAlphaComponent(underlineAlpha)
-                results.append(
-                    ResolvedHighlight(
-                        annotation: ann,
-                        quote: trimmedQuote.isEmpty ? fullText : trimmedQuote,
-                        range: range,
-                        color: ann.color,
-                        fillColor: fill,
-                        underlineColor: underline
-                    )
-                )
-            }
-            return results
-        }
+        var results: [ResolvedHighlight] = []
+        results.reserveCapacity(annotations.count)
 
-        // Backward-compatible single-highlight path when no `ReaderAnnotation` models were resolved.
-        let targetRange: NSRange
-        let resolvedQuote: String
-        if let quote = highlightedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !quote.isEmpty,
-           let swiftRange = fullText.range(of: quote, options: [.caseInsensitive]) {
-            targetRange = NSRange(swiftRange, in: fullText)
-            resolvedQuote = quote
-        } else if highlightFillColor != nil || noteUnderlineColor != nil {
-            targetRange = totalRange
-            resolvedQuote = highlightedQuote ?? fullText
-        } else {
-            return []
-        }
-
-        let underline = noteUnderlineColor ?? (
-            highlightFillColor != nil
-                ? UIColor(HighlightColor.yellow.tintColor).withAlphaComponent(0.85)
-                : nil
-        )
-        return [
-            ResolvedHighlight(
-                annotation: nil,
-                quote: resolvedQuote,
-                range: targetRange,
-                color: .yellow,
-                fillColor: highlightFillColor,
-                underlineColor: underline
+        for ann in annotations {
+            let anchor = ann.highlightAnchor(articleDetectedLanguage: articleDetectedLanguage)
+            let resolution = HighlightAnchorResolver.resolve(
+                anchor: anchor,
+                in: fullText,
+                targetLocatorID: effectiveLocatorID,
+                targetTrack: track,
+                targetLanguage: track == .translation ? viewLanguage : nil,
+                locatorAliases: locatorAliases
             )
-        ]
+            guard resolution.isResolved, let utf16Range = resolution.utf16Range else {
+                continue
+            }
+            let hasNote = !ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let backend = TextKit2HighlightPresentation.renderBackend(
+                color: ann.color,
+                style: ann.presentationStyle
+            )
+            results.append(
+                ResolvedHighlight(
+                    annotation: ann,
+                    quote: ann.quotedText,
+                    range: utf16Range.nsRange,
+                    color: ann.color,
+                    style: ann.presentationStyle,
+                    hasNote: hasNote,
+                    backend: backend
+                )
+            )
+        }
+        return results
     }
 
-    /// Readwise-style crisp underline for each highlighted quote or note in this paragraph.
-    private func applyInlineHighlights(
+    private func applyNativeHighlights(
         to attributed: NSMutableAttributedString,
         highlights: [ResolvedHighlight]
     ) {
-        let maxLength = attributed.length
-        guard maxLength > 0 else { return }
         for item in highlights {
-            guard item.range.location != NSNotFound,
-                  item.range.length > 0,
-                  NSMaxRange(item.range) <= maxLength,
-                  let underlineTint = item.underlineColor else {
-                continue
-            }
-            attributed.addAttributes(
-                [
-                    .underlineStyle: NSUnderlineStyle.single.rawValue,
-                    .underlineColor: underlineTint
-                ],
-                range: item.range
+            TextKit2HighlightPresentation.applyAttributes(
+                to: attributed,
+                range: item.range,
+                color: item.color,
+                style: item.style,
+                hasNote: item.hasNote
             )
         }
     }
 
-    private func updateSeamlessHighlightLayers(
+    /// Maintains a single tight glyph-bound `CAShapeLayer` ONLY for `.yellow` highlights
+    /// (ADR-0047 minimal justified exception). Native `.blue`/`.green`/`.pink` highlights
+    /// and explicit `.underline` annotations allocate zero `CAShapeLayer`s.
+    private func updateMinimalYellowBackdropLayer(
         on textView: UITextView,
         coordinator: Coordinator,
         highlights: [ResolvedHighlight],
-        lineSpacing: CGFloat
+        isDarkSurface: Bool
     ) {
-        coordinator.highlightHitRegions.removeAll(keepingCapacity: true)
-
-        guard let textLayoutManager = textView.textLayoutManager,
+        let yellowHighlights = highlights.filter { $0.backend == .minimalTightBackdrop && $0.range.length > 0 }
+        guard !yellowHighlights.isEmpty,
+              let textLayoutManager = textView.textLayoutManager,
               let contentManager = textLayoutManager.textContentManager else {
-            for layer in coordinator.highlightLayers {
-                layer.path = nil
-            }
+            coordinator.yellowBackdropLayer?.path = nil
             return
         }
 
-        let filledHighlights = highlights.filter { $0.range.length > 0 && $0.fillColor != nil }
-        guard !filledHighlights.isEmpty else {
-            for layer in coordinator.highlightLayers {
-                layer.path = nil
-            }
-            return
+        let layer: CAShapeLayer
+        if let existing = coordinator.yellowBackdropLayer {
+            layer = existing
+        } else {
+            let created = CAShapeLayer()
+            created.name = "readerpod.yellowHighlightBackdrop"
+            created.zPosition = -1
+            textView.layer.insertSublayer(created, at: 0)
+            coordinator.yellowBackdropLayer = created
+            layer = created
         }
 
         let docStart = contentManager.documentRange.location
-        let verticalPad = ceil(lineSpacing * 0.5) + 1.0
+        let path = UIBezierPath()
+
+        for item in yellowHighlights {
+            guard let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
+                  let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
+                  let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+                continue
+            }
+            textLayoutManager.ensureLayout(for: textRange)
+            textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
+                guard segmentFrame.width > 0.5, segmentFrame.height > 0.5 else { return true }
+                let tightRect = TextKit2HighlightPresentation.tightYellowBackdropRect(for: segmentFrame)
+                path.append(
+                    UIBezierPath(
+                        roundedRect: tightRect,
+                        cornerRadius: TextKit2HighlightPresentation.tightYellowCornerRadius
+                    )
+                )
+                return true
+            }
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-
-        while coordinator.highlightLayers.count < filledHighlights.count {
-            let created = CAShapeLayer()
-            created.name = "readerpod.seamlessHighlight.\(coordinator.highlightLayers.count)"
-            created.zPosition = -1
-            textView.layer.insertSublayer(created, at: 0)
-            coordinator.highlightLayers.append(created)
-        }
-
-        for (index, item) in filledHighlights.enumerated() {
-            let layer = coordinator.highlightLayers[index]
-            guard let fillColor = item.fillColor,
-                  let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
-                  let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
-                  let textRange = NSTextRange(location: startLoc, end: endLoc) else {
-                layer.path = nil
-                continue
-            }
-
-            textLayoutManager.ensureLayout(for: textRange)
-            let path = UIBezierPath()
-            textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
-                guard segmentFrame.width > 0.5, segmentFrame.height > 0.5 else { return true }
-                let expanded = CGRect(
-                    x: max(0, segmentFrame.minX - 2),
-                    y: max(0, segmentFrame.minY - verticalPad),
-                    width: segmentFrame.width + 4,
-                    height: segmentFrame.height + verticalPad * 2
-                )
-                path.append(UIBezierPath(roundedRect: expanded, cornerRadius: 3))
-                return true
-            }
-
-            let cgPath = path.cgPath
-            layer.fillColor = fillColor.cgColor
-            layer.path = cgPath
-            coordinator.highlightHitRegions.append(
-                Coordinator.HighlightHitRegion(
-                    annotation: item.annotation,
-                    quote: item.quote,
-                    path: cgPath
-                )
-            )
-        }
-
-        if coordinator.highlightLayers.count > filledHighlights.count {
-            for index in filledHighlights.count..<coordinator.highlightLayers.count {
-                coordinator.highlightLayers[index].path = nil
-            }
-        }
-
+        layer.fillColor = TextKit2HighlightPresentation.yellowBackdropFillColor(isDarkSurface: isDarkSurface).cgColor
+        layer.path = path.cgPath
         CATransaction.commit()
-    }
-
-    private func applySearchHighlights(to attributed: NSMutableAttributedString, query: String) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let highlightBG = isCurrentSearchMatch
-            ? UIColor(red: 1.0, green: 0.62, blue: 0.14, alpha: 1.0)
-            : UIColor(red: 0.96, green: 0.82, blue: 0.24, alpha: 1.0)
-        let text = attributed.string
-        var searchStart = text.startIndex
-        while searchStart < text.endIndex,
-              let range = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-            attributed.addAttributes(
-                [
-                    .backgroundColor: highlightBG,
-                    .foregroundColor: UIColor.black
-                ],
-                range: NSRange(range, in: text)
-            )
-            searchStart = range.upperBound
-        }
     }
 
     private func applySpokenColors(

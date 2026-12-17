@@ -100,15 +100,15 @@ struct MarkdownBlockProjectorTests {
         return try JSONDecoder().decode(ConformanceFixtureSuite.self, from: data)
     }
 
-    // MARK: - Cross-Stack Conformance Suite (All 5 Cases)
+    // MARK: - Cross-Stack Conformance Suite (All 6 Cases, incl. #38 Newsletter Digest)
 
-    @Test("Matches all 5 cross-stack evals/markdown-v1-conformance.json cases byte-for-byte")
+    @Test("Matches all cross-stack evals/markdown-v1-conformance.json cases byte-for-byte")
     func matchesCrossStackConformanceSuite() throws {
         let suite = try Self.loadConformanceSuite()
         #expect(suite.schemaVersion == 1)
         #expect(suite.contentFormat == "markdown_v1")
         #expect(suite.offsetEncoding == "utf16")
-        #expect(suite.cases.count == 5)
+        #expect(suite.cases.count >= 6)
 
         for testCase in suite.cases {
             let projected = MarkdownBlockProjector.project(
@@ -559,6 +559,185 @@ struct MarkdownBlockProjectorTests {
         #expect(transport.lastHeaders["X-ReaderPod-Content-Format"] == nil)
     }
 
+    // MARK: - Issue #33 / #34 Parse Performance Budget & Upgrade/Rollback Matrix
+
+    @Test("Cold and warm MarkdownBlockProjector parse latencies stay within long-form and #38 newsletter budgets")
+    func coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets() throws {
+        var longFormSections: [String] = []
+        longFormSections.reserveCapacity(140)
+        for idx in 1...20 {
+            longFormSections.append("## Section \(idx): Distributed Reading Systems & Multilingual Fidelity")
+            longFormSections.append(
+                "Long-form reading pipelines preserve **typographic nuance**, *semantic links*, and `deterministic locators` across [open specifications](https://example.org/spec/\(idx)) without duplicating prose."
+            )
+            longFormSections.append(
+                "中文长文排版 🚀 需要确保 **UTF-16 偏移量**在 Edge、Django 与 Swift 之间完全一致，并保护 $100 与 $200 货币文本。"
+            )
+            longFormSections.append("> Architectural restraint in section \(idx) keeps scroll performance locked at 120Hz.")
+            longFormSections.append("- **Primary invariant \(idx)**: Single authoritative Markdown source per version.")
+            longFormSections.append("- *Secondary invariant \(idx)*: Minimal sidecar with zero duplicated prose.")
+            longFormSections.append("![Figure \(idx) pipeline diagram](https://cdn.example.org/fig-\(idx).png)")
+        }
+        let longFormMarkdown = longFormSections.joined(separator: "\n\n")
+
+        let newsletterMarkdown = """
+        ## Morning Markets & AI Digest
+
+        Cloud infrastructure spending hit $1.4B in Q4. Read the [Q4 Cloud Report](https://research.example.com/reports/q4-cloud?digest_id=q4_2026&ref=digest) and [Isolate Latency Notes](https://benchmarks.example.com/v8-isolates?sig=9988).
+
+        | Metric | Q3 | Q4 |
+        | --- | --- | --- |
+        | Global Revenue | $1.1B | $1.4B |
+        | Active Readers | 420K | 585K |
+
+        - **Edge Workers**: Sub-10ms p95 cold start across regions.
+        - *Storage*: Immutable Markdown artifacts with deterministic locators.
+
+        ![Q4 Growth Chart](https://cdn.example.com/charts/q4-growth.png)
+        """
+
+        let clock = ContinuousClock()
+
+        let longColdStart = clock.now
+        let longCold = MarkdownBlockProjector.project(markdown: longFormMarkdown)
+        let longColdDuration = clock.now - longColdStart
+        let longColdMs = Double(longColdDuration.components.seconds) * 1000.0
+            + Double(longColdDuration.components.attoseconds) / 1e15
+
+        let iterations = 10
+        let longWarmStart = clock.now
+        var longWarmLast = longCold
+        for _ in 0..<iterations {
+            longWarmLast = MarkdownBlockProjector.project(markdown: longFormMarkdown)
+        }
+        let longWarmDuration = clock.now - longWarmStart
+        let longWarmAvgMs = (Double(longWarmDuration.components.seconds) * 1000.0
+            + Double(longWarmDuration.components.attoseconds) / 1e15) / Double(iterations)
+
+        let nlColdStart = clock.now
+        let nlCold = MarkdownBlockProjector.project(markdown: newsletterMarkdown)
+        let nlColdDuration = clock.now - nlColdStart
+        let nlColdMs = Double(nlColdDuration.components.seconds) * 1000.0
+            + Double(nlColdDuration.components.attoseconds) / 1e15
+
+        let nlWarmStart = clock.now
+        var nlWarmLast = nlCold
+        for _ in 0..<iterations {
+            nlWarmLast = MarkdownBlockProjector.project(markdown: newsletterMarkdown)
+        }
+        let nlWarmDuration = clock.now - nlWarmStart
+        let nlWarmAvgMs = (Double(nlWarmDuration.components.seconds) * 1000.0
+            + Double(nlWarmDuration.components.attoseconds) / 1e15) / Double(iterations)
+
+        print(
+            String(
+                format: "[MarkdownBench] 140-block cold=%.2fms warm_avg=%.2fms | #38-newsletter cold=%.2fms warm_avg=%.2fms",
+                longColdMs, longWarmAvgMs, nlColdMs, nlWarmAvgMs
+            )
+        )
+
+        #expect(longCold.blocks.count == 140)
+        #expect(longWarmLast.blocks.map(\.locatorID) == longCold.blocks.map(\.locatorID))
+        #expect(nlCold.blocks.count == 6)
+        #expect(nlWarmLast.blocks.map(\.locatorID) == nlCold.blocks.map(\.locatorID))
+        #expect(nlCold.blocks.contains(where: { $0.blockType == "table" }))
+        #expect(nlCold.blocks.contains(where: { $0.blockType == "image" && $0.mediaRef == "https://cdn.example.com/charts/q4-growth.png" }))
+
+        // Generous TSan-safe CI ceilings (non-TSan typically < 10ms / < 1ms)
+        #expect(longColdMs < 500.0, "140-block cold parse exceeded 500ms budget: \(longColdMs)ms")
+        #expect(longWarmAvgMs < 200.0, "140-block warm parse exceeded 200ms budget: \(longWarmAvgMs)ms")
+        #expect(nlColdMs < 100.0, "#38 newsletter cold parse exceeded 100ms budget: \(nlColdMs)ms")
+        #expect(nlWarmAvgMs < 50.0, "#38 newsletter warm parse exceeded 50ms budget: \(nlWarmAvgMs)ms")
+    }
+
+    @Test("Upgrade/rollback matrix (json_v1 -> markdown_v1 -> rollback -> unknown v99) preserves user highlight locators")
+    func v1ToMarkdownToRollbackMixedClientCompatibilityMatrix() throws {
+        let legacyHeadingLocator = "blk_v1_0000_58942969"
+        let legacyBodyLocator = "blk_v1_0001_a1b2c3d4"
+        let oldAliasLocator = "blk_v1_0001_oldalias"
+        let legacyBlocks = [
+            ContentBlock(
+                locatorID: legacyHeadingLocator,
+                position: 0,
+                blockType: "heading",
+                level: 1,
+                plainText: "The Need to Read"
+            ),
+            ContentBlock(
+                locatorID: legacyBodyLocator,
+                position: 1,
+                blockType: "paragraph",
+                plainText: "Good writing sharpens thinking across every language."
+            )
+        ]
+
+        // Stage 1: Legacy json_v1 server response
+        let v1Payload = ArticleContentPayload(
+            articleID: "7ff1243b-2f84-41ca-a066-bfbe0dbf9d08",
+            contentVersion: 1,
+            detectedLanguage: "en",
+            blocks: legacyBlocks,
+            contentFormat: "json_v1"
+        )
+        let stage1 = MarkdownBlockProjector.resolveBlocks(from: v1Payload, preferMarkdown: true)
+        #expect(stage1.blocks.map(\.locatorID) == [legacyHeadingLocator, legacyBodyLocator])
+
+        // Stage 2: Migrated markdown_v1 response with sidecar legacy_v1_locator_id + alias
+        let mdBody = "# The Need to Read\n\n**Good writing** sharpens thinking across every language."
+        let sidecar = MarkdownSidecar(
+            schemaVersion: 1,
+            contentFormat: "markdown_v1",
+            contentSha256: LocatorBuilder.sha256Hex(mdBody),
+            blocks: [
+                MarkdownSidecarBlock(
+                    locatorID: legacyHeadingLocator,
+                    position: 0,
+                    blockType: "heading",
+                    level: 1,
+                    legacyV1LocatorID: legacyHeadingLocator
+                ),
+                MarkdownSidecarBlock(
+                    locatorID: legacyBodyLocator,
+                    position: 1,
+                    blockType: "paragraph",
+                    legacyV1LocatorID: legacyBodyLocator
+                )
+            ],
+            locatorAliases: [oldAliasLocator: legacyBodyLocator]
+        )
+        let mdPayload = ArticleContentPayload(
+            articleID: "7ff1243b-2f84-41ca-a066-bfbe0dbf9d08",
+            contentVersion: 1,
+            detectedLanguage: "en",
+            blocks: legacyBlocks,
+            contentFormat: "markdown_v1",
+            markdownBody: mdBody,
+            contentSha256: LocatorBuilder.sha256Hex(mdBody),
+            sidecar: sidecar
+        )
+        let stage2 = MarkdownBlockProjector.resolveBlocks(from: mdPayload, preferMarkdown: true)
+        #expect(stage2.blocks.map(\.locatorID) == [legacyHeadingLocator, legacyBodyLocator])
+        #expect(stage2.blocks[1].richSpans == [RichSpan(start: 0, end: 12, kind: "bold", href: nil)])
+        #expect(LocatorBuilder.resolveLocator(oldAliasLocator, aliases: stage2.locatorAliases) == legacyBodyLocator)
+
+        // Stage 3: Client kill-switch rollback (preferMarkdown: false) -> identical locators from blocks[]
+        let stage3Rollback = MarkdownBlockProjector.resolveBlocks(from: mdPayload, preferMarkdown: false)
+        #expect(stage3Rollback.blocks.map(\.locatorID) == [legacyHeadingLocator, legacyBodyLocator])
+
+        // Stage 4: Unknown future content_format ("markdown_v99") -> fail-safe fallback with identical locators
+        let futurePayload = ArticleContentPayload(
+            articleID: "7ff1243b-2f84-41ca-a066-bfbe0dbf9d08",
+            contentVersion: 2,
+            detectedLanguage: "en",
+            blocks: legacyBlocks,
+            contentFormat: "markdown_v99",
+            markdownBody: mdBody,
+            sidecar: sidecar
+        )
+        let stage4Future = MarkdownBlockProjector.resolveBlocks(from: futurePayload, preferMarkdown: true)
+        #expect(stage4Future.blocks.map(\.locatorID) == [legacyHeadingLocator, legacyBodyLocator])
+    }
+
     // Embedded copy of evals/markdown-v1-conformance.json used only if tests execute outside repo tree.
     private static let embeddedConformanceJSON = """
     {
@@ -654,6 +833,37 @@ struct MarkdownBlockProjectorTests {
           "expected_blocks": [
             { "position": 0, "block_type": "cover", "level": null, "plain_text": "Lead cover photo", "media_ref": "https://cdn.example.org/hero.jpg", "locator_id": "blk_v1_0000_legacy01", "rich_spans": [] },
             { "position": 1, "block_type": "paragraph", "level": null, "plain_text": "Opening paragraph with preserved legacy locator.", "locator_id": "blk_v1_0001_legacy02", "rich_spans": [] }
+          ]
+        },
+        {
+          "id": "conf-06-newsletter-digest-table-links",
+          "description": "Content G (#38) newsletter digest: H2 heading, multi-link paragraph with query hrefs + currency, GFM metrics table, styled list items, and figure image",
+          "markdown_body": "## Morning Markets & AI Digest\\n\\nCloud infrastructure spending hit $1.4B in Q4. Read the [Q4 Cloud Report](https://research.example.com/reports/q4-cloud?digest_id=q4_2026&ref=digest) and [Isolate Latency Notes](https://benchmarks.example.com/v8-isolates?sig=9988).\\n\\n| Metric | Q3 | Q4 |\\n| --- | --- | --- |\\n| Global Revenue | $1.1B | $1.4B |\\n| Active Readers | 420K | 585K |\\n\\n- **Edge Workers**: Sub-10ms p95 cold start across regions.\\n- *Storage*: Immutable Markdown artifacts with deterministic locators.\\n\\n![Q4 Growth Chart](https://cdn.example.com/charts/q4-growth.png)",
+          "expected_blocks": [
+            { "position": 0, "block_type": "heading", "level": 2, "plain_text": "Morning Markets & AI Digest", "locator_id": "blk_v1_0000_5f56110f", "rich_spans": [] },
+            {
+              "position": 1, "block_type": "paragraph", "level": null,
+              "plain_text": "Cloud infrastructure spending hit $1.4B in Q4. Read the Q4 Cloud Report and Isolate Latency Notes.",
+              "locator_id": "blk_v1_0001_be581b12",
+              "rich_spans": [
+                { "start": 56, "end": 71, "kind": "link", "href": "https://research.example.com/reports/q4-cloud?digest_id=q4_2026&ref=digest" },
+                { "start": 76, "end": 97, "kind": "link", "href": "https://benchmarks.example.com/v8-isolates?sig=9988" }
+              ]
+            },
+            { "position": 2, "block_type": "table", "level": null, "plain_text": "Metric | Q3 | Q4\\nGlobal Revenue | $1.1B | $1.4B\\nActive Readers | 420K | 585K", "locator_id": "blk_v1_0002_ab7f70ab", "rich_spans": [] },
+            {
+              "position": 3, "block_type": "list_item", "level": 1,
+              "plain_text": "Edge Workers: Sub-10ms p95 cold start across regions.",
+              "locator_id": "blk_v1_0003_1870d45f",
+              "rich_spans": [{ "start": 0, "end": 12, "kind": "bold", "href": null }]
+            },
+            {
+              "position": 4, "block_type": "list_item", "level": 1,
+              "plain_text": "Storage: Immutable Markdown artifacts with deterministic locators.",
+              "locator_id": "blk_v1_0004_ee99b3a0",
+              "rich_spans": [{ "start": 0, "end": 7, "kind": "italic", "href": null }]
+            },
+            { "position": 5, "block_type": "image", "level": null, "plain_text": "Q4 Growth Chart", "media_ref": "https://cdn.example.com/charts/q4-growth.png", "locator_id": "blk_v1_0005_9b2540ed", "rich_spans": [] }
           ]
         }
       ]

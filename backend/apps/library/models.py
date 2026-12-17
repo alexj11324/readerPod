@@ -21,6 +21,7 @@ class CanonicalArticle(models.Model):
 
     class AccessState(models.TextChoices):
         PUBLIC_FULL = "public_full", "Public Full"
+        METADATA_ONLY = "metadata_only", "Metadata Only"
         AUTHORIZED_FULL = "authorized_full", "Authorized Full"
         PAYWALL_PREVIEW = "paywall_preview", "Paywall Preview"
         PARTIAL_EXTRACTION = "partial_extraction", "Partial Extraction"
@@ -108,6 +109,9 @@ class LibraryItem(models.Model):
     note = models.TextField(blank=True, default="")
     progress_locator_id = models.CharField(max_length=48, null=True, blank=True)
     progress_ratio = models.FloatField(default=0.0)
+    read_completed = models.BooleanField(null=True, blank=True)
+    read_revision = models.PositiveBigIntegerField(null=True, blank=True)
+    progress_observed_at = models.DateTimeField(null=True, blank=True)
     saved_via = models.CharField(max_length=24, choices=SavedVia.choices, default=SavedVia.MANUAL)
     import_status = models.CharField(
         max_length=24, choices=ImportStatus.choices, default=ImportStatus.READY
@@ -115,6 +119,10 @@ class LibraryItem(models.Model):
     idempotency_key = models.CharField(max_length=128, null=True, blank=True, db_index=True)
     saved_at = models.DateTimeField(auto_now_add=True)
     archived_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def is_completed(self) -> bool:
+        return self.read_completed if self.read_completed is not None else self.progress_ratio == 1.0
 
     class Meta:
         db_table = "library_item"

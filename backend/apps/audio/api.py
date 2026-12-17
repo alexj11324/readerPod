@@ -29,6 +29,7 @@ from apps.audio.service import (
     update_reading_progress,
 )
 from apps.library.models import LibraryItem
+from apps.library.reading import ProgressConflict, completion_fields
 
 logger = logging.getLogger(__name__)
 router = Router(tags=["reader-audio"])
@@ -106,7 +107,8 @@ class NotebookListResponseSchema(Schema):
 
 class ProgressUpdateRequestSchema(Schema):
     progress_locator_id: str
-    progress_ratio: float = Field(ge=0.0, le=1.0)
+    progress_ratio: float = Field(ge=0.0, le=1.0, strict=True)
+    read_revision: int | None = Field(default=None, ge=0, strict=True)
     audio_track_id: UUID | None = None
     audio_offset_ms: int | None = Field(default=None, ge=0)
 
@@ -114,6 +116,8 @@ class ProgressUpdateRequestSchema(Schema):
 class ProgressUpdateResponseSchema(Schema):
     progress_locator_id: str
     progress_ratio: float
+    read_revision: int
+    is_completed: bool
     audio_offset_ms: int | None = None
     updated_at: datetime
 
@@ -467,7 +471,7 @@ def list_notebook_annotations(
 
 @router.patch(
     "/library/items/{item_id}/progress",
-    response={200: ProgressUpdateResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema},
+    response={200: ProgressUpdateResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="updateReadingListeningProgress",
 )
 def update_reading_listening_progress(
@@ -482,9 +486,12 @@ def update_reading_listening_progress(
             library_item_id=item_id,
             progress_locator_id=payload.progress_locator_id,
             progress_ratio=payload.progress_ratio,
+            read_revision=payload.read_revision,
             audio_track_id=payload.audio_track_id,
             audio_offset_ms=payload.audio_offset_ms,
         )
+    except ProgressConflict as exc:
+        return Status(409, ErrorResponseSchema(code=str(exc), message="Reload this item and try again."))
     except AudioValidationError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_locator", message=str(exc)))
     except AudioNotFoundError as exc:
@@ -495,6 +502,7 @@ def update_reading_listening_progress(
         ProgressUpdateResponseSchema(
             progress_locator_id=item.progress_locator_id or payload.progress_locator_id,
             progress_ratio=item.progress_ratio,
+            **completion_fields(item),
             audio_offset_ms=offset_ms,
             updated_at=timezone.now(),
         ),
@@ -754,10 +762,15 @@ def get_audio_quota(request: Any):
 
 
 class TranscribeRequestSchema(Schema):
-    audio_url: str
+    audio_url: str | None = None
     language: str | None = None
     verbatim: bool = False
     keyterms: list[str] | None = None
+    library_item_id: UUID | None = None
+    transcript_url: str | None = None
+    transcript_type: str | None = None
+    rss_feed_url: str | None = None
+    episode_title: str | None = None
 
 
 @router.post("/audio/transcribe")
@@ -765,11 +778,17 @@ def transcribe_missing_transcript(
     request: Any,
     payload: TranscribeRequestSchema,
 ) -> Any:
-    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway.
+    """Transcript-first resolution & approved commercial STT fallback (Issue #7).
 
-    Supports both synchronous JSON responses and Server-Sent Events (`Accept: text/event-stream`)
-    with live stage status, 5-second keepalive heartbeats, progressive segment emission, and
-    structured `FishSTTError` reporting.
+    Strict resolution order:
+    1. Persisted completed transcript (`TranscriptDocument`) -> read-only reuse (0 origin/STT calls).
+    2. Publisher-supplied transcript (`transcript_url` / `rss_feed_url`) -> reuse with 0 STT calls.
+    3. Approved commercial STT fallback (`Fish Audio transcribe-2-pro` via Cloudflare AI Gateway)
+       with frame-accurate long-podcast chunking, speaker turns, continuous timestamps, and
+       write-once persistence on complete success.
+
+    Completed transcripts are strictly read-only and never re-transcribed. Failed/unwritten items
+    persist nothing and may be retried cleanly.
     """
     import concurrent.futures
     import json
@@ -777,92 +796,36 @@ def transcribe_missing_transcript(
 
     from django.http import StreamingHttpResponse
 
-    from apps.audio.tts_providers import FishAudioSTTService, FishSTTError
-
-    stt = FishAudioSTTService()
-    if not stt.is_configured:
-        return 503, {
-            "code": "STT_GATEWAY_NOT_CONFIGURED",
-            "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
-        }
+    from apps.audio.transcript_store import load_completed_transcript, persist_completed_transcript
+    from apps.audio.tts_providers import (
+        FishAudioSTTService,
+        FishSTTError,
+        stitch_chunk_results,
+    )
+    from apps.core.provider_governance import (
+        BudgetAdmissionError,
+        PaidFallbackNotApprovedError,
+        TranscriptAvailabilityState,
+    )
+    from apps.extraction.security import UnsafeURLError
+    from apps.extraction.transcripts import (
+        PublisherPodcastTranscriptProvider,
+        TranscriptResolver,
+    )
+    from apps.library.storage import TenantIsolationError
 
     accept_header = str(request.headers.get("Accept", "") or "").lower()
     wants_sse = "text/event-stream" in accept_header
 
-    if not wants_sse:
-        try:
-            result = stt.transcribe_audio_url(
-                payload.audio_url,
-                language=payload.language,
-                verbatim=payload.verbatim,
-                keyterms=payload.keyterms,
-            )
-            return 200, result
-        except FishSTTError as exc:
-            http_status = (
-                exc.status_code
-                if exc.status_code in {400, 413, 415, 429, 502, 503, 504}
-                else 502
-            )
-            return http_status, {
-                "code": exc.error_code,
-                "message": exc.message,
-            }
-        except Exception as exc:
-            return 502, {
-                "code": "STT_UPSTREAM_ERROR",
-                "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
-            }
-
     def _sse_frame(event_payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(event_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
-    def _stream_events():
-        yield _sse_frame(
-            {
-                "type": "status",
-                "stage": "downloading",
-                "message": "Fetching episode audio…",
-            }
-        )
-        try:
-            audio_bytes, content_type, filename = stt.download_audio_url(payload.audio_url)
-            yield _sse_frame(
-                {
-                    "type": "status",
-                    "stage": "transcribing",
-                    "message": "Transcribing with Fish Audio…",
-                    "audio_bytes": len(audio_bytes),
-                }
-            )
+    def _replay_result(result_payload: dict[str, Any]) -> Any:
+        if not wants_sse:
+            return 200, result_payload
 
-            started_at = time.monotonic()
-            heartbeat_interval = max(0.01, float(getattr(stt, "HEARTBEAT_INTERVAL_SECONDS", 5.0)))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(
-                    stt.transcribe_bytes,
-                    audio_bytes,
-                    filename=filename,
-                    content_type=content_type,
-                    language=payload.language,
-                    verbatim=payload.verbatim,
-                    keyterms=payload.keyterms,
-                )
-                while True:
-                    try:
-                        result = future.result(timeout=heartbeat_interval)
-                        break
-                    except concurrent.futures.TimeoutError:
-                        elapsed = round(time.monotonic() - started_at, 1)
-                        yield _sse_frame(
-                            {
-                                "type": "heartbeat",
-                                "stage": "transcribing",
-                                "elapsed_seconds": elapsed,
-                            }
-                        )
-
-            segments = result.get("segments") or []
+        def _replay_events():
+            segments = result_payload.get("segments") or []
             total = len(segments)
             for idx, seg in enumerate(segments):
                 yield _sse_frame(
@@ -873,13 +836,323 @@ def transcribe_missing_transcript(
                         "segment": seg,
                     }
                 )
-            yield _sse_frame({"type": "done", **result})
-        except FishSTTError as exc:
+            yield _sse_frame({"type": "done", **result_payload})
+
+        response = StreamingHttpResponse(_replay_events(), content_type="text/event-stream")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+    # 1. Account-isolated read-only reuse for persisted LibraryItem transcripts
+    item: LibraryItem | None = None
+    current_user: UserProfile | None = None
+    if payload.library_item_id is not None:
+        auth_user = getattr(request, "auth", None)
+        if not isinstance(auth_user, UserProfile):
+            return 401, {
+                "code": "UNAUTHORIZED",
+                "message": "Authentication required to access library item transcripts.",
+            }
+        current_user = auth_user
+        item = (
+            LibraryItem.objects.select_related("article")
+            .filter(id=payload.library_item_id, user=current_user)
+            .first()
+        )
+        if item is None:
+            return 404, {
+                "code": "not_found",
+                "message": "Library item not found.",
+            }
+        try:
+            existing = load_completed_transcript(item.article, requesting_user_id=current_user.id)
+        except TenantIsolationError:
+            return 404, {
+                "code": "not_found",
+                "message": "Library item not found.",
+            }
+        if existing is not None:
+            return _replay_result(existing)
+
+    def _persist_if_item(result_payload: dict[str, Any], *, source_kind: str) -> dict[str, Any]:
+        if item is None or current_user is None:
+            return result_payload
+        segs = result_payload.get("segments") or []
+        if not segs and str(result_payload.get("text") or "").strip():
+            dur_ms = max(0, int(round(float(result_payload.get("duration_seconds") or 0) * 1000)))
+            segs = [
+                {
+                    "start_ms": 0,
+                    "end_ms": dur_ms,
+                    "speaker": None,
+                    "text": str(result_payload["text"]).strip(),
+                }
+            ]
+        persisted = persist_completed_transcript(
+            article=item.article,
+            requesting_user_id=current_user.id,
+            segments=segs,
+            source_kind=source_kind,
+            audio_language=result_payload.get("audio_language") or result_payload.get("language") or payload.language,
+            transcript_language=result_payload.get("transcript_language") or result_payload.get("language") or payload.language,
+            is_translated_track=bool(result_payload.get("is_translated_track", False)),
+            provider=str(result_payload.get("provider") or source_kind),
+            model=result_payload.get("model"),
+            routed_via=str(result_payload.get("routed_via") or ""),
+            duration_seconds=result_payload.get("duration_seconds"),
+            text=str(result_payload.get("text") or ""),
+        )
+        return persisted if persisted is not None else result_payload
+
+    # 2. Publisher-supplied transcript first (zero STT calls when available)
+    transcript_url = (payload.transcript_url or "").strip() or None
+    rss_feed_url = (payload.rss_feed_url or "").strip() or None
+    if transcript_url or rss_feed_url:
+        provider = PublisherPodcastTranscriptProvider(
+            transcript_url=transcript_url,
+            transcript_type=payload.transcript_type,
+            rss_feed_url=rss_feed_url,
+            episode_audio_url=payload.audio_url,
+            episode_title=payload.episode_title or (item.article.title if item is not None else None),
+        )
+        resolver = TranscriptResolver(existing_providers=[provider], stt_provider=None)
+        canonical_target = (
+            (item.article.canonical_url if item is not None else None)
+            or (payload.audio_url or "").strip()
+            or transcript_url
+            or rss_feed_url
+            or ""
+        )
+        try:
+            resolved_pub, availability = resolver.resolve_with_status(
+                canonical_url=canonical_target,
+                audio_language_hint=payload.language,
+            )
+        except UnsafeURLError as exc:
+            return 400, {
+                "code": "unsafe_transcript_url",
+                "message": str(exc),
+            }
+        if resolved_pub is not None and resolved_pub.segments:
+            segments_out = [seg.to_dict() for seg in resolved_pub.segments]
+            max_end_ms = max(int(s["end_ms"]) for s in segments_out)
+            pub_result: dict[str, Any] = {
+                "provider": "publisher_transcript",
+                "model": None,
+                "routed_via": "publisher",
+                "source_kind": resolved_pub.source_kind,
+                "audio_language": resolved_pub.audio_language,
+                "transcript_language": resolved_pub.transcript_language,
+                "is_translated_track": resolved_pub.is_translated_track,
+                "language": resolved_pub.transcript_language,
+                "duration_seconds": round(max_end_ms / 1000.0, 3) if max_end_ms > 0 else None,
+                "text": " ".join(s["text"] for s in segments_out),
+                "segments": segments_out,
+                "reused": False,
+            }
+            pub_result = _persist_if_item(pub_result, source_kind=resolved_pub.source_kind)
+            return _replay_result(pub_result)
+        if availability == TranscriptAvailabilityState.PROVIDER_TEMPORARY_FAILURE:
+            return 503, {
+                "code": "PUBLISHER_TRANSCRIPT_TEMPORARY_ERROR",
+                "message": "Publisher transcript endpoint failed temporarily; retry without invoking paid STT.",
+            }
+
+    # 3. Approved commercial STT fallback when no transcript exists
+    audio_url = (payload.audio_url or "").strip()
+    if not audio_url:
+        return 400, {
+            "code": "invalid_audio",
+            "message": "audio_url is required when no existing or publisher transcript is available.",
+        }
+
+    stt = FishAudioSTTService()
+    if not stt.is_configured:
+        return 503, {
+            "code": "STT_GATEWAY_NOT_CONFIGURED",
+            "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
+        }
+
+    def _map_stt_exception(exc: Exception) -> tuple[int, str, str]:
+        if isinstance(exc, FishSTTError):
+            http_status = (
+                exc.status_code
+                if exc.status_code in {400, 413, 415, 429, 502, 503, 504}
+                else 502
+            )
+            return http_status, exc.error_code, exc.message
+        if isinstance(exc, BudgetAdmissionError):
+            return exc.http_status, exc.reason.value, str(exc)
+        if isinstance(exc, PaidFallbackNotApprovedError):
+            return 403, "PAID_FALLBACK_NOT_APPROVED", str(exc)
+        if isinstance(exc, UnsafeURLError):
+            return 400, "unsafe_audio_url", str(exc)
+        return 502, "STT_UPSTREAM_ERROR", f"Fish Audio transcribe-2-pro request failed: {exc}"
+
+    if not wants_sse:
+        try:
+            result = stt.transcribe_audio_url(
+                audio_url,
+                language=payload.language,
+                verbatim=payload.verbatim,
+                keyterms=payload.keyterms,
+            )
+            result = _persist_if_item(result, source_kind="stt")
+            return 200, result
+        except (FishSTTError, PaidFallbackNotApprovedError, UnsafeURLError) as exc:
+            status_code, code, message = _map_stt_exception(exc)
+            return status_code, {"code": code, "message": message}
+        except Exception as exc:
+            status_code, code, message = _map_stt_exception(exc)
+            return status_code, {"code": code, "message": message}
+
+    def _stream_events():
+        yield _sse_frame(
+            {
+                "type": "status",
+                "stage": "downloading",
+                "message": "Fetching episode audio…",
+            }
+        )
+        try:
+            prev_override = getattr(stt, "_download_cap_override", None)
+            stt._download_cap_override = stt.MAX_LONG_AUDIO_BYTES
+            try:
+                audio_bytes, content_type, filename = stt.download_audio_url(audio_url)
+            finally:
+                stt._download_cap_override = prev_override
+
+            chunks = stt.plan_chunks(audio_bytes, filename=filename, content_type=content_type)
+            total_chunks = len(chunks)
+            yield _sse_frame(
+                {
+                    "type": "status",
+                    "stage": "transcribing",
+                    "message": (
+                        f"Transcribing with Fish Audio ({total_chunks} parts)…"
+                        if total_chunks > 1
+                        else "Transcribing with Fish Audio…"
+                    ),
+                    "audio_bytes": len(audio_bytes),
+                    "total_chunks": total_chunks,
+                }
+            )
+
+            started_at = time.monotonic()
+            heartbeat_interval = max(0.01, float(getattr(stt, "HEARTBEAT_INTERVAL_SECONDS", 5.0)))
+
+            if total_chunks == 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(
+                        stt.transcribe_bytes,
+                        audio_bytes,
+                        filename=filename,
+                        content_type=content_type,
+                        language=payload.language,
+                        verbatim=payload.verbatim,
+                        keyterms=payload.keyterms,
+                    )
+                    while True:
+                        try:
+                            result = future.result(timeout=heartbeat_interval)
+                            break
+                        except concurrent.futures.TimeoutError:
+                            elapsed = round(time.monotonic() - started_at, 1)
+                            yield _sse_frame(
+                                {
+                                    "type": "heartbeat",
+                                    "stage": "transcribing",
+                                    "elapsed_seconds": elapsed,
+                                }
+                            )
+
+                result = _persist_if_item(result, source_kind="stt")
+                segments = result.get("segments") or []
+                total = len(segments)
+                for idx, seg in enumerate(segments):
+                    yield _sse_frame(
+                        {
+                            "type": "segment",
+                            "index": idx,
+                            "total": total,
+                            "segment": seg,
+                        }
+                    )
+                yield _sse_frame({"type": "done", **result})
+                return
+
+            # Multi-chunk long-podcast streaming: transcribe sequentially and emit offset-aligned turns progressively
+            chunk_results: list[dict[str, Any]] = []
+            emitted_count = 0
+            prev_start_ms = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                for chunk in chunks:
+                    yield _sse_frame(
+                        {
+                            "type": "status",
+                            "stage": "transcribing",
+                            "message": f"Transcribing part {chunk.index + 1} of {total_chunks}…",
+                            "chunk_index": chunk.index,
+                            "total_chunks": total_chunks,
+                        }
+                    )
+                    future = pool.submit(
+                        stt.transcribe_chunk,
+                        chunk,
+                        language=payload.language,
+                        verbatim=payload.verbatim,
+                        keyterms=payload.keyterms,
+                    )
+                    while True:
+                        try:
+                            part_res = future.result(timeout=heartbeat_interval)
+                            break
+                        except concurrent.futures.TimeoutError:
+                            elapsed = round(time.monotonic() - started_at, 1)
+                            yield _sse_frame(
+                                {
+                                    "type": "heartbeat",
+                                    "stage": "transcribing",
+                                    "elapsed_seconds": elapsed,
+                                    "chunk_index": chunk.index,
+                                    "total_chunks": total_chunks,
+                                }
+                            )
+                    chunk_results.append(part_res)
+                    for seg in part_res.get("segments") or []:
+                        seg_text = str(seg.get("text", "")).strip()
+                        if not seg_text:
+                            continue
+                        shifted_start = max(prev_start_ms, chunk.offset_ms + max(0, int(seg.get("start_ms", 0))))
+                        shifted_end = max(
+                            shifted_start,
+                            chunk.offset_ms + max(0, int(seg.get("end_ms", seg.get("start_ms", 0)))),
+                        )
+                        prev_start_ms = shifted_start
+                        yield _sse_frame(
+                            {
+                                "type": "segment",
+                                "index": emitted_count,
+                                "segment": {
+                                    "start_ms": shifted_start,
+                                    "end_ms": shifted_end,
+                                    "text": seg_text,
+                                    "speaker": seg.get("speaker"),
+                                },
+                            }
+                        )
+                        emitted_count += 1
+
+            stitched = stitch_chunk_results(chunks, chunk_results)
+            stitched = _persist_if_item(stitched, source_kind="stt")
+            yield _sse_frame({"type": "done", **stitched})
+        except (FishSTTError, PaidFallbackNotApprovedError, UnsafeURLError) as exc:
+            _status, code, message = _map_stt_exception(exc)
             yield _sse_frame(
                 {
                     "type": "error",
-                    "code": exc.error_code,
-                    "message": exc.message,
+                    "code": code,
+                    "message": message,
                 }
             )
         except Exception:

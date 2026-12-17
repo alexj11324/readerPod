@@ -1,14 +1,14 @@
 /**
  * Edge Cost Budget, SKU Fail-Closed Admission & Discover #11 Zero-Background-AI Guard.
  *
- * Mirrors `backend/apps/core/provider_pricing_registry.json` and
- * `backend/apps/core/provider_governance.py` (ADR 0006, Issue #11, Issue #32).
+ * Imports `backend/apps/core/provider_pricing_registry.json` directly as the single
+ * source of truth (SSOT) so Edge Workers and Django (`provider_governance.py`) never drift.
  *
  * Non-negotiable invariants:
- * - Integer micro-USD accounting (`1 USD = 1_000_000 microusd`), currency = USD.
+ * - Exact integer micro-USD accounting (`1 USD = 1_000_000 microusd`), currency = USD.
  * - Unregistered SKU, missing price (`null`), expired promo without approval,
- *   unapproved SKU, kill-switch active, gateway bypass, retry storm, or budget
- *   exhaustion MUST fail closed before any outbound fetch.
+ *   unapproved SKU, kill-switch active, gateway bypass, retry storm, concurrency cap,
+ *   or budget exhaustion MUST fail closed before any outbound fetch.
  * - Discover V2 (#11): 420-700 daily raw candidate budget, `typesafe:jev-1.14.0` is
  *   the sole default paid model (budget-capped), ZERO background translation/summary/
  *   TTS/STT/embedding/paid-search pre-warming, save/open/scroll/refresh/sync trigger
@@ -16,6 +16,7 @@
  * - Zone B/C private cache keys MUST bind a non-empty `ownerUserId` (fail-closed).
  */
 
+import pricingRegistry from "../../backend/apps/core/provider_pricing_registry.json" with { type: "json" };
 import { sha256Hex } from "./r2-cache";
 
 export const MICROUSD_PER_USD = 1_000_000 as const;
@@ -70,7 +71,8 @@ export type EdgeBudgetRejectionReason =
   | "timeout_limit_exceeded"
   | "discover_policy_violation"
   | "implicit_ai_trigger_forbidden"
-  | "invalid_estimate";
+  | "invalid_estimate"
+  | "concurrency_limit_exceeded";
 
 export interface EdgeSkuPricingSpec {
   readonly skuId: string;
@@ -87,6 +89,7 @@ export interface EdgeSkuPricingSpec {
   readonly approvalStatus: EdgeApprovalStatus;
   readonly commercialTermsVerified: boolean;
   readonly gatewayRequired: boolean;
+  readonly maxConcurrency: number | null;
   readonly maxRetries: number;
   readonly timeoutSeconds: number;
   readonly maxInputUnits: number | null;
@@ -94,40 +97,117 @@ export interface EdgeSkuPricingSpec {
   readonly maxAudioSeconds: number | null;
 }
 
+const VALID_BILLING_TIERS: Readonly<Record<string, EdgeBillingTier>> = {
+  zero_unit_cost: "zero_unit_cost",
+  time_limited_free: "time_limited_free",
+  credit_covered: "credit_covered",
+  paid: "paid",
+  unknown: "unknown",
+};
+
+const VALID_BILLING_UNITS: Readonly<Record<string, EdgeBillingUnit>> = {
+  token_input: "token_input",
+  token_output: "token_output",
+  token_cached: "token_cached",
+  char: "char",
+  second: "second",
+  minute: "minute",
+  request: "request",
+  credit: "credit",
+  cpu_ms: "cpu_ms",
+  gb_s: "gb_s",
+  r2_class_a: "r2_class_a",
+  r2_class_b: "r2_class_b",
+  storage_gb_month: "storage_gb_month",
+};
+
+const VALID_APPROVAL_STATUSES: Readonly<Record<string, EdgeApprovalStatus>> = {
+  approved_free_first: "approved_free_first",
+  approved_capped_paid: "approved_capped_paid",
+  disabled_by_default: "disabled_by_default",
+  unapproved: "unapproved",
+};
+
+interface RawRegistrySkuEntry {
+  readonly sku_id: string;
+  readonly provider: string;
+  readonly model_id: string;
+  readonly capability: string;
+  readonly billing_tier: string;
+  readonly billing_unit: string;
+  readonly unit_scale: number;
+  readonly currency: string;
+  readonly unit_price_microusd: number | null;
+  readonly post_promo_unit_price_microusd: number | null;
+  readonly promo_expires_at: string | null;
+  readonly approval_status: string;
+  readonly commercial_terms_verified: boolean;
+  readonly gateway_required: boolean;
+  readonly limits: {
+    readonly max_concurrency?: number | null;
+    readonly max_retries: number;
+    readonly timeout_seconds: number;
+    readonly max_input_units: number | null;
+    readonly max_output_units: number | null;
+    readonly max_audio_seconds: number | null;
+  };
+}
+
+function buildEdgeSkuRegistry(): Readonly<Record<string, EdgeSkuPricingSpec>> {
+  const result: Record<string, EdgeSkuPricingSpec> = {};
+  const rawSkus: Readonly<Record<string, RawRegistrySkuEntry>> = pricingRegistry.skus;
+  for (const [skuId, raw] of Object.entries(rawSkus)) {
+    const billingTier = VALID_BILLING_TIERS[raw.billing_tier] ?? "unknown";
+    const billingUnit = VALID_BILLING_UNITS[raw.billing_unit];
+    const approvalStatus = VALID_APPROVAL_STATUSES[raw.approval_status] ?? "unapproved";
+    if (!billingUnit) {
+      throw new Error(`Invalid billing_unit '${raw.billing_unit}' for SKU '${skuId}' in SSOT registry.`);
+    }
+    result[skuId] = Object.freeze({
+      skuId: raw.sku_id,
+      provider: raw.provider,
+      modelId: raw.model_id,
+      capability: raw.capability,
+      billingTier,
+      billingUnit,
+      unitScale: raw.unit_scale,
+      currency: CURRENCY_USD,
+      unitPriceMicroUsd: raw.unit_price_microusd,
+      postPromoUnitPriceMicroUsd: raw.post_promo_unit_price_microusd,
+      promoExpiresAt: raw.promo_expires_at,
+      approvalStatus,
+      commercialTermsVerified: Boolean(raw.commercial_terms_verified),
+      gatewayRequired: Boolean(raw.gateway_required),
+      maxConcurrency: raw.limits.max_concurrency ?? null,
+      maxRetries: raw.limits.max_retries,
+      timeoutSeconds: raw.limits.timeout_seconds,
+      maxInputUnits: raw.limits.max_input_units,
+      maxOutputUnits: raw.limits.max_output_units,
+      maxAudioSeconds: raw.limits.max_audio_seconds,
+    });
+  }
+  return Object.freeze(result);
+}
+
 export const DISCOVER_CONTRACT = {
-  cadenceHours: 24,
-  dailyCandidateMin: 420,
-  dailyCandidateMax: 700,
-  soleDefaultPaidSku: "typesafe:jev-1.14.0",
-  zeroBackgroundAi: true,
+  cadenceHours: pricingRegistry.discover_contract.cadence_hours,
+  dailyCandidateMin: pricingRegistry.discover_contract.daily_candidate_min,
+  dailyCandidateMax: pricingRegistry.discover_contract.daily_candidate_max,
+  soleDefaultPaidSku: pricingRegistry.discover_contract.sole_default_paid_sku,
+  zeroBackgroundAi: pricingRegistry.discover_contract.zero_background_ai,
 } as const;
 
-export const DISCOVER_ALLOWED_SKUS: ReadonlySet<string> = new Set([
-  "direct_http:beautifulsoup",
-  "fxtwitter:public",
-  "firecrawl:local",
-  "cloudflare:browser_run",
-  "typesafe:jev-1.14.0",
-]);
+export const DISCOVER_ALLOWED_SKUS: ReadonlySet<string> = new Set(
+  pricingRegistry.discover_contract.allowed_skus
+);
 
-export const DISCOVER_PROHIBITED_CAPABILITIES: ReadonlySet<string> = new Set([
-  "translation",
-  "summary",
-  "tts",
-  "stt",
-  "embedding",
-  "paid_search",
-]);
+export const DISCOVER_PROHIBITED_CAPABILITIES: ReadonlySet<string> = new Set(
+  pricingRegistry.discover_contract.prohibited_background_capabilities
+);
 
-export const IMPLICIT_ZERO_AI_TRIGGERS: ReadonlySet<string> = new Set([
-  "save",
-  "open",
-  "scroll",
-  "refresh",
-  "sync",
-  "cron",
-  "queue_prewarm",
-]);
+export const IMPLICIT_ZERO_AI_TRIGGERS: ReadonlySet<string> = new Set(
+  pricingRegistry.discover_contract.implicit_zero_ai_triggers
+);
 
 export const EXPLICIT_USER_AI_TRIGGERS: ReadonlySet<string> = new Set([
   "user_tap_translate",
@@ -135,494 +215,11 @@ export const EXPLICIT_USER_AI_TRIGGERS: ReadonlySet<string> = new Set([
   "user_tap_summary",
   "user_tap_tts",
   "user_tap_stt",
+  "user_request_entity_resolve",
   "user_explicit_request",
 ]);
 
-export const EDGE_SKU_REGISTRY: Readonly<Record<string, EdgeSkuPricingSpec>> = {
-  "edge_tts:neural": {
-    skuId: "edge_tts:neural",
-    provider: "edge_tts",
-    modelId: "edge-neural",
-    capability: "tts",
-    billingTier: "zero_unit_cost",
-    billingUnit: "char",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 0,
-    promoExpiresAt: null,
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: false,
-    gatewayRequired: false,
-    maxRetries: 2,
-    timeoutSeconds: 25,
-    maxInputUnits: 50_000,
-    maxOutputUnits: null,
-    maxAudioSeconds: 3600,
-  },
-  "vercel_ai_gateway:fish-audio/s3-pro": {
-    skuId: "vercel_ai_gateway:fish-audio/s3-pro",
-    provider: "vercel_ai_gateway",
-    modelId: "fish-audio/s3-pro",
-    capability: "tts",
-    billingTier: "time_limited_free",
-    billingUnit: "char",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 15_000_000,
-    promoExpiresAt: "2027-01-01T08:00:00Z",
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 50_000,
-    maxOutputUnits: null,
-    maxAudioSeconds: 3600,
-  },
-  "fish_audio:s3-pro-free": {
-    skuId: "fish_audio:s3-pro-free",
-    provider: "fish_audio",
-    modelId: "s3-pro-free",
-    capability: "tts",
-    billingTier: "time_limited_free",
-    billingUnit: "char",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 15_000_000,
-    promoExpiresAt: "2027-01-01T08:00:00Z",
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 30,
-    maxInputUnits: 50_000,
-    maxOutputUnits: null,
-    maxAudioSeconds: 3600,
-  },
-  "xiaomi_mimo:mimo-v2.6-tts": {
-    skuId: "xiaomi_mimo:mimo-v2.6-tts",
-    provider: "xiaomi_mimo",
-    modelId: "mimo-v2.6-tts",
-    capability: "tts",
-    billingTier: "unknown",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "unapproved",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 30,
-    maxInputUnits: 50_000,
-    maxOutputUnits: null,
-    maxAudioSeconds: 3600,
-  },
-  "vercel_ai_gateway:fish-audio/transcribe-2-pro": {
-    skuId: "vercel_ai_gateway:fish-audio/transcribe-2-pro",
-    provider: "vercel_ai_gateway",
-    modelId: "fish-audio/transcribe-2-pro",
-    capability: "stt",
-    billingTier: "time_limited_free",
-    billingUnit: "second",
-    unitScale: 3600,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 160_000,
-    promoExpiresAt: "2027-01-01T08:00:00Z",
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 120,
-    maxInputUnits: 7200,
-    maxOutputUnits: null,
-    maxAudioSeconds: 7200,
-  },
-  "fish_audio:transcribe-2-pro": {
-    skuId: "fish_audio:transcribe-2-pro",
-    provider: "fish_audio",
-    modelId: "transcribe-2-pro",
-    capability: "stt",
-    billingTier: "paid",
-    billingUnit: "second",
-    unitScale: 3600,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 60_000,
-    postPromoUnitPriceMicroUsd: 160_000,
-    promoExpiresAt: "2027-01-01T08:00:00Z",
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 120,
-    maxInputUnits: 7200,
-    maxOutputUnits: null,
-    maxAudioSeconds: 7200,
-  },
-  "cloudflare_workers_ai:whisper-large-v3-turbo": {
-    skuId: "cloudflare_workers_ai:whisper-large-v3-turbo",
-    provider: "cloudflare_workers_ai",
-    modelId: "@cf/openai/whisper-large-v3-turbo",
-    capability: "stt",
-    billingTier: "credit_covered",
-    billingUnit: "minute",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 500,
-    postPromoUnitPriceMicroUsd: 500,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 60,
-    maxInputUnits: 120,
-    maxOutputUnits: null,
-    maxAudioSeconds: 7200,
-  },
-  "google_vertex_ai:gemini-3.8-flash": {
-    skuId: "google_vertex_ai:gemini-3.8-flash",
-    provider: "google_vertex_ai",
-    modelId: "gemini-3.8-flash",
-    capability: "translation",
-    billingTier: "credit_covered",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 150_000,
-    postPromoUnitPriceMicroUsd: 150_000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "google_vertex_ai:gemini-3.8-flash:output": {
-    skuId: "google_vertex_ai:gemini-3.8-flash:output",
-    provider: "google_vertex_ai",
-    modelId: "gemini-3.8-flash",
-    capability: "translation",
-    billingTier: "credit_covered",
-    billingUnit: "token_output",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 600_000,
-    postPromoUnitPriceMicroUsd: 600_000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "google_vertex_ai:gemini-3.8-flash:cached": {
-    skuId: "google_vertex_ai:gemini-3.8-flash:cached",
-    provider: "google_vertex_ai",
-    modelId: "gemini-3.8-flash",
-    capability: "translation",
-    billingTier: "unknown",
-    billingUnit: "token_cached",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "unapproved",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "google_vertex_ai:gemini-3.8-flash-batch": {
-    skuId: "google_vertex_ai:gemini-3.8-flash-batch",
-    provider: "google_vertex_ai",
-    modelId: "gemini-3.8-flash-batch",
-    capability: "translation",
-    billingTier: "credit_covered",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 75_000,
-    postPromoUnitPriceMicroUsd: 75_000,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 120,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "cloudflare_ai_gateway:gemini-2.5-flash": {
-    skuId: "cloudflare_ai_gateway:gemini-2.5-flash",
-    provider: "cloudflare_ai_gateway",
-    modelId: "google-ai-studio/gemini-2.5-flash",
-    capability: "folio",
-    billingTier: "credit_covered",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 150_000,
-    postPromoUnitPriceMicroUsd: 150_000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "cloudflare_ai_gateway:gemini-2.5-flash:output": {
-    skuId: "cloudflare_ai_gateway:gemini-2.5-flash:output",
-    provider: "cloudflare_ai_gateway",
-    modelId: "google-ai-studio/gemini-2.5-flash",
-    capability: "folio",
-    billingTier: "credit_covered",
-    billingUnit: "token_output",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 600_000,
-    postPromoUnitPriceMicroUsd: 600_000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 45,
-    maxInputUnits: 200_000,
-    maxOutputUnits: 16_384,
-    maxAudioSeconds: null,
-  },
-  "direct_http:beautifulsoup": {
-    skuId: "direct_http:beautifulsoup",
-    provider: "direct_http",
-    modelId: "beautifulsoup-semantic",
-    capability: "extraction",
-    billingTier: "zero_unit_cost",
-    billingUnit: "request",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 0,
-    promoExpiresAt: null,
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: true,
-    gatewayRequired: false,
-    maxRetries: 2,
-    timeoutSeconds: 15,
-    maxInputUnits: 100,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "firecrawl:cloud": {
-    skuId: "firecrawl:cloud",
-    provider: "firecrawl",
-    modelId: "firecrawl-v1-scrape",
-    capability: "extraction",
-    billingTier: "credit_covered",
-    billingUnit: "credit",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 1000,
-    postPromoUnitPriceMicroUsd: 1000,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: true,
-    gatewayRequired: true,
-    maxRetries: 1,
-    timeoutSeconds: 30,
-    maxInputUnits: 10,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "firecrawl:local": {
-    skuId: "firecrawl:local",
-    provider: "firecrawl_local",
-    modelId: "firecrawl-local-container",
-    capability: "extraction",
-    billingTier: "zero_unit_cost",
-    billingUnit: "request",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 0,
-    promoExpiresAt: null,
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: false,
-    gatewayRequired: false,
-    maxRetries: 1,
-    timeoutSeconds: 20,
-    maxInputUnits: 20,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "cloudflare:browser_run": {
-    skuId: "cloudflare:browser_run",
-    provider: "cloudflare_browser_run",
-    modelId: "cf-browser-run",
-    capability: "extraction",
-    billingTier: "credit_covered",
-    billingUnit: "minute",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 2000,
-    postPromoUnitPriceMicroUsd: 2000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: true,
-    gatewayRequired: false,
-    maxRetries: 1,
-    timeoutSeconds: 15,
-    maxInputUnits: 5,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "fxtwitter:public": {
-    skuId: "fxtwitter:public",
-    provider: "fxtwitter",
-    modelId: "api.fxtwitter.com",
-    capability: "extraction",
-    billingTier: "zero_unit_cost",
-    billingUnit: "request",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 0,
-    postPromoUnitPriceMicroUsd: 0,
-    promoExpiresAt: null,
-    approvalStatus: "approved_free_first",
-    commercialTermsVerified: false,
-    gatewayRequired: false,
-    maxRetries: 1,
-    timeoutSeconds: 12,
-    maxInputUnits: 50,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "typesafe:jev-1.14.0": {
-    skuId: "typesafe:jev-1.14.0",
-    provider: "typesafe",
-    modelId: "jev-1.14.0",
-    capability: "decision",
-    billingTier: "paid",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: 42_000,
-    postPromoUnitPriceMicroUsd: 42_000,
-    promoExpiresAt: null,
-    approvalStatus: "approved_capped_paid",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 2,
-    timeoutSeconds: 15,
-    maxInputUnits: 64_000,
-    maxOutputUnits: 0,
-    maxAudioSeconds: null,
-  },
-  "google_ai_studio:gemini-decision-1": {
-    skuId: "google_ai_studio:gemini-decision-1",
-    provider: "google_ai_studio",
-    modelId: "gemini-decision-1",
-    capability: "classification",
-    billingTier: "unknown",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 1,
-    timeoutSeconds: 10,
-    maxInputUnits: 4_000,
-    maxOutputUnits: 512,
-    maxAudioSeconds: null,
-  },
-  "exa:search": {
-    skuId: "exa:search",
-    provider: "exa",
-    modelId: "exa-search-contents",
-    capability: "search",
-    billingTier: "unknown",
-    billingUnit: "request",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: false,
-    gatewayRequired: false,
-    maxRetries: 0,
-    timeoutSeconds: 12,
-    maxInputUnits: 10,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "apify:actor": {
-    skuId: "apify:actor",
-    provider: "apify",
-    modelId: "apify-website-crawler-and-search",
-    capability: "extraction",
-    billingTier: "unknown",
-    billingUnit: "credit",
-    unitScale: 1,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: false,
-    gatewayRequired: false,
-    maxRetries: 0,
-    timeoutSeconds: 25,
-    maxInputUnits: 10,
-    maxOutputUnits: null,
-    maxAudioSeconds: null,
-  },
-  "google_vertex_ai:gemini-embedding-001": {
-    skuId: "google_vertex_ai:gemini-embedding-001",
-    provider: "google_vertex_ai",
-    modelId: "gemini-embedding-001",
-    capability: "embedding",
-    billingTier: "unknown",
-    billingUnit: "token_input",
-    unitScale: 1_000_000,
-    currency: CURRENCY_USD,
-    unitPriceMicroUsd: null,
-    postPromoUnitPriceMicroUsd: null,
-    promoExpiresAt: null,
-    approvalStatus: "disabled_by_default",
-    commercialTermsVerified: false,
-    gatewayRequired: true,
-    maxRetries: 1,
-    timeoutSeconds: 30,
-    maxInputUnits: 32_000,
-    maxOutputUnits: 0,
-    maxAudioSeconds: null,
-  },
-};
+export const EDGE_SKU_REGISTRY: Readonly<Record<string, EdgeSkuPricingSpec>> = buildEdgeSkuRegistry();
 
 export class EdgeBudgetAdmissionError extends Error {
   readonly reason: EdgeBudgetRejectionReason;
@@ -702,7 +299,8 @@ export function estimateEdgeCostMicroUsd(
   if (unitPrice === null) return null;
   if (units === 0 || unitPrice === 0) return 0;
   const scale = Math.max(1, spec.unitScale);
-  return Math.ceil((units * unitPrice) / scale);
+  // Exact integer ceiling via BigInt (matches Python `(units * price + scale - 1) // scale`, zero FP drift)
+  return Number((BigInt(units) * BigInt(unitPrice) + BigInt(scale) - 1n) / BigInt(scale));
 }
 
 export function isCloudflareGatewayEndpoint(url: string): boolean {
@@ -881,6 +479,7 @@ export interface EdgeBudgetLimits {
   maxAudioSeconds?: number;
   maxRetries?: number;
   maxTimeoutSeconds?: number;
+  maxConcurrency?: number;
   creditOffsetPoolMicroUsd?: number;
 }
 
@@ -902,6 +501,7 @@ export interface EdgeBudgetReserveRequest {
   retryCount?: number;
   timeoutSeconds?: number;
   cacheHit?: boolean;
+  killSwitchActive?: boolean;
   limits?: EdgeBudgetLimits;
   idempotencyKey?: string;
   traceId?: string;
@@ -962,19 +562,57 @@ export interface EdgeBudgetReconcileRequest {
   nowMs?: number;
 }
 
-interface ReservationState {
-  reservation: EdgeBudgetReservation;
-  reconciled: EdgeBudgetAuditRecord | null;
+const DEFAULT_MAX_AUDIT_RECORDS = 2_000;
+const DEFAULT_MAX_SETTLED_CACHE = 2_000;
+const DEFAULT_MAX_BUCKET_ENTRIES = 1_024;
+
+function putLru<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function touchLru<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const existing = map.get(key);
+  if (existing !== undefined) {
+    map.delete(key);
+    map.set(key, existing);
+  }
+  return existing;
 }
 
 export class EdgeBudgetAdmissionGuard {
   private readonly registry: Readonly<Record<string, EdgeSkuPricingSpec>>;
   private readonly defaultLimits: EdgeBudgetLimits;
+  private readonly maxAuditRecords: number;
+  private readonly maxSettledCache: number;
+  private readonly maxBucketEntries: number;
   private readonly killSwitches = new Set<string>();
-  private readonly reservations = new Map<string, ReservationState>();
-  private readonly byIdempotencyKey = new Map<string, string>();
+
+  // Bounded O(1) stores: active inflight vs settled LRU vs bounded audit trail
+  private readonly activeReservations = new Map<string, EdgeBudgetReservation>();
+  private readonly settledReservations = new Map<string, EdgeBudgetAuditRecord>();
+  private readonly byIdempotencyKey = new Map<string, EdgeBudgetReservation>();
   private readonly auditTrail: EdgeBudgetAuditRecord[] = [];
 
+  // O(1) inflight counters (decremented & pruned immediately on reconcile)
+  private readonly inflightSkuConcurrency = new Map<string, number>();
+  private readonly inflightUserDay = new Map<string, number>();
+  private readonly inflightUserMonth = new Map<string, number>();
+  private readonly inflightGlobalDay = new Map<string, number>();
+  private readonly inflightGlobalMonth = new Map<string, number>();
+  private readonly inflightProviderMonth = new Map<string, number>();
+  private inflightGrossTotal = 0;
+  private inflightCreditOffsetTotal = 0;
+  private inflightNetTotal = 0;
+
+  // Bounded settled buckets
   private readonly settledUserDay = new Map<string, number>();
   private readonly settledUserMonth = new Map<string, number>();
   private readonly settledGlobalDay = new Map<string, number>();
@@ -988,12 +626,43 @@ export class EdgeBudgetAdmissionGuard {
     registry?: Readonly<Record<string, EdgeSkuPricingSpec>>;
     defaultLimits?: EdgeBudgetLimits;
     killSwitchEnvValue?: string;
+    maxAuditRecords?: number;
+    maxSettledCache?: number;
+    maxBucketEntries?: number;
   }) {
     this.registry = options?.registry ?? EDGE_SKU_REGISTRY;
     this.defaultLimits = options?.defaultLimits ?? {};
+    this.maxAuditRecords = Math.max(1, Math.trunc(options?.maxAuditRecords ?? DEFAULT_MAX_AUDIT_RECORDS));
+    this.maxSettledCache = Math.max(1, Math.trunc(options?.maxSettledCache ?? DEFAULT_MAX_SETTLED_CACHE));
+    this.maxBucketEntries = Math.max(16, Math.trunc(options?.maxBucketEntries ?? DEFAULT_MAX_BUCKET_ENTRIES));
     if ((options?.killSwitchEnvValue || "").trim().toLowerCase() === "true") {
       this.killSwitches.add("global");
     }
+  }
+
+  reset(): void {
+    this.killSwitches.clear();
+    this.activeReservations.clear();
+    this.settledReservations.clear();
+    this.byIdempotencyKey.clear();
+    this.auditTrail.length = 0;
+    this.inflightSkuConcurrency.clear();
+    this.inflightUserDay.clear();
+    this.inflightUserMonth.clear();
+    this.inflightGlobalDay.clear();
+    this.inflightGlobalMonth.clear();
+    this.inflightProviderMonth.clear();
+    this.inflightGrossTotal = 0;
+    this.inflightCreditOffsetTotal = 0;
+    this.inflightNetTotal = 0;
+    this.settledUserDay.clear();
+    this.settledUserMonth.clear();
+    this.settledGlobalDay.clear();
+    this.settledGlobalMonth.clear();
+    this.settledProviderMonth.clear();
+    this.grossSettledTotal = 0;
+    this.creditOffsetSettledTotal = 0;
+    this.netSettledTotal = 0;
   }
 
   setKillSwitch(scope: string = "global", active: boolean = true): void {
@@ -1005,12 +674,78 @@ export class EdgeBudgetAdmissionGuard {
     }
   }
 
-  private isKillSwitchActive(skuId: string, provider: string): boolean {
+  private isKillSwitchActive(skuId: string, provider: string, reqKillSwitch?: boolean): boolean {
     return (
+      reqKillSwitch === true ||
       this.killSwitches.has("global") ||
       this.killSwitches.has(skuId) ||
       this.killSwitches.has(provider)
     );
+  }
+
+  private addInflight(r: EdgeBudgetReservation): void {
+    this.inflightSkuConcurrency.set(r.skuId, (this.inflightSkuConcurrency.get(r.skuId) ?? 0) + 1);
+    if (r.reservedGrossMicroUsd > 0) {
+      const userDayKey = `${r.userId}|${r.dayBucket}`;
+      const userMonthKey = `${r.userId}|${r.monthBucket}`;
+      const providerMonthKey = `${r.provider}|${r.monthBucket}`;
+      this.inflightUserDay.set(userDayKey, (this.inflightUserDay.get(userDayKey) ?? 0) + r.reservedGrossMicroUsd);
+      this.inflightUserMonth.set(
+        userMonthKey,
+        (this.inflightUserMonth.get(userMonthKey) ?? 0) + r.reservedGrossMicroUsd
+      );
+      this.inflightGlobalDay.set(
+        r.dayBucket,
+        (this.inflightGlobalDay.get(r.dayBucket) ?? 0) + r.reservedGrossMicroUsd
+      );
+      this.inflightGlobalMonth.set(
+        r.monthBucket,
+        (this.inflightGlobalMonth.get(r.monthBucket) ?? 0) + r.reservedGrossMicroUsd
+      );
+      this.inflightProviderMonth.set(
+        providerMonthKey,
+        (this.inflightProviderMonth.get(providerMonthKey) ?? 0) + r.reservedGrossMicroUsd
+      );
+    }
+    this.inflightGrossTotal += r.reservedGrossMicroUsd;
+    this.inflightCreditOffsetTotal += r.reservedCreditOffsetMicroUsd;
+    this.inflightNetTotal += r.reservedNetMicroUsd;
+  }
+
+  private releaseInflight(r: EdgeBudgetReservation): void {
+    const remConc = (this.inflightSkuConcurrency.get(r.skuId) ?? 0) - 1;
+    if (remConc <= 0) {
+      this.inflightSkuConcurrency.delete(r.skuId);
+    } else {
+      this.inflightSkuConcurrency.set(r.skuId, remConc);
+    }
+    if (r.reservedGrossMicroUsd > 0) {
+      const updates: Array<[Map<string, number>, string]> = [
+        [this.inflightUserDay, `${r.userId}|${r.dayBucket}`],
+        [this.inflightUserMonth, `${r.userId}|${r.monthBucket}`],
+        [this.inflightGlobalDay, r.dayBucket],
+        [this.inflightGlobalMonth, r.monthBucket],
+        [this.inflightProviderMonth, `${r.provider}|${r.monthBucket}`],
+      ];
+      for (const [map, key] of updates) {
+        const remaining = (map.get(key) ?? 0) - r.reservedGrossMicroUsd;
+        if (remaining <= 0) {
+          map.delete(key);
+        } else {
+          map.set(key, remaining);
+        }
+      }
+    }
+    this.inflightGrossTotal = Math.max(0, this.inflightGrossTotal - r.reservedGrossMicroUsd);
+    this.inflightCreditOffsetTotal = Math.max(
+      0,
+      this.inflightCreditOffsetTotal - r.reservedCreditOffsetMicroUsd
+    );
+    this.inflightNetTotal = Math.max(0, this.inflightNetTotal - r.reservedNetMicroUsd);
+  }
+
+  private addSettledBucket(map: Map<string, number>, key: string, delta: number): void {
+    putLru(map, key, (map.get(key) ?? 0) + delta, this.maxBucketEntries);
   }
 
   private appendAudit(entry: Omit<EdgeBudgetAuditRecord, "auditId">): EdgeBudgetAuditRecord {
@@ -1019,6 +754,9 @@ export class EdgeBudgetAdmissionGuard {
       ...entry,
     };
     this.auditTrail.push(record);
+    if (this.auditTrail.length > this.maxAuditRecords) {
+      this.auditTrail.splice(0, this.auditTrail.length - this.maxAuditRecords);
+    }
     return record;
   }
 
@@ -1058,30 +796,15 @@ export class EdgeBudgetAdmissionGuard {
     });
   }
 
-  private inflightTotals(userId: string, provider: string, dayBucket: string, monthBucket: string) {
-    let userDay = 0;
-    let userMonth = 0;
-    let globalDay = 0;
-    let globalMonth = 0;
-    let providerMonth = 0;
-    let creditOffset = 0;
-
-    for (const state of this.reservations.values()) {
-      if (state.reconciled !== null) continue;
-      const r = state.reservation;
-      if (r.dayBucket === dayBucket) {
-        globalDay += r.reservedGrossMicroUsd;
-        if (r.userId === userId) userDay += r.reservedGrossMicroUsd;
-      }
-      if (r.monthBucket === monthBucket) {
-        globalMonth += r.reservedGrossMicroUsd;
-        if (r.userId === userId) userMonth += r.reservedGrossMicroUsd;
-        if (r.provider === provider) providerMonth += r.reservedGrossMicroUsd;
-      }
-      creditOffset += r.reservedCreditOffsetMicroUsd;
+  getActiveConcurrency(skuId?: string): number {
+    if (skuId !== undefined) {
+      return this.inflightSkuConcurrency.get(skuId) ?? 0;
     }
+    return this.activeReservations.size;
+  }
 
-    return { userDay, userMonth, globalDay, globalMonth, providerMonth, creditOffset };
+  getInflightProviderMicroUsd(provider: string, monthBucket: string): number {
+    return this.inflightProviderMonth.get(`${provider}|${monthBucket}`) ?? 0;
   }
 
   reserve(req: EdgeBudgetReserveRequest): EdgeBudgetReservation {
@@ -1093,12 +816,25 @@ export class EdgeBudgetAdmissionGuard {
     const traceId = req.traceId || `trc_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const limits: EdgeBudgetLimits = { ...this.defaultLimits, ...(req.limits ?? {}) };
 
+    // Idempotent reuse:
+    // - Active in-flight duplicate -> return existing active reservation (no double-reserve).
+    // - Settled non-refunded (reconciled / retained / cache_hit) -> return settled reservation (no double-charge).
+    // - Refunded (retry after 429/timeout/error) or evicted from settled LRU -> re-admit & re-reserve cleanly.
     if (req.idempotencyKey) {
       const idemKey = `${userId}|${req.skuId}|${req.idempotencyKey}`;
-      const existingId = this.byIdempotencyKey.get(idemKey);
-      if (existingId) {
-        const existing = this.reservations.get(existingId);
-        if (existing) return existing.reservation;
+      const existing = this.byIdempotencyKey.get(idemKey);
+      if (existing) {
+        if (this.activeReservations.has(existing.reservationId)) {
+          touchLru(this.byIdempotencyKey, idemKey);
+          return existing;
+        }
+        const settled = this.settledReservations.get(existing.reservationId);
+        if (settled && settled.outcome !== "refunded") {
+          touchLru(this.byIdempotencyKey, idemKey);
+          touchLru(this.settledReservations, existing.reservationId);
+          return existing;
+        }
+        this.byIdempotencyKey.delete(idemKey);
       }
     }
 
@@ -1117,20 +853,7 @@ export class EdgeBudgetAdmissionGuard {
       });
     }
 
-    if (this.isKillSwitchActive(req.skuId, spec.provider)) {
-      this.reject({
-        message: `Edge cost kill-switch active for '${req.skuId}' (provider=${spec.provider}).`,
-        reason: "kill_switch_active",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 503,
-        nowIso,
-      });
-    }
-
+    // Authorized cache hits incur 0 outbound calls and 0 spend (never blocked by kill-switch/budget)
     if (req.cacheHit) {
       const resId = `res_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const reservation: EdgeBudgetReservation = {
@@ -1166,11 +889,25 @@ export class EdgeBudgetAdmissionGuard {
         reason: "authorized_cache_hit",
         recordedAtIso: nowIso,
       });
-      this.reservations.set(resId, { reservation, reconciled: audit });
+      putLru(this.settledReservations, resId, audit, this.maxSettledCache);
       if (req.idempotencyKey) {
-        this.byIdempotencyKey.set(`${userId}|${req.skuId}|${req.idempotencyKey}`, resId);
+        putLru(this.byIdempotencyKey, `${userId}|${req.skuId}|${req.idempotencyKey}`, reservation, this.maxSettledCache);
       }
       return reservation;
+    }
+
+    if (this.isKillSwitchActive(req.skuId, spec.provider, req.killSwitchActive)) {
+      this.reject({
+        message: `Edge cost kill-switch active for '${req.skuId}' (provider=${spec.provider}).`,
+        reason: "kill_switch_active",
+        skuId: req.skuId,
+        provider: spec.provider,
+        action: req.action,
+        userId,
+        traceId,
+        httpStatus: 503,
+        nowIso,
+      });
     }
 
     if (req.context === "discover") {
@@ -1285,6 +1022,20 @@ export class EdgeBudgetAdmissionGuard {
     }
 
     const estimatedUnits = req.estimatedUnits ?? 1;
+    if (!Number.isInteger(estimatedUnits) || estimatedUnits < 0) {
+      this.reject({
+        message: `Invalid estimatedUnits=${String(estimatedUnits)} for '${req.skuId}'.`,
+        reason: "invalid_estimate",
+        skuId: req.skuId,
+        provider: spec.provider,
+        action: req.action,
+        userId,
+        traceId,
+        httpStatus: 400,
+        nowIso,
+      });
+    }
+
     const effectiveInputUnits = req.inputUnits ?? estimatedUnits;
     const maxInput = limits.maxInputUnits ?? spec.maxInputUnits;
     if (maxInput !== null && maxInput !== undefined && effectiveInputUnits > maxInput) {
@@ -1418,107 +1169,141 @@ export class EdgeBudgetAdmissionGuard {
       reservedGross = Math.max(computedMicroUsd, req.estimatedGrossMicroUsd);
     }
 
-    const inflight = this.inflightTotals(userId, spec.provider, dayBucket, monthBucket);
-
-    if (limits.perActionMicroUsd !== undefined && reservedGross > limits.perActionMicroUsd) {
-      this.reject({
-        message: `Reserved ${reservedGross} microUSD exceeds perActionMicroUsd=${limits.perActionMicroUsd}.`,
-        reason: "action_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
-    }
-
     const userDayKey = `${userId}|${dayBucket}`;
-    const userDayTotal = (this.settledUserDay.get(userDayKey) ?? 0) + inflight.userDay + reservedGross;
-    if (limits.perUserDailyMicroUsd !== undefined && userDayTotal > limits.perUserDailyMicroUsd) {
-      this.reject({
-        message: `User daily spend ${userDayTotal} microUSD exceeds cap ${limits.perUserDailyMicroUsd}.`,
-        reason: "user_daily_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
-    }
-
     const userMonthKey = `${userId}|${monthBucket}`;
-    const userMonthTotal =
-      (this.settledUserMonth.get(userMonthKey) ?? 0) + inflight.userMonth + reservedGross;
-    if (
-      limits.perUserMonthlyMicroUsd !== undefined &&
-      userMonthTotal > limits.perUserMonthlyMicroUsd
-    ) {
-      this.reject({
-        message: `User monthly spend ${userMonthTotal} microUSD exceeds cap ${limits.perUserMonthlyMicroUsd}.`,
-        reason: "user_monthly_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
-    }
-
-    const globalDayTotal = (this.settledGlobalDay.get(dayBucket) ?? 0) + inflight.globalDay + reservedGross;
-    if (limits.globalDailyMicroUsd !== undefined && globalDayTotal > limits.globalDailyMicroUsd) {
-      this.reject({
-        message: `Global daily spend ${globalDayTotal} microUSD exceeds cap ${limits.globalDailyMicroUsd}.`,
-        reason: "global_daily_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
-    }
-
-    const globalMonthTotal =
-      (this.settledGlobalMonth.get(monthBucket) ?? 0) + inflight.globalMonth + reservedGross;
-    if (limits.globalMonthlyMicroUsd !== undefined && globalMonthTotal > limits.globalMonthlyMicroUsd) {
-      this.reject({
-        message: `Global monthly spend ${globalMonthTotal} microUSD exceeds cap ${limits.globalMonthlyMicroUsd}.`,
-        reason: "global_monthly_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
-    }
-
     const providerMonthKey = `${spec.provider}|${monthBucket}`;
-    const providerMonthTotal =
-      (this.settledProviderMonth.get(providerMonthKey) ?? 0) + inflight.providerMonth + reservedGross;
-    if (
-      limits.perProviderMonthlyMicroUsd !== undefined &&
-      providerMonthTotal > limits.perProviderMonthlyMicroUsd
-    ) {
-      this.reject({
-        message: `Provider '${spec.provider}' monthly spend ${providerMonthTotal} microUSD exceeds cap ${limits.perProviderMonthlyMicroUsd}.`,
-        reason: "provider_monthly_budget_exceeded",
-        skuId: req.skuId,
-        provider: spec.provider,
-        action: req.action,
-        userId,
-        traceId,
-        httpStatus: 429,
-        nowIso,
-      });
+
+    if (reservedGross > 0) {
+      if (limits.perActionMicroUsd !== undefined && reservedGross > limits.perActionMicroUsd) {
+        this.reject({
+          message: `Reserved ${reservedGross} microUSD exceeds perActionMicroUsd=${limits.perActionMicroUsd}.`,
+          reason: "action_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+
+      const userDayTotal =
+        (this.settledUserDay.get(userDayKey) ?? 0) +
+        (this.inflightUserDay.get(userDayKey) ?? 0) +
+        reservedGross;
+      if (limits.perUserDailyMicroUsd !== undefined && userDayTotal > limits.perUserDailyMicroUsd) {
+        this.reject({
+          message: `User daily spend ${userDayTotal} microUSD exceeds cap ${limits.perUserDailyMicroUsd}.`,
+          reason: "user_daily_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+
+      const userMonthTotal =
+        (this.settledUserMonth.get(userMonthKey) ?? 0) +
+        (this.inflightUserMonth.get(userMonthKey) ?? 0) +
+        reservedGross;
+      if (
+        limits.perUserMonthlyMicroUsd !== undefined &&
+        userMonthTotal > limits.perUserMonthlyMicroUsd
+      ) {
+        this.reject({
+          message: `User monthly spend ${userMonthTotal} microUSD exceeds cap ${limits.perUserMonthlyMicroUsd}.`,
+          reason: "user_monthly_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+
+      const globalDayTotal =
+        (this.settledGlobalDay.get(dayBucket) ?? 0) +
+        (this.inflightGlobalDay.get(dayBucket) ?? 0) +
+        reservedGross;
+      if (limits.globalDailyMicroUsd !== undefined && globalDayTotal > limits.globalDailyMicroUsd) {
+        this.reject({
+          message: `Global daily spend ${globalDayTotal} microUSD exceeds cap ${limits.globalDailyMicroUsd}.`,
+          reason: "global_daily_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+
+      const globalMonthTotal =
+        (this.settledGlobalMonth.get(monthBucket) ?? 0) +
+        (this.inflightGlobalMonth.get(monthBucket) ?? 0) +
+        reservedGross;
+      if (
+        limits.globalMonthlyMicroUsd !== undefined &&
+        globalMonthTotal > limits.globalMonthlyMicroUsd
+      ) {
+        this.reject({
+          message: `Global monthly spend ${globalMonthTotal} microUSD exceeds cap ${limits.globalMonthlyMicroUsd}.`,
+          reason: "global_monthly_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+
+      const providerMonthTotal =
+        (this.settledProviderMonth.get(providerMonthKey) ?? 0) +
+        (this.inflightProviderMonth.get(providerMonthKey) ?? 0) +
+        reservedGross;
+      if (
+        limits.perProviderMonthlyMicroUsd !== undefined &&
+        providerMonthTotal > limits.perProviderMonthlyMicroUsd
+      ) {
+        this.reject({
+          message: `Provider '${spec.provider}' monthly spend ${providerMonthTotal} microUSD exceeds cap ${limits.perProviderMonthlyMicroUsd}.`,
+          reason: "provider_monthly_budget_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
+    }
+
+    const effMaxConcurrency = limits.maxConcurrency ?? spec.maxConcurrency;
+    if (effMaxConcurrency !== null && effMaxConcurrency !== undefined) {
+      const activeForSku = this.inflightSkuConcurrency.get(req.skuId) ?? 0;
+      if (effMaxConcurrency <= 0 || activeForSku >= effMaxConcurrency) {
+        this.reject({
+          message: `Active concurrency ${activeForSku} reached maxConcurrency=${effMaxConcurrency} for '${req.skuId}'.`,
+          reason: "concurrency_limit_exceeded",
+          skuId: req.skuId,
+          provider: spec.provider,
+          action: req.action,
+          userId,
+          traceId,
+          httpStatus: 429,
+          nowIso,
+        });
+      }
     }
 
     let creditOffset = 0;
@@ -1526,7 +1311,7 @@ export class EdgeBudgetAdmissionGuard {
     if (tier === "credit_covered" && creditPool > 0) {
       const remainingCredit = Math.max(
         0,
-        creditPool - this.creditOffsetSettledTotal - inflight.creditOffset
+        creditPool - this.creditOffsetSettledTotal - this.inflightCreditOffsetTotal
       );
       creditOffset = Math.min(reservedGross, remainingCredit);
     }
@@ -1549,9 +1334,10 @@ export class EdgeBudgetAdmissionGuard {
       cacheHit: false,
       createdAtMs: nowMs,
     };
-    this.reservations.set(resId, { reservation, reconciled: null });
+    this.activeReservations.set(resId, reservation);
+    this.addInflight(reservation);
     if (req.idempotencyKey) {
-      this.byIdempotencyKey.set(`${userId}|${req.skuId}|${req.idempotencyKey}`, resId);
+      putLru(this.byIdempotencyKey, `${userId}|${req.skuId}|${req.idempotencyKey}`, reservation, this.maxSettledCache);
     }
 
     this.appendAudit({
@@ -1578,15 +1364,16 @@ export class EdgeBudgetAdmissionGuard {
     reservationId: string,
     options: EdgeBudgetReconcileRequest = {}
   ): EdgeBudgetAuditRecord {
-    const state = this.reservations.get(reservationId);
-    if (!state) {
-      throw new Error(`Unknown Edge budget reservation '${reservationId}'.`);
-    }
-    if (state.reconciled !== null) {
-      return state.reconciled;
+    const existingSettled = touchLru(this.settledReservations, reservationId);
+    if (existingSettled !== undefined) {
+      return existingSettled;
     }
 
-    const r = state.reservation;
+    const r = this.activeReservations.get(reservationId);
+    if (!r) {
+      throw new Error(`Unknown Edge budget reservation '${reservationId}'.`);
+    }
+
     const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
     const succeeded = options.succeeded ?? true;
     const cancelled = options.cancelled ?? false;
@@ -1597,6 +1384,7 @@ export class EdgeBudgetAdmissionGuard {
     let isEstimated = false;
     let reason = options.reason || "";
 
+    // Validate inputs BEFORE mutating active reservation or inflight counters (exception-safe)
     if (cacheHit) {
       outcome = "cache_hit_zero_bill";
       settledGross = 0;
@@ -1616,6 +1404,9 @@ export class EdgeBudgetAdmissionGuard {
       settledGross = options.actualGrossMicroUsd;
       reason = reason || "reconciled_actual_microusd";
     } else if (options.actualUnits != null) {
+      if (!Number.isInteger(options.actualUnits) || options.actualUnits < 0) {
+        throw new Error("actualUnits must be a non-negative integer.");
+      }
       const computed = estimateEdgeCostMicroUsd(
         r.skuId,
         options.actualUnits,
@@ -1639,30 +1430,19 @@ export class EdgeBudgetAdmissionGuard {
       reason = reason || "retained_conservative_estimate_unknown_actual";
     }
 
+    // Commit state transition atomically only after validation succeeded
+    this.activeReservations.delete(reservationId);
+    this.releaseInflight(r);
+
     const settledCredit = Math.min(settledGross, r.reservedCreditOffsetMicroUsd);
     const settledNet = settledGross - settledCredit;
 
     if (settledGross > 0) {
-      const userDayKey = `${r.userId}|${r.dayBucket}`;
-      const userMonthKey = `${r.userId}|${r.monthBucket}`;
-      const providerMonthKey = `${r.provider}|${r.monthBucket}`;
-      this.settledUserDay.set(userDayKey, (this.settledUserDay.get(userDayKey) ?? 0) + settledGross);
-      this.settledUserMonth.set(
-        userMonthKey,
-        (this.settledUserMonth.get(userMonthKey) ?? 0) + settledGross
-      );
-      this.settledGlobalDay.set(
-        r.dayBucket,
-        (this.settledGlobalDay.get(r.dayBucket) ?? 0) + settledGross
-      );
-      this.settledGlobalMonth.set(
-        r.monthBucket,
-        (this.settledGlobalMonth.get(r.monthBucket) ?? 0) + settledGross
-      );
-      this.settledProviderMonth.set(
-        providerMonthKey,
-        (this.settledProviderMonth.get(providerMonthKey) ?? 0) + settledGross
-      );
+      this.addSettledBucket(this.settledUserDay, `${r.userId}|${r.dayBucket}`, settledGross);
+      this.addSettledBucket(this.settledUserMonth, `${r.userId}|${r.monthBucket}`, settledGross);
+      this.addSettledBucket(this.settledGlobalDay, r.dayBucket, settledGross);
+      this.addSettledBucket(this.settledGlobalMonth, r.monthBucket, settledGross);
+      this.addSettledBucket(this.settledProviderMonth, `${r.provider}|${r.monthBucket}`, settledGross);
       this.grossSettledTotal += settledGross;
       this.creditOffsetSettledTotal += settledCredit;
       this.netSettledTotal += settledNet;
@@ -1685,7 +1465,7 @@ export class EdgeBudgetAdmissionGuard {
       reason,
       recordedAtIso: nowIso,
     });
-    state.reconciled = record;
+    putLru(this.settledReservations, reservationId, record, this.maxSettledCache);
     return record;
   }
 
@@ -1694,19 +1474,17 @@ export class EdgeBudgetAdmissionGuard {
     grossSettledMicroUsd: number;
     creditOffsetSettledMicroUsd: number;
     netSettledMicroUsd: number;
+    grossReservedInflightMicroUsd: number;
     activeReservationCount: number;
     auditRecordCount: number;
   } {
-    let activeCount = 0;
-    for (const state of this.reservations.values()) {
-      if (state.reconciled === null) activeCount += 1;
-    }
     return {
       currency: CURRENCY_USD,
       grossSettledMicroUsd: this.grossSettledTotal,
       creditOffsetSettledMicroUsd: this.creditOffsetSettledTotal,
       netSettledMicroUsd: this.netSettledTotal,
-      activeReservationCount: activeCount,
+      grossReservedInflightMicroUsd: this.inflightGrossTotal,
+      activeReservationCount: this.activeReservations.size,
       auditRecordCount: this.auditTrail.length,
     };
   }
@@ -1717,8 +1495,8 @@ export class EdgeBudgetAdmissionGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Live Edge Worker Entrypoint Admission Helpers (index.ts, folio-stream.ts,
-// extract.ts, discover.ts, jev.ts)
+// Isolate-Shared Live Edge Worker Admission Helpers (index.ts, ai/*, extract.ts,
+// url-resolver.ts, jev.ts, firecrawl-recovery.ts)
 // ---------------------------------------------------------------------------
 
 export interface CostGuardEnv {
@@ -1731,6 +1509,16 @@ export interface CostGuardEnv {
 // Conservative per-request Edge engineering safety ceiling ($0.25 / action),
 // env-overridable via `EDGE_ACTION_BUDGET_CAP_MICROUSD`.
 export const DEFAULT_EDGE_ACTION_CAP_MICROUSD = 250_000 as const;
+
+export const DEFAULT_EDGE_BUDGET_GUARD = new EdgeBudgetAdmissionGuard();
+
+export function getDefaultEdgeBudgetGuard(): EdgeBudgetAdmissionGuard {
+  return DEFAULT_EDGE_BUDGET_GUARD;
+}
+
+export function resetDefaultEdgeBudgetGuard(): void {
+  DEFAULT_EDGE_BUDGET_GUARD.reset();
+}
 
 export function resolveEdgeSafetyLimits(env?: CostGuardEnv): EdgeBudgetLimits {
   const rawActionCap = (env?.EDGE_ACTION_BUDGET_CAP_MICROUSD || "").trim();
@@ -1758,9 +1546,18 @@ export interface EdgeLiveAdmissionHandle {
   readonly reservation: EdgeBudgetReservation;
 }
 
+export function reconcileEdgeAdmission(
+  handle: EdgeLiveAdmissionHandle | undefined,
+  options: EdgeBudgetReconcileRequest
+): EdgeBudgetAuditRecord | null {
+  if (!handle) return null;
+  return handle.guard.reconcile(handle.reservation.reservationId, options);
+}
+
 /**
  * Live Edge admission guard for explicit user-triggered Vertex AI calls
- * (`index.ts` translation/Folio and `folio-stream.ts` SSE streaming).
+ * (`index.ts` translation and AI SDK Folio Summary/Q&A streaming).
+ * Reserves atomically against the isolate-shared guard; callers MUST reconcile after completion.
  */
 export function admitEdgeVertexCall(
   env: CostGuardEnv | undefined,
@@ -1769,16 +1566,14 @@ export function admitEdgeVertexCall(
     action: string;
     promptChars: number;
     endpoint: string;
-    trigger: "user_tap_translate" | "user_tap_folio" | "user_tap_summary";
+    trigger: "user_tap_translate" | "user_tap_folio" | "user_tap_summary" | "user_request_entity_resolve";
     userId?: string;
     cacheHit?: boolean;
+    idempotencyKey?: string;
     nowMs?: number;
   }
 ): EdgeLiveAdmissionHandle {
-  const guard = new EdgeBudgetAdmissionGuard({
-    defaultLimits: resolveEdgeSafetyLimits(env),
-    killSwitchEnvValue: env?.COST_KILL_SWITCH,
-  });
+  const guard = DEFAULT_EDGE_BUDGET_GUARD;
   const skuId = params.skuId ?? "google_vertex_ai:gemini-3.8-flash";
   const outputSkuId = `${skuId}:output`;
   const estInputTokens = Math.max(1, Math.ceil(Math.max(0, params.promptChars) / 4));
@@ -1800,6 +1595,9 @@ export function admitEdgeVertexCall(
     gatewayEndpoint: params.endpoint,
     trigger: params.trigger,
     cacheHit: params.cacheHit ?? false,
+    killSwitchActive: isEdgeCostKillSwitchActive(env),
+    limits: resolveEdgeSafetyLimits(env),
+    idempotencyKey: params.idempotencyKey,
     nowMs,
   });
   return { guard, reservation };
@@ -1817,13 +1615,11 @@ export function admitEdgeFishTtsCall(
     text: string;
     endpoint: string;
     userId?: string;
+    idempotencyKey?: string;
     nowMs?: number;
   }
 ): EdgeLiveAdmissionHandle {
-  const guard = new EdgeBudgetAdmissionGuard({
-    defaultLimits: resolveEdgeSafetyLimits(env),
-    killSwitchEnvValue: env?.COST_KILL_SWITCH,
-  });
+  const guard = DEFAULT_EDGE_BUDGET_GUARD;
   const allowPaidPostPromo =
     (env?.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
   const charCount = Math.max(1, params.text.length);
@@ -1836,6 +1632,9 @@ export function admitEdgeFishTtsCall(
     routedViaGateway: isCloudflareGatewayEndpoint(params.endpoint),
     gatewayEndpoint: params.endpoint,
     trigger: "user_tap_tts",
+    killSwitchActive: isEdgeCostKillSwitchActive(env),
+    limits: resolveEdgeSafetyLimits(env),
+    idempotencyKey: params.idempotencyKey,
     nowMs: params.nowMs,
   });
   return { guard, reservation };
@@ -1844,6 +1643,9 @@ export function admitEdgeFishTtsCall(
 /**
  * Live Edge admission guard for Stage 2b (`cloudflare:browser_run`) and Stage 3
  * paid extraction fallbacks (`firecrawl:cloud`, `exa:search`, `apify:actor`).
+ *
+ * Reserves against the isolate-shared guard and returns a live `handle` so callers
+ * reconcile AFTER the upstream call finishes (refunding on failure/error).
  */
 export function admitEdgeExtractionFallback(
   env: CostGuardEnv | undefined,
@@ -1854,7 +1656,7 @@ export function admitEdgeExtractionFallback(
     endpoint?: string;
     nowMs?: number;
   }
-): { allowed: boolean; reason?: EdgeBudgetRejectionReason } {
+): { allowed: boolean; reason?: EdgeBudgetRejectionReason; handle?: EdgeLiveAdmissionHandle } {
   if (isEdgeCostKillSwitchActive(env)) {
     return { allowed: false, reason: "kill_switch_active" };
   }
@@ -1875,29 +1677,24 @@ export function admitEdgeExtractionFallback(
   if (params.skuId !== "cloudflare:browser_run" && !params.allowPaidExtractionFallback) {
     return { allowed: false, reason: "paid_fallback_disallowed" };
   }
-  // Priced SKUs run full micro-USD budget reservation; unpriced legacy Stage 3 fallbacks
-  // (exa:search / apify:actor) only pass when explicitly opted in outside Discover and kill-switch off.
+  // Priced SKUs run atomic micro-USD & concurrency reservation; callers reconcile via `reconcileEdgeAdmission`.
   if (params.skuId === "cloudflare:browser_run" || params.skuId === "firecrawl:cloud") {
-    const guard = new EdgeBudgetAdmissionGuard({
-      defaultLimits: resolveEdgeSafetyLimits(env),
-      killSwitchEnvValue: env?.COST_KILL_SWITCH,
-    });
+    const guard = DEFAULT_EDGE_BUDGET_GUARD;
     try {
-      const res = guard.reserve({
+      const reservation = guard.reserve({
         skuId: params.skuId,
         action: "extract:fallback",
         userId: "edge-extract",
         estimatedUnits: 1,
         allowPaidFallback: true,
-        routedViaGateway:
-          params.skuId === "firecrawl:cloud" && params.endpoint
-            ? isCloudflareGatewayEndpoint(params.endpoint) || params.allowPaidExtractionFallback
-            : true,
+        routedViaGateway: true,
         context: params.isDiscoverContext ? "discover" : "reader",
         allowCfBrowserRun: params.skuId === "cloudflare:browser_run",
+        killSwitchActive: isEdgeCostKillSwitchActive(env),
+        limits: resolveEdgeSafetyLimits(env),
         nowMs: params.nowMs,
       });
-      guard.reconcile(res.reservationId, { actualUnits: 1, succeeded: true, nowMs: params.nowMs });
+      return { allowed: true, handle: { guard, reservation } };
     } catch (err) {
       if (err instanceof EdgeBudgetAdmissionError) {
         return { allowed: false, reason: err.reason };
@@ -1910,6 +1707,11 @@ export function admitEdgeExtractionFallback(
 
 /**
  * Live Edge admission guard for TypeSafe Jev (`typesafe:jev-1.14.0`) calls in `jev.ts`.
+ *
+ * Combines authoritative R2 monthly settled spend (`currentMonthSpendMicroUsd`) with
+ * isolate-local in-flight Jev reservations so concurrent calls within an isolate cannot
+ * oversell the monthly budget cap. Callers MUST reconcile the returned `handle` after
+ * the upstream call finishes (refunding on failure/429/timeout).
  */
 export function admitEdgeJevCall(
   env: CostGuardEnv | undefined,
@@ -1919,52 +1721,46 @@ export function admitEdgeJevCall(
     monthlyCapMicroUsd: number;
     nowMs?: number;
   }
-): { allowed: boolean; reason?: EdgeBudgetRejectionReason } {
+): { allowed: boolean; reason?: EdgeBudgetRejectionReason; handle?: EdgeLiveAdmissionHandle } {
   if (isEdgeCostKillSwitchActive(env)) {
     return { allowed: false, reason: "kill_switch_active" };
   }
   const nowMs = params.nowMs ?? Date.now();
+  const monthBucket = new Date(nowMs).toISOString().slice(0, 7);
+  const estUnits = Math.max(1, Math.round(params.estimatedInputTokens));
   const estMicroUsd = estimateEdgeCostMicroUsd(
     DISCOVER_CONTRACT.soleDefaultPaidSku,
-    Math.max(0, Math.round(params.estimatedInputTokens)),
+    estUnits,
     nowMs
   );
   if (estMicroUsd === null) {
     return { allowed: false, reason: "missing_price" };
   }
-  if (params.currentMonthSpendMicroUsd + estMicroUsd > params.monthlyCapMicroUsd) {
+  const guard = DEFAULT_EDGE_BUDGET_GUARD;
+  const inflightMicroUsd = guard.getInflightProviderMicroUsd("typesafe", monthBucket);
+  if (params.currentMonthSpendMicroUsd + inflightMicroUsd + estMicroUsd > params.monthlyCapMicroUsd) {
     return { allowed: false, reason: "provider_monthly_budget_exceeded" };
   }
   try {
-    assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
-      allowJevPaid: true,
-      estimatedCostMicroUsd: params.currentMonthSpendMicroUsd + estMicroUsd,
-      budgetCapMicroUsd: params.monthlyCapMicroUsd,
-      nowMs,
-    });
-    const guard = new EdgeBudgetAdmissionGuard({
-      defaultLimits: {
-        ...resolveEdgeSafetyLimits(env),
-        perProviderMonthlyMicroUsd: params.monthlyCapMicroUsd,
-      },
-      killSwitchEnvValue: env?.COST_KILL_SWITCH,
-    });
-    const res = guard.reserve({
+    const safety = resolveEdgeSafetyLimits(env);
+    const reservation = guard.reserve({
       skuId: DISCOVER_CONTRACT.soleDefaultPaidSku,
       action: "discover:jev_classify_or_rerank",
       userId: "system",
-      estimatedUnits: Math.max(1, Math.round(params.estimatedInputTokens)),
+      estimatedUnits: estUnits,
       allowPaidFallback: true,
       routedViaGateway: true,
       context: "discover",
+      killSwitchActive: isEdgeCostKillSwitchActive(env),
+      limits: {
+        perActionMicroUsd: Math.min(
+          safety.perActionMicroUsd ?? DEFAULT_EDGE_ACTION_CAP_MICROUSD,
+          params.monthlyCapMicroUsd
+        ),
+      },
       nowMs,
     });
-    guard.reconcile(res.reservationId, {
-      actualUnits: Math.max(1, Math.round(params.estimatedInputTokens)),
-      succeeded: true,
-      nowMs,
-    });
-    return { allowed: true };
+    return { allowed: true, handle: { guard, reservation } };
   } catch (err) {
     if (err instanceof EdgeBudgetAdmissionError) {
       return { allowed: false, reason: err.reason };
@@ -1972,4 +1768,3 @@ export function admitEdgeJevCall(
     return { allowed: false, reason: "discover_policy_violation" };
   }
 }
-

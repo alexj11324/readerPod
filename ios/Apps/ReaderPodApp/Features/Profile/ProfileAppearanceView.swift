@@ -163,7 +163,7 @@ struct LanguageAudioSettingsView: View {
             .accessibilityIdentifier("settings.language.preferred")
 
             Toggle(isOn: $store.languagePreferences.autoTranslateArticles) {
-                Text("Auto-Translate")
+                Text("Auto-Show Translations")
                     .font(DesignTokens.Typography.body)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
             }
@@ -202,17 +202,17 @@ struct LanguageAudioSettingsView: View {
                 .map { LanguagePreferences.displayName(for: $0) }
                 .sorted()
             if !disabled.isEmpty {
-                return "Automatically translates articles in other languages except \(disabled.joined(separator: ", "))."
+                return "Shows saved translations automatically in other languages except \(disabled.joined(separator: ", ")); new translations still require tapping Translate."
             }
-            return "Automatically translates articles in other languages when you open them."
+            return "Shows saved translations automatically when you open articles; new translations still require tapping Translate."
         }
         let enabled = ReaderTranslationPolicy.enabledAutoTranslateLanguages
             .map { LanguagePreferences.displayName(for: $0) }
             .sorted()
         if !enabled.isEmpty {
-            return "Always auto-translating \(enabled.joined(separator: ", ")). Turn on Auto-Translate to translate all other languages."
+            return "Always showing saved translations for \(enabled.joined(separator: ", ")). Turn on Auto-Show Translations to use saved translations for all other languages."
         }
-        return "Choose your preferred layout for 1-tap translation, or turn on Auto-Translate for articles in other languages."
+        return "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically."
     }
 
     // MARK: - Section 2 · Audio

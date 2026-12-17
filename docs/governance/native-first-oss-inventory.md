@@ -58,7 +58,7 @@ All production dependencies across iOS, Cloudflare Edge Workers, and Django Back
 | **[`PostHog`](https://github.com/PostHog/posthog-ios)** | `>= 3.0.0` (`ios/project.yml`) | `MIT` | `ReaderPodApp` | Remote Feature Flag kill-switches (< 60 s mitigation without App Store hotfix) and anonymized MetricKit diagnostics forwarding (`ADR-0003`, `D7`). | Wrapped behind `FeatureFlags` with fail-safe local defaults. |
 | **`AudioToolbox` Streaming MP3** | Apple System SDK (`iOS 18+`) | Apple System Framework | `ReaderPodCore` (`StreamingMP3AudioPlayer.swift`) | Zero-dependency native Apple framework; retained as canonical progressive MP3 byte-stream player for Edge/Fish/MiMo/Edge-TTS synthesis. | Native Apple framework; zero external dependency risk. |
 
-### 3.2 Cloudflare Edge Workers (`infra/package.json` & `infra/package-lock.json` — 42 locked packages, 0 GPL/AGPL/LGPL)
+### 3.2 Cloudflare Edge Workers (`infra/package.json` & `infra/package-lock.json` — 64 locked packages, 0 GPL/AGPL/LGPL)
 
 | Component | Locked Version | Verified SPDX License | Role & ADR |
 | :--- | :--- | :--- | :--- |
@@ -69,6 +69,9 @@ All production dependencies across iOS, Cloudflare Edge Workers, and Django Back
 | **`postal-mime`** | `4.2.1` | `MIT-0` | Official Cloudflare Email Worker RFC 822 / MIME parser (`ADR-0038`, PR `#45`). Replaces hand-rolled MIME parsing. |
 | **`@resvg/resvg-wasm`** | `^2.6.2` | `MPL-2.0` | Server-side SVG → PNG publisher wordmark conversion into R2 (`ADR-0021`). File-level weak copyleft, unmodified npm dependency in Worker only. |
 | **`@cloudflare/containers`** | `^0.3.7` | `Apache-2.0` | Cloudflare Containers entrypoint binding (`ADR-0001`). |
+| **`ai`** | `^7.1.4` | `Apache-2.0` | Official Vercel AI SDK core used only in Cloudflare Workers for validated structured output/streaming (`ADR-0107`); zero iOS/Web UI dependency. |
+| **`@ai-sdk/openai-compatible`** | `^3.0.103` | `Apache-2.0` | Official Vercel AI SDK OpenAI-compatible provider adapter for Cloudflare AI Gateway `/compat` (`ADR-0107`). |
+| **`zod`** | `^4.6.7` | `MIT` | Runtime schema validation for AI structured outputs (`ADR-0107`); permissive license and Worker-safe. |
 
 ### 3.3 Django Backend (`backend/pyproject.toml` & `backend/uv.lock` — 66 upstream packages, 0 GPL/AGPL)
 
@@ -100,14 +103,14 @@ Enforced fail-closed by [`scripts/supply-chain-and-release-guard.sh`](../../scri
 
 Audit executed on commit `9e55159` (`origin/main`) via full-repo symbol search (`rg`) across `ios/`, `docs/`, and `scripts/`:
 
-### 5.1 `BorderlessTabBar.swift` & Orphaned Custom Tab-Lens Helpers (Confirmed Unused at Runtime)
+### 5.1 `BorderlessTabBar.swift` & Orphaned Custom Tab-Lens Helpers (Removed & Guarded by Rule 69)
 
 | Symbol / File | Live Runtime Callers | Build / Project References | Disposition |
 | :--- | :--- | :--- | :--- |
-| `struct BorderlessTabBar: View` (`ios/Apps/ReaderPodApp/DesignSystem/BorderlessTabBar.swift:12`) | **0 callers** anywhere in `ReaderPodApp`, `ShareExtension`, `Tests`, or `UITests`. Superseded by native Apple `TabView` + `Tab` + `.tabBarMinimizeBehavior(.onScrollDown)` + `.tabViewBottomAccessory` in `MainTabView.swift`. | Listed in XcodeGen-generated `ios/ReaderPod.xcodeproj/project.pbxproj` (lines 68, 270, 522, 983). | **Confirmed dead code.** Do NOT delete blindly on Linux without regenerating `ReaderPod.xcodeproj`; remove file + `readerPodTabPillGlass` + `readerPodHorizontalGlassLens` in a dedicated macOS-verified cleanup PR running `xcodegen generate` + `xcodebuild`. |
-| `View.readerPodTabPillGlass(restingTint:)` (`ios/Apps/ReaderPodApp/DesignSystem/LiquidGlassModifiers.swift:55`) | **1 caller**: `BorderlessTabBar.swift:91` only. | Compiled as part of `LiquidGlassModifiers.swift`. | Remove together with `BorderlessTabBar.swift` in the macOS-verified cleanup PR. |
-| `View.readerPodHorizontalGlassLens(...)` (`ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/ProceduralDitheringView.swift:137`) & `horizontalGlassLens` Metal kernel | **1 caller**: `BorderlessTabBar.swift:110` only. | Compiled in `ReaderPodShaders` package target. | Remove together with `BorderlessTabBar.swift` in the macOS-verified cleanup PR. |
-| `PaperDitheringView`, `ProceduralDitheringBackground`, `LiquidMetalProBadge` (`ReaderPodShaders`) | **Actively referenced** in `OnboardingView.swift:80`, `OnboardingPostCarouselFlow.swift:975`, `ProPaywallView.swift:154`, `VoiceOrbView.swift`, `ProfileSheetView.swift`. | Linked by `ReaderPodApp` via `ios/project.yml:55`. | **KEEP — active production UI shaders.** |
+| `struct BorderlessTabBar: View` (`ios/Apps/ReaderPodApp/DesignSystem/BorderlessTabBar.swift`) | **0 callers** anywhere in `ReaderPodApp`, `ShareExtension`, `Tests`, or `UITests`. Superseded by native Apple `TabView` + `Tab` + `.tabBarMinimizeBehavior(.onScrollDown)` + `.tabViewBottomAccessory` in `MainTabView.swift`. | Removed from source tree and `ios/ReaderPod.xcodeproj/project.pbxproj`; regenerated cleanly on macOS CI via `xcodegen generate`. | **Removed** (verified on macOS CI; reintroduction permanently blocked by Rule 69 `NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION`). |
+| `View.readerPodTabPillGlass(restingTint:)` & `ReaderPodTabPillModifier` (`ios/Apps/ReaderPodApp/DesignSystem/LiquidGlassModifiers.swift`) | Former sole caller was `BorderlessTabBar.swift:91`. | Removed cleanly from `LiquidGlassModifiers.swift`. | **Removed** (blocked by Rule 69). |
+| `View.readerPodHorizontalGlassLens(...)`, `HorizontalGlassLensModifier` (`ProceduralDitheringView.swift`) & `horizontalGlassLens` Metal kernel (`Dithering.metal`) | Former sole caller was `BorderlessTabBar.swift:110`. | Removed cleanly from `ReaderPodShaders`. | **Removed** (blocked by Rule 69). |
+| `PaperDitheringView`, `ProceduralDitheringBackground`, `LiquidMetalProBadge`, `ElevenLabsStaticOrbView` (`ReaderPodShaders`) | **Actively referenced** in `OnboardingView.swift`, `OnboardingPostCarouselFlow.swift`, `ProPaywallView.swift`, `VoiceOrbView.swift`, `ProfileSheetView.swift`. | Linked by `ReaderPodApp` via `ios/project.yml:55`. | **KEEP — active production UI shaders.** |
 
 ### 5.2 iOS 18–26 `#available(...)` Compatibility Fallbacks (All 16 Sites Active — MUST KEEP)
 
@@ -123,10 +126,10 @@ Because `ios/project.yml` declares `deploymentTarget.iOS: "18.0"`, every `#avail
 
 ## 6. Static Analysis Tooling & Non-Duplication Policy
 
-Per Issue `#31` ("不要新增平行 lint 系统或重复规则"):
+Per Issue `#31` ("不要新增平行 lint 系统或重复规则") and [`ADR-0031`](../adr/ADR-0031-native-first-oss-second-and-apple-gates.md):
 
 1. **SwiftLint (`strict` mode, `.swiftlint.yml`)**: Runs on macOS CI (`SwiftLint Strict Gate (macOS)` in `sdd-governance-check.yml` and `ios-release.yml`) for built-in Swift safety/modernization rules and narrow custom regexes (`no_nsregularexpression`, `no_legacy_dateformatter`, `no_nsorderedset`, `no_legacy_bytecountformatter`, `no_timer_scheduled`, `no_responder_chain_uiapplication`, `no_nskeyedarchiver`, `no_legacy_nsurlconnection`, `no_uiwebview`).
-2. **Scope-Aware Architecture Guard (`scripts/ios-architecture-guard.sh`, 65 rules)**: Runs on `ubuntu-latest` in < 2 seconds on every iOS PR via `ios-ci.yml`. Uses a Swift comment/string/regex lexical stripper (`_strip_swift_lines`) and brace/paren scope stack (`ForEach`, `view_struct`, `non_view_type`, `view_body`, `view_init`, `callback`) for Rules 36, 39, 56–65.
+2. **Scope-Aware Architecture Guard (`scripts/ios-architecture-guard.sh`, 69 rules)**: Runs on `ubuntu-latest` in < 2 seconds on every iOS PR via `ios-ci.yml`. Uses a Swift comment/string/regex lexical stripper (`_strip_swift_lines`) and brace/paren scope stack (`ForEach`, `view_struct`, `non_view_type`, `view_body`, `view_init`, `scroll_cb`, `callback`) for Rules 36, 39, 56–69 (including `NO_SPARKLES_AI_SLOP`, Native First duplicate-parser prevention, paid AI/extraction gateway enforcement, and dead custom tab bar prevention).
    - **SwiftSyntax Evaluation**: Do NOT add a parallel SwiftSyntax CLI tool that duplicates existing SwiftLint or `ios-architecture-guard.sh` checks (compiling SwiftSyntax on macOS CI adds substantial build time). Introduce a SwiftSyntax rule module ONLY when a high-risk rule genuinely requires full Swift AST/type-checker semantics beyond lexical scoping, and pin its version to match the Swift 6 toolchain.
    - **Scope Honesty**: Static guards prevent structural anti-patterns but NEVER claim to prove all runtime performance properties; scroll hitches, memory growth, and energy regressions remain gated by Gate B (`ReaderPodPerformanceUITests`, `MetricKit`, physical-device Instruments).
 3. **Formatter Selection**: Choose at most ONE formatter (`swift-format` from `swiftlang/swift-format` preferred over third-party `SwiftFormat` for Swift 6 alignment) if automated formatting is adopted later — never run both concurrently.

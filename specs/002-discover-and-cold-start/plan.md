@@ -4,9 +4,22 @@
 
 **Input**: Feature specification from `/specs/002-discover-and-cold-start/spec.md`, Constitution v1.1.0, accepted ADRs [`0001`](../../docs/adr/0001-cloudflare-django-postgresql-topology.md)–[`0006`](../../docs/adr/0006-ai-provider-cost-governance-and-routing.md), [`ADR-0011`](../../docs/adr/ADR-0011-content-supply-extraction-waterfall-and-blocklist.md), and [`ADR-0014`](../../docs/adr/ADR-0014-zone-a-discover-r2-prewarm-tts-and-video-cdn.md).
 
+**FR-019 refresh path.** Overlap the Edge feed and authenticated container as before. Request just the two Django rails the gateway consumes, keeping a separately scoped summary. Reuse the request's bounded recency candidates, fetch saved flags for rendered articles only, and avoid joining canonical article bodies into card rows. Skip composite author writes only when the live copy is identical. Keep repair for changed or aliased records. Keep the late public-reading check before merge. No new services, global user cache, migration, provider calls or permission changes.
+
+**#405 rollout bootstrap retirement.** Remove the temporary raw-input serving fallback and the scheduler’s matching one-time copy into the official key together. Keep scheduled capture and cycle enqueue, the ordinary publisher’s validation and compare-and-set, prior official edition hold, and withdrawals. This retirement introduces no new data deletion, provider work, feature flag, or release check.
+
 ## Summary (2026-12-09 Discover V2 Revision)
 
-Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Editorial Layout** within the strict 4-entrypoint primary navigation (`Discover`, `Inbox`, `Queue`, `Search`). On the backend and edge, run a **once-per-24h free-first content supply pipeline** (RSS/Atom, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, AL Daily, flagship publishers, curated Substack/Medium, Apple Podcasts Top Episodes, and free FxTwitter for X Articles; XWorkMind disabled pending commercial license) retaining all qualified metadata (`420–700` raw daily candidate budget, `Top Picks` separated from `For You`), powered by **bounded SQL candidate recall** + **TypeSafe Jev** (`typesafe-sdk`, `jev-1.14.0`, `$5/mo` hard cap, SQL rule fallback) for classification, anti-slop triage, semantic dedup, related recommendations, and optional selective personalized reranking. **Zero background generative AI** (zero Discover translation, summary, TTS, STT, embedding, Google Ranking API, or paid search).
+Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Editorial Layout** within the strict 4-entrypoint primary navigation (`Discover`, `Inbox`, `Queue`, `Search`). On the backend and edge, run a **once-per-24h free-first content supply pipeline** (RSS/Atom, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, AL Daily, flagship publishers, curated Substack/Medium, Apple Podcasts Top Episodes, and free FxTwitter for X Articles; XWorkMind always enabled without license metadata/gates) retaining all qualified metadata (`420–700` raw daily candidate budget, `Top Picks` separated from `For You`), powered by **PlanetScale TIN BM25 + bounded SQL multi-channel candidate recall** + **TypeSafe Jev** (`typesafe-sdk`, `jev-1.14.0`, `$5/mo` hard cap, SQL rule fallback) for classification, anti-slop triage, semantic dedup, related recommendations, and optional selective personalized reranking. **Zero background generative AI** (zero Discover translation, summary, TTS, STT, embedding, Google Ranking API, or paid search). Approved author/media bibliography metadata shares the same PostgreSQL long-term catalog through an independent bounded provenance channel that is excluded from the daily recommendation/Jev candidate budget and survives author cache rotation.
+
+## Issue #12 implementation plan for Substack RSS
+
+Apply the [FR-014 source policy](spec.md#issue-12-acceptance-for-substack-rss) per publication. Hosted publications and custom domains verified by first-party Substack evidence use the same rules. Keep verified feed addresses intact across redirects and identity merges. A publication's transport choice must not change how unrelated sources for the same person are handled.
+
+1. **Acquire the current feed.** Route initial enrichment, scheduled polls, revalidation, and manual refresh through native RSS. Apply existing authorship and editorial checks before merging by canonical URL. Keep the stored bibliography when the feed is empty, unchanged, unavailable or shorter than the stored history.
+2. **Stop historical work at dispatch and consumption.** Exclude Substack archive candidates from new discovery, background continuation, fallback and bottom-scroll requests. Recheck persisted cursors and previously queued jobs on consumption. Ignore obsolete Substack archive work even on retry. Preserve current RSS refreshes and any eligible work for other sources in a mixed record.
+3. **Preserve existing storage and readers.** Keep the current registry and catalog. The feed window constrains acquisition only. Continue to serve older stored pages through existing reader cursors and keep other platforms' continuation state. No bulk deletion of historical articles or reset of author identities is required.
+4. **Measure separate populations.** Compare each Substack refresh with the eligible entries in the observed RSS snapshot. Keep previous deep-archive evidence as a historical record. Evaluate other platforms against their existing archive baselines. See the [verification plan](verification-plan.md).
 
 ## Technical Context
 
@@ -14,8 +27,8 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 
 **Primary Dependencies (Decided per ADRs 0001–0005)**:
 - **Apple Client (`ios/`)**: SwiftUI (`NavigationStack`, `ScrollView`, `LazyVStack`, `LazyHStack`, `.scrollTargetBehavior(.viewAligned)`, `.containerRelativeFrame(.horizontal, ...)`, native `TabView`, restrained Liquid Glass), `GRDB.swift` (offline Discover snapshot cache), **Clerk iOS SDK**, **PostHog iOS SDK**.
-- **Backend (`backend/`)**: Python + **Django + Django Ninja** + **`typesafe-sdk==0.7.6`** (TypeSafe System One Jev client with hard budget cap and SQL rule fallback), **Clerk JWKS JWT verification**, **PostHog Django Middleware**, free **FxTwitter** server-side adapter, and bounded SQL candidate queries (no `pgvector`, Vertex Embedding, or Google Ranking API dependency in Discover).
-- **Database & Cloud (`infra/`)**: **PlanetScale for Postgres** (standard B-tree/composite indexes on `discovery_*` tables + `ArticleDecision`, `ArticlePairRelation`, `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger`, `ProviderCallLedger`), **Cloudflare Containers + Workers**, **Cloudflare R2** (Zone A legitimate extraction/media metadata cache; **NO AI pre-warming**), **Cloudflare Cron Triggers** (`0 5 * * *` daily 24h Discover run; `*/15 * * * *` user RSS subscription poll) + Queues/Workflows (legacy `discover_prewarm` messages safely drained with zero AI calls).
+- **Backend (`backend/`)**: Python + **Django + Django Ninja** + **`typesafe-sdk==0.7.6`** (TypeSafe System One Jev client with hard budget cap and SQL rule fallback), **Clerk JWKS JWT verification**, **PostHog Django Middleware**, free **FxTwitter** server-side adapter, PlanetScale TIN BM25 lexical recall, and bounded SQL candidate queries (no `pgvector`, Vertex Embedding, external search cluster, or Google Ranking API dependency in Discover).
+- **Database & Cloud (`infra/`)**: **PlanetScale for Postgres** (standard B-tree/composite indexes on `discovery_*` tables + managed TIN BM25 inverted indexes on catalog title/summary + `ArticleDecision`, `ArticlePairRelation`, `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger`, `ProviderCallLedger`), **Cloudflare Containers + Workers**, **Cloudflare R2** (Zone A legitimate extraction/media metadata cache; **NO AI pre-warming**), **Cloudflare Cron Triggers** (`0 5 * * *` daily 24h Discover run; `*/15 * * * *` user RSS subscription poll) + Queues/Workflows (legacy `discover_prewarm` messages safely drained with zero AI calls).
 - **Disabled / Excluded from Discover V2**: Google Ranking API, Vertex/Gemini Embeddings, `pgvector` ANN, Exa Search/Contents, Firecrawl Cloud, Apify, TwitterAPI.io, X Paid API, MediumAPI paid tiers, and all Discover background translation/summary/TTS/STT pre-warming (`ADR-0011`, `ADR-0014`).
 
 **Storage**: PlanetScale for Postgres (`discovery_*` Zone A catalog/signals + Zone B user preferences/feedback) + Cloudflare R2 (`public-catalog/` Zone A assets) + Cloudflare KV (short-TTL cold-start section cache) + local `GRDB.swift` SQLite snapshot cache on iOS/iPadOS.
@@ -24,11 +37,11 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 
 **Target Platform**: Native iOS & iPadOS (single shared Swift project); Cloudflare-first backend (zero AWS).
 
-**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized `pgvector` query), catalog freshness (median age), domain diversity (<= 25% per carousel), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
+**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), final recommendation diversity (exact ADR-0299 ceilings), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
 
-**Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when embedding provider or external APIs fail.
+**Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when Jev or external APIs fail.
 
-**Scale/Scope**: P0 MVP supporting 0 -> 10,000 active users with catalog size of 5,000–50,000 active Zone A public articles, bounded embedding cost via Cloudflare AI Gateway caching and on-ingest-only embedding for quality-passing Zone A items.
+**Scale/Scope**: P0 MVP supporting 0 -> 10,000 active users with catalog size of 5,000–50,000 active Zone A public articles, bounded TypeSafe Jev cost via Cloudflare AI Gateway and once-per-version persisted decisions.
 
 ## Constitution Check
 
@@ -41,7 +54,7 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Discover cards reference canonical `article_id` and `detected_language`, ready for `003` translated titles/summaries and one-tap original reveal without altering locator semantics. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Strict Zone A public-only catalog (`visibility_zone = 'public'`, `access_state = 'public_full'`); Zone B user preferences/feedback isolated per `user_id`; zero paywalled/private leakage; SSRF guards reused from `001`. |
 | **V. Offline, Parsing Quality, A11y & Honest Metrics** | PASS | `GRDB.swift` offline Discover snapshot; dead-link + extraction completeness gating (`HTTP 200` != completeness); truthful reason labels with honest external/editorial fallback; Dynamic Type, VoiceOver, Dark/Light, Reduce Motion; baselines measured before SLAs. |
-| **VI. Decided Stack vs. Candidates (CF-First, Zero AWS)** | PASS | Uses Django + Django Ninja + Django Admin, PlanetScale Postgres (`pgvector`), Cloudflare Containers/Workers/R2/KV/Queues/Workflows/Cron/AI Gateway, Clerk, PostHog, GRDB.swift; zero AWS; Google Ranking API kept strictly out of P0. |
+| **VI. Decided Stack vs. Candidates (CF-First, Zero AWS)** | PASS | Uses Django + Django Ninja + Django Admin, PlanetScale Postgres (bounded SQL indexes), Cloudflare Containers/Workers/R2/KV/Queues/Workflows/Cron/AI Gateway, Clerk, PostHog, GRDB.swift; zero AWS; Google Ranking API kept strictly out of P0. |
 
 ## Project Structure
 
@@ -51,7 +64,7 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 specs/002-discover-and-cold-start/
 ├── spec.md                       # Feature specification
 ├── plan.md                       # This file (aligned with Constitution v1.1.0 & ADRs 0001-0005)
-├── data-model.md                 # PlanetScale Postgres (pgvector) + KV + GRDB.swift schema
+├── data-model.md                 # PlanetScale Postgres bounded SQL + KV + GRDB.swift schema
 ├── contracts/
 │   └── discover-api.yaml         # OpenAPI 3.1 REST contract (Django Ninja)
 └── tasks.md                      # Phased user-story-sliced tasks
@@ -76,12 +89,11 @@ ios/
 backend/
 └── apps/
     ├── discovery/
-    │   ├── models.py             # DiscoverySource, DiscoveryCatalogItem (pgvector), EditorialPick, ExternalTrendSignal, PlatformEngagementSignal, UserDiscoveryPreference, UserDiscoveryFeedback
+    │   ├── models.py             # DiscoverySource, DiscoveryCatalogItem, EditorialPick, ExternalTrendSignal, PlatformEngagementSignal, UserDiscoveryPreference, UserDiscoveryFeedback
     │   ├── admin.py              # Django Admin curation UI (sources, editorial picks, timeless classics, dead-link suppression)
     │   ├── ingestion.py          # Cold-start RSS + Hacker News API ingestion, dedup, quality & dead-link checks
-    │   ├── embeddings.py         # Cloudflare AI Gateway (/compat) embedding client with graceful fallback
     │   ├── trending.py           # Privacy-respecting unique-user engagement rollup, time decay & bot filtering
-    │   ├── ranking.py            # Section assembly, rule-based + pgvector recall, diversity/freshness rerank, honest reason labeling
+    │   ├── ranking.py            # Section assembly, rule-based + bounded SQL recall, diversity/freshness rerank, honest reason labeling
     │   ├── api.py                # Django Ninja router (/v1/discover/*)
     │   └── tests/                # Contract, cold-start, Zone A isolation, trending, feedback & reset tests
     └── ingestion/                # Reuses 001 canonicalizer, SSRF guard, and Fetcher/Parser pipeline
@@ -94,4 +106,89 @@ infra/
 
 ## Complexity Tracking
 
-No Constitution violations requiring exception justification. Personalization intentionally uses PlanetScale Postgres `pgvector` + deterministic rule-based reranking (diversity, freshness, topic/author affinity) rather than introducing a bespoke ML training pipeline or unverified third-party ranking vendor at P0.
+No Constitution violations requiring exception justification. Personalization intentionally uses PlanetScale Postgres TIN BM25 + bounded SQL + TypeSafe Jev + deterministic rule-based reranking (diversity, freshness, topic/author affinity) rather than introducing a bespoke ML training pipeline or unverified third-party ranking vendor at P0.
+
+### Operator refresh (#12)
+
+Use a queue-only trigger. Require the source directory and lifecycle data, isolate fetch bindings and persist a separate R2 snapshot for replay.
+
+Use the existing Jev batch classifier, isolated queue bindings and internal catalog sync for incremental decisions.
+
+Use the current R2 record on sync retry, isolate author writes and group Django inserts by unique key.
+
+Maintain shared bilingual topic definitions, version Jev decisions, and store deterministic facets in catalog ranking features. Limit enrichment to public title and summary.
+
+Use the existing canonical RSS parser and PostgreSQL directory merge. Register validated publisher URLs once in the Worker. Permit operators to limit an isolated Jev refresh to that fixed cohort. Keep disabled and stale feeds out of the active set. No Firecrawl, arbitrary queue URLs, new cron or seed overwrite.
+
+Index authors once for identity lookup and give background directory requests a separate deadline from user signals.
+
+Intersect a prior isolated Jev completion record with the fixed publisher set and live lifecycle controls. Report bounded failure codes without logging response bodies.
+
+Use publisher-domain Bluesky handles, Bing News RSS and HN Algolia with a fixed host allowlist. Resolve only known shorteners by one HEAD, never follow the target. Use existing parser, daily budgets, lifecycle, Jev and selective R2 sync.
+
+### Public reading before recommendation (#11)
+
+Stage bounded queue checks on reviewed public article paths, using the shared extractor and an isolated expiring R2 cache. Verify supply before enabling the filter for both Edge and PostgreSQL recommendations. No paid fallback, user cookies or supplied HTML.
+
+### Serving verified reading (#11)
+
+Use the isolated body keys as a paginated R2 index and reuse the exact public extraction on open. Fail closed on stale or missing proof.
+
+### Operator public article recovery (#11)
+
+Expose separate internal jobs for credit inspection, a zero-spend shortlist and single-article recovery. Query team credit usage with an explicit BYOK alias, recording only slots, numeric balances and status. Accept only a SHA-256 digest mapped to the live catalog and UTC day for recovery. Use R2 conditional writes for a cross-alias daily cap, duplicate delivery protection and proof publication. Reuse the extraction guard in the ops context. Require the gateway and basic single-page HTML, with no credentials forwarded to the publisher. No change to Discover background or import budgets.
+
+### Source retirement across runtimes (#11)
+
+Disable restricted public polling rows via an idempotent data migration, align curated seed policy, and mark newly ingested RSS records metadata-only until extraction.
+
+### Illustrated public articles (#11)
+Share the image identity used for figure binding and deduplication. Preserve the source parameter for known optimizer paths while ignoring output sizes. Check surviving figure captions against the untouched DOM only for a public extraction that would miss the declared length threshold.
+
+### Jev before Firecrawl (#11)
+
+Retain short public descriptions from index entries without fetching the target. Use the same normalized evidence for classification, cache reuse and recovery admission. Score changes do not affect the free reading path. Validate the live catalog item before any call to the Firecrawl gateway, including balance checks. Keep the operator signature, day ledger and deployment kill switch. For subscription labels allow one basic, anonymous check of the same article. A conflicting access declaration requires a fresh independent free declaration from the publisher. No new public endpoint, scheduler, database schema or credentials.
+
+### FR-020 · Scheduled acquisition (#11)
+
+Use the existing daily and quarter-hour Cron Triggers, authenticated Django catalog reads, R2 conditional writes, import queue and shared Jev and Firecrawl paths. New metadata remains the daily catalog. Stage a separate bounded archive selection without copying author records over their original source or changing the subscriber workflow. Use day and canonical digest to identify work. A scheduled retry resumes from stored decisions or results. Publish an independently verifiable set of approved links once the free phase is ready and again when recovery finishes. Preserve the previous verified set during acquisition within its original expiration. Disable the automated path with a single configuration gate. The Constitution Check permits this narrow owner-authorized acquisition cost under ADR-0011. No new storage service, mobile API, database schema, translation or audio processing.
+
+The existing quarter-hour trigger stages public author RSS ahead of the 05:00 UTC release, starting at 04:00 UTC. Only previously active, uniquely attributed provenance is eligible. The Worker uses conditional RSS reads. Django admits new metadata incrementally through the existing registry after a fresh check. Daily and historical selection see the same catalog. A missed author intake resumes independently of the media release.
+
+D7 uses a bounded, newest-first query for recent publications and retains UUID keysets only for priority and archive. The Worker persists only those two continuations. It ignores any older recent cursor and validates the response shape. Use one publication-age rule across catalog versions and content kinds for Rising. This changes no database schema, public API, or cost authorization.
+
+D8 derives the interval from the number of feeds per platform and the available intake window. Share an absolute host cooldown in R2 only on rate limits. Parse server delays and HTTP dates with the existing origin throttle. Preserve the established isolate cap for interactive callers. Honor longer delays for unattended intake. No credentials, schema or new infrastructure.
+
+D9 reuses the existing bounded response reader and the canonical feed parser. Separate the transport byte limit from the XML character limit. Detect overflow using one lookahead byte. Apply the existing complete-entry handling only on known truncation. Share this path for scheduled author feeds, publisher feeds and RSS indexes. Preserve HTML, personal feed import, JSON adapter and public article behavior. Constitution check passes without another service, parser, schema, privilege or budget.
+
+The canonical parser accepts certain unterminated XML documents. Validate the scheduled XML before checkpointing with the same fast-xml-parser version used by Feedsmith. Promote the already locked MIT package to a direct dependency with no change to the installed dependency graph.
+
+D10 defines the polling inventory once for the two Worker directory reads. Filter by source type and discovery method before interpreting the URL. Preserve authoritative withdrawal and pause flags for real feeds. Use the same normalized feed text for validation and parsing. This affects no user data, existing records, migrations, costs or public API.
+
+### FR-020 · Recover recent review capacity (D11)
+
+Use the settled prior selection and free receipts in R2 as the sole signal. Ask the existing private recent projection for one newest work per affected host before applying its global page bound. The usual lifecycle, eligibility, deduplication and evidence checks still govern every record. No new service, retry queue, schema or paid path.
+
+### FR-020 · Shared article eligibility (D12–D13)
+
+D12. Treat Jev evidence as feed-owned input. Protect the latest assessed record inside the existing conditional update and in PostgreSQL projection ordering. Keep cover data independent and do not pair revised titles with old descriptions. Use the publication predicate at the entry to body verification. Record skipped work and revalidate independently before paying or publishing.
+
+D13. Use one channel identity test with the existing feed parser, the established directory and verified custom platform records. Persist positive custom host evidence independently of article lifetimes. Apply the same restriction on intake, pending work, redirect checks and serving. Keep daily RSS polling and non-destructive catalog replication. No new crawler, cron, paid mode, database schema or credential.
+
+### FR-020 · Shared publication identity (D14)
+
+Classify publication addresses before resolving a person or merging identities. Reuse normalized domains, authenticated feed provenance, person-specific evidence and exact bylines. Resolve overlapping writes transactionally. Keep ownership of daily RSS additions separate from the replaceable snapshot. Preserve normal full reconciliation for works that the snapshot owns. A single explicit ownership refusal is terminal only after the Worker records a private, idempotent quarantine receipt in R2. This change requires no new infrastructure, schema migration, client change, paid call or replay of production data.
+
+D15. Separate transport from catalog identity. Keep one optional boolean for a first-party HTTPS feed permalink ending in a slash. Reconstruct the fetch address from the normalized key, including for metadata. Limit article redirects to a slash adjustment and one permanent change of the www prefix on a vetted first-party request. Reapply destination checks and validate the final document at its own address before binding a verified body to the original key. No general redirect traversal.
+
+## Joined reading lifecycle
+
+Use one [reading contract](contracts/reading-lifecycle.md) across qualification, presentation, saves, completion and private history. The server verifies origin and current permission; the client measures actual foreground interaction. No foreground refresh initiates paid intake. Do not activate the held inventory reader until durable ownership, freshness, rollback, cost and reader impact are independently proven.
+
+## Daily intake readback (#298)
+
+Use a management command over the existing completed ledger, sharing the authenticated ingest path's canonical final settlement digest. Use existing source review evidence for lifecycle and enrollment and omit URLs from output. Exercise the PostgreSQL-backed catalog sync and source review tests. No scheduler, authorization, or schema change.
+
+## #299: final publisher exposure
+
+Use one reusable integer selector and canonical publisher identity at the current daily recommendation/response boundaries. Embed the slate and same-day already-issued independent keys in the existing CAS-protected authority object, beside rather than in place of its complete eligibility `items`; use the existing closed daily report to retain completed slate history. Gate recommendation membership separately from public body authorization or explicit publisher browsing. Apply the same ceiling after egress filtering and merge, preserve opaque continuation through examined candidate windows, and verify with isolated Linux fixtures. No new service, data store, transport, compute, production record changes, or source permission changes.

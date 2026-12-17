@@ -7,15 +7,20 @@ import {
   deriveProfileUrlFromAuthorFeedUrl,
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
+  feedChannelMetadataBelongsToAuthor,
   fetchAndParseFeedWithPagination,
+  filterParsedFeedArticlesForTargetByline,
+  isFeedAuthoredByTarget,
   parseFeedDocument,
 } from "../author-rsshub.ts";
 import {
   backfillMissingArticleCovers,
+  extractArticlesFromHtml,
   extractAuthorPortraitImgFromHtml,
   extractProfileBioFromHtml,
   handleAuthorResolve,
   isUsableArticleCoverUrl,
+  layer1RecoveredWorksForProfile,
 } from "../authors.ts";
 
 function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, items }) {
@@ -33,7 +38,9 @@ function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, item
         <title><![CDATA[${item.title}]]></title>
         <link>${item.url}</link>
         <pubDate>${item.pubDate || "Tue, 08 Dec 2026 10:00:00 GMT"}</pubDate>
-        <dc:creator><![CDATA[${item.author || "Erica Klarreich"}]]></dc:creator>
+        ${(Array.isArray(item.author) ? item.author : [item.author || "Erica Klarreich"])
+          .map((author) => `<dc:creator><![CDATA[${author}]]></dc:creator>`)
+          .join("\n        ")}
         <description><![CDATA[<p>${item.summary || "Long-form science reporting."}</p>]]></description>
         ${
           item.coverUrl
@@ -90,6 +97,51 @@ function createCatalogBucket(items) {
 }
 
 describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", () => {
+  it("extracts editorial headlines from complex article cards without concatenating metadata, summaries, or bylines", () => {
+    const html = `<!doctype html><html><body><main>
+      <a href="/essays/we-need-to-rethink-global-capitalism-to-see-asias-role">
+        <div class="card">
+          <div><img alt="Medieval painting of traders" src="cover.jpg" /></div>
+          <button><span>Save</span></button>
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">The whole of capitalism</p>
+          <p>The economic order that made the modern world is as much Asian as European. Only its full history can explain the present</p>
+          <p>Sven Beckert</p>
+        </div>
+      </a>
+      <a href="/essays/the-capitalist-transformations-of-the-countryside">
+        <div class="card">
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">Ever more land and labour</p>
+          <p>Centuries of capitalism saw the global countryside ruthlessly converted into cheap commodities. But at what cost?</p>
+          <p>Sven Beckert &amp; Ulbe Bosma</p>
+        </div>
+      </a>
+    </main></body></html>`;
+
+    const articles = extractArticlesFromHtml(
+      html,
+      "https://aeon.example/users/sven-beckert",
+      "aeon.example",
+      "aeon.example",
+      { isPersonalSite: false }
+    );
+
+    assert.deepEqual(
+      articles.map((a) => ({ title: a.title, url: a.url })),
+      [
+        {
+          title: "The whole of capitalism",
+          url: "https://aeon.example/essays/we-need-to-rethink-global-capitalism-to-see-asias-role",
+        },
+        {
+          title: "Ever more land and labour",
+          url: "https://aeon.example/essays/the-capitalist-transformations-of-the-countryside",
+        },
+      ]
+    );
+  });
+
   it("builds accent-safe slugs, CMS feed candidates, and parent profile URLs generically", () => {
     assert.equal(buildAuthorSlug("Erica Klarreich"), "erica-klarreich");
     assert.equal(buildAuthorSlug("José Álvarez"), "jose-alvarez");
@@ -184,6 +236,21 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         }
 
         if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=4") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 19}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 19}/`,
+                pubDate: `Tue, 0${6 - i} Sep 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 19}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=5") {
           return new Response("Not Found", { status: 404 });
         }
 
@@ -240,7 +307,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
 
       assert.equal(firecrawlCalls, 0, "Firecrawl must be skipped when Layer 1 + profile HTML succeed");
       assert.equal(data.enrichment_layer, "native_rss");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "strict invariant: paginated-feed exhaustion evidence is not yet tracked in the fetched-url ledger");
       assert.equal(
         data.feed_url,
         "https://www.science-journal.example/authors/erica-klarreich/feed/"
@@ -254,7 +321,8 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         data.bio && data.bio.includes("journalist and mathematician"),
         `Expected real profile bio (not boilerplate), got: ${data.bio}`
       );
-      assert.equal(data.articles.length, 18, "Should paginate 3 pages x 6 items = 18 articles");
+      assert.equal(data.articles.length, 20, "Resolve payload should return the first 20-item page");
+      assert.equal(data.article_count, 24, "Registry should persist all 4 pages x 6 items = 24 articles");
       assert.equal(
         data.articles.every((a) => Boolean(a.cover_image_url && a.published_at)),
         true,
@@ -333,6 +401,1131 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("continues pagination when a feed page contains only filtered non-media notices", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requested.push(url);
+        if (url === "https://blog.example/authors/ada-lovelace/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "Book Talk: Event One", url: "https://blog.example/events/book-talk-1", author: "Ada Lovelace" },
+                { title: "Book Talk: Event Two", url: "https://blog.example/events/book-talk-2", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://blog.example/authors/ada-lovelace/feed/?paged=2") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "A Real Essay About Computing", url: "https://blog.example/2026/01/08/real-essay-computing", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const direct = await fetchAndParseFeedWithPagination("https://blog.example/authors/ada-lovelace/feed/");
+      assert.equal(direct?.articles.length, 1, "notice-only first page must not terminate pagination");
+      assert.equal(direct?.articles[0].title, "A Real Essay About Computing");
+      assert.ok(requested.includes("https://blog.example/authors/ada-lovelace/feed/?paged=2"));
+
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "blog.example",
+        authorName: "Ada Lovelace",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss", "feed ownership validation must not reject a notice-only first page");
+      assert.deepEqual(
+        discovered.articles.map((a) => a.title),
+        ["A Real Essay About Computing"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses unfiltered byline evidence for wrong-author feeds and drops explicit conflicting rows", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://misconfigured.example/authors/alice-chen/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Site Wide Feed",
+              items: [
+                { title: "Book Talk: Noise One", url: "https://misconfigured.example/events/noise-1", author: "Bob Smith" },
+                { title: "Book Talk: Noise Two", url: "https://misconfigured.example/events/noise-2", author: "Bob Smith" },
+                { title: "Bob's Real Essay", url: "https://misconfigured.example/2026/01/08/bob-real-essay", author: "Bob Smith" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          const bobEssays = Array.from({ length: 30 }, (_, index) => ({
+            title: `Bob's Real Essay ${index + 1}`,
+            url: `https://mixed.example/2026/01/${String((index % 28) + 1).padStart(2, "0")}/bob-real-essay-${index + 1}`,
+            author: "Bob Smith",
+          }));
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Mixed Author Feed",
+              items: [
+                ...bobEssays,
+                { title: "Book Talk: Noise One", url: "https://mixed.example/events/noise-1", author: "Bob Smith" },
+                { title: "Alice's Real Essay", url: "https://mixed.example/2026/01/08/alice-real-essay", author: "Alice Chen" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const wrongOnly = await discoverAuthorViaLayer1({
+        domain: "misconfigured.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(wrongOnly.layer, "none", "noise filtering must not erase wrong-author feed evidence");
+      assert.equal(wrongOnly.articles.length, 0);
+
+      const mixed = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(mixed.layer, "native_rss");
+      assert.deepEqual(
+        mixed.articles.map((a) => a.title),
+        ["Alice's Real Essay"],
+        "explicit conflicting bylines must not be appended or consume target work slots"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("filters explicit coauthors even when the primary identity is a personal site", async () => {
+    const parsed = parseFeedDocument(
+      buildRssPageXml({
+        channelTitle: "Shared External Feed",
+        items: [
+          { title: "Bob's external essay", url: "https://shared.example/p/bob-essay", author: "Bob Smith" },
+          { title: "Alice's external essay", url: "https://shared.example/p/alice-essay", author: "Alice Chen" },
+        ],
+      }),
+      "https://shared.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: true }
+    );
+    assert.deepEqual(
+      parsed?.articles.map((article) => article.url),
+      ["https://shared.example/p/alice-essay"],
+      "a personal-site identity must not turn a shared external feed into unfiltered bibliography ownership"
+    );
+  });
+
+  it("validates feed ownership by target-bearing entries, not raw collaborator mention counts", async () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Collaborative Essays",
+      items: [1, 2, 3].map((index) => ({
+        title: `Collaborative Essay ${index}`,
+        url: `https://mixed.example/essays/collaborative-${index}`,
+        author: ["Alice Chen", "Bob Smith", "Carol Jones"],
+      })),
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 3);
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      true,
+      "target appearing on every coauthored entry must not lose to collaborator mention count"
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss");
+      assert.equal(discovered.articles.length, 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("accepts exact minority bylines in a mixed publisher feed without admitting guest rows", () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        ...Array.from({ length: 7 }, (_, index) => ({
+          title: `Guest essay ${index}`,
+          url: `https://publisher.example/guest-${index}`,
+          author: index % 2 ? "Guest Writer" : "Other Writer",
+        })),
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.deepEqual(parsed?.articles.map((article) => article.title), ["Target essay"]);
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), true);
+  });
+
+  it("does not treat mixed publisher channel metadata as the minority writer's profile metadata", () => {
+    const mixedRss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        { title: "Guest essay", url: "https://publisher.example/guest", author: "Guest Writer" },
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const mixedParsed = parseFeedDocument(
+      mixedRss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(mixedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(mixedParsed, "Target Author"), false);
+
+    const ownedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Stories by Target Author - Medium</title>
+      <item><title>Owned essay</title><link>https://medium.com/@targetauthor/owned-essay</link><dc:creator>Target Author</dc:creator></item>
+    </channel></rss>`;
+    const ownedParsed = parseFeedDocument(
+      ownedRss,
+      "https://medium.com/feed/@targetauthor",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(ownedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(ownedParsed, "Target Author"), true);
+  });
+
+  it("does not let exact channel copyright override conflicting signed writers or attribute unsigned rows", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Owner Newsletter</title><copyright>Target Author</copyright>
+      <item><title>Guest signed essay</title><link>https://newsletter.example/p/guest</link><dc:creator>Guest Writer</dc:creator></item>
+      <item><title>Unsigned essay</title><link>https://newsletter.example/p/unsigned</link></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 0, "unsigned rows in a mixed signed feed must not be attributed to the copyright holder");
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), false);
+  });
+
+  it("keeps exact-channel first-name newsletter items through parsed-feed refiltering", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Newsletter</title><copyright>Gwern Branwen</copyright>
+      <item><title>Newsletter issue</title><link>https://newsletter.example/p/issue</link><dc:creator>gwern</dc:creator></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Gwern Branwen", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(
+      filterParsedFeedArticlesForTargetByline(parsed, parsed?.articles || [], {
+        authorName: "Gwern Branwen",
+        isPersonalSite: true,
+      }).length,
+      1,
+      "the second discovery filter must retain the same channel identity context"
+    );
+  });
+
+  it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Mixed Essays</title>
+          <managingEditor>editor@mixed.example (Morgan Editor)</managingEditor>
+          <item>
+            <title>First Essay</title>
+            <link>https://mixed.example/alice/first-essay</link>
+            <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>Second Essay</title>
+            <link>https://mixed.example/alice/second-essay</link>
+            <pubDate>Tue, 08 Dec 2026 11:00:00 GMT</pubDate>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 2);
+    assert.equal(parsed?.articles[0].author_name, null, "managingEditor must not be credited as the item writer");
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      false,
+      "missing item bylines are not positive ownership proof; otherwise unknown author slugs can serve site-wide feeds"
+    );
+  });
+
+  it("rejects a site-wide feed served on an unknown author slug when no entry names the target", () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Reason Magazine",
+      items: [
+        {
+          title: "This 1,300-Page Anticapitalist History Gets a Few Things Wrong",
+          url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+        },
+        {
+          title: "Peter Pan Tariffs for Companies That Never Grow Up",
+          url: "https://reason.com/2026/10/22/peter-pan-tariffs-for-companies-that-never-grow-up/",
+        },
+      ],
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://reason.com/author/sven-beckert/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Sven Beckert", isPersonalSite: false }
+    );
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Sven Beckert"),
+      false,
+      "an author-looking URL is not enough when the CMS returns entries with no target-bearing byline evidence"
+    );
+  });
+
+
+  it("does not accept a surname-only channel title as custom-profile feed ownership", () => {
+    for (const [channelTitle, expected] of [
+      ["Beckert", false],
+      ["Sven Beckert", true],
+    ]) {
+      const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>${channelTitle}</title>
+        <item>
+          <title>Archive Essay</title>
+          <link>https://mixed.example/essays/archive-essay</link>
+          <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+        </item>
+      </channel></rss>`;
+      const parsed = parseFeedDocument(
+        rss,
+        "https://mixed.example/team/sven-beckert/rss",
+        "application/rss+xml",
+        30,
+        { authorName: "Sven Beckert", isPersonalSite: false }
+      );
+      assert.equal(
+        isFeedAuthoredByTarget(parsed, "Sven Beckert", { profileScopedFeedUrl: true }),
+        expected,
+        `${channelTitle} must ${expected ? "pass" : "fail"} complete-name channel ownership`
+      );
+    }
+  });
+
+  it("accepts exact non-Latin channel titles for author-scoped feeds", () => {
+    for (const authorName of ["Анна Смирнова", "ليلى حسن"]) {
+      const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>${authorName}</title>
+        <item>
+          <title>Archive Essay</title>
+          <link>https://mixed.example/essays/archive-essay</link>
+          <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+        </item>
+      </channel></rss>`;
+      const parsed = parseFeedDocument(
+        rss,
+        "https://mixed.example/authors/profile/rss",
+        "application/rss+xml",
+        30,
+        { authorName, isPersonalSite: false }
+      );
+      assert.equal(
+        isFeedAuthoredByTarget(parsed, authorName, { profileScopedFeedUrl: true }),
+        true,
+        `${authorName} must survive Unicode channel-title normalization`
+      );
+    }
+  });
+
+  it("does not treat shared surnames or partial Unicode names as author evidence", () => {
+    const wrongBylineRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Wrong Writer Essay</title>
+        <link>https://mixed.example/essays/wrong-writer</link>
+        <dc:creator>Мария Смирнова</dc:creator>
+      </item>
+    </channel></rss>`;
+    const wrongBylineParsed = parseFeedDocument(
+      wrongBylineRss,
+      "https://mixed.example/authors/anna-smirnova/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Анна Смирнова", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(wrongBylineParsed, "Анна Смирнова"), false);
+
+    for (const channelTitle of ["अमित सरकार", "अमित कुमार"]) {
+      const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>${channelTitle}</title>
+        <item>
+          <title>Archive Essay</title>
+          <link>https://mixed.example/essays/archive-essay</link>
+        </item>
+      </channel></rss>`;
+      const parsed = parseFeedDocument(
+        rss,
+        "https://mixed.example/authors/profile/rss",
+        "application/rss+xml",
+        30,
+        { authorName: "अमित कुमार", isPersonalSite: false }
+      );
+      assert.equal(
+        isFeedAuthoredByTarget(parsed, "अमित कुमार", { profileScopedFeedUrl: true }),
+        channelTitle === "अमित कुमार",
+        `${channelTitle} must not collide through partial Unicode normalization`
+      );
+    }
+  });
+
+  it("preserves accent-distinct names while matching exact coauthors in combined bylines", () => {
+    const accentedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Wrong Accent Essay</title>
+        <link>https://mixed.example/essays/wrong-accent</link>
+        <dc:creator>Lê Ân</dc:creator>
+      </item>
+    </channel></rss>`;
+    const accentedParsed = parseFeedDocument(
+      accentedRss,
+      "https://mixed.example/authors/le-an/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Lê An", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(accentedParsed, "Lê An"), false);
+
+    const combinedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Coauthored Essay</title>
+        <link>https://mixed.example/essays/coauthored</link>
+        <dc:creator>Alice Chen and Bob Smith</dc:creator>
+      </item>
+    </channel></rss>`;
+    const combinedParsed = parseFeedDocument(
+      combinedRss,
+      "https://mixed.example/authors/alice-chen/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Alice Chen"), true);
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Bob Smith"), true);
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Alicia Chen"), false);
+  });
+
+  it("matches Turkish uppercase dotted I bylines case-insensitively without stripping accents", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Turkish Essay</title>
+        <link>https://mixed.example/essays/turkish-essay</link>
+        <dc:creator>ELİF ŞAFAK</dc:creator>
+      </item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/elif-safak/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Elif Şafak", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(parsed, "Elif Şafak"), true);
+    assert.equal(isFeedAuthoredByTarget(parsed, "Elif Safak"), false);
+  });
+
+  it("does not let an empty metadata-only RSSHub route starve a valid native author feed", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Alice Chen</title><description>Essays by Alice Chen.</description><image><url>https://cdn.example/alice.jpg</url></image></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://editorial.example/author/alice-chen/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item>
+                <title>Native Essay</title>
+                <link>https://editorial.example/essays/native-essay</link>
+                <dc:creator>Alice Chen</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "native_rss");
+      assert.equal(discovered.feedUrl, "https://editorial.example/author/alice-chen/feed/");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Native Essay"]);
+      assert.equal(discovered.avatarUrl, "https://cdn.example/alice.jpg");
+      assert.equal(discovered.bio, "Essays by Alice Chen.");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("aggregates multiple verified RSSHub platform routes instead of stopping at the first match", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(itemFeed("X Longform", "https://x.com/alicechen/article/1"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/medium/user/alicechen") {
+          return new Response(itemFeed("Medium Essay", "https://medium.com/@alicechen/medium-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen", "https://medium.com/@alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Medium Essay", "X Longform"]);
+      assert.deepEqual(
+        discovered.articles.map((article) => article.evidence_url),
+        ["https://rsshub.test/medium/user/alicechen", "https://rsshub.test/twitter/user/alicechen"]
+      );
+      assert.equal(discovered.feedUrl, "https://rsshub.test/medium/user/alicechen");
+      assert.equal(discovered.rsshubRoute, "/medium/user/alicechen");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses an X timeline only as discovery evidence and never as the canonical author feed", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>X Longform</title><link>https://x.com/alicechen/article/1</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["X Longform"]);
+      assert.equal(discovered.articles[0]?.evidence_url, "https://rsshub.test/twitter/user/alicechen");
+      assert.equal(discovered.feedUrl, null);
+      assert.equal(discovered.rsshubRoute, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("follows a custom profile alternate feed even when a social RSSHub route already succeeded", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://editorial.example/essays/seed-article";
+    const profileUrl = "https://editorial.example/contributors/alice-chen";
+    const customFeedUrl = "https://editorial.example/contributors/alice-chen/articles.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>X Longform</title><link>https://x.com/alicechen/status/1900000000000000201</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000201") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "1900000000000000201",
+              created_at: "Tue Dec 08 10:00:00 +0000 2026",
+              author: { name: "Alice Chen", screen_name: "alicechen" },
+              article: {
+                id: "1900000000000000299",
+                title: "X Longform",
+                preview_text: "A verified long-form X article.",
+              },
+            },
+          });
+        }
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "Article",
+              headline: "Seed Article",
+              author: {
+                "@type": "Person",
+                name: "Alice Chen",
+                url: profileUrl,
+                sameAs: ["https://x.com/alicechen"],
+              },
+            })}</script></head><body>seed</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === profileUrl) {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Alice Chen | Editorial</title>
+              <link rel="alternate" type="application/rss+xml" href="/contributors/alice-chen/articles.xml">
+            </head><body>Alice Chen writes essays.</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === customFeedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item>
+                <title>Native Custom Essay</title>
+                <link>https://editorial.example/essays/native-custom-essay</link>
+                <dc:creator>Alice Chen</dc:creator>
+                <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+                <description>A documented custom-feed essay.</description>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const bucket = createCatalogBucket([
+        {
+          canonical_url: articleUrl,
+          title: "Seed Article",
+          author_name: "Alice Chen",
+          source_domain: "editorial.example",
+          source_name: "Editorial",
+        },
+        {
+          canonical_url: "https://editorial.example/essays/other-writer",
+          title: "Other Writer Story",
+          author_name: "Bob Smith",
+          source_domain: "editorial.example",
+          source_name: "Editorial",
+        },
+      ]);
+      const response = await handleAuthorResolve(
+        new Request(
+          `https://api.readerpod.app/v1/authors/resolve?domain=editorial.example&author=Alice%20Chen&url=${encodeURIComponent(articleUrl)}&refresh=1`
+        ),
+        undefined,
+        { CONTENT_BUCKET: bucket, RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.feed_url, customFeedUrl);
+      assert.ok(
+        data.articles.some((article) => article.title === "Native Custom Essay"),
+        "publisher-declared custom profile feed works must be included"
+      );
+      assert.ok(
+        data.articles.some((article) => article.title === "X Longform"),
+        "publisher native feed must be primary while verified supplemental RSSHub works remain merged"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not credit merged cross-platform RSSHub works as publisher archive recovery", () => {
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      false
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            {
+              url: "https://editorial.example/articles/native-work",
+              evidence_source_url: "https://editorial.example/author/alice-chen",
+            },
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      true,
+      "merged RSSHub works sourced from the exact publisher archive count as publisher recovery"
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            { url: "https://editorial.example/articles/native-work" },
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      true
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "rsshub",
+          articles: [
+            {
+              url: "https://www.nytimes.com/essays/work",
+              evidence_source_url: "https://www.nytimes.com/by/alice-chen",
+            },
+          ],
+        },
+        ["https://www.nytimes.com/by/alice-chen"]
+      ),
+      true
+    );
+  });
+
+  it("does not collapse distinct query-addressed works when merging multiple sources", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(itemFeed("Query Work One", "https://editorial.example/article?pg=1"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/medium/user/alicechen") {
+          return new Response(itemFeed("Query Work Two", "https://editorial.example/article?pg=2"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen", "https://medium.com/@alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.deepEqual(
+        discovered.articles.map((article) => article.url),
+        ["https://editorial.example/article?pg=2", "https://editorial.example/article?pg=1"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("aggregates RSSHub Radar matches across every verified author archive identity", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [{ title: "New York Times author", source: ["/by/:byline"], target: "/nytimes/author/:byline" }],
+            },
+            "theatlantic.com": {
+              www: [{ title: "Atlantic author", source: ["/author/:byline/"], target: "/theatlantic/author/:byline" }],
+            },
+          });
+        }
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/nytimes/author/alice-chen") {
+          return new Response(itemFeed("NYT Essay", "https://www.nytimes.com/essays/nyt-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/theatlantic/author/alice-chen") {
+          return new Response(itemFeed("Atlantic Essay", "https://www.theatlantic.com/essays/atlantic-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: [
+            "https://www.nytimes.com/by/alice-chen",
+            "https://www.theatlantic.com/author/alice-chen/",
+          ],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["NYT Essay", "Atlantic Essay"]);
+      assert.equal(discovered.rsshubRoute, "/nytimes/author/alice-chen");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prefers a valid publisher native feed over a non-empty social RSSHub route", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>Social Essay</title><link>https://x.com/alicechen/article/1</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://editorial.example/author/alice-chen/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>Publisher Essay</title><link>https://editorial.example/essays/publisher-essay</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "native_rss");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Publisher Essay", "Social Essay"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("treats an empty RSSHub feed without profile metadata as no match", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Alice Chen</title></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "none");
+      assert.equal(discovered.avatarUrl, null);
+      assert.equal(discovered.bio, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Bob Smith Essays</title>
+        <author><name>Bob Smith</name></author>
+        <entry><title>Bob Essay One</title><link href="https://mixed.example/bob/essay-one"/><updated>2026-01-01T00:00:00Z</updated></entry>
+        <entry><title>Bob Essay Two</title><link href="https://mixed.example/bob/essay-two"/><updated>2026-01-02T00:00:00Z</updated></entry>
+      </feed>`;
+    const atomParsed = parseFeedDocument(
+      atom,
+      "https://mixed.example/authors/alice-chen/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(atomParsed?.articles.length, 0, "inherited conflicting Atom default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(atomParsed, "Alice Chen"), false);
+
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Bob Smith Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [1, 2].map((index) => ({
+        id: `https://mixed.example/bob/json-essay-${index}`,
+        url: `https://mixed.example/bob/json-essay-${index}`,
+        title: `Bob JSON Essay ${index}`,
+        date_published: "2026-01-01T00:00:00Z",
+      })),
+    });
+    const jsonParsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(jsonParsed?.articles.length, 0, "inherited conflicting JSON Feed default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(jsonParsed, "Alice Chen"), false);
+
+    const overrideJsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/override-essay",
+        url: "https://mixed.example/alice/override-essay",
+        title: "Alice Override Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ name: "Alice Chen" }],
+      }],
+    });
+    const overrideParsed = parseFeedDocument(
+      overrideJsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(overrideParsed?.articles.length, 1, "explicit item authors must override the feed default");
+    assert.equal(isFeedAuthoredByTarget(overrideParsed, "Alice Chen"), true);
+  });
+
+  it("uses Atom source bylines before enclosing feed defaults for syndicated entries", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Aggregate Feed</title>
+        <author><name>Bob Smith</name></author>
+        <entry>
+          <title>Syndicated Alice Essay</title>
+          <link href="https://aggregate.example/syndicated-alice-essay"/>
+          <updated>2026-01-01T00:00:00Z</updated>
+          <source>
+            <title>Alice Chen Essays</title>
+            <author><name>Alice Chen</name></author>
+          </source>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(
+      atom,
+      "https://aggregate.example/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "source byline must not be replaced by the enclosing feed default");
+    assert.equal(parsed?.articles[0].author_name, "Alice Chen");
+    assert.equal(parsed?.articles[0].evidence_url, "https://aggregate.example/feed.atom");
+    assert.deepEqual(parsed?.articles[0].byline_authors, ["Alice Chen"]);
+  });
+
+  it("does not replace URL-only JSON item authorship with feed default names", () => {
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/url-only-author",
+        url: "https://mixed.example/alice/url-only-author",
+        title: "URL-only Author Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ url: "https://alice.example/about" }],
+      }],
+    });
+    const parsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "unreadable explicit authorship must remain neutral rather than become Bob Smith");
+    assert.equal(parsed?.articles[0].author_name, null, "feed default must not be displayed as the item writer");
+    assert.equal(parsed?.articles[0].byline_authors, undefined);
+  });
+
+  it("preserves Media RSS audio playback links without an enclosure", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Capitalism. A Global History</title>
+            <link>https://writer.example/events/book-talk-capitalism</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" medium="audio" type="audio/mpeg" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
+  });
+
+
+  it("preserves extensionless Media RSS recordings marked only by medium", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Extensionless Recording</title>
+            <link>https://writer.example/events/extensionless-recording</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism" medium="audio" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism");
   });
 
   it("rejects misconfigured CMS feeds that serve unrelated site-wide authors on an author slug URL", async () => {

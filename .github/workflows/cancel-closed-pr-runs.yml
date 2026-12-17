@@ -1,0 +1,80 @@
+name: Cancel Closed PR Runs
+
+# Automatically cancels queued/in-progress `pull_request` workflow runs when a PR closes.
+# GitHub Actions does not cancel active runs on PR close, so closed Mergify speculative
+# queue PRs (`mergify/merge-queue/*`) otherwise keep burning macOS runner slots and minutes.
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cancel-closed-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cancel-orphaned-runs:
+    name: Cancel Orphaned PR Workflow Runs
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'main' &&
+      github.event.pull_request.head.ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      CURRENT_RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Cancel active and queued pull_request runs for closed PR
+        run: |
+          set -euo pipefail
+
+          echo "Checking active pull_request runs for closed PR #${PR_NUMBER} (branch=${HEAD_REF}, sha=${HEAD_SHA})..."
+
+          RUN_IDS="$(
+            gh api -X GET "repos/${REPO}/actions/runs" \
+              -f branch="${HEAD_REF}" \
+              -f event="pull_request" \
+              -F per_page=100 \
+            | jq -r \
+                --arg current_run_id "${CURRENT_RUN_ID}" \
+                --arg head_sha "${HEAD_SHA}" \
+                --arg pr_num "${PR_NUMBER}" '
+                .workflow_runs[]
+                | select(.id != ($current_run_id | tonumber))
+                | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested" or .status == "pending")
+                | select(
+                    (.head_branch | startswith("mergify/merge-queue/"))
+                    or (.head_sha == $head_sha)
+                    or (((.pull_requests // []) | map(.number) | index($pr_num | tonumber)) != null)
+                  )
+                | "\(.id)\t\(.status)\t\(.name)"
+              '
+          )"
+
+          if [ -z "${RUN_IDS}" ]; then
+            echo "No active or queued pull_request runs to cancel."
+            exit 0
+          fi
+
+          cancelled=0
+          while IFS=$'\t' read -r run_id run_status run_name; do
+            [ -n "${run_id}" ] || continue
+            echo "Cancelling run ${run_id} (${run_status}): ${run_name}"
+            if gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
+              cancelled=$((cancelled + 1))
+            else
+              echo "Skipped run ${run_id} (already completed or cancelled)."
+            fi
+          done <<< "${RUN_IDS}"
+
+          echo "Submitted cancellation for ${cancelled} orphaned pull_request run(s)."

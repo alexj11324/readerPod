@@ -247,6 +247,89 @@
           "rich_spans": []
         }
       ]
+    },
+    {
+      "id": "conf-06-newsletter-digest-table-links",
+      "description": "Content G (#38) newsletter digest: H2 heading, multi-link paragraph with query hrefs + currency, GFM metrics table, styled list items, and figure image",
+      "markdown_body": "## Morning Markets & AI Digest\n\nCloud infrastructure spending hit $1.4B in Q4. Read the [Q4 Cloud Report](https://research.example.com/reports/q4-cloud?digest_id=q4_2026&ref=digest) and [Isolate Latency Notes](https://benchmarks.example.com/v8-isolates?sig=9988).\n\n| Metric | Q3 | Q4 |\n| --- | --- | --- |\n| Global Revenue | $1.1B | $1.4B |\n| Active Readers | 420K | 585K |\n\n- **Edge Workers**: Sub-10ms p95 cold start across regions.\n- *Storage*: Immutable Markdown artifacts with deterministic locators.\n\n![Q4 Growth Chart](https://cdn.example.com/charts/q4-growth.png)",
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "heading",
+          "level": 2,
+          "plain_text": "Morning Markets & AI Digest",
+          "locator_id": "blk_v1_0000_5f56110f",
+          "rich_spans": []
+        },
+        {
+          "position": 1,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "Cloud infrastructure spending hit $1.4B in Q4. Read the Q4 Cloud Report and Isolate Latency Notes.",
+          "locator_id": "blk_v1_0001_be581b12",
+          "rich_spans": [
+            {
+              "start": 56,
+              "end": 71,
+              "kind": "link",
+              "href": "https://research.example.com/reports/q4-cloud?digest_id=q4_2026&ref=digest"
+            },
+            {
+              "start": 76,
+              "end": 97,
+              "kind": "link",
+              "href": "https://benchmarks.example.com/v8-isolates?sig=9988"
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "block_type": "table",
+          "level": null,
+          "plain_text": "Metric | Q3 | Q4\nGlobal Revenue | $1.1B | $1.4B\nActive Readers | 420K | 585K",
+          "locator_id": "blk_v1_0002_ab7f70ab",
+          "rich_spans": []
+        },
+        {
+          "position": 3,
+          "block_type": "list_item",
+          "level": 1,
+          "plain_text": "Edge Workers: Sub-10ms p95 cold start across regions.",
+          "locator_id": "blk_v1_0003_1870d45f",
+          "rich_spans": [
+            {
+              "start": 0,
+              "end": 12,
+              "kind": "bold",
+              "href": null
+            }
+          ]
+        },
+        {
+          "position": 4,
+          "block_type": "list_item",
+          "level": 1,
+          "plain_text": "Storage: Immutable Markdown artifacts with deterministic locators.",
+          "locator_id": "blk_v1_0004_ee99b3a0",
+          "rich_spans": [
+            {
+              "start": 0,
+              "end": 7,
+              "kind": "italic",
+              "href": null
+            }
+          ]
+        },
+        {
+          "position": 5,
+          "block_type": "image",
+          "level": null,
+          "plain_text": "Q4 Growth Chart",
+          "media_ref": "https://cdn.example.com/charts/q4-growth.png",
+          "locator_id": "blk_v1_0005_9b2540ed",
+          "rich_spans": []
+        }
+      ]
     }
   ]
 }

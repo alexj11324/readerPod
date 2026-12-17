@@ -43,6 +43,7 @@ struct ReaderPodApp: App {
         case proPaywall
         case promoOffer(ResolvedStoreKitPromoOffer)
         case subscriptions
+        case addSources(SourceAddRoute)
         case signIn(reauthenticate: Bool)
 
         var id: String {
@@ -57,6 +58,8 @@ struct ReaderPodApp: App {
                 return "promoOffer-\(offer.id)"
             case .subscriptions:
                 return "subscriptions"
+            case .addSources(let route):
+                return "addSources-\(route.id)"
             case .signIn(let reauthenticate):
                 return reauthenticate ? "signIn-reauth" : "signIn"
             }
@@ -148,6 +151,9 @@ struct ReaderPodApp: App {
             AdaptiveRootView(store: store)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
+                    #if DEBUG && targetEnvironment(simulator)
+                    AddSourcesSnapshotWitness.startRootHeartbeat()
+                    #endif
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
                     store.reconcileAuthenticationState()
@@ -182,6 +188,7 @@ struct ReaderPodApp: App {
                         store.growthCoordinator.cancelScheduledEvaluation()
                         Task { @MainActor in
                             await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
+                            _ = await store.flushSpotlightIndexing()
                         }
                     }
                 }
@@ -237,6 +244,10 @@ struct ReaderPodApp: App {
                         handleOAuthCallbackURL(url)
                         return
                     }
+                    if host == "article" {
+                        handleSpotlightDeepLinkURL(url)
+                        return
+                    }
                     guard host == "save",
                           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                           let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
@@ -254,29 +265,7 @@ struct ReaderPodApp: App {
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
                     let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
 
-                    invalidLinkAlertTask?.cancel()
-                    signInPresentationTask?.cancel()
-                    sheetWatchdogTask?.cancel()
-                    invalidLinkErrorMessage = nil
-                    isPendingInvalidLinkAlert = false
-                    pendingSheetAfterDismiss = nil
-                    pendingCoverAfterDismiss = nil
-                    pendingSheetAfterCoverDismiss = nil
-                    pendingCoverAfterSheetDismiss = nil
-                    shouldPresentProPaywallAfterOnboardingDismiss = false
-                    store.pendingPaywallNoticeItem = nil
-                    store.isPresentingProfileSheet = false
-                    store.isPresentingProPaywall = false
-                    store.growthCoordinator.cancelScheduledEvaluation()
-                    store.growthCoordinator.pendingPromoOffer = nil
-                    store.isPresentingSubscriptions = false
-                    store.isPresentingSaveLinkSheet = false
-                    store.isPresentingOnboardingReplay = false
-                    store.isPresentingRootAudioSheet = false
-                    if activeSheet == nil { lastPresentedSheet = nil }
-                    if activeFullScreenCover == nil { lastPresentedCover = nil }
-                    activeSheet = nil
-                    activeFullScreenCover = nil
+                    dismissTransientOverlaysForNavigation()
                     store.selectedPrimaryTab = .queue
                     store.selectedSidebarDestination = .primary(.queue)
                     if let (saved, _) = store.saveURL(
@@ -303,6 +292,9 @@ struct ReaderPodApp: App {
                             store.bannerMessage = "Saved to your Queue — finish signing in to read."
                         }
                     }
+                }
+                .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
+                    handleSpotlightUserActivity(userActivity)
                 }
                 .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
                     TextField("Enter or paste a URL", text: $saveLinkInput)
@@ -405,6 +397,21 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
+                .onChange(of: store.sourceAddCoordinator.activeRoute) { _, route in
+                    if let route {
+                        presentSheet(.addSources(route))
+                    } else {
+                        if case .addSources = pendingSheetAfterDismiss {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if case .addSources = pendingSheetAfterCoverDismiss {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if case .addSources = activeSheet {
+                            activeSheet = nil
+                        }
+                    }
+                }
                 .onChange(of: store.isPresentingProfileSheet) { _, isPresenting in
                     if isPresenting {
                         presentCover(.profile)
@@ -452,6 +459,13 @@ struct ReaderPodApp: App {
                                 onKeepInQueue: {
                                     store.pendingPaywallNoticeItem = nil
                                     activeSheet = nil
+                                },
+                                onOpenInAppleNews: { appleNewsURL in
+                                    store.pendingPaywallNoticeItem = nil
+                                    activeSheet = nil
+                                    #if canImport(UIKit)
+                                    UIApplication.shared.open(appleNewsURL)
+                                    #endif
                                 }
                             )
                         case .paywallSafari(let url):
@@ -502,6 +516,8 @@ struct ReaderPodApp: App {
                                         }
                                     }
                             }
+                        case .addSources(let route):
+                            AddSourcesView(store: store, initialRoute: route)
                         case .signIn(let reauthenticate):
                             SignInSheet(store: store, reauthenticate: reauthenticate) {
                                 activeSheet = nil
@@ -528,9 +544,7 @@ struct ReaderPodApp: App {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
                             },
-                            onImportEntries: { entries in
-                                _ = store.importParsedEntries(entries)
-                            },
+                            onImportFile: { url in try await store.importSelectedFile(at: url) },
                             onDismiss: {
                                 store.isPresentingOnboardingReplay = false
                                 activeFullScreenCover = nil
@@ -555,6 +569,8 @@ struct ReaderPodApp: App {
             presentSheet(.proPaywall)
         } else if let promoOffer = store.growthCoordinator.pendingPromoOffer {
             presentSheet(.promoOffer(promoOffer))
+        } else if let route = store.sourceAddCoordinator.activeRoute {
+            presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
         }
@@ -719,6 +735,11 @@ struct ReaderPodApp: App {
             if pendingSheetAfterDismiss != .subscriptions {
                 store.isPresentingSubscriptions = false
             }
+        case .addSources:
+            if case .addSources = pendingSheetAfterDismiss {
+                break
+            }
+            store.sourceAddCoordinator.dismiss()
         case .signIn, nil:
             break
         }
@@ -823,6 +844,58 @@ struct ReaderPodApp: App {
         }
     }
 
+    private func dismissTransientOverlaysForNavigation() {
+        invalidLinkAlertTask?.cancel()
+        signInPresentationTask?.cancel()
+        sheetWatchdogTask?.cancel()
+        invalidLinkErrorMessage = nil
+        isPendingInvalidLinkAlert = false
+        pendingSheetAfterDismiss = nil
+        pendingCoverAfterDismiss = nil
+        pendingSheetAfterCoverDismiss = nil
+        pendingCoverAfterSheetDismiss = nil
+        shouldPresentProPaywallAfterOnboardingDismiss = false
+        store.pendingPaywallNoticeItem = nil
+        store.isPresentingProfileSheet = false
+        store.isPresentingProPaywall = false
+        store.growthCoordinator.cancelScheduledEvaluation()
+        store.growthCoordinator.pendingPromoOffer = nil
+        store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
+        store.isPresentingSaveLinkSheet = false
+        store.isPresentingOnboardingReplay = false
+        store.isPresentingRootAudioSheet = false
+        if activeSheet == nil { lastPresentedSheet = nil }
+        if activeFullScreenCover == nil { lastPresentedCover = nil }
+        activeSheet = nil
+        activeFullScreenCover = nil
+    }
+
+    private func handleSpotlightUserActivity(_ userActivity: NSUserActivity) {
+        // Extract Sendable identifier synchronously before entering async Task (Swift 6 strict concurrency).
+        guard let identifier = SpotlightActivityRouter.extractSpotlightIdentifier(from: userActivity) else {
+            store.bannerMessage = "Unsupported ReaderPod link."
+            return
+        }
+        store.reconcileAuthenticationState()
+        Task { @MainActor in
+            let resolution = await store.handleSpotlightIdentifier(identifier)
+            if case .openArticle = resolution {
+                dismissTransientOverlaysForNavigation()
+            }
+        }
+    }
+
+    private func handleSpotlightDeepLinkURL(_ url: URL) {
+        store.reconcileAuthenticationState()
+        Task { @MainActor in
+            let resolution = await store.handleSpotlightDeepLinkURL(url)
+            if case .openArticle = resolution {
+                dismissTransientOverlaysForNavigation()
+            }
+        }
+    }
+
     private func updateIdleTimer() {
         #if canImport(UIKit)
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && store.activeReaderDepth > 0
@@ -838,19 +911,10 @@ struct ReaderPodApp: App {
         if !candidate.contains("://") {
             candidate = "https://\(candidate)"
         }
-        if let saved = store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) {
+        if store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil {
             invalidLinkAlertTask?.cancel()
             isPendingInvalidLinkAlert = false
             saveLinkInput = ""
-            let isPaywallLink = saved.item.accessState == .paywallPreview
-                || URL(string: candidate).map(LiveWebArticleExtractor.isNonAllowlistedPaywallURL) == true
-            if isPaywallLink {
-                let savedItem = saved.item
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    store.pendingPaywallNoticeItem = savedItem
-                }
-            }
         } else {
             store.bannerMessage = nil
             isPendingInvalidLinkAlert = true
@@ -991,9 +1055,7 @@ private struct AdaptiveRootView: View {
                 onExplorePro: {
                     store.isPresentingProPaywall = true
                 },
-                onImportEntries: { entries in
-                    _ = store.importParsedEntries(entries)
-                }
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
         } else {
             Group {
@@ -1015,6 +1077,7 @@ private struct AdaptiveRootView: View {
         store.growthCoordinator.cancelScheduledEvaluation()
         store.growthCoordinator.pendingPromoOffer = nil
         store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
         debugRoute = (target == "live" || target == "reset") ? nil : target
@@ -1061,7 +1124,7 @@ private struct AdaptiveRootView: View {
             OnboardingView(
                 onContinue: { store.completeOnboarding() },
                 onExplorePro: { store.isPresentingProPaywall = true },
-                onImportEntries: { entries in _ = store.importParsedEntries(entries) }
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
         case "marketing_pro":
             Color.clear
@@ -1130,6 +1193,16 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_native_highlights":
+            let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
+                ?? ReaderNativeAcceptanceSeed.makeSeedItem()
+            NavigationStack {
+                ArticleReaderView(item: nativeSeedItem, store: store, initialLanguageMode: .original)
+                    .onAppear {
+                        ReaderNativeAcceptanceSeed.prepareItem(in: store)
+                    }
+            }
+            .id(screen)
         case "reader_audio":
             if let firstItem {
                 NavigationStack {
@@ -1158,6 +1231,17 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_paywall_wsj_preview",
+             "reader_paywall_wsj_preview_light",
+             "reader_paywall_wsj_cta_dark",
+             "reader_paywall_wsj_cta_light",
+             "reader_paywall_wsj_cta_safari",
+             "reader_paywall_wsj_safari",
+             "reader_paywall_wsj_no_preview",
+             "queue_paywall",
+             "paywall_saved_sheet":
+            debugPaywallVerificationView(for: screen)
+                .id(screen)
         case "notebook":
             NavigationStack {
                 NotebookView(store: store)
@@ -1265,6 +1349,11 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 DiscoverWritersView(store: store, onToast: { _ in })
             }
+        case "add_sources":
+            AddSourcesView(
+                store: store,
+                initialRoute: .hub(initialTab: .feedsAndWriters)
+            )
         case "save_link":
             NavigationStack {
                 QueueListView(store: store)
@@ -1304,6 +1393,210 @@ private struct AdaptiveRootView: View {
         default:
             standardRootView
         }
+    }
+
+    @ViewBuilder
+    private func debugPaywallVerificationView(for screen: String) -> some View {
+        let heroURLString = Self.seedDebugEditorialHeroIfNeeded(
+            urlString: "https://images.example.com/editorial-ai-models-hero.jpg"
+        )
+        let isAppleNewsScenario = screen == "reader_paywall_wsj_preview"
+            || screen == "reader_paywall_wsj_preview_light"
+            || screen == "reader_paywall_wsj_cta_dark"
+            || screen == "reader_paywall_wsj_cta_light"
+            || screen == "queue_paywall"
+        let isLightScenario = screen == "reader_paywall_wsj_preview_light"
+            || screen == "reader_paywall_wsj_cta_light"
+        let isNoPreviewScenario = screen == "reader_paywall_wsj_no_preview"
+        let shouldScrollToCTA = screen == "reader_paywall_wsj_cta_dark"
+            || screen == "reader_paywall_wsj_cta_light"
+            || screen == "reader_paywall_wsj_cta_safari"
+        let scenarioSlug: String = switch screen {
+        case "reader_paywall_wsj_preview_light": "openai-anthropic-china-ai-model-competition-light"
+        case "reader_paywall_wsj_cta_dark": "openai-anthropic-china-ai-model-competition-cta-dark"
+        case "reader_paywall_wsj_cta_light": "openai-anthropic-china-ai-model-competition-cta-light"
+        case "reader_paywall_wsj_cta_safari": "openai-anthropic-china-ai-model-competition-cta-safari"
+        case "reader_paywall_wsj_safari": "openai-anthropic-china-ai-model-competition-safari"
+        case "reader_paywall_wsj_no_preview": "openai-anthropic-china-ai-model-competition-direct"
+        case "queue_paywall": "openai-anthropic-china-ai-model-competition-queue"
+        case "paywall_saved_sheet": "openai-anthropic-china-ai-model-competition-sheet"
+        default: "openai-anthropic-china-ai-model-competition-preview"
+        }
+        let previewBlocks: [ContentBlock] = isNoPreviewScenario ? [
+            ContentBlock(
+                locatorID: "blk_paywall_cover",
+                position: 0,
+                blockType: "cover",
+                plainText: "Illustration: Server racks inside a frontier AI compute cluster.",
+                mediaRef: heroURLString
+            )
+        ] : [
+            ContentBlock(
+                locatorID: "blk_paywall_cover",
+                position: 0,
+                blockType: "cover",
+                plainText: "Illustration: Server racks inside a frontier AI compute cluster.",
+                mediaRef: heroURLString
+            ),
+            ContentBlock(
+                locatorID: "blk_paywall_preview_0",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "American frontier labs face mounting margin pressure as open-weight Chinese models close the capability gap at a fraction of inference costs."
+            ),
+            ContentBlock(
+                locatorID: "blk_paywall_preview_1",
+                position: 2,
+                blockType: "paragraph",
+                plainText: "Enterprise buyers who once paid premium per-token rates are increasingly routing production workloads to low-cost alternatives."
+            )
+        ]
+        let wsjPaywallItem = LibraryItemViewModel(
+            id: "debug-paywall-\(screen)",
+            articleID: "article-debug-paywall-\(screen)",
+            sourceType: .web,
+            canonicalURL: "https://www.wsj.com/tech/ai/\(scenarioSlug)",
+            sourceDomain: isAppleNewsScenario ? "apple.news" : "wsj.com",
+            title: "Analysis | OpenAI and Anthropic Are Threatened by a Mass Shift to Cheap Chinese Models",
+            authors: ["The Wall Street Journal"],
+            summary: isNoPreviewScenario
+                ? ""
+                : "American frontier labs face mounting margin pressure as open-weight Chinese models close the capability gap at a fraction of inference costs.",
+            state: .queue,
+            queueOrder: 1.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["ai", "tech"],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "paywall_allowlist_handoff",
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: previewBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            originalURL: isAppleNewsScenario ? "https://apple.news/A_wsj_ai_models_story" : nil
+        )
+        let wsjNoHeroItem = LibraryItemViewModel(
+            id: "debug-paywall-wsj-no-hero",
+            articleID: "article-debug-paywall-wsj-no-hero",
+            sourceType: .web,
+            canonicalURL: "https://www.wsj.com/tech/ai/why-enterprise-ai-budgets-are-shifting",
+            sourceDomain: "wsj.com",
+            title: "Why Enterprise AI Budgets Are Shifting Toward Open-Weight Models",
+            authors: ["The Wall Street Journal"],
+            summary: "",
+            state: .queue,
+            queueOrder: 2.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["ai", "tech"],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "paywall_allowlist_handoff",
+            importStatus: "ready",
+            estimatedMinutes: 1,
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            savedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            authorAvatarURL: "https://s.wsj.net/media/wsj_square_logo.png"
+        )
+
+        switch screen {
+        case "reader_paywall_wsj_preview_light",
+             "reader_paywall_wsj_preview",
+             "reader_paywall_wsj_cta_dark",
+             "reader_paywall_wsj_cta_light",
+             "reader_paywall_wsj_cta_safari",
+             "reader_paywall_wsj_safari",
+             "reader_paywall_wsj_no_preview":
+            NavigationStack {
+                ArticleReaderView(item: wsjPaywallItem, store: store, initialLanguageMode: .original)
+                    .onAppear {
+                        store.appearance.theme = isLightScenario ? .light : .dark
+                        if shouldScrollToCTA {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(250))
+                                store.pendingJumpLocatorID = "paywall_handoff_cta"
+                            }
+                        }
+                    }
+            }
+            .preferredColorScheme(isLightScenario ? .light : .dark)
+        case "queue_paywall":
+            NavigationStack {
+                QueueListView(store: store, usesSplitDetailSelection: false)
+                    .onAppear {
+                        store.appearance.theme = .dark
+                        store.items.removeAll { $0.id.hasPrefix("debug-paywall-") }
+                        store.items.insert(wsjNoHeroItem, at: 0)
+                        store.items.insert(wsjPaywallItem, at: 0)
+                    }
+            }
+            .preferredColorScheme(.dark)
+        case "paywall_saved_sheet":
+            NavigationStack {
+                QueueListView(store: store, usesSplitDetailSelection: false)
+                    .onAppear {
+                        store.appearance.theme = .dark
+                        store.items.removeAll { $0.id.hasPrefix("debug-paywall-") }
+                        store.items.insert(wsjNoHeroItem, at: 0)
+                        store.items.insert(wsjPaywallItem, at: 0)
+                    }
+                    .sheet(isPresented: .constant(true)) {
+                        PaywallSavedNoticeSheet(
+                            item: wsjPaywallItem,
+                            onOpenInSafari: {},
+                            onKeepInQueue: {}
+                        )
+                    }
+            }
+            .preferredColorScheme(.dark)
+        default:
+            standardRootView
+        }
+    }
+
+    private static func seedDebugEditorialHeroIfNeeded(urlString: String) -> String {
+        #if canImport(UIKit)
+        guard let url = URL(string: urlString),
+              RemoteImageCache.shared.memoryImage(for: url) == nil else {
+            return urlString
+        }
+        let size = CGSize(width: 900, height: 600)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            let colors = [
+                UIColor(red: 0.09, green: 0.14, blue: 0.24, alpha: 1).cgColor,
+                UIColor(red: 0.18, green: 0.27, blue: 0.42, alpha: 1).cgColor,
+                UIColor(red: 0.78, green: 0.46, blue: 0.25, alpha: 1).cgColor
+            ] as CFArray
+            if let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: colors,
+                locations: [0.0, 0.58, 1.0]
+            ) {
+                cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            }
+            UIColor(white: 1.0, alpha: 0.12).setFill()
+            cg.fill(CGRect(x: 64, y: 360, width: 772, height: 180))
+            UIColor(red: 0.96, green: 0.84, blue: 0.56, alpha: 0.92).setFill()
+            cg.fillEllipse(in: CGRect(x: 610, y: 110, width: 150, height: 150))
+        }
+        RemoteImageCache.shared.seedMemoryCache(image, for: url)
+        #endif
+        return urlString
     }
     #endif
 }
@@ -1359,6 +1652,7 @@ private struct ReaderPodCommands: Commands {
         store.growthCoordinator.cancelScheduledEvaluation()
         store.growthCoordinator.pendingPromoOffer = nil
         store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
         store.isPresentingRootAudioSheet = false
@@ -1408,13 +1702,21 @@ private struct ReaderPodCommands: Commands {
 
             Divider()
 
-            Button("Find in Library") {
-                dismissModals()
-                store.selectedPrimaryTab = .search
-                store.selectedSidebarDestination = .primary(.search)
+            if store.activeReaderDepth > 0 {
+                Button("Find in Article") {
+                    NotificationCenter.default.post(name: .readerPodPresentNativeFind, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
+            } else {
+                Button("Find in Library") {
+                    dismissModals()
+                    store.selectedPrimaryTab = .search
+                    store.selectedSidebarDestination = .primary(.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
             }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(commandsDisabled)
         }
     }
 }

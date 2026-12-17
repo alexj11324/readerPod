@@ -1,0 +1,427 @@
+import ReaderPodCore
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+
+/// Encodes ADR-0047's native-first TextKit 2 highlight presentation rules:
+/// 1. Uses Apple iOS 18+ `NSAttributedString.Key.textHighlightStyle` + `.textHighlightColorScheme`
+///    for `.blue` (`.blue`), `.green` (`.mint`), and `.pink` (`.pink`).
+/// 2. Uses a single minimal tight glyph-metric backdrop (`verticalPad = 1.0pt` fixed — NEVER
+///    scaled by `lineSpacing`) ONLY for `.yellow` because Apple's `TextHighlightColorScheme`
+///    omits yellow.
+/// 3. Strictly separates 3 semantics:
+///    - Plain highlight (`style == .highlight`, no note): background ONLY, ZERO `.underlineStyle`.
+///    - Explicit underline (`style == .underline`): solid `.underlineStyle: .single` ONLY, ZERO fill.
+///    - Note indicator (`hasNote == true`): dotted note indicator (on `.highlight`) + margin pin,
+///      while preserving PR #40 `.link` richSpan underlines untouched.
+@MainActor
+public enum TextKit2HighlightPresentation {
+    public enum RenderBackend: Equatable, Sendable {
+        case nativeTextKit2(NSAttributedString.TextHighlightColorScheme)
+        case minimalTightBackdrop
+        case explicitUnderlineOnly
+    }
+
+    /// Fixed tight glyph vertical padding for the `.yellow` minimal backdrop so multi-line
+    /// highlights match native TextKit 2 metrics and never bloat when user lineSpacing increases.
+    public static let tightYellowVerticalPadding: CGFloat = 1.0
+    public static let tightYellowHorizontalPadding: CGFloat = 1.5
+    public static let tightYellowCornerRadius: CGFloat = 3.0
+
+    public static func renderBackend(
+        color: HighlightColor,
+        style: HighlightPresentationStyle
+    ) -> RenderBackend {
+        if style == .underline {
+            return .explicitUnderlineOnly
+        }
+        switch color {
+        case .blue:
+            return .nativeTextKit2(.blue)
+        case .green:
+            return .nativeTextKit2(.mint)
+        case .pink:
+            return .nativeTextKit2(.pink)
+        case .yellow:
+            return .minimalTightBackdrop
+        }
+    }
+
+    public static func yellowBackdropFillColor(isDarkSurface: Bool) -> UIColor {
+        UIColor.systemYellow.withAlphaComponent(isDarkSurface ? 0.30 : 0.26)
+    }
+
+    /// Computes a tight glyph-bound rect for a single `.yellow` TextKit 2 text segment frame
+    /// without coupling vertical height to paragraph `lineSpacing`.
+    public static func tightYellowBackdropRect(for segmentFrame: CGRect) -> CGRect {
+        CGRect(
+            x: max(0, segmentFrame.minX - tightYellowHorizontalPadding),
+            y: max(0, segmentFrame.minY - tightYellowVerticalPadding),
+            width: segmentFrame.width + tightYellowHorizontalPadding * 2,
+            height: segmentFrame.height + tightYellowVerticalPadding * 2
+        )
+    }
+
+    /// Applies TextKit 2 attributes for one resolved highlight while guaranteeing:
+    /// - Plain highlights NEVER add `.underlineStyle`.
+    /// - Existing `.link` rich-span underlines are never stripped or overwritten.
+    public static func applyAttributes(
+        to attributed: NSMutableAttributedString,
+        range: NSRange,
+        color: HighlightColor,
+        style: HighlightPresentationStyle,
+        hasNote: Bool
+    ) {
+        let maxLength = attributed.length
+        guard maxLength > 0,
+              range.location != NSNotFound,
+              range.length > 0,
+              NSMaxRange(range) <= maxLength else {
+            return
+        }
+
+        let backend = renderBackend(color: color, style: style)
+        switch backend {
+        case .nativeTextKit2(let scheme):
+            attributed.addAttributes(
+                [
+                    .textHighlightStyle: NSAttributedString.TextHighlightStyle.default,
+                    .textHighlightColorScheme: scheme
+                ],
+                range: range
+            )
+
+        case .minimalTightBackdrop:
+            // Rendered via single minimal tight-metrics CAShapeLayer; zero attributed underline.
+            break
+
+        case .explicitUnderlineOnly:
+            applyNonLinkUnderline(
+                to: attributed,
+                in: range,
+                underlineStyle: .single,
+                color: UIColor(color.tintColor).withAlphaComponent(0.92)
+            )
+        }
+
+        // Distinct non-solid note indicator strictly when a note is attached to a highlight.
+        // Explicit `.underline` + note relies on the margin note pin so solid underline remains crisp.
+        if hasNote && style == .highlight {
+            applyNonLinkUnderline(
+                to: attributed,
+                in: range,
+                underlineStyle: [.single, .patternDot],
+                color: UIColor(color.tintColor).withAlphaComponent(0.88)
+            )
+        }
+    }
+
+    /// Applies precomputed per-occurrence find match highlights (strong orange for the single active
+    /// occurrence, translucent yellow for inactive occurrences).
+    public static func applyFindMatchHighlights(
+        to attributed: NSMutableAttributedString,
+        matchRanges: [NSRange],
+        activeMatchRange: NSRange?
+    ) {
+        let maxLength = attributed.length
+        guard maxLength > 0, !matchRanges.isEmpty else { return }
+
+        let inactiveBG = UIColor.systemYellow.withAlphaComponent(0.65)
+        let activeBG = UIColor.systemOrange
+
+        for range in matchRanges {
+            guard range.location != NSNotFound,
+                  range.length > 0,
+                  NSMaxRange(range) <= maxLength else {
+                continue
+            }
+            let isActive = activeMatchRange == range
+            attributed.addAttributes(
+                [
+                    .backgroundColor: isActive ? activeBG : inactiveBG,
+                    .foregroundColor: UIColor.black
+                ],
+                range: range
+            )
+        }
+    }
+
+    private static func applyNonLinkUnderline(
+        to attributed: NSMutableAttributedString,
+        in range: NSRange,
+        underlineStyle: NSUnderlineStyle,
+        color: UIColor
+    ) {
+        var nonLinkSubranges: [NSRange] = []
+        attributed.enumerateAttribute(.link, in: range, options: []) { value, subrange, _ in
+            if value == nil {
+                nonLinkSubranges.append(subrange)
+            }
+        }
+        for subrange in nonLinkSubranges {
+            attributed.addAttributes(
+                [
+                    .underlineStyle: underlineStyle.rawValue,
+                    .underlineColor: color
+                ],
+                range: subrange
+            )
+        }
+    }
+}
+
+/// Pure, testable builder for native `UITextView` selection menus (`editMenuForTextIn:suggestedActions:`)
+/// and tap-to-edit highlight menus (`UIEditMenuInteraction`).
+///
+/// Guarantees (ADR-0047 & Issue #47):
+/// - Strictly preserves Apple's native `.lookup` (`UIReferenceLibraryViewController` dictionary)
+///   and system suggested actions; filters ONLY `.standardEdit` (replaced by a vertical Copy row).
+/// - Injects ZERO custom dictionary action and ZERO extra word-selection translation popup.
+@MainActor
+public enum TextKit2SelectionMenuBuilder {
+    public struct SelectionMenuHandlers {
+        public var onHighlight: ((HighlightColor, HighlightPresentationStyle) -> Void)?
+        public var onNote: (() -> Void)?
+        public var onAskFolio: (() -> Void)?
+        public var onListenFromHere: (() -> Void)?
+        public var onCopy: (() -> Void)?
+
+        public init(
+            onHighlight: ((HighlightColor, HighlightPresentationStyle) -> Void)? = nil,
+            onNote: (() -> Void)? = nil,
+            onAskFolio: (() -> Void)? = nil,
+            onListenFromHere: (() -> Void)? = nil,
+            onCopy: (() -> Void)? = nil
+        ) {
+            self.onHighlight = onHighlight
+            self.onNote = onNote
+            self.onAskFolio = onAskFolio
+            self.onListenFromHere = onListenFromHere
+            self.onCopy = onCopy
+        }
+    }
+
+    public struct HighlightTapMenuHandlers {
+        public var currentColor: HighlightColor
+        public var currentStyle: HighlightPresentationStyle
+        public var onNote: (() -> Void)?
+        public var onSelectColor: ((HighlightColor) -> Void)?
+        public var onToggleStyle: ((HighlightPresentationStyle) -> Void)?
+        public var onCopy: (() -> Void)?
+        public var onAskFolio: (() -> Void)?
+        public var onRemove: (() -> Void)?
+
+        public init(
+            currentColor: HighlightColor = .yellow,
+            currentStyle: HighlightPresentationStyle = .highlight,
+            onNote: (() -> Void)? = nil,
+            onSelectColor: ((HighlightColor) -> Void)? = nil,
+            onToggleStyle: ((HighlightPresentationStyle) -> Void)? = nil,
+            onCopy: (() -> Void)? = nil,
+            onAskFolio: (() -> Void)? = nil,
+            onRemove: (() -> Void)? = nil
+        ) {
+            self.currentColor = currentColor
+            self.currentStyle = currentStyle
+            self.onNote = onNote
+            self.onSelectColor = onSelectColor
+            self.onToggleStyle = onToggleStyle
+            self.onCopy = onCopy
+            self.onAskFolio = onAskFolio
+            self.onRemove = onRemove
+        }
+    }
+
+    public static func buildSelectionMenu(
+        defaultColor: HighlightColor,
+        suggestedActions: [UIMenuElement],
+        handlers: SelectionMenuHandlers
+    ) -> UIMenu {
+        var customActions: [UIMenuElement] = []
+
+        if let onHighlight = handlers.onHighlight {
+            customActions.append(
+                UIAction(
+                    title: "Highlight",
+                    image: UIImage(systemName: "highlighter")
+                ) { _ in
+                    onHighlight(defaultColor, .highlight)
+                }
+            )
+
+            let colorActions = HighlightColor.allCases.map { color -> UIAction in
+                let swatch = UIImage(systemName: "circle.fill")?
+                    .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
+                return UIAction(
+                    title: color.label,
+                    image: swatch,
+                    state: color == defaultColor ? .on : .off
+                ) { _ in
+                    onHighlight(color, .highlight)
+                }
+            }
+            customActions.append(
+                UIMenu(
+                    title: "Highlight Color",
+                    image: UIImage(systemName: "paintpalette"),
+                    children: colorActions
+                )
+            )
+
+            customActions.append(
+                UIAction(
+                    title: "Underline",
+                    image: UIImage(systemName: "underline")
+                ) { _ in
+                    onHighlight(defaultColor, .underline)
+                }
+            )
+        }
+
+        if let onNote = handlers.onNote {
+            customActions.append(
+                UIAction(
+                    title: "Note",
+                    image: UIImage(systemName: "square.and.pencil")
+                ) { _ in
+                    onNote()
+                }
+            )
+        }
+
+        if let onAsk = handlers.onAskFolio {
+            customActions.append(
+                UIAction(
+                    title: "Ask",
+                    image: UIImage(systemName: "bubble.left")
+                ) { _ in
+                    onAsk()
+                }
+            )
+        }
+
+        if let onListen = handlers.onListenFromHere {
+            customActions.append(
+                UIAction(
+                    title: "Play from here",
+                    image: UIImage(systemName: "play.fill")
+                ) { _ in
+                    onListen()
+                }
+            )
+        }
+
+        let copyAction = UIAction(
+            title: "Copy",
+            image: UIImage(systemName: "doc.on.doc")
+        ) { _ in
+            handlers.onCopy?()
+        }
+
+        // Filter ONLY UIKit's `.standardEdit` horizontal strip (replaced by clean vertical Copy).
+        // Preserve `.lookup` (Apple native Look Up / UIReferenceLibraryViewController) and all other
+        // system suggested actions intact.
+        let filteredSuggested = suggestedActions.filter { element in
+            guard let menu = element as? UIMenu else { return true }
+            return menu.identifier != .standardEdit
+        }
+
+        let primarySection = UIMenu(title: "", options: .displayInline, children: customActions)
+        let editSection = UIMenu(title: "", options: .displayInline, children: [copyAction])
+        return UIMenu(children: [primarySection, editSection] + filteredSuggested)
+    }
+
+    public static func buildHighlightTapMenu(handlers: HighlightTapMenuHandlers) -> UIMenu {
+        var actions: [UIMenuElement] = []
+
+        if let onNote = handlers.onNote {
+            actions.append(
+                UIAction(title: "Note", image: UIImage(systemName: "square.and.pencil")) { _ in
+                    onNote()
+                }
+            )
+        }
+
+        if let onSelectColor = handlers.onSelectColor {
+            let colorActions = HighlightColor.allCases.map { color -> UIAction in
+                let swatch = UIImage(systemName: "circle.fill")?
+                    .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
+                return UIAction(
+                    title: color.label,
+                    image: swatch,
+                    state: handlers.currentColor == color ? .on : .off
+                ) { _ in
+                    onSelectColor(color)
+                }
+            }
+            actions.append(
+                UIMenu(
+                    title: "Color",
+                    image: UIImage(systemName: "paintpalette"),
+                    children: colorActions
+                )
+            )
+        }
+
+        if let onToggleStyle = handlers.onToggleStyle {
+            let nextStyle: HighlightPresentationStyle = handlers.currentStyle == .highlight ? .underline : .highlight
+            let title = nextStyle == .underline ? "Switch to Underline" : "Switch to Highlight"
+            let icon = nextStyle == .underline ? "underline" : "highlighter"
+            actions.append(
+                UIAction(title: title, image: UIImage(systemName: icon)) { _ in
+                    onToggleStyle(nextStyle)
+                }
+            )
+        }
+
+        if let onCopy = handlers.onCopy {
+            actions.append(
+                UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    onCopy()
+                }
+            )
+        }
+
+        if let onAsk = handlers.onAskFolio {
+            actions.append(
+                UIAction(title: "Ask", image: UIImage(systemName: "bubble.left")) { _ in
+                    onAsk()
+                }
+            )
+        }
+
+        if let onRemove = handlers.onRemove {
+            actions.append(
+                UIAction(
+                    title: "Remove",
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive
+                ) { _ in
+                    onRemove()
+                }
+            )
+        }
+
+        return UIMenu(children: actions)
+    }
+
+    /// Checks whether a built `UIMenu` preserves Apple's native `.lookup` menu identifier.
+    public static func containsNativeLookupMenu(in menu: UIMenu) -> Bool {
+        if menu.identifier == .lookup {
+            return true
+        }
+        return menu.children.contains { child in
+            guard let submenu = child as? UIMenu else { return false }
+            return containsNativeLookupMenu(in: submenu)
+        }
+    }
+
+    /// Verifies native Apple dictionary availability via `UIReferenceLibraryViewController`
+    /// (zero custom dictionary service).
+    public static func hasNativeDictionaryDefinition(for term: String) -> Bool {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return UIReferenceLibraryViewController.dictionaryHasDefinition(forTerm: trimmed)
+    }
+}
+#endif
