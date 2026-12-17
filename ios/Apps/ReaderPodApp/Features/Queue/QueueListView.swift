@@ -369,6 +369,8 @@ public struct QueueListView: View {
 
     @ViewBuilder
     private func queueListContent(items: [LibraryItemViewModel]) -> some View {
+        let pending = selectedSegment == .unread && !hasActiveChips && !isBulkSelecting
+            ? store.ordinaryPendingImports : []
         List(selection: $selectedIDs) {
             if hasActiveChips && !isBulkSelecting {
                 activeFilterChipsRow
@@ -394,7 +396,20 @@ public struct QueueListView: View {
                 .selectionDisabled(true)
             }
 
-            if items.isEmpty {
+            ForEach(pending) { record in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(LiveWebArticleExtractor.cleanFallbackTitle(for: URL(string: record.submittedURL) ?? URL(fileURLWithPath: "/")))
+                        .font(.headline)
+                    Text(record.lastError == nil ? "Waiting to sync" : "Couldn’t sync")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .listRowBackground(surfaceBackground)
+                .selectionDisabled(true)
+            }
+
+            if items.isEmpty && pending.isEmpty {
                 VStack(spacing: 12) {
                     Text(emptyStateTitle)
                         .font(.headline)

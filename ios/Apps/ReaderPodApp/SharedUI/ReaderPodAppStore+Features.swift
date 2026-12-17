@@ -180,7 +180,8 @@ public extension ReaderPodAppStore {
 
     internal func ensureItemsIndexUpToDate() {
         let currentRevision = itemsRevision
-        guard indexedItemsRevision != currentRevision else { return }
+        let ordinaryVisibility = ordinaryItemsVisible
+        guard indexedItemsRevision != currentRevision || indexedOrdinaryItemsVisible != ordinaryVisibility else { return }
 
         var newSavedCanonicalURLKeys = Set<String>()
         var newSavedItemIDs = Set<String>()
@@ -229,6 +230,7 @@ public extension ReaderPodAppStore {
         itemIndexByArticleID = newIndexByArticleID
         itemIDsByArticleID = newItemIDsByArticleID
         indexedItemsRevision = currentRevision
+        indexedOrdinaryItemsVisible = ordinaryVisibility
     }
 
     private func matchingLibraryItemIndex(

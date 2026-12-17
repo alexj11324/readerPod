@@ -418,7 +418,9 @@ public struct ArticleReaderView: View {
                                   let saved = store.saveURL(url.absoluteString, silentDuplicateBanner: true)?.item else {
                                 return .systemAction
                             }
-                            pushedSimilarArticle = saved
+                            if saved.importStatus != "pending_account_sync" {
+                                pushedSimilarArticle = saved
+                            }
                             return .handled
                         })
                     }

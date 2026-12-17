@@ -39,6 +39,13 @@ public final class ReaderPodAppStore {
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryPendingLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryPendingSnapshot: [PendingImportRecord] = []
+    private var ordinaryFlushLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryCloudRefreshSequence: UInt64 = 0
+    private var visibleOrdinaryReceiptIDs: Set<String> = []
+    private var managedOrdinaryReceiptIDs: Set<String> = []
+    private var nonPersistentOrdinaryItemIDs: Set<String> = []
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
@@ -107,6 +114,7 @@ public final class ReaderPodAppStore {
     /// retain SwiftUI `@Observable` invalidation without linearly scanning `items`.
     internal var itemsRevision: Int = 0
     @ObservationIgnored internal var indexedItemsRevision: Int? = nil
+    @ObservationIgnored internal var indexedOrdinaryItemsVisible: Bool? = nil
     @ObservationIgnored internal var savedCanonicalURLKeys: Set<String> = []
     @ObservationIgnored internal var savedItemIDs: Set<String> = []
     @ObservationIgnored internal var savedArticleIDs: Set<String> = []
@@ -115,10 +123,28 @@ public final class ReaderPodAppStore {
     @ObservationIgnored internal var itemIndexByArticleID: [String: Int] = [:]
     @ObservationIgnored internal var itemIDsByArticleID: [String: [String]] = [:]
 
+    private var storedItems: [LibraryItemViewModel] = []
+
+    var ordinaryItemsVisible: Bool {
+        guard !visibleOrdinaryReceiptIDs.isEmpty else { return true }
+        guard let lease = ordinaryPendingLease else { return false }
+        return LiveServicesManager.productReadLease == lease
+    }
+
     public var items: [LibraryItemViewModel] {
-        didSet {
+        get {
+            guard !ordinaryItemsVisible else { return storedItems }
+            return storedItems.filter { !visibleOrdinaryReceiptIDs.contains($0.id) }
+        }
+        set {
+            storedItems = newValue
             itemsRevision &+= 1
         }
+    }
+
+    func admitsOrdinaryReaderItem(_ itemID: String) -> Bool {
+        guard managedOrdinaryReceiptIDs.contains(itemID) || nonPersistentOrdinaryItemIDs.contains(itemID) else { return true }
+        return ordinaryItemsVisible && visibleOrdinaryReceiptIDs.contains(itemID)
     }
     public var subscriptions: [FeedSubscriptionItem] {
         didSet {
@@ -387,6 +413,12 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        let previousOrdinaryLease = ordinaryPendingLease
+        reloadOrdinaryPendingImports()
+        if authTokenProvider is ClerkAuthTokenProvider,
+           let lease = ordinaryPendingLease, previousOrdinaryLease != lease {
+            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports(expectedLease: lease) }
+        }
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -447,7 +479,9 @@ public final class ReaderPodAppStore {
             currentCandidates: []
         )
         _ = await spotlightIndexService.handleSignOut(previousAccountID: previousAccountID)
-        try? database?.wipeAllTables()
+        try? database?.wipeAllTables(preservingUnassignedOrdinaryImports: true)
+        clearVisibleOrdinaryReceipts()
+        reloadOrdinaryPendingImports()
         items = []
         subscriptions = []
         annotations = []
@@ -735,28 +769,78 @@ public final class ReaderPodAppStore {
     }
 
     public func refreshFromCloud() async {
+        await refreshFromCloud(expectedOrdinaryLease: nil)
+    }
+
+    private func refreshFromCloud(expectedOrdinaryLease: LiveServicesManager.ProductReadLease?) async {
+        let scopedSession = database.flatMap { OrdinaryImportSession(database: $0) }
+        if let expectedOrdinaryLease, scopedSession?.lease != expectedOrdinaryLease { return }
+        let usesSignedOrdinaryScope = authTokenProvider is ClerkAuthTokenProvider
+        let sequence: UInt64
+        if usesSignedOrdinaryScope {
+            ordinaryCloudRefreshSequence &+= 1
+            sequence = ordinaryCloudRefreshSequence
+            reloadOrdinaryPendingImports()
+            guard scopedSession?.isCurrent == true else { return }
+        } else {
+            sequence = ordinaryCloudRefreshSequence
+        }
+        func scopeStillCurrent() -> Bool {
+            !usesSignedOrdinaryScope || (scopedSession?.isCurrent == true && ordinaryCloudRefreshSequence == sequence)
+        }
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let ordinaryAPIClient = apiClient else { return }
         do {
+            let apiClient: ReaderPodAPIClient
+            if usesSignedOrdinaryScope, let scopedSession {
+                guard scopeStillCurrent() else { return }
+                apiClient = try await LiveServicesManager.ordinaryImportClient(for: scopedSession.lease)
+            } else {
+                apiClient = ordinaryAPIClient
+            }
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
+            guard scopeStillCurrent() else { return }
+            var ownReceiptIDs: Set<String> = []
+            var pendingURLs: Set<String> = []
+            if usesSignedOrdinaryScope, let scopedSession {
+                managedOrdinaryReceiptIDs = try scopedSession.outbox.managedReceiptItemIDs()
+                ownReceiptIDs = try scopedSession.outbox.receiptItemIDs(owner: scopedSession.owner)
+                pendingURLs = Set(try scopedSession.pending().map { Self.normalizedCanonicalURLKey($0.submittedURL) })
+            }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
+            var ownedReceipts: [LibraryItemViewModel] = []
             for dto in page.items {
+                guard scopeStillCurrent() else { return }
+                if managedOrdinaryReceiptIDs.contains(dto.id), !ownReceiptIDs.contains(dto.id) { continue }
+                // A same-URL pending intent is not a receipt and cannot hide a real
+                // result in the account's signed Library. Until exact acknowledgment
+                // that server item remains a current-session-only projection.
+                let keepsOrdinaryItemInSession = ownReceiptIDs.contains(dto.id) ||
+                    pendingURLs.contains(Self.normalizedCanonicalURLKey(dto.article.canonicalURL))
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
-                    blocks = projected.blocks
-                    persistArticleDocumentIfMarkdown(content)
+                    guard scopeStillCurrent() else { return }
+                    if keepsOrdinaryItemInSession {
+                        blocks = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown).blocks
+                    } else {
+                        blocks = ArticleDocumentProjectionCache.shared.projectAndCache(
+                            payload: content, preferMarkdown: preferMarkdown
+                        ).blocks
+                        persistArticleDocumentIfMarkdown(content)
+                    }
                 }
+                guard scopeStillCurrent() else { return }
                 let vm = makeViewModel(from: dto, blocks: blocks)
-                hydrated.append(vm)
+                if keepsOrdinaryItemInSession {
+                    ownedReceipts.append(vm)
+                } else {
+                    hydrated.append(vm)
+                }
             }
             if !hydrated.isEmpty {
                 var merged = items
@@ -765,7 +849,10 @@ public final class ReaderPodAppStore {
                         continue
                     }
                     let remoteURL = remote.canonicalURL.lowercased()
-                    if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
+                    if let idx = merged.firstIndex(where: {
+                        !managedOrdinaryReceiptIDs.contains($0.id) && !nonPersistentOrdinaryItemIDs.contains($0.id) &&
+                            ($0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL)
+                    }) {
                         let existing = merged[idx]
                         let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
                             && (remote.title.hasSuffix(" / X")
@@ -842,6 +929,7 @@ public final class ReaderPodAppStore {
                         if shouldPushLocalTags {
                             let itemID = updated.id
                             Task { [apiClient] in
+                                guard scopeStillCurrent() else { return }
                                 _ = try? await apiClient.updateLibraryItem(
                                     itemID: itemID,
                                     patch: UpdateLibraryItemPatch(tags: mergedTags)
@@ -857,6 +945,14 @@ public final class ReaderPodAppStore {
                 for item in items {
                     persist(item, includeContent: !item.blocks.isEmpty)
                 }
+            }
+            if usesSignedOrdinaryScope {
+                guard scopeStillCurrent() else { return }
+                let receivedIDs = Set(ownedReceipts.map(\.id))
+                nonPersistentOrdinaryItemIDs.formUnion(receivedIDs)
+                items.removeAll { receivedIDs.contains($0.id) }
+                items.append(contentsOf: ownedReceipts)
+                visibleOrdinaryReceiptIDs.formUnion(receivedIDs)
             }
             await refreshPrivateDocumentRows(lease: fileOwnerLease)
             await healIncompleteQueueItems()
@@ -986,8 +1082,84 @@ public final class ReaderPodAppStore {
         isPresentingOnboardingReplay = true
     }
 
+    var ordinaryPendingImports: [PendingImportRecord] {
+        guard let lease = ordinaryPendingLease, LiveServicesManager.productReadLease == lease else { return [] }
+        return ordinaryPendingSnapshot
+    }
+
+    private func reloadOrdinaryPendingImports() {
+        guard let database, let session = OrdinaryImportSession(database: database) else {
+            clearVisibleOrdinaryReceipts()
+            ordinaryPendingLease = nil
+            ordinaryPendingSnapshot = []
+            return
+        }
+        if ordinaryPendingLease != session.lease { clearVisibleOrdinaryReceipts() }
+        ordinaryPendingSnapshot = (try? session.pending()) ?? []
+        ordinaryPendingLease = session.lease
+    }
+
+    private func clearVisibleOrdinaryReceipts() {
+        guard !visibleOrdinaryReceiptIDs.isEmpty else { return }
+        storedItems.removeAll { visibleOrdinaryReceiptIDs.contains($0.id) }
+        itemsRevision &+= 1
+        if let selectedArticleID, visibleOrdinaryReceiptIDs.contains(selectedArticleID) {
+            self.selectedArticleID = nil
+        }
+        visibleOrdinaryReceiptIDs.removeAll()
+    }
+
+    // A signed product flush never selects unowned legacy ordinary intents.
+    private func flushOwnedOrdinaryImports(
+        expectedLease: LiveServicesManager.ProductReadLease? = nil
+    ) async -> OfflineFlushReport {
+        guard let database, let session = OrdinaryImportSession(database: database),
+              expectedLease == nil || expectedLease == session.lease,
+              ordinaryFlushLease != session.lease else { return OfflineFlushReport() }
+        ordinaryFlushLease = session.lease
+        defer { if ordinaryFlushLease == session.lease { ordinaryFlushLease = nil } }
+        var received: [ImportResponseDTO] = []
+        var deferred: [String] = []
+        var rejected: [String] = []
+        var attemptedKeys: Set<String> = []
+        while session.isCurrent,
+              let row = (try? session.pending())?.first(where: { $0.lastError == nil && !attemptedKeys.contains($0.idempotencyKey) }) {
+            attemptedKeys.insert(row.idempotencyKey)
+            do {
+                let response = try await session.submit(row)
+                guard try session.recordReceipt(response, for: row) else { break }
+                ordinaryCloudRefreshSequence &+= 1
+                received.append(response)
+                reloadOrdinaryPendingImports()
+            } catch let error as ReaderPodAPIError {
+                guard session.isCurrent else { break }
+                switch error {
+                case .serverError(let status, _) where status == 400 || status == 422,
+                     .unexpectedStatusCode(let status, _) where status == 400 || status == 422:
+                    if (try? session.markRejected(row)) == true {
+                        rejected.append(row.idempotencyKey)
+                        reloadOrdinaryPendingImports()
+                    }
+                default:
+                    deferred.append(row.idempotencyKey)
+                }
+            } catch {
+                guard session.isCurrent else { break }
+                deferred.append(row.idempotencyKey)
+            }
+        }
+        if session.isCurrent, !received.isEmpty {
+            await refreshFromCloud(expectedOrdinaryLease: session.lease)
+        }
+        guard session.isCurrent else { return OfflineFlushReport() }
+        return OfflineFlushReport(succeeded: received, deferredKeys: deferred, permanentlyFailedKeys: rejected)
+    }
+
     public func flushPendingImports() async -> OfflineFlushReport {
         ingestSharedPendingImports()
+        if authTokenProvider is ClerkAuthTokenProvider {
+            return await flushOwnedOrdinaryImports()
+        }
         guard let syncEngine else { return OfflineFlushReport() }
         let report = await syncEngine.flushPendingImports()
         if !report.succeeded.isEmpty {
@@ -1161,8 +1333,9 @@ public final class ReaderPodAppStore {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesOwnedOrdinaryImport = savedVia == .manual && authTokenProvider is ClerkAuthTokenProvider
 
-        if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
+        if !usesOwnedOrdinaryImport, let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
             var changed = false
@@ -1239,7 +1412,7 @@ public final class ReaderPodAppStore {
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
             accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
             fallbackReason: nil,
-            importStatus: "queued",
+            importStatus: usesOwnedOrdinaryImport ? "pending_account_sync" : "queued",
             estimatedMinutes: isPaywallHandoffHost ? 1 : 5,
             publishedAt: nil,
             savedAt: Date(),
@@ -1257,6 +1430,25 @@ public final class ReaderPodAppStore {
             transcriptSegments: [],
             savedVia: savedVia
         ))
+
+        if usesOwnedOrdinaryImport {
+            guard let database, let session = OrdinaryImportSession(database: database) else {
+                bannerMessage = "Sign in to save to your Queue."
+                return nil
+            }
+            do {
+                _ = try session.enqueue(url: normalizedURL, tags: cleanTags, note: cleanNote, xSaveMode: xSaveMode.flatMap {
+                    ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
+                })
+            } catch {
+                bannerMessage = "Could not queue the link. Try again."
+                return nil
+            }
+            reloadOrdinaryPendingImports()
+            bannerMessage = "Queued to save."
+            Task { [weak self] in _ = await self?.flushOwnedOrdinaryImports(expectedLease: session.lease) }
+            return (newItem, false)
+        }
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
@@ -1477,6 +1669,10 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
+            if managedOrdinaryReceiptIDs.contains(candidate.id) || nonPersistentOrdinaryItemIDs.contains(candidate.id) {
+                kept.append(candidate)
+                continue
+            }
             let urlKey = normalizeURLKey(candidate.canonicalURL)
             let titleKey = normalizeTitleKey(
                 candidate.title,
@@ -3408,7 +3604,8 @@ public final class ReaderPodAppStore {
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         // Private documents are reloaded from the authenticated server, not the shared device cache.
-        guard item.savedVia != .fileImport, let store = libraryStore else { return }
+        guard item.savedVia != .fileImport, !managedOrdinaryReceiptIDs.contains(item.id),
+              !nonPersistentOrdinaryItemIDs.contains(item.id), let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }

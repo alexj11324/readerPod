@@ -731,6 +731,26 @@ public final class ReaderPodDatabase: Sendable {
                 END
                 """)
         }
+        migrator.registerMigration("v8_owned_ordinary_import_outbox") { db in
+            try db.create(table: "owned_ordinary_import_outbox") { t in
+                t.column("owner", .text).notNull()
+                t.column("idempotencyKey", .text).notNull()
+                t.column("submittedURL", .text).notNull()
+                t.column("savedVia", .text).notNull()
+                t.column("tagsJSON", .text).notNull()
+                t.column("note", .text).notNull()
+                t.column("xSaveMode", .text)
+                t.column("isFavorite", .boolean).notNull()
+                t.column("isArchived", .boolean).notNull()
+                t.column("createdAt", .datetime).notNull()
+                t.column("retryCount", .integer).notNull()
+                t.column("lastError", .text)
+                t.column("remoteItemID", .text)
+                t.primaryKey(["owner", "idempotencyKey"])
+            }
+            try db.create(index: "owned_ordinary_import_outbox_order",
+                          on: "owned_ordinary_import_outbox", columns: ["owner", "createdAt"])
+        }
         return migrator
     }
 
@@ -1040,7 +1060,7 @@ public final class ReaderPodDatabase: Sendable {
     }
 
     /// Atomically deletes all rows across every local SQLite table inside a single write transaction.
-    public func wipeAllTables() throws {
+    public func wipeAllTables(preservingUnassignedOrdinaryImports: Bool = false) throws {
         try dbWriter.write { db in
             let tables = [
                 "local_library_items",
@@ -1049,11 +1069,16 @@ public final class ReaderPodDatabase: Sendable {
                 "local_transcript_segments",
                 "local_highlights",
                 "local_translations",
-                "local_sync_cursor",
-                "pending_import_queue"
+                "local_sync_cursor"
             ]
             for table in tables {
                 try db.execute(sql: "DELETE FROM \(table)")
+            }
+            if preservingUnassignedOrdinaryImports {
+                try db.execute(sql: "DELETE FROM pending_import_queue WHERE savedVia = ?",
+                               arguments: [SavedVia.shareExtension.rawValue])
+            } else {
+                try db.execute(sql: "DELETE FROM pending_import_queue")
             }
         }
     }

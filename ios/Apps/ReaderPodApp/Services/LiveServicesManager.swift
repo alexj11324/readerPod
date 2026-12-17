@@ -1,5 +1,6 @@
 import AuthenticationServices
 import ClerkKit
+import CryptoKit
 import Foundation
 import os
 import PostHog
@@ -169,6 +170,30 @@ public enum LiveServicesManager {
               session.expireAt > Date(), let user = Clerk.shared.user,
               session.user?.id == user.id, !user.id.isEmpty, !session.id.isEmpty else { return nil }
         return .init(subject: user.id, session: session.id, generation: productGeneration)
+    }
+
+    /// Only the running Clerk instance may bind local ordinary imports. The configured
+    /// project and backend partition are included; the opaque ID never proves a session.
+    static func ordinaryImportOwner(for lease: ProductReadLease) -> OwnedOrdinaryImportOutbox.Owner? {
+        guard productReadLease == lease,
+              let key = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
+              !key.isEmpty,
+              let scope = try? JSONEncoder().encode([key, apiBaseURL.absoluteString, lease.subject])
+        else { return nil }
+        let digest = SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()
+        return OwnedOrdinaryImportOutbox.Owner(accountNamespace: digest)
+    }
+
+    /// Capture one verified account's token before the import request. In-flight
+    /// requests never fall back to the dynamically current application's provider.
+    static func ordinaryImportClient(for lease: ProductReadLease) async throws -> ReaderPodAPIClient {
+        guard productReadLease == lease, !Task.isCancelled,
+              let token = try await preparedProductToken(), !token.isEmpty,
+              hasProductAdmission(lease), !Task.isCancelled
+        else { throw CancellationError() }
+        return ReaderPodAPIClient(baseURL: apiBaseURL,
+            tokenProvider: StaticAuthTokenProvider(token: token),
+            transport: ReaderPodURLSessions.api)
     }
 
     nonisolated static func isFirstPartyAPILocation(_ url: URL) -> Bool {
