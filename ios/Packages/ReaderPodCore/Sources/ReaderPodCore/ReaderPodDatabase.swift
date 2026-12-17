@@ -731,6 +731,25 @@ public final class ReaderPodDatabase: Sendable {
                 END
                 """)
         }
+        migrator.registerMigration("v8_owned_ordinary_import_outbox") { db in
+            try db.create(table: "owned_ordinary_import_outbox") { t in
+                t.column("owner", .text).notNull()
+                t.column("idempotencyKey", .text).notNull()
+                t.column("submittedURL", .text).notNull()
+                t.column("savedVia", .text).notNull()
+                t.column("tagsJSON", .text).notNull()
+                t.column("note", .text).notNull()
+                t.column("xSaveMode", .text)
+                t.column("isFavorite", .boolean).notNull()
+                t.column("isArchived", .boolean).notNull()
+                t.column("createdAt", .datetime).notNull()
+                t.column("retryCount", .integer).notNull()
+                t.column("lastError", .text)
+                t.primaryKey(["owner", "idempotencyKey"])
+            }
+            try db.create(index: "owned_ordinary_import_outbox_order",
+                          on: "owned_ordinary_import_outbox", columns: ["owner", "createdAt"])
+        }
         return migrator
     }
 
