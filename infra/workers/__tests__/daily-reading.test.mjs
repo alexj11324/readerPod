@@ -4671,7 +4671,7 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
     const registered = rows.find(r => r.feed_url === url);
     if (!registered) return baseFetch(input, init);
     requests.add(url);
-    if (step === 2 && registered === gone) return new Response(null, { status: 410 });
+    if (step === 2) return new Response(null, { status: registered === gone ? 410 : 503 });
     const title = "Unique public systems research at " + registered.slug + " day " + step;
     const link = "https://" + registered.domain + "/essays/story-" + step;
     return new Response(`<rss version="2.0"><channel><title>${title}</title><item><title>${title}</title><link>${link}</link><description>Detailed synthetic science research summary for this distinct report.</description><pubDate>${new Date(now).toUTCString()}</pubDate></item></channel></rss>`,
@@ -4694,12 +4694,18 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
 
   step = 2;
   requests.clear();
-  resume.is_active = true;
   gone.is_active = true;
+  const missing = await collect(2);
+  assert.deepEqual(new Set(requests), new Set([gone.feed_url, steady.feed_url]));
+  assert.equal(missing.items.some(x => x.canonical_url === old[gone.domain]), false);
+
+  step = 3;
+  requests.clear();
+  resume.is_active = true;
   withdrawn.is_withdrawn = true;
   replaced.is_active = true;
   replaced.feed_url += "/different-publication";
-  const latest = await collect(2);
+  const latest = await collect(3);
   assert.ok(requests.has(resume.feed_url) && requests.has(replaced.feed_url));
   assert.equal(requests.has(withdrawn.feed_url), false);
   const offered = latest.items.map(x => x.canonical_url);
@@ -4707,7 +4713,8 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.equal(offered.includes(old[withdrawn.domain]), false);
   assert.equal(offered.includes(old[replaced.domain]), false);
   assert.equal(requests.has(gone.feed_url), true);
-  assert.equal(offered.includes(old[gone.domain]), false, "410 prevents any parked review recovery");
+  assert.equal(offered.includes(old[gone.domain]), false, "persisted all-failed 410 cannot resurrect after a later 200");
+  assert.ok(latest.items.some(x => x.source_domain === gone.domain), "later valid capture is not globally blocked");
   assert.ok(latest.items.some(x => x.source_domain === resume.domain && x.canonical_url !== old[resume.domain]));
 });
 

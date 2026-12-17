@@ -4837,9 +4837,12 @@ export async function refreshDiscoverCatalog(
     // the recovered debt rather than bypassing ordinary raw retention.
     const gone = new Set(settled.filter(result => result.failure === "http_410")
       .map(result => sourceStateDigest(result.source)));
-    recovered = recovered?.filter(row => !row.daily_feed_key || !gone.has(row.daily_feed_key));
-    const parked = [...parkedByIdentity.values()].filter(row => !row.daily_feed_key || !gone.has(row.daily_feed_key));
-    if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
+    const isGone = (row: DiscoverCatalogArticle) => !!row.daily_feed_key && gone.has(row.daily_feed_key);
+    const removedDebt = !!recovered?.some(isGone) || [...parkedByIdentity.values()].some(isGone);
+    recovered = recovered?.filter(row => !isGone(row));
+    const parked = [...parkedByIdentity.values()].filter(row => !isGone(row));
+    // A durable 410 is a change even when every poll in the wave failed.
+    if (captureBucket && (removedDebt || settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
         ...(recovered?.length ? { recovered } : {}), ...(parked?.length ? { parked } : {}),
