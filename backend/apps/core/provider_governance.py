@@ -116,6 +116,7 @@ class BudgetRejectionReason(StrEnum):
     DISCOVER_POLICY_VIOLATION = "discover_policy_violation"
     IMPLICIT_AI_TRIGGER_FORBIDDEN = "implicit_ai_trigger_forbidden"
     INVALID_ESTIMATE = "invalid_estimate"
+    CONCURRENCY_LIMIT_EXCEEDED = "concurrency_limit_exceeded"
 
 
 class PaidFallbackNotApprovedError(RuntimeError):
@@ -467,6 +468,7 @@ EXPLICIT_USER_AI_TRIGGERS: frozenset[str] = frozenset(
         "user_tap_summary",
         "user_tap_tts",
         "user_tap_stt",
+        "user_request_entity_resolve",
         "user_explicit_request",
     }
 )
@@ -557,6 +559,13 @@ def assert_billing_allowed(
     now: datetime | None = None,
 ) -> ProviderModelPolicy:
     """Fail-closed billing & commercial eligibility gate shared across TTS/STT/Translation/Folio/Extraction."""
+    if os.environ.get("READERPOD_COST_KILL_SWITCH", "").strip().lower() == "true":
+        raise BudgetAdmissionError(
+            f"Cost governance kill-switch active for '{policy_key}'.",
+            reason=BudgetRejectionReason.KILL_SWITCH_ACTIVE,
+            sku_id=policy_key,
+            http_status=503,
+        )
     policy = PROVIDER_POLICIES.get(policy_key)
     spec = SKU_REGISTRY.get(policy_key)
     if policy is None and spec is None:
@@ -682,6 +691,7 @@ class BudgetLimits:
     max_audio_seconds: int | None = None
     max_retries: int | None = None
     max_timeout_seconds: float | None = None
+    max_concurrency: int | None = None
     credit_offset_pool_microusd: int = 0
 
     @classmethod
@@ -834,6 +844,7 @@ class BudgetAdmissionController:
         self._audit_trail: deque[BudgetAuditRecord] = deque(maxlen=self._max_audit_records)
 
         # O(1) inflight counters keyed by scope (decremented & pruned immediately on reconcile)
+        self._inflight_sku_concurrency: dict[str, int] = {}
         self._inflight_user_day: dict[tuple[str, str], int] = {}
         self._inflight_user_month: dict[tuple[str, str], int] = {}
         self._inflight_global_day: dict[str, int] = {}
@@ -862,6 +873,7 @@ class BudgetAdmissionController:
             self._settled_reservations.clear()
             self._by_idempotency_key.clear()
             self._audit_trail.clear()
+            self._inflight_sku_concurrency.clear()
             self._inflight_user_day.clear()
             self._inflight_user_month.clear()
             self._inflight_global_day.clear()
@@ -905,6 +917,7 @@ class BudgetAdmissionController:
             cache.popitem(last=False)
 
     def _add_inflight(self, r: BudgetReservation) -> None:
+        self._inflight_sku_concurrency[r.sku_id] = self._inflight_sku_concurrency.get(r.sku_id, 0) + 1
         if r.reserved_gross_microusd > 0:
             ud = (r.user_id, r.day_bucket)
             um = (r.user_id, r.month_bucket)
@@ -925,6 +938,11 @@ class BudgetAdmissionController:
         self._inflight_net_total += r.reserved_net_microusd
 
     def _release_inflight(self, r: BudgetReservation) -> None:
+        rem_conc = self._inflight_sku_concurrency.get(r.sku_id, 0) - 1
+        if rem_conc <= 0:
+            self._inflight_sku_concurrency.pop(r.sku_id, None)
+        else:
+            self._inflight_sku_concurrency[r.sku_id] = rem_conc
         if r.reserved_gross_microusd > 0:
             for mapping, key in (
                 (self._inflight_user_day, (r.user_id, r.day_bucket)),
@@ -1080,13 +1098,24 @@ class BudgetAdmissionController:
         month_bucket = ref_now.strftime("%Y-%m")
 
         with self._lock:
-            # Idempotent reuse for identical caller idempotency_key
+            # Idempotent reuse for identical caller idempotency_key:
+            # - In-flight duplicate -> return existing active reservation (no double-reserve).
+            # - Already completed/cache-hit -> return settled reservation (no double-charge).
+            # - Previously refunded (retry after 429/timeout/error) or evicted from settled LRU ->
+            #   drop stale entry and re-run full admission for a fresh metered reservation.
             if idempotency_key:
                 idem_scope = f"{user_id}|{sku_id}|{idempotency_key}"
                 existing_res = self._by_idempotency_key.get(idem_scope)
                 if existing_res is not None:
-                    self._by_idempotency_key.move_to_end(idem_scope)
-                    return existing_res
+                    if existing_res.reservation_id in self._active_reservations:
+                        self._by_idempotency_key.move_to_end(idem_scope)
+                        return existing_res
+                    existing_settled = self._settled_reservations.get(existing_res.reservation_id)
+                    if existing_settled is not None and existing_settled.outcome != "refunded":
+                        self._by_idempotency_key.move_to_end(idem_scope)
+                        self._settled_reservations.move_to_end(existing_res.reservation_id)
+                        return existing_res
+                    self._by_idempotency_key.pop(idem_scope, None)
 
             # 1. Registry lookup (fail-closed on unregistered SKU)
             spec = self._registry.get(sku_id)
@@ -1104,21 +1133,7 @@ class BudgetAdmissionController:
                 )
             assert spec is not None
 
-            # 2. Kill-switch check (global, provider, or SKU)
-            if self._is_kill_switch_active(sku_id, spec.provider):
-                self._reject(
-                    message=f"Cost governance kill-switch active for '{sku_id}' (provider={spec.provider}).",
-                    reason=BudgetRejectionReason.KILL_SWITCH_ACTIVE,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=503,
-                    now=ref_now,
-                )
-
-            # 3. Cache hit short-circuit: authorized cache hits NEVER double-bill (0 micro-USD)
+            # 2. Cache hit short-circuit: authorized cache hits incur 0 provider spend & 0 outbound calls
             if cache_hit:
                 res_id = f"res_{uuid.uuid4().hex[:16]}"
                 reservation = BudgetReservation(
@@ -1164,6 +1179,20 @@ class BudgetAdmissionController:
                         self._max_settled_cache,
                     )
                 return reservation
+
+            # 3. Kill-switch check (global, provider, or SKU) for outbound calls
+            if self._is_kill_switch_active(sku_id, spec.provider):
+                self._reject(
+                    message=f"Cost governance kill-switch active for '{sku_id}' (provider={spec.provider}).",
+                    reason=BudgetRejectionReason.KILL_SWITCH_ACTIVE,
+                    sku_id=sku_id,
+                    provider=spec.provider,
+                    action=action,
+                    user_id=user_id,
+                    trace_id=req_trace,
+                    http_status=503,
+                    now=ref_now,
+                )
 
             # 4. Discover #11 zero-background-AI contract & implicit trigger check
             if context == "discover" and sku_id not in DISCOVER_ALLOWED_POLICY_KEYS:
@@ -1456,128 +1485,153 @@ class BudgetAdmissionController:
                 month_bucket=month_bucket,
             )
 
-            if (
-                eff_limits.per_action_microusd is not None
-                and reserved_gross > eff_limits.per_action_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"Reserved cost {reserved_gross} microUSD exceeds per-action cap "
-                        f"{eff_limits.per_action_microusd} microUSD for '{sku_id}'."
-                    ),
-                    reason=BudgetRejectionReason.ACTION_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+            if reserved_gross > 0:
+                if (
+                    eff_limits.per_action_microusd is not None
+                    and reserved_gross > eff_limits.per_action_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"Reserved cost {reserved_gross} microUSD exceeds per-action cap "
+                            f"{eff_limits.per_action_microusd} microUSD for '{sku_id}'."
+                        ),
+                        reason=BudgetRejectionReason.ACTION_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
-            u_day_total = self._settled_user_day.get((user_id, day_bucket), 0) + u_day_inf + reserved_gross
-            if (
-                eff_limits.per_user_daily_microusd is not None
-                and u_day_total > eff_limits.per_user_daily_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"User daily committed spend {u_day_total} microUSD exceeds cap "
-                        f"{eff_limits.per_user_daily_microusd} microUSD."
-                    ),
-                    reason=BudgetRejectionReason.USER_DAILY_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+                u_day_total = self._settled_user_day.get((user_id, day_bucket), 0) + u_day_inf + reserved_gross
+                if (
+                    eff_limits.per_user_daily_microusd is not None
+                    and u_day_total > eff_limits.per_user_daily_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"User daily committed spend {u_day_total} microUSD exceeds cap "
+                            f"{eff_limits.per_user_daily_microusd} microUSD."
+                        ),
+                        reason=BudgetRejectionReason.USER_DAILY_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
-            u_mo_total = self._settled_user_month.get((user_id, month_bucket), 0) + u_mo_inf + reserved_gross
-            if (
-                eff_limits.per_user_monthly_microusd is not None
-                and u_mo_total > eff_limits.per_user_monthly_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"User monthly committed spend {u_mo_total} microUSD exceeds cap "
-                        f"{eff_limits.per_user_monthly_microusd} microUSD."
-                    ),
-                    reason=BudgetRejectionReason.USER_MONTHLY_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+                u_mo_total = self._settled_user_month.get((user_id, month_bucket), 0) + u_mo_inf + reserved_gross
+                if (
+                    eff_limits.per_user_monthly_microusd is not None
+                    and u_mo_total > eff_limits.per_user_monthly_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"User monthly committed spend {u_mo_total} microUSD exceeds cap "
+                            f"{eff_limits.per_user_monthly_microusd} microUSD."
+                        ),
+                        reason=BudgetRejectionReason.USER_MONTHLY_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
-            g_day_total = self._settled_global_day.get(day_bucket, 0) + g_day_inf + reserved_gross
-            if (
-                eff_limits.global_daily_microusd is not None
-                and g_day_total > eff_limits.global_daily_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"Global daily committed spend {g_day_total} microUSD exceeds cap "
-                        f"{eff_limits.global_daily_microusd} microUSD."
-                    ),
-                    reason=BudgetRejectionReason.GLOBAL_DAILY_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+                g_day_total = self._settled_global_day.get(day_bucket, 0) + g_day_inf + reserved_gross
+                if (
+                    eff_limits.global_daily_microusd is not None
+                    and g_day_total > eff_limits.global_daily_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"Global daily committed spend {g_day_total} microUSD exceeds cap "
+                            f"{eff_limits.global_daily_microusd} microUSD."
+                        ),
+                        reason=BudgetRejectionReason.GLOBAL_DAILY_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
-            g_mo_total = self._settled_global_month.get(month_bucket, 0) + g_mo_inf + reserved_gross
-            if (
-                eff_limits.global_monthly_microusd is not None
-                and g_mo_total > eff_limits.global_monthly_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"Global monthly committed spend {g_mo_total} microUSD exceeds cap "
-                        f"{eff_limits.global_monthly_microusd} microUSD."
-                    ),
-                    reason=BudgetRejectionReason.GLOBAL_MONTHLY_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+                g_mo_total = self._settled_global_month.get(month_bucket, 0) + g_mo_inf + reserved_gross
+                if (
+                    eff_limits.global_monthly_microusd is not None
+                    and g_mo_total > eff_limits.global_monthly_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"Global monthly committed spend {g_mo_total} microUSD exceeds cap "
+                            f"{eff_limits.global_monthly_microusd} microUSD."
+                        ),
+                        reason=BudgetRejectionReason.GLOBAL_MONTHLY_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
-            p_mo_total = (
-                self._settled_provider_month.get((spec.provider, month_bucket), 0)
-                + p_mo_inf
-                + reserved_gross
+                p_mo_total = (
+                    self._settled_provider_month.get((spec.provider, month_bucket), 0)
+                    + p_mo_inf
+                    + reserved_gross
+                )
+                if (
+                    eff_limits.per_provider_monthly_microusd is not None
+                    and p_mo_total > eff_limits.per_provider_monthly_microusd
+                ):
+                    self._reject(
+                        message=(
+                            f"Provider '{spec.provider}' monthly committed spend {p_mo_total} microUSD "
+                            f"exceeds cap {eff_limits.per_provider_monthly_microusd} microUSD."
+                        ),
+                        reason=BudgetRejectionReason.PROVIDER_MONTHLY_BUDGET_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
+
+            # 9b. Atomic per-SKU concurrency cap (released in reconcile_reservation on success/error/cancel)
+            eff_max_concurrency = (
+                eff_limits.max_concurrency
+                if eff_limits.max_concurrency is not None
+                else spec.max_concurrency
             )
-            if (
-                eff_limits.per_provider_monthly_microusd is not None
-                and p_mo_total > eff_limits.per_provider_monthly_microusd
-            ):
-                self._reject(
-                    message=(
-                        f"Provider '{spec.provider}' monthly committed spend {p_mo_total} microUSD "
-                        f"exceeds cap {eff_limits.per_provider_monthly_microusd} microUSD."
-                    ),
-                    reason=BudgetRejectionReason.PROVIDER_MONTHLY_BUDGET_EXCEEDED,
-                    sku_id=sku_id,
-                    provider=spec.provider,
-                    action=action,
-                    user_id=user_id,
-                    trace_id=req_trace,
-                    http_status=429,
-                    now=ref_now,
-                )
+            if eff_max_concurrency is not None:
+                active_for_sku = self._inflight_sku_concurrency.get(sku_id, 0)
+                if eff_max_concurrency <= 0 or active_for_sku >= eff_max_concurrency:
+                    self._reject(
+                        message=(
+                            f"Active concurrency {active_for_sku} reached max_concurrency="
+                            f"{eff_max_concurrency} for '{sku_id}'."
+                        ),
+                        reason=BudgetRejectionReason.CONCURRENCY_LIMIT_EXCEEDED,
+                        sku_id=sku_id,
+                        provider=spec.provider,
+                        action=action,
+                        user_id=user_id,
+                        trace_id=req_trace,
+                        http_status=429,
+                        now=ref_now,
+                    )
 
             # 10. Separate gross cost vs credit offset vs net spend
             credit_offset = 0
@@ -1662,13 +1716,13 @@ class BudgetAdmissionController:
                 self._settled_reservations.move_to_end(reservation_id)
                 return existing_settled
 
-            r = self._active_reservations.pop(reservation_id, None)
+            r = self._active_reservations.get(reservation_id)
             if r is None:
                 raise KeyError(f"Unknown budget reservation '{reservation_id}'.")
 
-            self._release_inflight(r)
             spec = self._registry.get(r.sku_id)
 
+            # Validate inputs BEFORE popping active reservation or releasing inflight counters.
             outcome: AuditOutcome
             is_estimated = False
             settled_gross: int
@@ -1694,8 +1748,10 @@ class BudgetAdmissionController:
                 outcome = "reconciled"
                 settled_gross = actual_gross_microusd
                 eff_reason = eff_reason or "reconciled_actual_microusd"
-            elif actual_units is not None and spec is not None:
-                computed = spec.estimate_cost_microusd(actual_units, now=r.created_at)
+            elif actual_units is not None:
+                if isinstance(actual_units, bool) or not isinstance(actual_units, int) or actual_units < 0:
+                    raise ValueError("actual_units must be a non-negative integer.")
+                computed = spec.estimate_cost_microusd(actual_units, now=r.created_at) if spec is not None else None
                 if computed is None:
                     outcome = "retained_unknown_actual"
                     settled_gross = r.reserved_gross_microusd
@@ -1711,6 +1767,10 @@ class BudgetAdmissionController:
                 settled_gross = r.reserved_gross_microusd
                 is_estimated = True
                 eff_reason = eff_reason or "retained_conservative_estimate_unknown_actual"
+
+            # Commit state transition atomically only after validation succeeded
+            self._active_reservations.pop(reservation_id, None)
+            self._release_inflight(r)
 
             settled_credit = min(settled_gross, r.reserved_credit_offset_microusd)
             settled_net = settled_gross - settled_credit
@@ -1751,6 +1811,13 @@ class BudgetAdmissionController:
                 self._max_settled_cache,
             )
             return record
+
+    def get_active_concurrency(self, sku_id: str | None = None) -> int:
+        """Return active in-flight reservation count for a specific SKU or across all SKUs."""
+        with self._lock:
+            if sku_id is not None:
+                return self._inflight_sku_concurrency.get(sku_id, 0)
+            return len(self._active_reservations)
 
     def get_spend_summary(self) -> BudgetSpendSummary:
         with self._lock:
