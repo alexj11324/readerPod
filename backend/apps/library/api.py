@@ -644,7 +644,9 @@ def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
     )
 
 
-def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
+def _serialize_library_item(
+    item: LibraryItem, *, page_holds: set[tuple[str, str]] | None = None,
+) -> LibraryItemSchema:
     return LibraryItemSchema(
         id=item.id,
         article_id=item.article_id,
@@ -659,7 +661,7 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         **completion_fields(item),
         saved_via=item.saved_via,  # type: ignore[arg-type]
         import_status=item.import_status,  # type: ignore[arg-type]
-        owner_paywall_recovery_pending=_is_awaiting_confirmed_owner_removal(item),
+        owner_paywall_recovery_pending=_is_awaiting_confirmed_owner_removal(item, page_holds),
         saved_at=item.saved_at,
         article=_serialize_article(item.article),
     )
@@ -803,21 +805,31 @@ def find_existing_readable_import(request: Any,
 _OWNER_PAYWALL_HOLD_PROVIDER = "owner_paywall_policy"
 
 
-def _outstanding_owner_holds(item: LibraryItem):
+def _owner_hold_jobs(user_id: UUID):
     return ImportJob.objects.filter(
-        user_id=item.user_id, idempotency_key=item.idempotency_key,
-        submitted_url=item.article.canonical_url, provider_used=_OWNER_PAYWALL_HOLD_PROVIDER,
+        user_id=user_id, provider_used=_OWNER_PAYWALL_HOLD_PROVIDER,
         status__in=(ImportJob.Status.FALLBACK, ImportJob.Status.FAILED),
     )
 
 
-def _is_awaiting_confirmed_owner_removal(item: LibraryItem) -> bool:
+def _can_have_owner_hold(item: LibraryItem) -> bool:
     return (
         item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
         and bool(item.idempotency_key)
         and item.import_status in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED)
-        and _outstanding_owner_holds(item).exists()
     )
+
+
+def _is_awaiting_confirmed_owner_removal(
+    item: LibraryItem, page_holds: set[tuple[str, str]] | None = None,
+) -> bool:
+    if not _can_have_owner_hold(item):
+        return False
+    if page_holds is not None:
+        return (item.idempotency_key, item.article.canonical_url) in page_holds
+    return _owner_hold_jobs(item.user_id).filter(
+        idempotency_key=item.idempotency_key, submitted_url=item.article.canonical_url,
+    ).exists()
 
 
 def _recover_owner_held_import(
@@ -839,7 +851,9 @@ def _recover_owner_held_import(
         or item.article.url_hash != url_hash
     ):
         return None
-    original_jobs = _outstanding_owner_holds(item)
+    original_jobs = _owner_hold_jobs(item.user_id).filter(
+        idempotency_key=item.idempotency_key, submitted_url=canonical_url,
+    )
     # Ordinary public reading degrades without a badge if the owner authority
     # is unreadable. That is not an approved release of a previously held item.
     if not original_jobs.exists() or _public_owner_paywall_decision(item.article) != "not_listed":
@@ -1210,10 +1224,15 @@ def list_library_items(
     page = items[offset : offset + limit]
     next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
 
+    # One user-scoped lookup for this page only. An empty __in needs no SQL.
+    keys = [item.idempotency_key for item in page if _can_have_owner_hold(item)]
+    page_holds = set(_owner_hold_jobs(user.id).filter(
+        idempotency_key__in=keys,
+    ).values_list("idempotency_key", "submitted_url"))
     return Status(
         200,
         LibraryItemListResponseSchema(
-            items=[_serialize_library_item(item) for item in page],
+            items=[_serialize_library_item(item, page_holds=page_holds) for item in page],
             next_cursor=next_cursor,
         ),
     )

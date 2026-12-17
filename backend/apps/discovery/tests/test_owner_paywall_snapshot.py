@@ -1,8 +1,9 @@
 from datetime import timedelta
 
 import pytest
-from django.db import DatabaseError
+from django.db import DatabaseError, connection
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from apps.accounts.auth import ClerkBearerAuth
@@ -19,6 +20,7 @@ from apps.discovery.owner_paywall_snapshot import (
     owner_paywall_operation,
     parse_owner_paywall_snapshot,
 )
+from apps.extraction.models import ImportJob
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import canonicalize_url
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -76,6 +78,29 @@ def test_live_revision_removal_unavailable_and_private_library(monkeypatch):
     assert client.get(f"/v1/library/items/{item.id}/content", **human).json()["code"] == "owner_paywall_policy"
     assert client.get(f"/v1/library/items/{private_item.id}/content", **human).status_code == 200
 
+    with CaptureQueriesContext(connection) as ready_queries:
+        assert client.get("/v1/library/items", **human).status_code == 200
+    other = UserProfile.objects.create(clerk_user_id="another-reader")
+    expected_pending = set()
+    for n in range(4):
+        key = f"fallback-{n}"
+        link, digest = canonicalize_url(f"https://edition.held.example/example-{n}")
+        fallback = CanonicalArticle.objects.create(
+            canonical_url=link, url_hash=digest, visibility_zone="public", source_type="web",
+            source_domain="edition.held.example", title="Fallback", access_state="fetch_failed",
+        )
+        saved = LibraryItem.objects.create(user=user, article=fallback, import_status="fallback", idempotency_key=key)
+        ImportJob.objects.create(
+            user=other if n == 2 else user, idempotency_key=key, submitted_url=url if n == 3 else link,
+            status="fallback", provider_used="owner_paywall_policy",
+        )
+        if n < 2:
+            expected_pending.add(str(saved.id))
+    with CaptureQueriesContext(connection) as mixed_queries:
+        page = client.get("/v1/library/items", **human).json()["items"]
+    assert {it["id"] for it in page if it["owner_paywall_recovery_pending"]} == expected_pending
+    assert len(mixed_queries) <= len(ready_queries) + 1, "At most one hold-history lookup for the entire page"
+
     with owner_paywall_operation():
         assert current_owner_paywall().revision == 1
         DiscoverRecommendationSnapshot.objects.filter(pk=row.pk).update(payload_json={"revision": 2, "domains": []})
@@ -117,7 +142,6 @@ def test_snapshot_invalidity_cannot_be_an_approved_empty_policy(rev, domains):
 @pytest.mark.parametrize("retry_mode", ["same_key", "new_key", "native"])
 @pytest.mark.parametrize("stored_edition", [True, False])
 def test_held_import_recovers_original_item_on_approved_removal(retry_mode, stored_edition, monkeypatch):
-    from apps.extraction.models import ImportJob
     from apps.extraction.service import ContentExtractionService
 
     owner = UserProfile.objects.create(clerk_user_id="hold-owner")
