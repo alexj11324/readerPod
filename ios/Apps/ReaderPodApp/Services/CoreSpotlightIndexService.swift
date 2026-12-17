@@ -58,12 +58,35 @@ public enum SpotlightClientError: Error, Equatable, Sendable {
     case timedOut
 }
 
+/// A timeout is not cancellation. Associate late compensation with the exact submission, never a later write.
+struct SpotlightNativeWrites: Sendable {
+    private let latest = Mutex<[String: UUID]>([:])
+
+    func submit(_ ticket: UUID, keys: [String], send: () -> Void) {
+        latest.withLock { current in
+            for key in keys { current[key] = ticket }
+            send()
+        }
+    }
+
+    func finish(_ ticket: UUID, keys: [String], cleanup: ([String]) -> Void = { _ in }) {
+        latest.withLock { current in
+            let owned = keys.filter { current[$0] == ticket }
+            for key in owned { current.removeValue(forKey: key) }
+            // Ordering the submission and cleanup dispatch under the same lock ensures a
+            // newer submission already handed to Core Spotlight will not be scrubbed.
+            if !owned.isEmpty { cleanup(owned) }
+        }
+    }
+}
+
 /// Production client backed by Apple's on-device `CSSearchableIndex.default()`.
 /// Always guards every call with `CSSearchableIndex.isIndexingAvailable()` for graceful no-op
 /// when Spotlight indexing is restricted or unavailable, and enforces a bounded XPC timeout
 /// so a stalled `corespotlightd` daemon can never lock UI or actor tasks indefinitely.
 public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public let xpcTimeout: Duration
+    private let writes = SpotlightNativeWrites()
 
     public init(xpcTimeout: Duration = .seconds(5)) {
         self.xpcTimeout = xpcTimeout
@@ -83,13 +106,29 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         let submittedKeys = documents.map {
             SpotlightSystemItemKey.encode($0.uniqueIdentifier, domain: $0.domainIdentifier)
         }
-        try await Self.runWithBoundedTimeout(xpcTimeout, onLateSuccess: {
-            CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: submittedKeys) { _ in }
-        }) { finish in
-            let searchableItems = documents.map(Self.makeSearchableItem(from:))
-            CSSearchableIndex.default().indexSearchableItems(searchableItems) { error in
-                finish(error)
+        let ticket = UUID()
+        do {
+            try await Self.runWithBoundedTimeout(xpcTimeout, onLateSuccess: {
+                // An inline native callback must not reenter the submission lock.
+                Task {
+                    writes.finish(ticket, keys: submittedKeys) { stillOwned in
+                        CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: stillOwned) { _ in }
+                    }
+                }
+            }) { finish in
+                let searchableItems = documents.map(Self.makeSearchableItem(from:))
+                writes.submit(ticket, keys: submittedKeys) {
+                    CSSearchableIndex.default().indexSearchableItems(searchableItems) { error in
+                        finish(error)
+                    }
+                }
             }
+            writes.finish(ticket, keys: submittedKeys)
+        } catch {
+            if (error as? SpotlightClientError) != .timedOut {
+                writes.finish(ticket, keys: submittedKeys)
+            }
+            throw error
         }
         #endif
     }

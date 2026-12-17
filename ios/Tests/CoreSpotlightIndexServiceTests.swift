@@ -966,6 +966,37 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertEqual(scoped.activeIDs(), [SpotlightSystemItemKey.encode("article:shared", domain: betaDomain)])
     }
 
+    func testTimedOutNativeWriteDoesNotScrubNewerSameAccountResult() async throws {
+        let writes = SpotlightNativeWrites()
+        let pending = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
+        let deletions = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let account = try XCTUnwrap(CoreSpotlightIndexingPolicy.domainIdentifier(forAccountID: "same-account"))
+        let shared = SpotlightSystemItemKey.encode("article:shared", domain: account)
+        let oldOnly = SpotlightSystemItemKey.encode("article:old-only", domain: account)
+        let old = UUID()
+        let newer = UUID()
+
+        do {
+            try await SystemSpotlightIndexClient.runWithBoundedTimeout(.milliseconds(25), onLateSuccess: {
+                writes.finish(old, keys: [shared, oldOnly]) { keys in deletions.withLock { $0.append(contentsOf: keys) } }
+            }) { finish in
+                writes.submit(old, keys: [shared, oldOnly]) { pending.withLock { $0 = finish } }
+            }
+            XCTFail("The old operation must time out before the newer submission")
+        } catch {
+            XCTAssertEqual(error as? SpotlightClientError, .timedOut)
+        }
+        try await SystemSpotlightIndexClient.runWithBoundedTimeout(.seconds(1)) { finish in
+            writes.submit(newer, keys: [shared]) { finish(nil) }
+        }
+        writes.finish(newer, keys: [shared])
+        let releaseOld = try XCTUnwrap(pending.withLock { $0 })
+        releaseOld(nil)
+        releaseOld(nil)
+        XCTAssertEqual(deletions.withLock { $0 }, [oldOnly],
+                       "Only the timed-out submission's unsuperseded physical key may be scrubbed")
+    }
+
     func testBoundedSpotlightXPCTimeoutPreventsIndefiniteStallAndDoubleResume() async throws {
         // 1. Hung XPC callback times out cleanly and late callback firing afterwards is safely ignored.
         let lateCallback = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
