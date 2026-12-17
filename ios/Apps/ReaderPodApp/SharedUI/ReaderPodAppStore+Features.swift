@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Foundation
 import ReaderPodCore
 import SwiftUI
@@ -1630,12 +1631,72 @@ extension LiveServicesManager {
                 )
             }
         }
-        if let accountError = error as? AccountActionError, accountError == .notSignedIn {
-            return AccountErrorPresentation(
-                title: "Sign In Required",
-                message: "Your session has expired. Sign in again to continue.",
-                recovery: .signInAgain
-            )
+        if let accountError = error as? AccountActionError {
+            switch accountError {
+            case .notConfigured:
+                return AccountErrorPresentation(
+                    title: "Sign-In Unavailable",
+                    message: accountError.localizedDescription,
+                    recovery: .retry
+                )
+            case .notSignedIn:
+                return AccountErrorPresentation(
+                    title: "Sign In Required",
+                    message: "Your session has expired. Sign in again to continue.",
+                    recovery: .signInAgain
+                )
+            }
+        }
+        if let authError = error as? AccountAuthError {
+            switch authError {
+            case .incompleteSignUp(let status, _, _, let provider):
+                if status == "abandoned" {
+                    return AccountErrorPresentation(
+                        title: "Sign-Up Expired",
+                        message: authError.localizedDescription,
+                        recovery: provider == "Email" ? .resendCode : .retry
+                    )
+                }
+                return AccountErrorPresentation(
+                    title: "Sign-Up Incomplete",
+                    message: authError.localizedDescription,
+                    recovery: .retry
+                )
+            case .incompleteSignIn(let status, _):
+                let title: String
+                let recovery: AccountErrorRecovery
+                switch status {
+                case "needs_identifier":
+                    title = "Email Required"
+                    recovery = .editEmail
+                case "needs_second_factor":
+                    title = "Two-Factor Verification Required"
+                    recovery = .retry
+                case "needs_new_password":
+                    title = "Password Reset Required"
+                    recovery = .retry
+                default:
+                    title = "Additional Verification Required"
+                    recovery = .retry
+                }
+                return AccountErrorPresentation(
+                    title: title,
+                    message: authError.localizedDescription,
+                    recovery: recovery
+                )
+            case .sessionNotEstablished:
+                return AccountErrorPresentation(
+                    title: "Session Not Activated",
+                    message: authError.localizedDescription,
+                    recovery: .retry
+                )
+            case .sessionPendingTasks:
+                return AccountErrorPresentation(
+                    title: "Additional Setup Required",
+                    message: authError.localizedDescription,
+                    recovery: .retry
+                )
+            }
         }
         if let deletionError = error as? AccountDeletionError {
             switch deletionError {
@@ -1653,7 +1714,57 @@ extension LiveServicesManager {
                 )
             }
         }
+        if let appleAuthError = error as? ASAuthorizationError {
+            switch appleAuthError.code {
+            case .unknown:
+                return AccountErrorPresentation(
+                    title: "Apple Sign-In Unavailable",
+                    message: "Unable to sign in with Apple. Make sure you're signed in to your Apple Account in Settings, then try again.",
+                    recovery: .retry
+                )
+            case .failed, .invalidResponse, .notHandled, .notInteractive:
+                return AccountErrorPresentation(
+                    title: "Apple Sign-In Failed",
+                    message: "Sign in with Apple couldn't be completed right now. Please try again or continue with Email.",
+                    recovery: .retry
+                )
+            default:
+                return AccountErrorPresentation(
+                    title: "Apple Sign-In Failed",
+                    message: "Sign in with Apple couldn't be completed right now. Please try again.",
+                    recovery: .retry
+                )
+            }
+        }
         let raw = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        if raw.contains("missing_requirements") || raw.contains("form_param_nil") || raw.contains("form_param_missing") {
+            return AccountErrorPresentation(
+                title: "Sign-Up Incomplete",
+                message: "Account creation requires additional information that isn't available through this sign-in method. Please try signing in with Email.",
+                recovery: .retry
+            )
+        }
+        if raw.contains("sign_up_mode_restricted") || raw.contains("sign_up_restricted_waitlist") {
+            return AccountErrorPresentation(
+                title: "Sign-Up Restricted",
+                message: "New account sign-ups are currently restricted for this sign-in method. Please try again later.",
+                recovery: .retry
+            )
+        }
+        if raw.contains("external_account_exists") || raw.contains("oauth_account_already_connected") {
+            return AccountErrorPresentation(
+                title: "Account Already Linked",
+                message: "This account is already linked to another ReaderPod sign-in method. Try signing in with your original method.",
+                recovery: .retry
+            )
+        }
+        if raw.contains("too_many_requests") || raw.contains("rate_limit") || raw.contains("too many") {
+            return AccountErrorPresentation(
+                title: "Too Many Attempts",
+                message: "You've made too many attempts in a short time. Please wait a moment and try again.",
+                recovery: .retry
+            )
+        }
         if raw.contains("reverification") || raw.contains("recent") || raw.contains("session_step_up")
             || raw.contains("unauthorized") || raw.contains("401") || raw.contains("signed out")
         {
@@ -1688,6 +1799,16 @@ extension LiveServicesManager {
             return AccountErrorPresentation(
                 title: "Incorrect Code",
                 message: "That verification code didn't match. Please double-check it and try again.",
+                recovery: .retry
+            )
+        }
+        if raw.contains("apple") && (
+            raw.contains("identity token") || raw.contains("apple id") || raw.contains("apple account")
+                || raw.contains("id_token") || raw.contains("oauth_token_retrieval_error")
+        ) {
+            return AccountErrorPresentation(
+                title: "Apple Sign-In Failed",
+                message: "Couldn't verify your Apple Account right now. Make sure you're signed in to your Apple Account in Settings, or continue with Email.",
                 recovery: .retry
             )
         }

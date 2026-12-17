@@ -134,6 +134,58 @@ public enum LiveServicesManager {
         }
     }
 
+    public enum AccountAuthError: LocalizedError, Equatable, Sendable {
+        case incompleteSignIn(status: String, provider: String)
+        case incompleteSignUp(
+            status: String,
+            missingFields: [String],
+            unverifiedFields: [String],
+            provider: String
+        )
+        case sessionNotEstablished(provider: String)
+        case sessionPendingTasks(provider: String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .incompleteSignIn(let status, let provider):
+                switch status {
+                case "needs_identifier":
+                    return "Please enter your email address to continue signing in with \(provider)."
+                case "needs_first_factor":
+                    return "\(provider) sign-in requires an additional verification step before continuing. Please try again."
+                case "needs_second_factor":
+                    return "Two-factor verification is required for this account. Try another sign-in method or update your account security settings."
+                case "needs_new_password":
+                    return "This account requires a password reset before signing in."
+                case "needs_client_trust":
+                    return "Additional device verification is required before signing in on this device. Please try again."
+                default:
+                    return "\(provider) sign-in did not finish. Please try again."
+                }
+            case .incompleteSignUp(let status, let missingFields, let unverifiedFields, let provider):
+                if status == "abandoned" {
+                    return "Your \(provider) sign-up session expired. Please start again."
+                }
+                if !missingFields.isEmpty {
+                    let list = missingFields.joined(separator: ", ")
+                    let fallbackHint = provider == "Email"
+                        ? "Please try another sign-in method."
+                        : "Try signing in with Email instead."
+                    return "Account creation with \(provider) couldn't finish because additional profile information is required (\(list)). \(fallbackHint)"
+                }
+                if !unverifiedFields.isEmpty {
+                    let list = unverifiedFields.joined(separator: ", ")
+                    return "Account creation with \(provider) still needs verification for \(list). Please verify and try again."
+                }
+                return "Account creation with \(provider) could not be completed. Please try again."
+            case .sessionNotEstablished(let provider):
+                return "\(provider) sign-in finished, but we couldn't activate your ReaderPod session. Please try again."
+            case .sessionPendingTasks(let provider):
+                return "\(provider) sign-in requires completing an additional account requirement before your session can become active."
+            }
+        }
+    }
+
     public enum AccountDeletionError: LocalizedError, Sendable {
         case missingAuthToken
         case serverErasureFailed(statusCode: Int?)
@@ -582,7 +634,36 @@ public enum LiveServicesManager {
         track("author_feed_load_failed", properties: properties)
     }
 
-    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
+    /// Ensures the backend product account (`POST /v1/users/session/initialize`) has been initialized
+    /// for the active Clerk session lease so brand-new accounts do not hit `401 sign_in_required`
+    /// on their very first authenticated API call.
+    @discardableResult
+    public static func ensureProductSessionInitialized() async -> Bool {
+        configureIfNeeded()
+        guard let lease = productReadLease else {
+            return false
+        }
+        if hasProductAdmission(lease) {
+            return true
+        }
+        do {
+            let token = try await preparedProductToken()
+            return token != nil && hasProductAdmission(lease)
+        } catch {
+            logger.warning("Product session initialization failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private static func resetProductSessionState() {
+        productGeneration &+= 1
+        productSetup?.task.cancel()
+        productSetup = nil
+        preparedProductLease = nil
+    }
+
+    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
+    /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
@@ -596,8 +677,118 @@ public enum LiveServicesManager {
                 refreshPostHogFeatureFlagCache()
             }
         }
+        await ensureProductSessionInitialized()
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logIn(userID)
+        }
+    }
+
+    private static func displayLabel(for field: SignUp.Field) -> String {
+        switch field {
+        case .emailAddress: return "email address"
+        case .phoneNumber: return "phone number"
+        case .web3Wallet: return "wallet"
+        case .username: return "username"
+        case .passkey: return "passkey"
+        case .password: return "password"
+        case .authenticatorApp: return "authenticator app"
+        case .ticket: return "invitation ticket"
+        case .backupCode: return "backup code"
+        case .firstName: return "first name"
+        case .lastName: return "last name"
+        case .saml: return "SSO"
+        case .enterpriseSSO: return "enterprise SSO"
+        case .legalAccepted: return "terms acceptance"
+        case .customAction: return "additional verification"
+        case .oauth: return "connected account"
+        case .unknown(let raw): return raw.replacingOccurrences(of: "_", with: " ")
+        }
+    }
+
+    private static func activateAndVerifyAuthenticatedSession(
+        createdSessionId: String?,
+        provider: String
+    ) async throws {
+        if let sessionId = createdSessionId,
+           !sessionId.isEmpty,
+           Clerk.shared.session?.id != sessionId || Clerk.shared.user == nil
+        {
+            try await Clerk.shared.auth.setActive(sessionId: sessionId)
+        }
+        if Clerk.shared.user == nil {
+            _ = try? await Clerk.shared.refreshClient()
+            if Clerk.shared.user == nil {
+                let candidateSessionId: String?
+                if let createdSessionId, !createdSessionId.isEmpty {
+                    candidateSessionId = createdSessionId
+                } else {
+                    candidateSessionId = Clerk.shared.client?.activeSessions.first?.id
+                }
+                if let candidateSessionId, !candidateSessionId.isEmpty {
+                    try await Clerk.shared.auth.setActive(sessionId: candidateSessionId)
+                }
+            }
+        }
+        guard let session = Clerk.shared.session else {
+            logger.error("Auth completion for \(provider, privacy: .public) finished without an active Clerk session.")
+            throw AccountAuthError.sessionNotEstablished(provider: provider)
+        }
+        if session.status == .pending {
+            logger.error("Auth completion for \(provider, privacy: .public) resulted in a pending Clerk session.")
+            throw AccountAuthError.sessionPendingTasks(provider: provider)
+        }
+        guard session.status == .active,
+              Clerk.shared.user != nil,
+              let user = Clerk.shared.user,
+              !user.id.isEmpty,
+              !session.id.isEmpty
+        else {
+            logger.error(
+                "Auth completion for \(provider, privacy: .public) finished without an active user (status=\(session.status.rawValue, privacy: .public))."
+            )
+            throw AccountAuthError.sessionNotEstablished(provider: provider)
+        }
+    }
+
+    private static func completeSignInResult(_ signIn: SignIn, provider: String) async throws {
+        guard signIn.status == .complete else {
+            logger.error("\(provider, privacy: .public) sign-in incomplete with status=\(signIn.status.rawValue, privacy: .public).")
+            throw AccountAuthError.incompleteSignIn(status: signIn.status.rawValue, provider: provider)
+        }
+        try await activateAndVerifyAuthenticatedSession(
+            createdSessionId: signIn.createdSessionId,
+            provider: provider
+        )
+    }
+
+    private static func completeSignUpResult(_ signUp: SignUp, provider: String) async throws {
+        guard signUp.status == .complete else {
+            let missing = signUp.missingFields.map(displayLabel(for:))
+            let unverified = signUp.unverifiedFields.map(displayLabel(for:))
+            let rawMissing = signUp.missingFields.map(\.rawValue).joined(separator: ",")
+            let rawUnverified = signUp.unverifiedFields.map(\.rawValue).joined(separator: ",")
+            logger.error(
+                "\(provider, privacy: .public) sign-up incomplete with status=\(signUp.status.rawValue, privacy: .public), missing=\(rawMissing, privacy: .public), unverified=\(rawUnverified, privacy: .public)."
+            )
+            throw AccountAuthError.incompleteSignUp(
+                status: signUp.status.rawValue,
+                missingFields: missing,
+                unverifiedFields: unverified,
+                provider: provider
+            )
+        }
+        try await activateAndVerifyAuthenticatedSession(
+            createdSessionId: signUp.createdSessionId,
+            provider: provider
+        )
+    }
+
+    private static func completeTransferFlowResult(_ result: TransferFlowResult, provider: String) async throws {
+        switch result {
+        case .signIn(let signIn):
+            try await completeSignInResult(signIn, provider: provider)
+        case .signUp(let signUp):
+            try await completeSignUpResult(signUp, provider: provider)
         }
     }
 
@@ -610,6 +801,7 @@ public enum LiveServicesManager {
             throw AccountActionError.notConfigured
         }
         if reauthenticate && Clerk.shared.user != nil {
+            resetProductSessionState()
             try? await Clerk.shared.auth.signOut()
         }
         do {
@@ -617,6 +809,7 @@ public enum LiveServicesManager {
             return .signIn(signIn)
         } catch {
             if reauthenticate && isAlreadySignedInError(error) {
+                resetProductSessionState()
                 try? await Clerk.shared.auth.signOut()
                 let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
                 return .signIn(signIn)
@@ -641,9 +834,11 @@ public enum LiveServicesManager {
         }
         switch flow {
         case .signIn(let signIn):
-            _ = try await signIn.verifyCode(code)
+            let verifiedSignIn = try await signIn.verifyCode(code)
+            try await completeSignInResult(verifiedSignIn, provider: "Email")
         case .signUp(let signUp):
-            _ = try await signUp.verifyEmailCode(code)
+            let verifiedSignUp = try await signUp.verifyEmailCode(code)
+            try await completeSignUpResult(verifiedSignUp, provider: "Email")
         }
         await syncAuthenticatedIdentity()
     }
@@ -651,16 +846,21 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
         if reauthenticate {
-            if isClerkConfigured && Clerk.shared.user != nil {
+            if Clerk.shared.user != nil {
+                resetProductSessionState()
                 try? await Clerk.shared.auth.signOut()
             }
-        } else if Clerk.shared.user != nil {
+        } else if Clerk.shared.user != nil, Clerk.shared.session?.status == .active {
             await syncAuthenticatedIdentity()
             return true
         }
         do {
-            _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+            let result = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+            try await completeTransferFlowResult(result, provider: "Google")
             await syncAuthenticatedIdentity()
             return true
         } catch {
@@ -669,9 +869,11 @@ public enum LiveServicesManager {
             }
             if isAlreadySignedInError(error) {
                 if reauthenticate {
+                    resetProductSessionState()
                     try? await Clerk.shared.auth.signOut()
                     do {
-                        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+                        let retryResult = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+                        try await completeTransferFlowResult(retryResult, provider: "Google")
                         await syncAuthenticatedIdentity()
                         return true
                     } catch {
@@ -679,6 +881,7 @@ public enum LiveServicesManager {
                         throw error
                     }
                 }
+                try await activateAndVerifyAuthenticatedSession(createdSessionId: nil, provider: "Google")
                 await syncAuthenticatedIdentity()
                 return true
             }
@@ -689,16 +892,21 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithApple(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
         if reauthenticate {
-            if isClerkConfigured && Clerk.shared.user != nil {
+            if Clerk.shared.user != nil {
+                resetProductSessionState()
                 try? await Clerk.shared.auth.signOut()
             }
-        } else if Clerk.shared.user != nil {
+        } else if Clerk.shared.user != nil, Clerk.shared.session?.status == .active {
             await syncAuthenticatedIdentity()
             return true
         }
         do {
-            _ = try await Clerk.shared.auth.signInWithApple()
+            let result = try await Clerk.shared.auth.signInWithApple()
+            try await completeTransferFlowResult(result, provider: "Apple")
             await syncAuthenticatedIdentity()
             return true
         } catch {
@@ -707,9 +915,11 @@ public enum LiveServicesManager {
             }
             if isAlreadySignedInError(error) {
                 if reauthenticate {
+                    resetProductSessionState()
                     try? await Clerk.shared.auth.signOut()
                     do {
-                        _ = try await Clerk.shared.auth.signInWithApple()
+                        let retryResult = try await Clerk.shared.auth.signInWithApple()
+                        try await completeTransferFlowResult(retryResult, provider: "Apple")
                         await syncAuthenticatedIdentity()
                         return true
                     } catch {
@@ -717,6 +927,7 @@ public enum LiveServicesManager {
                         throw error
                     }
                 }
+                try await activateAndVerifyAuthenticatedSession(createdSessionId: nil, provider: "Apple")
                 await syncAuthenticatedIdentity()
                 return true
             }
@@ -725,6 +936,9 @@ public enum LiveServicesManager {
     }
 
     private static func isAlreadySignedInError(_ error: Error) -> Bool {
+        if error is AccountAuthError || error is AccountActionError {
+            return false
+        }
         let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
         return combined.contains("already signed in") || combined.contains("session_exists")
     }
