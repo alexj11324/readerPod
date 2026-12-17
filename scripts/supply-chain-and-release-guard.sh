@@ -385,7 +385,8 @@ for cfg_name, cfg_path in config_files.items():
         required_release_settings = {
             "READERPOD_ENVIRONMENT": "production",
             "DEBUG_INFORMATION_FORMAT": "dwarf-with-dsym",
-            "DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT": "YES",
+            # Generate dSYMs, but do not install a second product in the app archive.
+            "DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT": "NO",
             "ENABLE_NS_ASSERTIONS": "NO",
             "SWIFT_OPTIMIZATION_LEVEL": "-O",
         }

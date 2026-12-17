@@ -128,7 +128,7 @@ POSTHOG_HOST = https:/$()/us.i.posthog.com
 POSTHOG_PROJECT_TOKEN = $(READERPOD_PROD_POSTHOG_PROJECT_TOKEN)
 REVENUECAT_PUBLIC_API_KEY = $(READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY)
 DEBUG_INFORMATION_FORMAT = dwarf-with-dsym
-DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES
+DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = NO
 ENABLE_NS_ASSERTIONS = NO
 SWIFT_OPTIMIZATION_LEVEL = -O
 `;
@@ -718,6 +718,26 @@ runCase("gate-c:pk-test-in-release-xcconfig", "pk_test_ and preview.workers.dev 
     assert.notEqual(supRes.status, 0, "Expected supply-chain guard non-zero exit for preview.workers.dev in Release.xcconfig");
     assert.match(supRes.output, /\[SUPPLY_CHAIN_XCCONFIG_ISOLATION\]/);
   });
+});
+
+runCase("gate-c:release-symbol-layout", "Release requires dSYM generation without a duplicate app product", () => {
+  withFixture((root) => {
+    const result = runGuard(SUPPLY_GUARD, root);
+    assert.equal(result.status, 0, result.output);
+  });
+  for (const [setting, oldValue, newValue] of [
+    ["DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT", "NO", "YES"],
+    ["DEBUG_INFORMATION_FORMAT", "dwarf-with-dsym", "dwarf"],
+  ]) {
+    withFixture((root) => {
+      writeRel(root, "ios/Config/Release.xcconfig", VALID_RELEASE_XCCONFIG.replace(
+        setting + " = " + oldValue, setting + " = " + newValue
+      ));
+      const result = runGuard(SUPPLY_GUARD, root);
+      assert.notEqual(result.status, 0, result.output);
+      assert.ok(result.output.includes("Release.xcconfig must set " + setting + " = " + oldValue), result.output);
+    });
+  }
 });
 
 // 12. Entitlements App Group mismatch
