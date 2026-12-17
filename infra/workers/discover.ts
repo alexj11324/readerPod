@@ -7997,9 +7997,13 @@ export async function captureManualDiscoverSource(env: DiscoverEnv, reference: s
     !discoverOwnerPaywallUrl(item.canonical_url, policy) && !isNonEssayDiscoverCandidate(item) &&
     !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
     .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
-  return { outcome: result.failure === "partial_feed" || result.failure === "feed_continuation_unavailable"
-      ? result.failure : result.ok || result.settlement === "verified_empty_feed" || result.settlement === "parsed"
-      ? "captured" : result.failure || "source_unavailable", items,
+  const partialIndex = (result.indexEvidence?.partial ?? 0) > 0;
+  const parsedIndex = (result.indexEvidence?.parsed ?? 0) > 0;
+  return { outcome: partialIndex ? "partial_index"
+      : result.failure === "partial_feed" || result.failure === "feed_continuation_unavailable" ? result.failure
+      : result.ok || parsedIndex || !!result.indexContinuation?.pending.length ||
+        result.settlement === "verified_empty_feed" || result.settlement === "parsed" ? "captured"
+      : result.failure || "source_unavailable", items,
     verifiedEmpty: result.settlement === "verified_empty_feed",
     ...(result.indexContinuation?.pending.length ? { indexContinuation: result.indexContinuation } : {}) };
 }
