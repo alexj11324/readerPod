@@ -20,9 +20,6 @@ public struct ArticleReaderView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
 
-    @State private var privateDocumentLoadFailed = false
-    @State private var showOriginalPDF = false
-    @State private var originalPDFLease: LiveServicesManager.ProductReadLease?
     @State var activeSheet: ReaderActiveSheet? = nil
     @State private var activeFullScreenMedia: ReaderFullScreenMedia? = nil
     @State private var isShowingAuthorDetail: Bool = false
@@ -154,25 +151,6 @@ public struct ArticleReaderView: View {
     }
 
     var liveItem: LibraryItemViewModel { store.resolvedLibraryItem(for: previewItem ?? item) }
-    private var originalPDF: LibraryFileDocument? {
-        guard store.canReadPrivateDocument(liveItem),
-              let document = LibraryFileDocument(canonicalURL: liveItem.canonicalURL, sourceType: liveItem.sourceType,
-                                                 savedVia: liveItem.savedVia, access: liveItem.accessState),
-              document.format == .pdf else { return nil }
-        return document
-    }
-
-    private func openOriginalPDF() {
-        guard originalPDF != nil else { return }
-        originalPDFLease = LiveServicesManager.productReadLease
-        showOriginalPDF = originalPDFLease != nil
-    }
-
-    private var pdfAuthority: String {
-        guard let doc = originalPDF, let lease = LiveServicesManager.productReadLease else { return "" }
-        return "\(doc.id.uuidString):\(liveItem.id):\(liveItem.articleID):\(lease.generation):\(lease.session)"
-    }
-
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
@@ -219,17 +197,7 @@ public struct ArticleReaderView: View {
         findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
 
-    public var body: some View {
-        let resolved = liveItem
-        if (resolved.savedVia == .fileImport || resolved.sourceType == .pdf || resolved.sourceType == .epub)
-            && !store.canReadPrivateDocument(resolved) {
-            ContentUnavailableView("Document Unavailable", systemImage: "lock.doc")
-        } else {
-            readerBody
-        }
-    }
-
-    private var readerBody: some View {
+    var readerBody: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
@@ -274,23 +242,7 @@ public struct ArticleReaderView: View {
                             )
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            if blocks.isEmpty, originalPDF != nil, currentItem.importStatus == "fallback" || privateDocumentLoadFailed {
-                                articleHeader(isPaywallHandoff: false)
-                                Button("Open Original PDF", systemImage: "doc.viewfinder", action: openOriginalPDF)
-                                    .buttonStyle(.bordered)
-                                    .accessibilityIdentifier("reader.openOriginalPDF")
-                            } else if currentItem.savedVia == .fileImport, blocks.isEmpty {
-                                articleHeader(isPaywallHandoff: false)
-                                if currentItem.importStatus == "fallback" {
-                                    Text("No readable text is available for this document.")
-                                        .foregroundStyle(.secondary)
-                                } else if privateDocumentLoadFailed {
-                                    Text("Couldn’t open this document.")
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    ProgressView("Opening document")
-                                }
-                            } else if isAwaitingExtraction {
+                            if isAwaitingExtraction {
                                 if !currentItem.title.isEmpty {
                                     Text(currentItem.title)
                                         .font(store.appearance.fontFamily.titleFont(size: CGFloat(store.appearance.fontSize) + 8))
@@ -729,13 +681,6 @@ public struct ArticleReaderView: View {
                     }
                     if !isBookmarked { readerBookmarkButton }
                     if canRunFullArticleFeatures { readerPlayButton }
-                    if originalPDF != nil {
-                        Button(action: openOriginalPDF) {
-                            Image(systemName: "doc.viewfinder")
-                        }
-                        .accessibilityLabel("Original PDF")
-                        .accessibilityIdentifier("reader.originalPDF")
-                    }
                     readerMoreMenuButton
                 }
             }
@@ -756,16 +701,6 @@ public struct ArticleReaderView: View {
             }
             .navigationDestination(item: $pushedSimilarArticle) { article in
                 ArticleReaderView(item: article, store: store)
-            }
-            .onChange(of: pdfAuthority) { _, _ in
-                showOriginalPDF = false
-                originalPDFLease = nil
-            }
-            .sheet(isPresented: $showOriginalPDF) {
-                if let originalPDF, let lease = originalPDFLease, LiveServicesManager.productReadLease == lease {
-                    PrivateOriginalPDFSheet(document: originalPDF, lease: lease, itemID: liveItem.id,
-                                            articleID: liveItem.articleID)
-                }
             }
             .sheet(item: $activeSheet, onDismiss: {
                 if store.audioPlayer.isExpandedPlayerPresented { store.audioPlayer.isExpandedPlayerPresented = false }
@@ -1173,23 +1108,6 @@ public struct ArticleReaderView: View {
     private func runContentExtraction(taskKey: String, forceResetAnchors: Bool) async {
         hasCompletedExtractionCheck = false
         let initialItem = liveItem
-        if initialItem.savedVia == .fileImport {
-            privateDocumentLoadFailed = false
-            if initialItem.importStatus != "fallback" {
-                do {
-                    try await store.loadPrivateDocumentBody(for: initialItem)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if !Task.isCancelled, store.canReadPrivateDocument(initialItem) {
-                        privateDocumentLoadFailed = true
-                    }
-                }
-            }
-            hasCompletedExtractionCheck = true
-            completedExtractionTaskKey = taskKey
-            return
-        }
         let initialProseCount = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let initialBodyCompleteness = resolvedBodyCompleteness(for: initialItem, blocks: displayBlocks)
         let initialAction = BodyCompletenessPolicy.decideReaderOpenAction(
@@ -1274,51 +1192,5 @@ public struct ArticleReaderView: View {
             lastPersistedProgressRatio = ratio
             store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }
-    }
-}
-
-
-/// Original bytes are never written to an unscoped file cache.
-private struct PrivateOriginalPDFSheet: View {
-    let document: LibraryFileDocument
-    let lease: LiveServicesManager.ProductReadLease
-    let itemID: String
-    let articleID: String
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var bytes: Data?
-    @State private var unavailable = false
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let bytes, LiveServicesManager.hasProductAdmission(lease) {
-                    PDFOriginalDocumentView(preloadedPDFData: bytes, libraryItemID: itemID, articleID: articleID)
-                } else if unavailable {
-                    ContentUnavailableView("Original PDF Unavailable", systemImage: "doc")
-                } else {
-                    ProgressView("Opening original PDF")
-                }
-            }
-            .navigationTitle("Original PDF")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
-        }
-        .task {
-            do {
-                let current = try await LiveServicesManager.requireProductAdmission()
-                guard current == lease else { throw CancellationError() }
-                let data = try await PrivateFileTransfer.original(document, lease: lease)
-                guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return }
-                bytes = data
-            } catch is CancellationError {
-                return
-            } catch {
-                if !Task.isCancelled { unavailable = true }
-            }
-        }
-        .onDisappear { bytes = nil }
     }
 }

@@ -73,7 +73,9 @@ enum PrivateFileTransfer {
         _ url: URL, format: LibraryFileDocument.Format, lease: LiveServicesManager.ProductReadLease
     ) async throws -> SavedFile {
         let filename = String(url.lastPathComponent.prefix(255))
-        let source = try await Task.detached(priority: .userInitiated) {
+        // detached-justification: Security-scoped file reads and SHA-256 up to 100 MiB cannot block the UI actor; cancellation is forwarded below.
+        let read = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let granted = url.startAccessingSecurityScopedResource()
             defer { if granted { url.stopAccessingSecurityScopedResource() } }
             let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
@@ -83,9 +85,15 @@ enum PrivateFileTransfer {
             guard size <= format.maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
             let data = try Data(contentsOf: url)
             guard data.count == size else { throw FileImportError.unreadableFile(filename) }
+            try Task.checkCancellation()
             let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             return (data, hash)
-        }.value
+        }
+        let source = try await withTaskCancellationHandler {
+            try await read.value
+        } onCancel: {
+            read.cancel()
+        }
         guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
 
         var start = URLRequest(url: endpoint("uploads"))
