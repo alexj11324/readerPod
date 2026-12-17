@@ -38,6 +38,18 @@ struct FencedCodeCopyTests {
         #expect(FencedCodeCopy.matchingText(for: block(precomposed), in: [block(decomposed)]) == nil)
     }
 
+    @Test func proofFingerprintsBindRawBytesAndRejectDuplicateLocators() {
+        let first = block("\t🙂  \n\n")
+        let second = block("second", locator: "other")
+        let receipt = FencedCodeCopy.Fingerprints(blocks: [first, second])
+        #expect(receipt.contains(first.locatorID))
+        #expect(receipt.matches(first.plainText, at: first.locatorID))
+        #expect(!receipt.matches(first.plainText, at: second.locatorID))
+        #expect(!receipt.matches("🙂", at: first.locatorID))
+        #expect(FencedCodeCopy.Fingerprints(blocks: [first, first, first]).isEmpty)
+        #expect(FencedCodeCopy.Fingerprints(blocks: [block("x", kind: "paragraph"), first]).isEmpty)
+    }
+
     private func block(_ text: String, locator: String = "code", kind: String = "code") -> ContentBlock {
         ContentBlock(locatorID: locator, position: 0, blockType: kind, plainText: text)
     }

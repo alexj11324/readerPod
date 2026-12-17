@@ -230,6 +230,8 @@ public final class ReaderPodAppStore {
     private var mediaHealAttemptedItemIDs: Set<String> = []
     private var avatarHydrationAttemptedItemIDs: Set<String> = []
     private var podcastArtworkAttemptedItemIDs: Set<String> = []
+    var readerCopyEvidenceByItem: [String: ReaderCodeCopyEvidence] = [:]
+    @ObservationIgnored var readerCopyReads: [String: UUID] = [:]
 
     public init(
         database: ReaderPodDatabase? = nil,
@@ -626,17 +628,51 @@ public final class ReaderPodAppStore {
         return normalizeAuthors(for: vm)
     }
 
+    // Reuse the content request the Library was already making. Only a
+    // scoped fresh read can additionally attest Copy.
+    private func readLibraryArticleContentForReaderCopy(
+        _ item: LibraryItemDTO, apiClient: ReaderPodAPIClient, preferMarkdown: Bool
+    ) async -> ArticleContentPayload? {
+        guard authTokenProvider is ClerkAuthTokenProvider, let root = apiBaseURL,
+              root == LiveServicesManager.apiBaseURL, root.scheme == "https",
+              UUID(uuidString: item.id) != nil,
+              let lease = LiveServicesManager.productReadLease else {
+            readerCopyReads[item.id] = nil
+            readerCopyEvidenceByItem[item.id] = nil
+            return try? await apiClient.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown)
+        }
+        let id = UUID()
+        readerCopyReads[item.id] = id
+        readerCopyEvidenceByItem[item.id] = nil
+        defer {
+            if readerCopyReads[item.id] == id { readerCopyReads[item.id] = nil }
+        }
+        let client = ReaderPodAPIClient(baseURL: root, tokenProvider: ClosureAuthTokenProvider {
+            await ReaderCodeCopyEvidence.token(for: lease)
+        })
+        let content = try? await client.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown)
+        guard !Task.isCancelled, LiveServicesManager.hasProductAdmission(lease) else { return nil }
+        if readerCopyReads[item.id] == id, let content {
+            readerCopyEvidenceByItem[item.id] = ReaderCodeCopyEvidence(
+                item: item, payload: content, preferMarkdown: preferMarkdown, lease: lease, readID: id
+            )
+        }
+        return content
+    }
+
     public func refreshFromCloud() async {
         await fetchDiscoverFromCloud()
         guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
+            let listedIDs = Set(page.items.map(\.id))
+            readerCopyEvidenceByItem = readerCopyEvidenceByItem.filter { listedIDs.contains($0.key) }
             guard !page.items.isEmpty else { return }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
                 var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
+                if let content = await readLibraryArticleContentForReaderCopy(dto, apiClient: apiClient, preferMarkdown: preferMarkdown) {
                     let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
                         payload: content,
                         preferMarkdown: preferMarkdown
@@ -749,6 +785,7 @@ public final class ReaderPodAppStore {
                 await healIncompleteQueueItems()
             }
         } catch {
+            readerCopyEvidenceByItem.removeAll()
             // Stay gracefully on local cache when offline or unauthenticated
         }
     }
@@ -1170,7 +1207,7 @@ public final class ReaderPodAppStore {
                     )
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
-                    let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    let content = await self.readLibraryArticleContentForReaderCopy(dto, apiClient: apiClient, preferMarkdown: preferMarkdown)
                     let backendBlocks: [ContentBlock]
                     if let content {
                         let projected = ArticleDocumentProjectionCache.shared.projectAndCache(

@@ -25,6 +25,7 @@ public struct ArticleReaderView: View {
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
+    @State var isPresentingCopySource = false
     @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
@@ -156,7 +157,7 @@ public struct ArticleReaderView: View {
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
-    private var displayBlocks: [ContentBlock] {
+    var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -375,6 +376,7 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
+                                    onCopyCode: copyCodeAction(for: block, item: currentItem, contentVersion: articleContentVersion),
                                     onAskFolio: { selectedQuote in
                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
                                     },
@@ -533,6 +535,7 @@ public struct ArticleReaderView: View {
                 await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
             }
             .onAppear {
+                isPresentingCopySource = true
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
                 findController.preferredStartLocatorProvider = { centeredBlockLocatorID ?? firstVisibleBlockLocatorID ?? activeLocatorID }
@@ -563,6 +566,7 @@ public struct ArticleReaderView: View {
                 }
             }
             .onDisappear {
+                isPresentingCopySource = false
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
                 if !isShowingAuthorDetail && pushedSimilarArticle == nil {
@@ -1063,7 +1067,7 @@ public struct ArticleReaderView: View {
         )
     }
 
-    private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
+    func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
         let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
