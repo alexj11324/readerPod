@@ -787,13 +787,15 @@ public final class ReaderPodAppStore {
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
                     if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
-                    blocks = projected.blocks
-                    if !ownReceiptIDs.contains(dto.id) { persistArticleDocumentIfMarkdown(content) }
+                    if ownReceiptIDs.contains(dto.id) {
+                        blocks = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown).blocks
+                    } else {
+                        blocks = ArticleDocumentProjectionCache.shared.projectAndCache(
+                            payload: content, preferMarkdown: preferMarkdown
+                        ).blocks
+                        persistArticleDocumentIfMarkdown(content)
+                    }
                 }
                 if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
                 let vm = makeViewModel(from: dto, blocks: blocks)
@@ -810,7 +812,10 @@ public final class ReaderPodAppStore {
                         continue
                     }
                     let remoteURL = remote.canonicalURL.lowercased()
-                    if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
+                    if let idx = merged.firstIndex(where: {
+                        !managedOrdinaryReceiptIDs.contains($0.id) &&
+                            ($0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL)
+                    }) {
                         let existing = merged[idx]
                         let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
                             && (remote.title.hasSuffix(" / X")
@@ -887,6 +892,7 @@ public final class ReaderPodAppStore {
                         if shouldPushLocalTags {
                             let itemID = updated.id
                             Task { [apiClient] in
+                                if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
                                 _ = try? await apiClient.updateLibraryItem(
                                     itemID: itemID,
                                     patch: UpdateLibraryItemPatch(tags: mergedTags)
