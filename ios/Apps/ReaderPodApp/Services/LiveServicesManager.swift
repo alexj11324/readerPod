@@ -1230,23 +1230,41 @@ public enum LiveServicesManager {
         let tokens: [PersonalAPITokenSummary]?
     }
 
+    private struct AccountErasureResponsePayload: Decodable {
+        struct Receipt: Decodable {
+            let clerk_deleted: Bool?
+        }
+        let status: String?
+        let receipt: Receipt?
+    }
+
     public static func deleteCurrentAccount() async throws {
         configureIfNeeded()
         await freshInstallSignOutTask?.value
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
-        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT, erase server-side Postgres/R2 data,
-        // and revoke all Edge personal API tokens BEFORE permanently deleting the Clerk user.
+        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT, revoke all Edge personal
+        // API tokens WHILE the JWT is still active, then invoke verified server-side erasure
+        // (which deletes the Clerk user via Clerk Backend API + purges Postgres/R2 atomically).
         let rawToken = try await Clerk.shared.auth.getToken()
         let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !bearerToken.isEmpty else {
             throw AccountDeletionError.missingAuthToken
         }
-        try await requestBackendAccountErasure(bearerToken: bearerToken)
         try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
+        let clerkDeletedOnServer = try await requestBackendAccountErasure(bearerToken: bearerToken)
 
-        _ = try await user.delete()
+        if clerkDeletedOnServer {
+            // Backend already verified permanent Clerk user deletion; flush local SDK session
+            // state cleanly without issuing a redundant Frontend API `user.delete()` that
+            // would fail with 401/404 against the already-deleted user.
+            resetProductSessionState()
+            try? await Clerk.shared.auth.signOut()
+        } else {
+            _ = try await user.delete()
+            resetProductSessionState()
+        }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
@@ -1257,7 +1275,7 @@ public enum LiveServicesManager {
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
-    private static func requestBackendAccountErasure(bearerToken: String) async throws {
+    private static func requestBackendAccountErasure(bearerToken: String) async throws -> Bool {
         let versionedBase = apiBaseURL.path.contains("/v1")
             ? apiBaseURL
             : apiBaseURL.appendingPathComponent("v1")
@@ -1279,12 +1297,13 @@ public enum LiveServicesManager {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (_, response) = try await ResilientHTTPClient.shared.data(for: request)
+        let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
         if (200...299).contains(http.statusCode) {
-            return
+            let decoded = try? JSONDecoder().decode(AccountErasureResponsePayload.self, from: data)
+            return decoded?.receipt?.clerk_deleted == true
         }
         logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
         if http.statusCode == 401 || http.statusCode == 403 {

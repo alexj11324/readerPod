@@ -114,13 +114,12 @@ public struct ProPaywallView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
 
-    private let marqueeWordmarks: [(asset: String, height: CGFloat)] = [
-        ("WordmarkWSJ", 17),
-        ("WordmarkNewYorker", 18),
-        ("WordmarkAtlantic", 21),
-        ("WordmarkNYT", 21),
-        ("WordmarkFastCompany", 17),
-        ("WordmarkBloomberg", 18)
+    private let supportedFormatBadges: [(icon: String, label: String)] = [
+        ("doc.text", "Articles"),
+        ("envelope.open", "Newsletters"),
+        ("dot.radiowaves.up.forward", "RSS Feeds"),
+        ("waveform", "Podcasts"),
+        ("book.closed", "EPUB & PDF")
     ]
 
     private let plusBenefits: [PaywallTierBenefit] = [
@@ -230,6 +229,35 @@ public struct ProPaywallView: View {
         currentPaidTier == selectedTier.subscriptionTier
     }
 
+    private var supportedFormatsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                ForEach(supportedFormatBadges, id: \.label) { badge in
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Image(systemName: badge.icon)
+                            .font(DesignTokens.Typography.caption)
+                        Text(badge.label)
+                            .font(DesignTokens.Typography.caption)
+                    }
+                    .foregroundStyle(.white.opacity(0.86))
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.09))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                            )
+                    )
+                }
+            }
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Supports articles, newsletters, RSS feeds, podcasts, EPUB, and PDF")
+    }
+
     public var body: some View {
         ZStack {
             PaywallBackdropView(reduceMotion: reduceMotion)
@@ -237,16 +265,13 @@ public struct ProPaywallView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: DesignTokens.Spacing.md) {
                     VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text("Read and listen to articles you save from")
+                        Text("Read, translate, and listen across your saved library")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(.white.opacity(0.70))
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, DesignTokens.Spacing.xl)
 
-                        ContinuousPressMarquee(
-                            wordmarks: marqueeWordmarks,
-                            isAnimated: !reduceMotion
-                        )
+                        supportedFormatsStrip
                     }
 
                     VStack(spacing: DesignTokens.Spacing.xs) {
