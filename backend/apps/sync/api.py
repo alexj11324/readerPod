@@ -457,7 +457,7 @@ def request_permanent_account_erasure(
             502,
             ErrorResponseSchema(
                 error_code="owner_storage_erasure_failed",
-                message="Owner storage could not be verified empty; deletion completion was not recorded and reconciliation remains queued.",
+                message="Owner storage could not be verified empty; deletion completion was not recorded.",
             ),
         )
     return Status(
