@@ -176,6 +176,20 @@ public extension LiveServicesManager {
         return !result.customerInfo.entitlements.active.isEmpty
     }
 
+    /// Fetches the signed-in account's authoritative Edge quota & trial status from `GET /v1/quota/me`.
+    /// Fails softly to `nil` when signed out, offline, or when the Edge quota endpoint is unavailable.
+    static func fetchQuotaStatus() async -> UserQuotaStatusDTO? {
+        configureIfNeeded()
+        do {
+            return try await ReaderPodQuotaClient.shared.fetchQuotaStatus()
+        } catch is CancellationError {
+            return nil
+        } catch {
+            growthLogger.debug("Quota status unavailable: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
     // MARK: - Private StoreKit / RevenueCat Offer Resolvers
 
     private static func selectTargetPackage(in offering: Offering, preferAnnual: Bool) -> Package? {
