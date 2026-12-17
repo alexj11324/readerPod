@@ -1512,6 +1512,18 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
         translated_text="Zone A 公共译文",
     )
 
+    alice_token_key = f"integrations/tokens/{alice.clerk_user_id}.json"
+    bob_token_key = f"integrations/tokens/{bob.clerk_user_id}.json"
+    alice_token_hash, bob_token_hash = "a" * 64, "b" * 64
+    alice_index_key = f"integrations/token-index/{alice_token_hash}.json"
+    bob_index_key = f"integrations/token-index/{bob_token_hash}.json"
+    for owner, owner_key, index_key, token_hash in (
+        (alice, alice_token_key, alice_index_key, alice_token_hash),
+        (bob, bob_token_key, bob_index_key, bob_token_hash),
+    ):
+        content_store.put_json(owner_key, {"version": 1, "tokens": [{"id": "fixture", "token_hash": token_hash}]})
+        content_store.put_json(index_key, {"user_id": owner.clerk_user_id, "token_id": "fixture"})
+
     clerk_calls: list[tuple[str, str]] = []
 
     def fake_clerk_delete(url: str, *, headers: dict[str, str], timeout: float):
@@ -1520,6 +1532,7 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
             status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
         )
 
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     monkeypatch.setattr("apps.sync.service.httpx.delete", fake_clerk_delete)
 
     app = Client()
@@ -1548,6 +1561,11 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
     assert not LibraryItem.objects.filter(id=alice_item.id).exists()
     assert not TranslationArtifact.objects.filter(id=alice_tr.id).exists()
     assert all(content_store.get_text(k) is None for k in alice_tr_keys)
+
+    assert content_store.get_text(alice_token_key) is None
+    assert content_store.get_text(alice_index_key) is None
+    assert content_store.get_text(bob_token_key) is not None
+    assert content_store.get_text(bob_index_key) is not None
 
     # Bob and Zone A remain 100% intact
     assert UserProfile.objects.filter(id=bob.id).exists()
@@ -1592,6 +1610,7 @@ def test_server_orchestrated_account_erasure_fails_closed_on_clerk_error_without
 ):
     alice = sync_users["alice"]
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     _, item = _seed_library_item(alice, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
 
     monkeypatch.setattr(
@@ -1623,6 +1642,7 @@ def test_unconfirmed_clerk_response_never_admits_first_party_erasure(
 ):
     alice = sync_users["alice"]
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     monkeypatch.setattr(
         "apps.sync.service.httpx.delete",
         lambda *args, **kwargs: SimpleNamespace(status_code=provider_status, json=lambda: acknowledgement),
@@ -1647,6 +1667,7 @@ def test_verified_provider_then_failed_owner_storage_keeps_durable_resume_stage(
 
     alice = sync_users["alice"]
     settings.CLERK_SECRET_KEY = "clerk_synthetic_erasure_key"
+    monkeypatch.setattr(service, "_require_authoritative_erasure_storage", lambda: None)
     monkeypatch.setattr(
         service.httpx, "delete",
         lambda *args, **kwargs: SimpleNamespace(
@@ -1676,8 +1697,9 @@ def test_verified_provider_then_failed_owner_storage_keeps_durable_resume_stage(
 
 @pytest.mark.django_db
 def test_clerk_user_deleted_svix_webhook_verifies_signature_purges_idempotently_and_fences(
-    sync_users, settings
+    sync_users, settings, monkeypatch
 ):
+    monkeypatch.setattr("apps.sync.service._require_authoritative_erasure_storage", lambda: None)
     alice = sync_users["alice"]
     raw_secret = b"readerpod-synthetic-svix-signing-key-32b"
     settings.CLERK_WEBHOOK_SIGNING_SECRET = "whsec_" + base64.b64encode(raw_secret).decode("ascii")

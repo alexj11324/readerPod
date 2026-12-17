@@ -1902,9 +1902,61 @@ def _record_erasure_identity_verified(*, request_id: UUID, user_id: UUID, subjec
     ).update(status=_ERASURE_VERIFIED_IDENTITY, updated_at=timezone.now())
 
 
+def _require_authoritative_erasure_storage() -> None:
+    if not content_store.is_r2_enabled:
+        raise AccountErasureUnavailableError("The account storage authority is unavailable.")
+
+
+def _purge_owner_personal_api_tokens(subject: str) -> None:
+    # Exact inverse of the active Worker key; do not guess sanitized/truncated owners.
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", subject):
+        raise AccountErasureUpstreamError("Unable to verify the token owner namespace.")
+    owner_key = f"integrations/tokens/{subject}.json"
+    owner_record = content_store.get_text(owner_key)
+    if owner_record is None:
+        # The Worker cannot grant an indexed token without a current owner record.
+        return
+    try:
+        data = json.loads(owner_record)
+        records = data.get("tokens") if isinstance(data, dict) else data
+        if not isinstance(records, list):
+            raise ValueError("invalid token registry")
+        index_keys = []
+        for record in records:
+            token_id = record.get("id") if isinstance(record, dict) else None
+            token_hash = record.get("token_hash") if isinstance(record, dict) else None
+            if (
+                not isinstance(token_id, str) or not token_id
+                or not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash)
+            ):
+                raise ValueError("invalid token record")
+            index_key = f"integrations/token-index/{token_hash}.json"
+            indexed = content_store.get_text(index_key)
+            if indexed is not None:
+                mapping = json.loads(indexed)
+                if (
+                    not isinstance(mapping, dict)
+                    or mapping.get("user_id") != subject or mapping.get("token_id") != token_id
+                ):
+                    raise ValueError("token index owner is unverified")
+                index_keys.append(index_key)
+    except (TypeError, ValueError):
+        raise AccountErasureUpstreamError("Unable to verify the owner token index.") from None
+
+    # Keep the owner record until its attributable indexes are confirmed gone, for deterministic retry.
+    for index_key in index_keys:
+        content_store.delete_object(index_key)
+    if any(content_store.get_text(key) is not None for key in index_keys):
+        raise AccountErasureUpstreamError("Owner token index cleanup is still pending.")
+    content_store.delete_object(owner_key)
+    if content_store.get_text(owner_key) is not None:
+        raise AccountErasureUpstreamError("Owner token cleanup is still pending.")
+
+
 def _complete_verified_owner_erasure(
     *, request_id: UUID, user_id: UUID, subject: str
 ) -> ErasureAuditReceipt:
+    _require_authoritative_erasure_storage()
     with transaction.atomic():
         # Always acquire the profile before its request, as initial binding does.
         owner = UserProfile.objects.select_for_update().filter(id=user_id).first()
@@ -1923,6 +1975,7 @@ def _complete_verified_owner_erasure(
             raise AccountErasureUpstreamError("Unable to verify the recorded completion.")
         if state.status != _ERASURE_VERIFIED_IDENTITY or owner is None or owner.clerk_user_id != subject:
             raise AccountErasureUpstreamError("Unable to verify the bound owner.")
+        _purge_owner_personal_api_tokens(subject)
         purge = _purge_owner_application_storage(user=owner)
         if not purge.r2_verified_empty:
             raise AccountErasureUpstreamError("Owner storage has not verified empty.")
@@ -1944,6 +1997,7 @@ def execute_permanent_account_erasure(*, user: UserProfile) -> AccountErasureOut
     """Fence first; persist verified identity deletion before attempting storage cleanup."""
     if not _get_clerk_secret_key():
         raise AccountErasureUnavailableError("Permanent account deletion is unavailable.")
+    _require_authoritative_erasure_storage()
     subject = user.clerk_user_id
     if not subject or subject != subject.strip():
         raise AccountErasureUpstreamError("Unable to verify the bound owner.")
