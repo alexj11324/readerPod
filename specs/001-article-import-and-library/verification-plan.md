@@ -47,6 +47,12 @@ Test the bounded handoff with a deterministic delayed lookup: after the existing
 
 Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
 
+## Confirm a readable article save (#354)
+
+Run `backend/apps/library/tests/test_library_api.py` and `backend/apps/library/tests/test_import_processing.py` against isolated migrated PostgreSQL. Check metadata-only or unsupported web results (including canonical article metadata persistence), image-only blocks/Markdown, missing/corrupt or stale-edition stored Markdown/sidecar/JSON payloads, ordinary first save of already captured readable public content, exact same-owner body reopen, and other-owner refusal. The stored-pointer case must not call the publisher. Existing queued/fallback rows are not completed saves; HTTP 201 acknowledges submission only.
+
+Separately on an eligible native candidate, exercise two signed test owners, no confirmed Saved state or link-only fallback save on denial/storage failure, unchanged existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), actual reopened article bytes, and an authorized offline cache reopen without an extra origin request or Library insert solely from reading.
+
 ## #399 acceptance
 
 Use the normal Worker Golden/resolver and Django extraction/Discover suites with synthetic bodies, not paid articles or live replay. Verify ordinary public former-roster articles, exact denied and unknown bodies, actual no-bypass after origin refusal, and positive owner membership, including redirects. On the new signed client distinguish Queue, Inbox and Reader paywall badges from an unverified or unavailable body. Verify an already legitimately saved body reopens offline without reseeding or changing policy. Normal hosted CI and automatic publication remain the existing release path.

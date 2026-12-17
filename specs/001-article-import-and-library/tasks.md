@@ -123,6 +123,12 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 - [x] Verify same-owner public body reuse and cross-owner, bodyless and private negatives in the existing Worker import and Django Library suites.
 - [ ] Finish independent review and run the required checks on the final exact revision before protected rollout. Confirm deployed behavior separately.
 
+## Confirm a readable article save (#354)
+
+- [x] Reproduce and correct false READY results in trusted and queued web imports; verify complete Library API and import-processing suites on isolated PostgreSQL 17.
+- [ ] Verify the exact protected backend PR on ordinary existing CI. Record production publication separately when it occurs; do not gate the merge on a production receipt.
+- [ ] Verify the actual signed Discover, Reader, and Share/paste journeys on an eligible native candidate: owner-only body reopen, no success on pending/denial/storage failure, and no new link-only fallback save on a failed full-text save. Preserve existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), and verify offline first-open caching only where already authorized.
+
 ## #399 verification tasks
 
 - [ ] Verify ordinary and Discover policy use the same owner projection, including prior roster members and explicit owner subdomain matches.

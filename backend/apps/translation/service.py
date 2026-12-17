@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -17,9 +18,14 @@ from apps.core.ai_gateway import (
     cloudflare_ai_gateway_metadata,
 )
 from apps.core.provider_governance import (
+    DEFAULT_BUDGET_ADMISSION,
+    SKU_REGISTRY,
+    BudgetAdmission,
+    BudgetLimits,
     PaidFallbackNotApprovedError,
     assert_billing_allowed,
     build_scoped_cache_key,
+    usd_to_microusd,
 )
 from apps.discovery.models import CatalogItem
 from apps.extraction.markdown_content import (
@@ -141,6 +147,7 @@ class OpenAIGatewayTranslationClient:
         gateway_client: CloudflareAIGatewayClient | None = None,
         allow_paid_fallback: bool = True,
         budget_cap_usd: float | None = None,
+        budget_admission: BudgetAdmission | None = None,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
@@ -148,6 +155,7 @@ class OpenAIGatewayTranslationClient:
         self._gateway = gateway_client
         self.allow_paid_fallback = allow_paid_fallback
         self.budget_cap_usd = budget_cap_usd
+        self._budget_admission = budget_admission or DEFAULT_BUDGET_ADMISSION
 
     def _can_call_gateway(
         self,
@@ -166,6 +174,48 @@ class OpenAIGatewayTranslationClient:
         except PaidFallbackNotApprovedError:
             return False
 
+    def _effective_limits(self) -> BudgetLimits | None:
+        if self.budget_cap_usd is None:
+            return None
+        base = self._budget_admission._default_limits
+        explicit_cap = usd_to_microusd(self.budget_cap_usd)
+        action_cap = (
+            min(base.per_action_microusd, explicit_cap)
+            if base.per_action_microusd is not None
+            else explicit_cap
+        )
+        return BudgetLimits(
+            per_action_microusd=action_cap,
+            per_user_daily_microusd=base.per_user_daily_microusd,
+            per_user_monthly_microusd=base.per_user_monthly_microusd,
+            global_daily_microusd=base.global_daily_microusd,
+            global_monthly_microusd=base.global_monthly_microusd,
+            per_provider_monthly_microusd=base.per_provider_monthly_microusd,
+            max_concurrency=base.max_concurrency,
+            credit_offset_pool_microusd=base.credit_offset_pool_microusd,
+        )
+
+    @staticmethod
+    def _compute_translation_cost_microusd(
+        sku_id: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> int | None:
+        in_spec = SKU_REGISTRY.get(sku_id)
+        if in_spec is None:
+            return None
+        in_cost = in_spec.estimate_cost_microusd(max(0, input_tokens))
+        if in_cost is None:
+            return None
+        out_spec = SKU_REGISTRY.get(f"{sku_id}:output")
+        out_cost = 0
+        if output_tokens > 0 and out_spec is not None:
+            computed_out = out_spec.estimate_cost_microusd(max(0, output_tokens))
+            if computed_out is not None:
+                out_cost = computed_out
+        return in_cost + out_cost
+
     def _gateway_client(self) -> CloudflareAIGatewayClient:
         if self._gateway is None:
             self._gateway = CloudflareAIGatewayClient(
@@ -175,6 +225,74 @@ class OpenAIGatewayTranslationClient:
             )
         return self._gateway
 
+    def _invoke_with_budget(
+        self,
+        *,
+        sku_id: str,
+        prompt_chars: int,
+        call_fn: Any,
+    ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
+        est_input_tokens = max(1, prompt_chars // 4)
+        est_output_tokens = min(2048, max(128, est_input_tokens))
+        est_gross = self._compute_translation_cost_microusd(
+            sku_id,
+            input_tokens=est_input_tokens,
+            output_tokens=est_output_tokens,
+        )
+        try:
+            reservation = self._budget_admission.reserve_budget(
+                sku_id=sku_id,
+                action="translation:gateway",
+                user_id="system",
+                estimated_units=est_input_tokens,
+                estimated_gross_microusd=est_gross,
+                allow_paid_fallback=self.allow_paid_fallback,
+                routed_via_gateway=True,
+                trigger="user_tap_translate",
+                limits=self._effective_limits(),
+            )
+        except PaidFallbackNotApprovedError:
+            return None
+
+        reconciled = False
+        try:
+            result = call_fn()
+            if result is None:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="translation_gateway_unavailable",
+                )
+                reconciled = True
+                return None
+            _data, resp = result
+            actual_gross = (
+                self._compute_translation_cost_microusd(
+                    sku_id,
+                    input_tokens=resp.prompt_tokens,
+                    output_tokens=resp.completion_tokens,
+                )
+                if (resp.prompt_tokens > 0 or resp.completion_tokens > 0)
+                else None
+            )
+            self._budget_admission.reconcile_reservation(
+                reservation.reservation_id,
+                actual_units=resp.prompt_tokens if resp.prompt_tokens > 0 else None,
+                actual_gross_microusd=actual_gross,
+                succeeded=True,
+            )
+            reconciled = True
+            return result
+        finally:
+            if not reconciled:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="translation_gateway_error",
+                )
+
     def _request_json_translation(
         self,
         *,
@@ -183,30 +301,35 @@ class OpenAIGatewayTranslationClient:
         action: str = "translation:card_metadata",
     ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
         gateway = self._gateway_client()
+        prompt_chars = len(system_prompt) + len(user_prompt)
         translation_metadata = cloudflare_ai_gateway_metadata(
             action=action,
             trigger="user_tap_translate",
         )
-        if gateway.is_vertex_configured() and self._can_call_gateway(
-            "google_vertex_ai:gemini-3.8-flash"
-        ):
-            vertex_result = gateway.vertex_generate_json(
-                prompt=user_prompt,
-                system_instruction=system_prompt,
-                extra_headers={"cf-aig-metadata": translation_metadata},
+        if gateway.is_vertex_configured():
+            vertex_result = self._invoke_with_budget(
+                sku_id="google_vertex_ai:gemini-3.8-flash",
+                prompt_chars=prompt_chars,
+                call_fn=lambda: gateway.vertex_generate_json(
+                    prompt=user_prompt,
+                    system_instruction=system_prompt,
+                    extra_headers={"cf-aig-metadata": translation_metadata},
+                ),
             )
             if vertex_result is not None:
                 return vertex_result
 
-        if gateway.is_configured() and self._can_call_gateway(
-            "cloudflare_ai_gateway:gemini-2.5-flash"
-        ):
-            return gateway.chat_json(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                extra_headers={"cf-aig-metadata": translation_metadata},
+        if gateway.is_configured():
+            return self._invoke_with_budget(
+                sku_id="cloudflare_ai_gateway:gemini-2.5-flash",
+                prompt_chars=prompt_chars,
+                call_fn=lambda: gateway.chat_json(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    extra_headers={"cf-aig-metadata": translation_metadata},
+                ),
             )
         return None
 
@@ -440,6 +563,39 @@ def _current_period_key() -> str:
     return timezone.now().strftime("%Y-%m")
 
 
+def _assert_translation_quota_available(
+    user: UserProfile,
+    *,
+    monthly_quota: int = DEFAULT_MONTHLY_TOKEN_QUOTA,
+) -> TranslationQuotaLedger:
+    period = _current_period_key()
+    ledger, _ = TranslationQuotaLedger.objects.get_or_create(user=user, period_key=period)
+    if (ledger.input_tokens + ledger.output_tokens) >= monthly_quota:
+        raise QuotaExceededError("Monthly translation quota exceeded.")
+    return ledger
+
+
+def _record_translation_usage(
+    user: UserProfile,
+    *,
+    add_input_tokens: int = 0,
+    add_output_tokens: int = 0,
+) -> TranslationQuotaLedger:
+    period = _current_period_key()
+    with transaction.atomic():
+        ledger, _ = TranslationQuotaLedger.objects.get_or_create(user=user, period_key=period)
+        if add_input_tokens or add_output_tokens:
+            cost_delta = int((add_input_tokens * 0.3) + (add_output_tokens * 1.2))
+            TranslationQuotaLedger.objects.filter(pk=ledger.pk).update(
+                input_tokens=F("input_tokens") + add_input_tokens,
+                output_tokens=F("output_tokens") + add_output_tokens,
+                estimated_cost_microusd=F("estimated_cost_microusd") + cost_delta,
+                updated_at=timezone.now(),
+            )
+            ledger.refresh_from_db()
+    return ledger
+
+
 def _check_and_record_quota(
     user: UserProfile,
     *,
@@ -447,17 +603,12 @@ def _check_and_record_quota(
     add_output_tokens: int = 0,
     monthly_quota: int = DEFAULT_MONTHLY_TOKEN_QUOTA,
 ) -> TranslationQuotaLedger:
-    period = _current_period_key()
-    ledger, _ = TranslationQuotaLedger.objects.get_or_create(user=user, period_key=period)
-    if (ledger.input_tokens + ledger.output_tokens) >= monthly_quota:
-        raise QuotaExceededError("Monthly translation quota exceeded.")
+    ledger = _assert_translation_quota_available(user, monthly_quota=monthly_quota)
     if add_input_tokens or add_output_tokens:
-        ledger.input_tokens += add_input_tokens
-        ledger.output_tokens += add_output_tokens
-        # Rough micro-USD estimate (~$0.30/M input, $1.20/M output)
-        ledger.estimated_cost_microusd += int((add_input_tokens * 0.3) + (add_output_tokens * 1.2))
-        ledger.save(
-            update_fields=["input_tokens", "output_tokens", "estimated_cost_microusd", "updated_at"]
+        return _record_translation_usage(
+            user,
+            add_input_tokens=add_input_tokens,
+            add_output_tokens=add_output_tokens,
         )
     return ledger
 
@@ -472,7 +623,6 @@ def translate_discover_cards(
 ) -> dict[str, Any]:
     """Bounded on-demand Zone A translation for visible Discover cards with MT disclosure."""
     validated_lang = validate_bcp47_tag(target_lang)
-    _check_and_record_quota(user)
     provider = client or get_default_translation_client()
 
     items_by_id = {
@@ -514,6 +664,7 @@ def translate_discover_cards(
             prompt_version=prompt_version,
         ).first()
         if cached is not None:
+            # Cache hits incur 0 provider calls and 0 quota deduction (allowed even when quota is full)
             results.append(
                 {
                     "catalog_item_id": item.id,
@@ -528,6 +679,8 @@ def translate_discover_cards(
             )
             continue
 
+        # Check monthly quota BEFORE invoking provider on cache miss; record spent tokens atomically after
+        _assert_translation_quota_available(user)
         try:
             translated = provider.translate_card(
                 title=item.title,
@@ -549,7 +702,7 @@ def translate_discover_cards(
                     "provider_model": translated.provider_model,
                 },
             )
-            _check_and_record_quota(
+            _record_translation_usage(
                 user,
                 add_input_tokens=translated.input_tokens,
                 add_output_tokens=translated.output_tokens,
@@ -916,7 +1069,7 @@ def request_article_translation(
                 False,
             )
 
-        _check_and_record_quota(user)
+        _assert_translation_quota_available(user)
         provider = client or get_default_translation_client()
 
         source_blocks = _load_source_blocks(article)
@@ -1014,6 +1167,14 @@ def request_article_translation(
         total_added_input_tokens = 0
         total_added_output_tokens = 0
         modified_segments: list[TranslationSegment] = []
+
+        def _mark_segment_quota_exceeded(seg_idx: int) -> None:
+            nonlocal last_error_category
+            seg = existing_segments[seg_idx]
+            last_error_category = "quota_exceeded"
+            seg.status = TranslationSegment.Status.FAILED
+            seg.error_category = "quota_exceeded"
+            modified_segments.append(seg)
 
         def _apply_segment_outcome(
             seg_idx: int,
@@ -1166,7 +1327,16 @@ def request_article_translation(
             _, first_res, first_err, first_ms = _invoke_provider_for_segment(
                 first_idx, first_blocks, dict(glossary)
             )
+            prev_in, prev_out = total_added_input_tokens, total_added_output_tokens
             _apply_segment_outcome(first_idx, first_res, first_err, first_ms)
+            delta_in = total_added_input_tokens - prev_in
+            delta_out = total_added_output_tokens - prev_out
+            if delta_in or delta_out:
+                _record_translation_usage(
+                    user,
+                    add_input_tokens=delta_in,
+                    add_output_tokens=delta_out,
+                )
 
             # 2) Translate remaining segments with bounded concurrency (pure HTTP/LLM in threads;
             #    all Django ORM writes stay safely on the main thread)
@@ -1176,35 +1346,63 @@ def request_article_translation(
                 glossary_snapshot = dict(glossary)
                 if effective_workers == 1:
                     for seg_idx, seg_blocks in remaining:
+                        try:
+                            _assert_translation_quota_available(user)
+                        except QuotaExceededError:
+                            _mark_segment_quota_exceeded(seg_idx)
+                            break
                         _, res, err, elapsed = _invoke_provider_for_segment(
                             seg_idx, seg_blocks, dict(glossary)
                         )
+                        p_in, p_out = total_added_input_tokens, total_added_output_tokens
                         _apply_segment_outcome(seg_idx, res, err, elapsed)
-                else:
-                    outcomes_by_idx: dict[
-                        int,
-                        tuple[
-                            SegmentTranslationResult | None,
-                            TranslationProviderError | None,
-                            int,
-                        ],
-                    ] = {}
-                    with ThreadPoolExecutor(max_workers=effective_workers) as executor:
-                        futures = [
-                            executor.submit(
-                                _invoke_provider_for_segment,
-                                seg_idx,
-                                seg_blocks,
-                                glossary_snapshot,
+                        d_in = total_added_input_tokens - p_in
+                        d_out = total_added_output_tokens - p_out
+                        if d_in or d_out:
+                            _record_translation_usage(
+                                user,
+                                add_input_tokens=d_in,
+                                add_output_tokens=d_out,
                             )
-                            for seg_idx, seg_blocks in remaining
-                        ]
-                        for fut in as_completed(futures):
-                            r_idx, r_res, r_err, r_ms = fut.result()
-                            outcomes_by_idx[r_idx] = (r_res, r_err, r_ms)
-                    for seg_idx, _ in remaining:
-                        r_res, r_err, r_ms = outcomes_by_idx[seg_idx]
-                        _apply_segment_outcome(seg_idx, r_res, r_err, r_ms)
+                else:
+                    try:
+                        _assert_translation_quota_available(user)
+                    except QuotaExceededError:
+                        _mark_segment_quota_exceeded(remaining[0][0])
+                    else:
+                        outcomes_by_idx: dict[
+                            int,
+                            tuple[
+                                SegmentTranslationResult | None,
+                                TranslationProviderError | None,
+                                int,
+                            ],
+                        ] = {}
+                        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                            futures = [
+                                executor.submit(
+                                    _invoke_provider_for_segment,
+                                    seg_idx,
+                                    seg_blocks,
+                                    glossary_snapshot,
+                                )
+                                for seg_idx, seg_blocks in remaining
+                            ]
+                            for fut in as_completed(futures):
+                                r_idx, r_res, r_err, r_ms = fut.result()
+                                outcomes_by_idx[r_idx] = (r_res, r_err, r_ms)
+                        p_in, p_out = total_added_input_tokens, total_added_output_tokens
+                        for seg_idx, _ in remaining:
+                            r_res, r_err, r_ms = outcomes_by_idx[seg_idx]
+                            _apply_segment_outcome(seg_idx, r_res, r_err, r_ms)
+                        d_in = total_added_input_tokens - p_in
+                        d_out = total_added_output_tokens - p_out
+                        if d_in or d_out:
+                            _record_translation_usage(
+                                user,
+                                add_input_tokens=d_in,
+                                add_output_tokens=d_out,
+                            )
 
         if modified_segments:
             now_ts = timezone.now()
@@ -1221,13 +1419,6 @@ def request_article_translation(
                     "output_tokens",
                     "updated_at",
                 ],
-            )
-
-        if total_added_input_tokens or total_added_output_tokens:
-            _check_and_record_quota(
-                user,
-                add_input_tokens=total_added_input_tokens,
-                add_output_tokens=total_added_output_tokens,
             )
 
         # Summarize final artifact & job state directly from in-memory segments

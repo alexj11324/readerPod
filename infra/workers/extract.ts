@@ -47,7 +47,11 @@ import {
   normalizePublisherDomain,
   seedOrEnqueuePublisherBrandFromExtract,
 } from "./publisher-brand";
-import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
+import {
+  admitEdgeExtractionFallback,
+  reconcileEdgeAdmission,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
 import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   originRestrictionStatusFromReason,
@@ -4954,19 +4958,30 @@ export async function handleWebExtract(
                 (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true",
               endpoint: browserRunUrl,
             })
-          : { allowed: false };
+          : { allowed: false as const, handle: undefined };
         if (!browserRunUrl || !browserGate.allowed) {
           skippedProviders.push("cf_browser_run");
         } else {
-          const browserResult = await fetchCfBrowserRunFallback(
-            effectiveUrl,
-            browserRunUrl,
-            env?.CF_BROWSER_RUN_TOKEN
-          );
-          if (typeof browserResult === "string") {
-            return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, browserResult);
+          let browserSucceeded = false;
+          try {
+            const browserResult = await fetchCfBrowserRunFallback(
+              effectiveUrl,
+              browserRunUrl,
+              env?.CF_BROWSER_RUN_TOKEN
+            );
+            browserSucceeded = browserResult !== null;
+            if (typeof browserResult === "string") {
+              return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, browserResult);
+            }
+            bestResult = pickRicherExtraction(bestResult, browserResult);
+          } finally {
+            reconcileEdgeAdmission(browserGate.handle, {
+              actualUnits: browserSucceeded ? 1 : undefined,
+              succeeded: browserSucceeded,
+              cancelled: !browserSucceeded,
+              reason: browserSucceeded ? "cf_browser_run_ok" : "cf_browser_run_failed",
+            });
           }
-          bestResult = pickRicherExtraction(bestResult, browserResult);
         }
       }
 
@@ -4986,7 +5001,7 @@ export async function handleWebExtract(
                 isDiscoverContext,
                 allowPaidExtractionFallback: allowPaidCloudFallback,
               })
-            : { allowed: false };
+            : { allowed: false as const };
           if (!exaKey || !exaGate.allowed) {
             skippedProviders.push("exa_contents");
           } else {
@@ -5007,12 +5022,23 @@ export async function handleWebExtract(
                     allowPaidExtractionFallback: allowPaidCloudFallback,
                     endpoint: firecrawlEndpoint,
                   })
-                : { allowed: false };
+                : { allowed: false as const, handle: undefined };
             if (firecrawlTransport.mode === "unconfigured" || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
               skippedProviders.push("firecrawl");
             } else {
-              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
-              bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+              let firecrawlSucceeded = false;
+              try {
+                const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
+                firecrawlSucceeded = firecrawlResult !== null;
+                bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+              } finally {
+                reconcileEdgeAdmission(firecrawlGate.handle, {
+                  actualUnits: firecrawlSucceeded ? 1 : undefined,
+                  succeeded: firecrawlSucceeded,
+                  cancelled: !firecrawlSucceeded,
+                  reason: firecrawlSucceeded ? "firecrawl_extract_ok" : "firecrawl_extract_failed",
+                });
+              }
             }
           }
 

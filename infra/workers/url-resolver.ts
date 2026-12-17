@@ -8,7 +8,11 @@ import {
   resolveFirecrawlTransport,
   type FirecrawlEnv,
 } from "./author-firecrawl";
-import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
+import {
+  admitEdgeExtractionFallback,
+  reconcileEdgeAdmission,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import { decodeGoogleNewsTargetFromHtml } from "./google-news";
 export { isPrivateOrBlockedHost, validateSafePublicHttpUrl } from "./url-safety";
@@ -1215,42 +1219,58 @@ export async function resolveCanonicalUrl(
           allowPaidExtractionFallback: allowPaidFallback,
           endpoint: firecrawlEndpoint,
         })
-      : { allowed: false as const };
+      : { allowed: false as const, handle: undefined };
   const firecrawlRemainingMs = deadline - Date.now();
   const shouldTryFirecrawlFallback = firecrawlFallbackEligible && firecrawlGate.allowed;
 
   if (shouldTryFirecrawlFallback) {
     if (firecrawlRemainingMs <= 200) {
+      reconcileEdgeAdmission(firecrawlGate.handle, {
+        succeeded: false,
+        cancelled: true,
+        reason: "resolver_timeout_before_firecrawl",
+      });
       status = "failed";
       fallbackReason = "resolver_timeout";
     } else {
-      const fc = await resolveUrlViaFirecrawlFallback(
-        sourceUrl,
-        initialValidation.url.hostname,
-        env,
-        fetchFn,
-        Math.min(FIRECRAWL_RESOLVE_TIMEOUT_MS, firecrawlRemainingMs)
-      );
-      creditsUsed = 1;
-      if (fc.targetUrl) {
-        const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
-        if (nextValidation.ok) {
-          hops.push({
-            url: nextValidation.url.toString(),
-            status: 200,
-            kind: "firecrawl_metadata",
-          });
-          currentUrl = nextValidation.url;
-          providerUsed = "firecrawl_fallback";
-          status = "resolved";
-          fallbackReason = null;
-          firecrawlScrapeData = fc.scrapeData;
+      let fcSucceeded = false;
+      try {
+        const fc = await resolveUrlViaFirecrawlFallback(
+          sourceUrl,
+          initialValidation.url.hostname,
+          env,
+          fetchFn,
+          Math.min(FIRECRAWL_RESOLVE_TIMEOUT_MS, firecrawlRemainingMs)
+        );
+        creditsUsed = 1;
+        fcSucceeded = true;
+        if (fc.targetUrl) {
+          const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
+          if (nextValidation.ok) {
+            hops.push({
+              url: nextValidation.url.toString(),
+              status: 200,
+              kind: "firecrawl_metadata",
+            });
+            currentUrl = nextValidation.url;
+            providerUsed = "firecrawl_fallback";
+            status = "resolved";
+            fallbackReason = null;
+            firecrawlScrapeData = fc.scrapeData;
+          } else {
+            status = "blocked";
+            fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
+          }
         } else {
-          status = "blocked";
-          fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
+          fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
         }
-      } else {
-        fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
+      } finally {
+        reconcileEdgeAdmission(firecrawlGate.handle, {
+          actualUnits: fcSucceeded ? 1 : undefined,
+          succeeded: fcSucceeded,
+          cancelled: !fcSucceeded,
+          reason: fcSucceeded ? "firecrawl_url_resolve_ok" : "firecrawl_url_resolve_failed",
+        });
       }
     }
   }
