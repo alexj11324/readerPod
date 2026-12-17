@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import os
 import re
+import secrets
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -28,6 +30,8 @@ from apps.library.storage import (
 )
 from apps.sync.models import (
     EntitlementEvent,
+    ErasureAuditReceipt,
+    ErasureRequest,
     ExportJob,
     Highlight,
     ListeningProgress,
@@ -48,6 +52,19 @@ from apps.translation.models import (
 TOMBSTONE_RETENTION_DAYS = 30
 EXPORT_TTL_HOURS = 24
 REQUIRED_CONFIRMATION_PHRASE = "DELETE MY ACCOUNT"
+CLERK_API_BASE_URL = "https://api.clerk.com"
+
+
+class ClerkErasureUnavailableError(RuntimeError):
+    """Raised when Clerk identity deletion is not configured (fail closed -> HTTP 503)."""
+
+
+class ClerkDeletionFailedError(RuntimeError):
+    """Raised when Clerk rejects or fails user deletion (fail closed, no fabricated receipt)."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class ExportArchiveStore:
@@ -1800,3 +1817,210 @@ def _purge_owner_application_storage(*, user: UserProfile) -> OwnerStoragePurgeR
         r2_objects_deleted=r2_deleted_count,
         r2_verified_empty=r2_verified_empty,
     )
+
+
+def _get_clerk_secret_key() -> str:
+    configured = getattr(settings, "CLERK_SECRET_KEY", None)
+    if configured is None:
+        configured = os.environ.get("CLERK_SECRET_KEY", "")
+    return str(configured).strip()
+
+
+def delete_clerk_user(
+    clerk_user_id: str,
+    *,
+    secret_key: str | None = None,
+    http_client: Any = None,
+) -> int:
+    """Delete the Clerk identity via Backend API, failing closed on missing config or failure.
+
+    Treats HTTP 200 (unless JSON body explicitly reports deleted=false), 204, and 404 as deleted.
+    Raises ClerkErasureUnavailableError when CLERK_SECRET_KEY is not configured, and
+    ClerkDeletionFailedError on 401/403/5xx/unexpected responses or network failures.
+    """
+    resolved_key = secret_key.strip() if secret_key is not None else _get_clerk_secret_key()
+    if not resolved_key:
+        raise ClerkErasureUnavailableError(
+            "Account deletion is currently unavailable: CLERK_SECRET_KEY is not configured. "
+            "Your account and data were not deleted."
+        )
+
+    subject = (clerk_user_id or "").strip()
+    if not subject:
+        raise ClerkDeletionFailedError(
+            "Cannot verify Clerk identity deletion: missing Clerk user identifier."
+        )
+
+    import httpx
+
+    base_url = (
+        str(
+            getattr(settings, "CLERK_API_BASE_URL", None)
+            or os.environ.get("CLERK_API_BASE_URL")
+            or CLERK_API_BASE_URL
+        )
+        .strip()
+        .rstrip("/")
+    )
+    url = f"{base_url}/v1/users/{quote(subject, safe='')}"
+    headers = {
+        "Authorization": f"Bearer {resolved_key}",
+        "Accept": "application/json",
+    }
+    timeout = httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)
+
+    try:
+        if http_client is not None:
+            resp = http_client.delete(url, headers=headers, timeout=timeout)
+        else:
+            resp = httpx.delete(url, headers=headers, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise ClerkDeletionFailedError(
+            f"Clerk user deletion request failed ({type(exc).__name__}). "
+            "Your account and data were not deleted."
+        ) from exc
+
+    if resp.status_code == 200:
+        raw_content = getattr(resp, "content", b"")
+        if raw_content:
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("deleted") is False:
+                raise ClerkDeletionFailedError(
+                    "Clerk did not confirm user deletion. Your account and data were not deleted.",
+                    status_code=200,
+                )
+        return 200
+
+    if resp.status_code in {204, 404}:
+        return resp.status_code
+
+    raise ClerkDeletionFailedError(
+        f"Clerk user deletion failed with HTTP {resp.status_code}. "
+        "Your account and data were not deleted.",
+        status_code=resp.status_code,
+    )
+
+
+def execute_verified_account_erasure(
+    *,
+    user: UserProfile,
+    confirmation_phrase: str,
+    clerk_secret_key: str | None = None,
+    http_client: Any = None,
+) -> tuple[ErasureRequest, ErasureAuditReceipt]:
+    """Perform verified end-to-end permanent account erasure (App Store 5.1.1(v)).
+
+    Safety invariants:
+    - Exact confirmation phrase check (`DELETE MY ACCOUNT`).
+    - Fail closed if `CLERK_SECRET_KEY` is missing (zero DB/R2 side effects, zero receipts).
+    - Verified Clerk Backend API deletion MUST succeed BEFORE purging user storage or emitting
+      an audit receipt; any Clerk 401/403/5xx/network failure aborts cleanly with zero deletion.
+    - Atomically purges all Zone B/C Postgres rows & `private/<user_id>/` + `exports/<user_id>/`
+      R2 objects (rolling back PG if any owner storage key remains), then records an honest
+      `ErasureRequest(COMPLETED)` (retaining `clerk_user_id` for anti-resurrection fencing per #307)
+      and a non-PII `ErasureAuditReceipt` with `clerk_deleted=True` and `r2_verified_empty=True`.
+    - Zone A shared public content and peer user accounts remain 100% untouched.
+    """
+    if confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
+        raise ValueError("Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.")
+
+    user_id = user.id
+    clerk_user_id = (user.clerk_user_id or "").strip()
+
+    # Step 1: Verify Clerk identity deletion BEFORE purging any first-party data or creating receipts.
+    delete_clerk_user(
+        clerk_user_id,
+        secret_key=clerk_secret_key,
+        http_client=http_client,
+    )
+
+    # Step 2: Atomically purge Zone B/C Postgres rows & R2 objects, then persist request + receipt.
+    user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
+
+    with transaction.atomic():
+        locked_user = UserProfile.objects.select_for_update().filter(id=user_id).first()
+        existing_req = ErasureRequest.objects.filter(user_id=user_id).first()
+        if existing_req is not None:
+            existing_receipt = ErasureAuditReceipt.objects.filter(
+                erasure_request_id=existing_req.id
+            ).first()
+            if (
+                existing_req.status == ErasureRequest.Status.COMPLETED
+                and existing_receipt is not None
+            ):
+                return existing_req, existing_receipt
+            raise RuntimeError("An incomplete erasure request already exists for this account.")
+
+        if locked_user is None:
+            raise RuntimeError("Account profile no longer exists for erasure.")
+
+        purge_result = _purge_owner_application_storage(user=locked_user)
+
+        erasure_req = ErasureRequest.objects.create(
+            user_id=user_id,
+            clerk_user_id=clerk_user_id,
+            status=ErasureRequest.Status.COMPLETED,
+            receipt_token_hash="",
+            workflow_instance_id=f"sync-erasure-{uuid4().hex[:12]}",
+        )
+        receipt = ErasureAuditReceipt.objects.create(
+            erasure_request_id=erasure_req.id,
+            user_id_sha256=user_id_sha256,
+            pg_rows_deleted_json=purge_result.pg_rows_deleted,
+            r2_deleted_prefixes_json=purge_result.deleted_r2_prefixes,
+            r2_objects_deleted=purge_result.r2_objects_deleted,
+            r2_verified_empty=purge_result.r2_verified_empty,
+            clerk_deleted=True,
+        )
+
+    return erasure_req, receipt
+
+
+def get_erasure_status_for_owner(
+    *,
+    job_id: UUID,
+    owner_user_id: UUID | None,
+    owner_clerk_user_id: str,
+) -> tuple[ErasureRequest, ErasureAuditReceipt | None] | None:
+    """Return erasure status and audit receipt ONLY if job_id belongs to the authenticated owner."""
+    erasure_req = ErasureRequest.objects.filter(id=job_id).first()
+    if erasure_req is None:
+        return None
+    owns_by_user_id = owner_user_id is not None and erasure_req.user_id == owner_user_id
+    owns_by_clerk_id = bool(
+        owner_clerk_user_id
+        and erasure_req.clerk_user_id
+        and secrets.compare_digest(erasure_req.clerk_user_id, owner_clerk_user_id)
+    )
+    if not (owns_by_user_id or owns_by_clerk_id):
+        return None
+    receipt = ErasureAuditReceipt.objects.filter(erasure_request_id=erasure_req.id).first()
+    return erasure_req, receipt
+
+
+def serialize_erasure_status(
+    erasure_req: ErasureRequest,
+    receipt: ErasureAuditReceipt | None,
+) -> dict[str, Any]:
+    receipt_payload: dict[str, Any] | None = None
+    if receipt is not None:
+        receipt_payload = {
+            "receipt_id": receipt.receipt_id,
+            "user_id_sha256": receipt.user_id_sha256,
+            "pg_rows_deleted": dict(receipt.pg_rows_deleted_json or {}),
+            "deleted_r2_prefixes": list(receipt.r2_deleted_prefixes_json or []),
+            "r2_objects_deleted": int(receipt.r2_objects_deleted),
+            "r2_verified_empty": bool(receipt.r2_verified_empty),
+            "clerk_deleted": bool(receipt.clerk_deleted),
+            "completed_at": receipt.completed_at,
+        }
+    return {
+        "job_id": erasure_req.id,
+        "status": erasure_req.status,
+        "receipt_token": None,
+        "requested_at": erasure_req.requested_at,
+        "receipt": receipt_payload,
+    }

@@ -15,6 +15,23 @@ private struct StoreKitIntroOffer: Decodable, Equatable, Sendable {
     let subscriptionPeriod: String
 }
 
+private struct StoreKitAdHocOffer: Decodable, Equatable, Sendable {
+    let internalID: String
+    let offerID: String
+    let displayPrice: String
+    let paymentMode: String
+    let subscriptionPeriod: String
+}
+
+private struct StoreKitCodeOffer: Decodable, Equatable, Sendable {
+    let internalID: String
+    let referenceName: String
+    let displayPrice: String
+    let eligibility: [String]
+    let paymentMode: String
+    let subscriptionPeriod: String
+}
+
 private struct StoreKitSubscriptionItem: Decodable, Equatable, Sendable {
     let productID: String
     let displayPrice: String
@@ -23,6 +40,8 @@ private struct StoreKitSubscriptionItem: Decodable, Equatable, Sendable {
     let subscriptionGroupID: String
     let type: String
     let introductoryOffer: StoreKitIntroOffer?
+    let adHocOffers: [StoreKitAdHocOffer]?
+    let codeOffers: [StoreKitCodeOffer]?
 }
 
 private struct StoreKitSubscriptionGroup: Decodable, Equatable, Sendable {
@@ -294,6 +313,239 @@ private func containsRegexMatch(_ pattern: String, in text: String) throws -> Bo
     return text.firstMatch(of: regex) != nil
 }
 
+/// Extracts all Swift string literal text segments from source code while skipping `//`, `///`,
+/// and nested `/* ... */` comments. Handles raw (`#"..."#`), multiline (`"""..."""`), escaped,
+/// and interpolated (`\(...)`) string literals accurately.
+private func extractSwiftStringLiterals(from source: String) -> [String] {
+    struct StringContext {
+        let hashes: Int
+        let isMultiline: Bool
+        var interpolationParenDepth: Int
+    }
+
+    let chars = Array(source)
+    let count = chars.count
+    var index = 0
+    var literals: [String] = []
+    var currentLiteral = ""
+    var blockCommentDepth = 0
+    var stringStack: [StringContext] = []
+
+    func isInsideStringText() -> Bool {
+        guard let top = stringStack.last else { return false }
+        return top.interpolationParenDepth == 0
+    }
+
+    func matches(at pos: Int, _ target: Character, repeat times: Int) -> Bool {
+        guard times >= 0, pos + times <= count else { return false }
+        for offset in 0..<times where chars[pos + offset] != target {
+            return false
+        }
+        return true
+    }
+
+    while index < count {
+        let ch = chars[index]
+
+        if blockCommentDepth > 0 {
+            if ch == "/", index + 1 < count, chars[index + 1] == "*" {
+                blockCommentDepth += 1
+                index += 2
+            } else if ch == "*", index + 1 < count, chars[index + 1] == "/" {
+                blockCommentDepth -= 1
+                index += 2
+            } else {
+                index += 1
+            }
+            continue
+        }
+
+        if isInsideStringText() {
+            let ctx = stringStack[stringStack.count - 1]
+            if ctx.isMultiline {
+                if matches(at: index, "\"", repeat: 3) && matches(at: index + 3, "#", repeat: ctx.hashes) {
+                    literals.append(currentLiteral)
+                    currentLiteral = ""
+                    stringStack.removeLast()
+                    index += 3 + ctx.hashes
+                    continue
+                }
+            } else if ch == "\"" && matches(at: index + 1, "#", repeat: ctx.hashes) {
+                literals.append(currentLiteral)
+                currentLiteral = ""
+                stringStack.removeLast()
+                index += 1 + ctx.hashes
+                continue
+            }
+
+            if ch == "\\" && matches(at: index + 1, "#", repeat: ctx.hashes) {
+                let afterHashes = index + 1 + ctx.hashes
+                if afterHashes < count && chars[afterHashes] == "(" {
+                    literals.append(currentLiteral)
+                    currentLiteral = ""
+                    stringStack[stringStack.count - 1].interpolationParenDepth = 1
+                    index = afterHashes + 1
+                    continue
+                } else if afterHashes < count {
+                    for k in index...afterHashes {
+                        currentLiteral.append(chars[k])
+                    }
+                    index = afterHashes + 1
+                    continue
+                }
+            }
+
+            currentLiteral.append(ch)
+            index += 1
+            continue
+        }
+
+        if ch == "/", index + 1 < count, chars[index + 1] == "/" {
+            index += 2
+            while index < count && chars[index] != "\n" {
+                index += 1
+            }
+            continue
+        }
+        if ch == "/", index + 1 < count, chars[index + 1] == "*" {
+            blockCommentDepth = 1
+            index += 2
+            continue
+        }
+
+        if !stringStack.isEmpty {
+            if ch == "(" {
+                stringStack[stringStack.count - 1].interpolationParenDepth += 1
+                index += 1
+                continue
+            } else if ch == ")" {
+                stringStack[stringStack.count - 1].interpolationParenDepth -= 1
+                index += 1
+                continue
+            }
+        }
+
+        var hashCount = 0
+        if ch == "#" {
+            while index + hashCount < count && chars[index + hashCount] == "#" {
+                hashCount += 1
+            }
+        }
+        let quotePos = index + hashCount
+        if quotePos < count && chars[quotePos] == "\"" {
+            if matches(at: quotePos, "\"", repeat: 3) {
+                stringStack.append(StringContext(hashes: hashCount, isMultiline: true, interpolationParenDepth: 0))
+                currentLiteral = ""
+                index = quotePos + 3
+                continue
+            } else {
+                stringStack.append(StringContext(hashes: hashCount, isMultiline: false, interpolationParenDepth: 0))
+                currentLiteral = ""
+                index = quotePos + 1
+                continue
+            }
+        }
+
+        index += 1
+    }
+
+    return literals
+}
+
+private func findBannedVendorStringLiterals(in source: String) throws -> [String] {
+    // Matches third-party AI/TTS/STT vendor names in user-facing copy while ignoring internal
+    // snake_case wire identifiers like `"fish_audio"`, `"edge_tts"`, `"xiaomi_mimo"`, or `"mimo_en_chloe"`.
+    let bannedPattern = #"(?i)(?:fish\s+audio|edge\s+tts|microsoft\s+edge|edge\s+neural|xiaomi\s+mimo|\bmimo\b|\bxiaomi\b|\bgemini\b|\bvertex\b|\bopenai\b|\banthropic\b|\belevenlabs\b|\bdeepseek\b|\bazure\b)"#
+    let regex = try Regex(bannedPattern)
+    return extractSwiftStringLiterals(from: source).filter { literal in
+        literal.firstMatch(of: regex) != nil
+    }
+}
+
+private func findRevenueCatVendorStringLiterals(in source: String) throws -> [String] {
+    let pattern = #"(?i)\brevenue\s*cat\b"#
+    let regex = try Regex(pattern)
+    return extractSwiftStringLiterals(from: source).filter { literal in
+        literal.firstMatch(of: regex) != nil
+    }
+}
+
+/// Extracts the brace-balanced body of `func <name>(` from Swift source text.
+private func extractSwiftFunctionBody(named functionName: String, in source: String) -> String? {
+    guard let signatureRange = source.range(of: "func \(functionName)(") else {
+        return nil
+    }
+    var index = signatureRange.upperBound
+    while index < source.endIndex && source[index] != "{" {
+        index = source.index(after: index)
+    }
+    guard index < source.endIndex else { return nil }
+
+    var depth = 0
+    var cursor = index
+    var inString = false
+    var inLineComment = false
+    var blockCommentDepth = 0
+
+    while cursor < source.endIndex {
+        let ch = source[cursor]
+        let nextIndex = source.index(after: cursor)
+        let nextChar: Character? = nextIndex < source.endIndex ? source[nextIndex] : nil
+
+        if inLineComment {
+            if ch == "\n" { inLineComment = false }
+            cursor = nextIndex
+            continue
+        }
+        if blockCommentDepth > 0 {
+            if ch == "/" && nextChar == "*" {
+                blockCommentDepth += 1
+                cursor = source.index(after: nextIndex)
+            } else if ch == "*" && nextChar == "/" {
+                blockCommentDepth -= 1
+                cursor = source.index(after: nextIndex)
+            } else {
+                cursor = nextIndex
+            }
+            continue
+        }
+        if inString {
+            if ch == "\\" && nextIndex < source.endIndex {
+                cursor = source.index(after: nextIndex)
+                continue
+            }
+            if ch == "\"" { inString = false }
+            cursor = nextIndex
+            continue
+        }
+        if ch == "/" && nextChar == "/" {
+            inLineComment = true
+            cursor = source.index(after: nextIndex)
+            continue
+        }
+        if ch == "/" && nextChar == "*" {
+            blockCommentDepth = 1
+            cursor = source.index(after: nextIndex)
+            continue
+        }
+        if ch == "\"" {
+            inString = true
+            cursor = nextIndex
+            continue
+        }
+        if ch == "{" {
+            depth += 1
+        } else if ch == "}" {
+            depth -= 1
+            if depth == 0 {
+                return String(source[index...cursor])
+            }
+        }
+        cursor = nextIndex
+    }
+    return nil
+}
+
 // MARK: - Gate D StoreKit Pricing & Entitlement Contract Tests
 
 struct StoreKitPricingContractTests {
@@ -309,15 +561,34 @@ struct StoreKitPricingContractTests {
 
         let subscriptions = try #require(config.subscriptionGroups.first?.subscriptions)
         let productIDs = Set(subscriptions.map(\.productID))
-        #expect(productIDs == ["app.readerpod.pro.annual", "app.readerpod.pro.monthly"])
+        #expect(
+            productIDs == [
+                "app.readerpod.plus.annual",
+                "app.readerpod.plus.monthly",
+                "app.readerpod.pro.annual",
+                "app.readerpod.pro.monthly"
+            ]
+        )
 
         let annual = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.annual" }))
         let monthly = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.monthly" }))
+        let plusAnnual = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.plus.annual" }))
+        let plusMonthly = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.plus.monthly" }))
         #expect(annual.recurringSubscriptionPeriod == "P1Y")
         #expect(monthly.recurringSubscriptionPeriod == "P1M")
+        #expect(plusAnnual.recurringSubscriptionPeriod == "P1Y")
+        #expect(plusMonthly.recurringSubscriptionPeriod == "P1M")
+        #expect(annual.displayPrice == "143.99")
+        #expect(monthly.displayPrice == "19.99")
+        #expect(plusAnnual.displayPrice == "83.99")
+        #expect(plusMonthly.displayPrice == "9.99")
         #expect(annual.type == "RecurringSubscription")
         #expect(monthly.type == "RecurringSubscription")
+        #expect(plusAnnual.type == "RecurringSubscription")
+        #expect(plusMonthly.type == "RecurringSubscription")
         #expect(annual.introductoryOffer?.paymentMode == "free")
+        #expect(annual.adHocOffers?.contains(where: { $0.offerID == "readerpod_pro_annual_promo_30" }) == true)
+        #expect(annual.codeOffers?.contains(where: { $0.referenceName == "READERPOD30" }) == true)
 
         // Verify exact product ID parity with LiveServicesManager.swift
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
@@ -342,6 +613,28 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 
+        // Must reflect honest, shipped Free / Plus / Pro entitlements (zero hour promises, zero Co-Reader, zero CLI/Notion/Kindle)
+        #expect(src.contains("Queue, offline reader & highlights"))
+        #expect(src.contains("Standard AI voices (unlimited)"))
+        #expect(src.contains("REST API access"))
+        #expect(src.contains("Discover, Inbox & Following"))
+        #expect(src.contains("RSS & newsletter forwarding"))
+        #expect(src.contains("Bilingual translation"))
+        #expect(src.contains("Folio AI assistant"))
+        #expect(src.contains("Frontier AI voices"))
+        #expect(!src.contains("Co-Reader"))
+        #expect(!src.contains("Co" + "Reader"))
+
+        // Discover, Inbox, and Following must enforce the blurred Plus/Pro gate for Free / expired-trial users
+        let inboxSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxListView.swift"), encoding: .utf8)
+        let discoverSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/DiscoverView.swift"), encoding: .utf8)
+        let followingSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift"), encoding: .utf8)
+        let voiceCatalogSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift"), encoding: .utf8)
+        #expect(inboxSrc.contains(".proFeatureGate("))
+        #expect(discoverSrc.contains(".proFeatureGate("))
+        #expect(followingSrc.contains(".proFeatureGate("))
+        #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
+
         // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))
         #expect(src.contains("https://getreaderpod.app/privacy"))
@@ -360,6 +653,243 @@ struct StoreKitPricingContractTests {
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedPriceSample) == true)
         #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedYenSample) == true)
         #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: injectedFakeDiscountSample) == true)
+    }
+
+    @Test func paywallMatrixAndFeatureGateOverlayStayHonestAcrossFreePlusAndPro() throws {
+        let iosDir = iosDirectoryURL()
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let componentsURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallComponents.swift")
+        let gateURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProFeatureGateOverlay.swift")
+
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        let componentsSrc = try String(contentsOf: componentsURL, encoding: .utf8)
+        let gateSrc = try String(contentsOf: gateURL, encoding: .utf8)
+        let combinedPaywallSrc = paywallSrc + "\n" + componentsSrc
+
+        // Architecture guard safety: ProPaywallView.swift must remain strictly under 1,200 lines
+        let paywallLineCount = paywallSrc.split(separator: "\n", omittingEmptySubsequences: false).count
+        #expect(paywallLineCount < 1200, "ProPaywallView.swift has \(paywallLineCount) lines (must stay < 1,200)")
+
+        // Zero retired, unlaunched, or legacy-branded strings across Paywall views
+        #expect(try containsRegexMatch(#"\bCLI\b"#, in: combinedPaywallSrc) == false)
+        #expect(!combinedPaywallSrc.contains("Co-Reader"))
+        #expect(!combinedPaywallSrc.contains("Co" + "Reader"))
+        #expect(!combinedPaywallSrc.contains("Notion"))
+        #expect(!combinedPaywallSrc.contains("Kindle"))
+        #expect(!combinedPaywallSrc.contains("Sync newsletters"))
+        #expect(!combinedPaywallSrc.contains("Podcast & YouTube transcription"))
+        #expect(!combinedPaywallSrc.contains("MiMo"))
+
+        // Comparison matrix must accurately reflect real iOS & Edge enforcement
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Discover, Inbox & Following", free: .unavailable, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)"#
+            )
+        )
+
+        // ProFeatureGateOverlay must accurately represent Plus & Pro access (not misleading Pro-only badge/copy)
+        #expect(gateSrc.contains(#"defaultBadgeLabel = "PLUS & PRO""#))
+        #expect(!gateSrc.contains(#"LiquidMetalProBadge(label: "PRO""#))
+        #expect(gateSrc.contains(#"requires Plus or Pro"#))
+        #expect(gateSrc.contains("normalizedTitle(for:"))
+        #expect(!gateSrc.contains("Co-Reader"))
+    }
+
+    @Test func userFacingStringsContainZeroThirdPartyAIVendorNames() throws {
+        let iosDir = iosDirectoryURL()
+        let guardedFiles = [
+            "Apps/ReaderPodApp/SharedUI/ProPaywallView.swift",
+            "Apps/ReaderPodApp/SharedUI/ProPaywallComponents.swift",
+            "Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift",
+            "Apps/ReaderPodApp/SharedUI/ProFeatureGateOverlay.swift",
+            "Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift",
+            "Apps/ReaderPodApp/SharedUI/AudioPlayerViews.swift",
+            "Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift",
+            "Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileSubscriptionStatusView.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileAppearanceView.swift",
+            "Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/CloudSTTClient.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/SubscriptionTier.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/QuotaStatusModels.swift",
+            "Packages/ReaderPodCore/Sources/ReaderPodCore/PromotionalOfferPolicy.swift"
+        ]
+
+        for relativePath in guardedFiles {
+            let fileURL = iosDir.appendingPathComponent(relativePath)
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let violations = try findBannedVendorStringLiterals(in: source)
+            #expect(
+                violations.isEmpty,
+                "Found banned third-party AI/TTS/STT vendor name(s) in \(relativePath): \(violations)"
+            )
+        }
+
+        // Verify ProPaywall uses vendor-free "frontier models" copy and clean header breathing room
+        let paywallSrc = try String(
+            contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift"),
+            encoding: .utf8
+        )
+        #expect(paywallSrc.contains("Lifelike frontier models for immersive long-form listening."))
+        #expect(paywallSrc.contains(".padding(.top, DesignTokens.Spacing.md)"))
+        #expect(paywallSrc.contains(".padding(.bottom, DesignTokens.Spacing.md)"))
+
+        // Self-test: prove the guard fires on injected vendor-name literals, ignores comments,
+        // and allows internal snake_case wire identifiers.
+        let injectedViolations = """
+        // Fish Audio and Edge TTS in comments must be ignored
+        /// Xiaomi MiMo and Microsoft Edge doc comments must be ignored
+        /* Nested /* Fish Audio */ block comments must be ignored */
+        let wire1 = "fish_audio"
+        let wire2 = "edge_tts"
+        let wire3 = "xiaomi_mimo"
+        let wire4 = "mimo_en_chloe"
+        let bad1 = "Lifelike Fish Audio voices for immersive long-form listening."
+        let bad2 = "Powered by Edge TTS"
+        let bad3 = "Microsoft Edge neural synthesis"
+        let bad4 = "Xiaomi MiMo voice"
+        let bad5 = "MiMo speech model"
+        """
+        let detected = try findBannedVendorStringLiterals(in: injectedViolations)
+        #expect(detected.count == 5)
+        #expect(detected.contains("Lifelike Fish Audio voices for immersive long-form listening."))
+        #expect(detected.contains("Powered by Edge TTS"))
+        #expect(detected.contains("Microsoft Edge neural synthesis"))
+        #expect(detected.contains("Xiaomi MiMo voice"))
+        #expect(detected.contains("MiMo speech model"))
+    }
+
+    @Test func promotionalOfferPopupAndReviewSettingsComplyWithAppleGuidelines() throws {
+        let iosDir = iosDirectoryURL()
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+
+        // Must retain Restore Purchases, Offer Code Redemption, Privacy, Terms, and dynamic renewal disclosure
+        #expect(promoSrc.contains("Restore Purchases"))
+        #expect(promoSrc.contains("offerCodeRedemption"))
+        #expect(promoSrc.contains("https://getreaderpod.app/privacy"))
+        #expect(promoSrc.contains("https://getreaderpod.app/terms"))
+        #expect(promoSrc.contains("presentation.renewalDisclosureText"))
+
+        // Zero hardcoded currency literals or hardcoded discount percentages
+        let hardcodedPricePattern = #""[^"\\\n]*[\$€£¥]\s*[0-9]+(?:\.[0-9]{1,2})?"#
+        let hardcodedFakeDiscountPattern = #""Save\s+[0-9]+%""#
+        #expect(try containsRegexMatch(hardcodedPricePattern, in: promoSrc) == false)
+        #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: promoSrc) == false)
+
+        // Settings "Rate ReaderPod" button must use Apple's write-review URL builder when App Store ID is configured
+        let profileURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift")
+        let profileSrc = try String(contentsOf: profileURL, encoding: .utf8)
+        #expect(profileSrc.contains("InAppReviewPolicyEngine.writeReviewURL"))
+        #expect(!profileSrc.contains("SKStoreReviewController"))
+
+        // All build configurations must embed ReaderPod's verified App Store Connect numeric ID (6844244508)
+        for cfg in ["Debug.xcconfig", "Staging.xcconfig", "Release.xcconfig"] {
+            let cfgURL = iosDir.appendingPathComponent("Config/\(cfg)")
+            let cfgSrc = try String(contentsOf: cfgURL, encoding: .utf8)
+            #expect(cfgSrc.contains("APP_STORE_ID = 6844244508"), "\(cfg) missing APP_STORE_ID = 6844244508")
+        }
+    }
+
+    @Test func offerCodeRedemptionIsCompliantAndTierAwareAcrossAllSurfaces() throws {
+        let iosDir = iosDirectoryURL()
+
+        // 1. LiveServicesManager must sync StoreKit 2 + RevenueCat and resolve exact Plus/Pro SubscriptionTier
+        let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
+        let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        #expect(liveServicesSrc.contains("func refreshSubscriptionTierAfterOfferCodeRedemption() async -> SubscriptionTier"))
+        #expect(liveServicesSrc.contains("AppStore.sync()"))
+        #expect(liveServicesSrc.contains("Purchases.shared.invalidateCustomerInfoCache()"))
+        #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
+        #expect(liveServicesSrc.contains("ReaderPodSubscriptionCatalog.allKnownProductIDs"))
+        #expect(liveServicesSrc.contains("transaction.offer?.type == .code"))
+
+        // 2. ProPaywallView must expose feature-flagged Redeem Code, wire .offerCodeRedemption, track PostHog events,
+        //    and activate exact Plus/Pro SubscriptionTier
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        #expect(paywallSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(paywallSrc.contains("\"Redeem Code\""))
+        #expect(paywallSrc.contains(".offerCodeRedemption(isPresented:"))
+        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(paywallSrc.contains("onActivateTier("))
+        #expect(paywallSrc.contains("\"offer_code_sheet_opened\""))
+        #expect(paywallSrc.contains("\"offer_code_redeemed\""))
+        #expect(paywallSrc.contains("\"offer_code_redemption_failed\""))
+
+        // 3. ProfileSubscriptionStatusView must gate Redeem Offer Code by feature flag and apply exact tier (never legacy isProEntitled = true)
+        let profileSubURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileSubscriptionStatusView.swift")
+        let profileSubSrc = try String(contentsOf: profileSubURL, encoding: .utf8)
+        #expect(profileSubSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(profileSubSrc.contains(".offerCodeRedemption(isPresented:"))
+        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(profileSubSrc.contains("store.applyPaidSubscriptionTier(resolvedTier)"))
+        #expect(!profileSubSrc.contains("store.isProEntitled = true"))
+
+        // 4. PromotionalOfferPopupView must gate Redeem Code by feature flag, use tier-aware redemption refresh, and pass exact tier
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+        #expect(promoSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
+        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(promoSrc.contains("onActivateTier(resolvedTier)"))
+
+        // 5. Tier resolution distinguishes Plus vs Pro offer code redemptions accurately (including Plus -> Pro upgrade)
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [],
+                activeProductIDs: [ReaderPodSubscriptionCatalog.plusAnnualProductID]
+            ) == .plus
+        )
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [],
+                activeProductIDs: [ReaderPodSubscriptionCatalog.proAnnualProductID]
+            ) == .pro
+        )
+        #expect(
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: ["plus"],
+                activeProductIDs: [
+                    ReaderPodSubscriptionCatalog.plusAnnualProductID,
+                    ReaderPodSubscriptionCatalog.proAnnualProductID
+                ]
+            ) == .pro
+        )
     }
 
     @Test func paywallPricingFailsClosedWhenProductsUnavailableAndHidesIneligibleTrials() {
@@ -571,5 +1101,88 @@ struct StoreKitPricingContractTests {
         )
         #expect(ipad.status == .active)
         #expect(ipad.isProEntitled == true)
+    }
+
+    @Test func purchaseAndRestoreFlowsRouteThroughLiveServicesManagerWithVendorFreeDiagnostics() throws {
+        let iosDir = iosDirectoryURL()
+        let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
+
+        let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        let paywallSrc = try String(contentsOf: paywallURL, encoding: .utf8)
+        let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
+
+        // 1. Both paywall & promotional popup MUST route purchases through LiveServicesManager.purchasePackage(
+        //    and classify purchase/restore errors through LiveServicesManager.classifyPurchaseError(
+        //    with ZERO direct Purchases.shared.purchase( bypasses.
+        for (name, src) in [("ProPaywallView.swift", paywallSrc), ("PromotionalOfferPopupView.swift", promoSrc)] {
+            #expect(src.contains("LiveServicesManager.purchasePackage("), "\(name) must route purchases through LiveServicesManager.purchasePackage(")
+            #expect(src.contains("LiveServicesManager.classifyPurchaseError("), "\(name) must classify errors through LiveServicesManager.classifyPurchaseError(")
+            #expect(!src.contains("Purchases.shared.purchase("), "\(name) must not call Purchases.shared.purchase( directly")
+            #expect(src.contains(".shouldShowAlert"), "\(name) must suppress alerts when shouldShowAlert == false")
+            #expect(src.contains(".isRetryable"), "\(name) must clear pendingRetryAction when isRetryable == false")
+        }
+
+        // 2. LiveServicesManager must expose single-source-of-truth purchase outcome & error classification APIs,
+        //    sync Clerk -> RevenueCat identity before checkout, recover already-purchased entitlements,
+        //    and emit structured os.Logger + PostHog diagnostics.
+        #expect(liveServicesSrc.contains("public enum PurchaseFlowOutcome: Sendable, Equatable"))
+        #expect(liveServicesSrc.contains("public struct PurchaseErrorPresentation: Sendable, Equatable"))
+        #expect(liveServicesSrc.contains("public static func purchasePackage("))
+        #expect(liveServicesSrc.contains("public nonisolated static func classifyPurchaseError("))
+        #expect(liveServicesSrc.contains("syncRevenueCatIdentity(userID:"))
+        #expect(liveServicesSrc.contains("Purchases.shared.appUserID"))
+        #expect(liveServicesSrc.contains(#"Logger(subsystem: "app.readerpod.ios", category: "Purchases")"#))
+        #expect(liveServicesSrc.contains(#"track("purchase_failed""#))
+        #expect(liveServicesSrc.contains(#""rc_error_code""#))
+        #expect(liveServicesSrc.contains(#""error_domain""#))
+        #expect(liveServicesSrc.contains(#""error_code""#))
+        #expect(liveServicesSrc.contains(#""product_id""#))
+
+        // 3. Required error codes MUST be explicitly classified and handled
+        let requiredErrorCases = [
+            ".purchaseCancelledError",
+            ".userCancelled",
+            ".paymentCancelled",
+            ".paymentPendingError",
+            ".productAlreadyPurchasedError",
+            ".purchaseNotAllowedError",
+            ".receiptAlreadyInUseError",
+            ".invalidCredentialsError",
+            ".configurationError",
+            ".invalidReceiptError",
+            ".missingReceiptFileError",
+            ".storeProblemError",
+            ".productNotAvailableForPurchaseError",
+            ".networkError",
+            ".offlineConnectionError"
+        ]
+        for token in requiredErrorCases {
+            #expect(
+                liveServicesSrc.contains(token),
+                "LiveServicesManager.swift missing handling for \(token)"
+            )
+        }
+
+        // 4. User-facing alert copy inside classifyPurchaseError MUST contain ZERO "RevenueCat" vendor references
+        let classifyBody = try #require(
+            extractSwiftFunctionBody(named: "classifyPurchaseError", in: liveServicesSrc),
+            "Could not locate classifyPurchaseError body in LiveServicesManager.swift"
+        )
+        let rcVendorViolations = try findRevenueCatVendorStringLiterals(in: classifyBody)
+        #expect(
+            rcVendorViolations.isEmpty,
+            "classifyPurchaseError must never expose 'RevenueCat' in user-facing alert strings: \(rcVendorViolations)"
+        )
+        let aiVendorViolations = try findBannedVendorStringLiterals(in: classifyBody)
+        #expect(
+            aiVendorViolations.isEmpty,
+            "classifyPurchaseError must not contain third-party vendor names: \(aiVendorViolations)"
+        )
+
+        // Prove the vendor-name guard genuinely fires on an injected violation sample
+        let injectedSample = #"let title = "RevenueCat Verification Failed""#
+        #expect(try findRevenueCatVendorStringLiterals(in: injectedSample) == ["RevenueCat Verification Failed"])
     }
 }

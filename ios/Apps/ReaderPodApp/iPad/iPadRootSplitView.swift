@@ -70,14 +70,20 @@ public struct iPadRootSplitView: View {
 
                 ToolbarItem(placement: .bottomBar) {
                     Button {
-                        if store.isProEntitled {
+                        if store.paidSubscriptionTier == .pro {
                             isPresentingSubscriptionStatus = true
                         } else {
-                            store.isPresentingProPaywall = true
+                            store.openSubscriptionPaywall(preferredTier: .pro)
                         }
                     } label: {
                         Label(
-                            store.isProEntitled ? "ReaderPod Pro Active" : "Upgrade to Pro",
+                            store.paidSubscriptionTier == .pro
+                                ? "ReaderPod Pro Active"
+                                : (
+                                    store.paidSubscriptionTier == .plus
+                                        ? "Plus · Upgrade to Pro"
+                                        : (store.isReverseTrialActive ? "Trial · \(store.trialDaysRemaining)d left" : "Upgrade to Plus or Pro")
+                                ),
                             systemImage: "bubble.left"
                         )
                         .labelStyle(.titleAndIcon)
