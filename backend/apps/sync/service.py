@@ -16,13 +16,12 @@ from uuid import UUID, uuid4
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
-import jwt
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from apps.accounts.auth import hash_clerk_subject_id, is_clerk_subject_erased
+from apps.accounts.auth import hash_clerk_subject_id
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
@@ -1865,7 +1864,7 @@ def _get_clerk_webhook_signing_secret() -> str:
 
 
 def delete_clerk_user_account(clerk_user_id: str) -> bool:
-    """Permanently delete the user in Clerk Backend API. Treats HTTP 404 as idempotent success."""
+    """Delete the existing owner's Clerk user through the official Backend API."""
     secret_key = _get_clerk_secret_key()
     if not secret_key:
         raise AccountErasureUnavailableError(
@@ -1890,9 +1889,16 @@ def delete_clerk_user_account(clerk_user_id: str) -> bool:
             f"Clerk user deletion transport failed ambiguously: {type(exc).__name__}"
         ) from exc
 
-    if resp.status_code in (200, 204, 404):
-        return True
-    if 400 <= resp.status_code < 500:
+    if resp.status_code == 200:
+        try:
+            deleted_object = resp.json()
+        except ValueError as exc:
+            raise ClerkDeletionAmbiguousError("Clerk returned an unreadable deletion response.") from exc
+        if isinstance(deleted_object, dict) and (
+            deleted_object.get("id") == normalized_id and deleted_object.get("deleted") is True
+        ):
+            return True
+    if 400 <= resp.status_code < 500 and resp.status_code != 404:
         raise ClerkDeletionDefiniteFailureError(
             f"Clerk user deletion rejected pre-commit with HTTP {resp.status_code}."
         )
@@ -1901,71 +1907,11 @@ def delete_clerk_user_account(clerk_user_id: str) -> bool:
     )
 
 
-def revoke_apple_authorization_code(authorization_code: str | None) -> bool:
-    """Optionally revoke Sign in with Apple credentials server-side (Apple TN3194) when configured."""
-    code = (authorization_code or "").strip()
-    if not code:
-        return False
-
-    client_id = str(getattr(settings, "APPLE_CLIENT_ID", "") or os.environ.get("APPLE_CLIENT_ID", "")).strip()
-    team_id = str(getattr(settings, "APPLE_TEAM_ID", "") or os.environ.get("APPLE_TEAM_ID", "")).strip()
-    key_id = str(getattr(settings, "APPLE_KEY_ID", "") or os.environ.get("APPLE_KEY_ID", "")).strip()
-    private_key = str(
-        getattr(settings, "APPLE_PRIVATE_KEY", "") or os.environ.get("APPLE_PRIVATE_KEY", "")
-    ).strip()
-    if not (client_id and team_id and key_id and private_key):
-        return False
-
-    now = int(time.time())
-    client_secret = jwt.encode(
-        {
-            "iss": team_id,
-            "iat": now,
-            "exp": now + 300,
-            "aud": "https://appleid.apple.com",
-            "sub": client_id,
-        },
-        private_key.replace("\\n", "\n"),
-        algorithm="ES256",
-        headers={"kid": key_id},
-    )
-    try:
-        token_resp = httpx.post(
-            "https://appleid.apple.com/auth/token",
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "code": code,
-                "grant_type": "authorization_code",
-            },
-            timeout=10.0,
-        )
-        if token_resp.status_code != 200:
-            return False
-        token_json = token_resp.json()
-        refresh_or_access = token_json.get("refresh_token") or token_json.get("access_token")
-        token_type_hint = "refresh_token" if token_json.get("refresh_token") else "access_token"
-        if not refresh_or_access:
-            return False
-        revoke_resp = httpx.post(
-            "https://appleid.apple.com/auth/revoke",
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "token": refresh_or_access,
-                "token_type_hint": token_type_hint,
-            },
-            timeout=10.0,
-        )
-        return revoke_resp.status_code == 200
-    except Exception:
-        return False
 
 
 def execute_permanent_account_erasure(
     *,
     user: UserProfile,
-    apple_authorization_code: str | None = None,
 ) -> AccountErasureOutcome:
     """Server-orchestrated permanent account erasure with anti-resurrection fencing (#336).
 
@@ -2001,7 +1947,7 @@ def execute_permanent_account_erasure(
             },
         )
 
-    apple_revoked = revoke_apple_authorization_code(apple_authorization_code)
+    apple_revoked = False  # A Clerk acknowledgement is not an Apple revocation.
 
     try:
         clerk_deleted = delete_clerk_user_account(clerk_user_id)
@@ -2152,24 +2098,9 @@ def process_clerk_user_deleted_webhook(payload: dict[str, Any]) -> dict[str, Any
                 resume_req_id = existing_req.id
                 resume_user_id = existing_req.user_id
             else:
-                if not is_clerk_subject_erased(clerk_user_id):
-                    erasure_req = ErasureRequest.objects.create(
-                        user_id=uuid4(),
-                        clerk_user_id=clerk_user_id,
-                        status=ErasureRequest.Status.COMPLETED,
-                        receipt_token_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
-                        workflow_instance_id="clerk-webhook-user-deleted-v1",
-                    )
-                    ErasureAuditReceipt.objects.create(
-                        erasure_request_id=erasure_req.id,
-                        user_id_sha256=subject_hash,
-                        pg_rows_deleted_json={},
-                        r2_deleted_prefixes_json=[],
-                        r2_objects_deleted=0,
-                        r2_verified_empty=True,
-                        clerk_deleted=True,
-                    )
-                return {"status": "already_erased", "event_type": event_type}
+                # A provider deletion for an unrecognized local subject does not prove
+                # any ReaderPod data was identified or removed.
+                return {"status": "ignored", "event_type": event_type}
         else:
             # Durably commit the anti-resurrection fence before running PG/R2 purge so that even if
             # R2 verification fails and rolls back PG, the owner remains fenced for Svix retry.

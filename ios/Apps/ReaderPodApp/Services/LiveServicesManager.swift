@@ -114,14 +114,14 @@ public enum LiveServicesManager {
                 return "Unable to verify your session before deleting your account. Please sign in again."
             case .serverErasureFailed(let code):
                 if let code {
-                    return "Server data erasure failed (HTTP \(code)). Your account was not deleted — please try again."
+                    return "Server data erasure failed (HTTP \(code)). ReaderPod has not confirmed account deletion."
                 }
-                return "Couldn't reach ReaderPod servers to erase your data. Your account was not deleted — please try again."
+                return "Couldn't reach ReaderPod servers to erase your data. ReaderPod has not confirmed account deletion."
             case .tokenRevocationFailed(let code):
                 if let code {
-                    return "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again."
+                    return "Couldn't revoke your personal API tokens (HTTP \(code)). ReaderPod has not confirmed account deletion."
                 }
-                return "Couldn't revoke your personal API tokens. Your account was not deleted — please try again."
+                return "Couldn't revoke your personal API tokens. ReaderPod has not confirmed account deletion."
             }
         }
     }
@@ -712,7 +712,7 @@ public enum LiveServicesManager {
         public let appleManualRevocationRequired: Bool
 
         public static let appleRevocationInstructions =
-            "Your ReaderPod account and data have been permanently deleted. To finish disconnecting Sign in with Apple, open Settings → Apple Account → Sign in with Apple → ReaderPod → Stop Using Apple ID."
+            "Your ReaderPod account and its server data were deleted. To finish disconnecting Sign in with Apple, open Settings → Apple Account → Sign in with Apple → ReaderPod → Stop Using Apple ID."
 
         public init(
             receiptID: String?,
@@ -768,16 +768,8 @@ public enum LiveServicesManager {
         // user.delete() or reports success without verified server completion.
         let receipt = try await requestBackendAccountErasure(bearerToken: bearerToken)
 
-        // Server verified Clerk deletion & owner storage purge; clear local SDK session cleanly.
-        try? await Clerk.shared.auth.signOut()
-        if Purchases.isConfigured {
-            _ = try? await Purchases.shared.logOut()
-        }
-        postHogDispatchQueue.async {
-            PostHogSDK.shared.reset()
-        }
-        reliabilityTelemetry.reset()
-        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        // Clerk already deleted the target identity. Do not sign out or reset
+        // whichever account may be active after this network request.
 
         return AccountDeletionOutcome(
             receiptID: receipt.receiptID,
@@ -847,9 +839,6 @@ public enum LiveServicesManager {
         guard let http = response as? HTTPURLResponse else {
             throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
         }
-        if http.statusCode == 404 {
-            return
-        }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw AccountActionError.notSignedIn
         }
@@ -864,7 +853,7 @@ public enum LiveServicesManager {
         } else if let direct = try? JSONDecoder().decode([PersonalAPITokenSummary].self, from: data) {
             tokens = direct
         } else {
-            tokens = []
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: http.statusCode)
         }
         guard !tokens.isEmpty else { return }
 

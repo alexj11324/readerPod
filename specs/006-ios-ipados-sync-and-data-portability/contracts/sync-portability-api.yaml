@@ -325,10 +325,6 @@ paths:
                   type: string
                   nullable: true
                   description: Optional legacy field retained for backward client payload compatibility
-                apple_authorization_code:
-                  type: string
-                  nullable: true
-                  description: Optional fresh Sign in with Apple authorization code for server-side /auth/revoke
       responses:
         '200':
           description: Clerk account deleted and owner-scoped Zone B/C PG & R2 storage atomically purged

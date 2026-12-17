@@ -1178,14 +1178,16 @@ struct AccountSettingsView: View {
                     defer { isDeletingAccount = false }
                     do {
                         let outcome = try await LiveServicesManager.deleteCurrentAccount()
-                        userEmail = ""
-                        await store.signOut()
-                        store.deleteAccountAndWipeLocalData()
+                        // The existing on-device wipe is not bound to this owner receipt.
+                        // Never remove a different account's files.
                         if outcome.appleManualRevocationRequired {
                             await waitForAlertTransitionIfNeeded(since: startedAt)
                             activeInfoAlert = .appleRevocationGuidance
                         } else {
-                            onAccountClosed()
+                            activeInfoAlert = .message(
+                                title: "ReaderPod Account Deleted",
+                                message: "ReaderPod confirmed account and server data deletion. Data on this device has not been verified removed."
+                            )
                         }
                     } catch {
                         await waitForAlertTransitionIfNeeded(since: startedAt)

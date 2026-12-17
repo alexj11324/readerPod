@@ -1517,7 +1517,9 @@ def test_server_orchestrated_account_erasure_deletes_clerk_purges_owner_only_and
 
     def fake_clerk_delete(url: str, *, headers: dict[str, str], timeout: float):
         clerk_calls.append((url, headers.get("Authorization", "")))
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        )
 
     monkeypatch.setattr("apps.sync.service.httpx.delete", fake_clerk_delete)
 
@@ -1742,7 +1744,9 @@ def test_server_orchestrated_erasure_negative_r2_fails_closed_and_webhook_recove
 
     monkeypatch.setattr(
         "apps.sync.service.httpx.delete",
-        lambda *args, **kwargs: SimpleNamespace(status_code=200),
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200, json=lambda: {"id": alice.clerk_user_id, "deleted": True}
+        ),
     )
 
     real_purge_r2 = sync_service._purge_r2_prefixes_for_user
