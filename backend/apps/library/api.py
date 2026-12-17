@@ -35,7 +35,15 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.library.import_processing import article_has_stored_content, mark_import_job_extracted
+from apps.library.import_processing import (
+    article_has_stored_content,
+    finish_unreadable_web_import,
+    has_readable_text_blocks,
+    mark_import_job_extracted,
+    record_bodyless_web_verdict,
+    stored_body_matches_article_edition,
+    unreadable_web_import_status,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
     ProgressConflict,
@@ -48,6 +56,7 @@ from apps.library.storage import (
     article_content_repo,
     assert_can_read_article,
     content_store,
+    is_storage_read_error,
 )
 from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
@@ -356,6 +365,30 @@ def _apply_preextracted_content(
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
         CanonicalArticle.AccessState.FETCH_FAILED,
     )
+    def retain_unreadable_attempt(blocks: list[dict[str, Any]]) -> bool:
+        outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
+        if outcome is None:
+            return False
+        record_bodyless_web_verdict(
+            article,
+            preextracted.access_state,
+            preextracted.fallback_reason or outcome[2],
+            title=preextracted.title,
+            authors=_normalize_authors(preextracted.authors),
+            published_at=preextracted.published_at,
+            detected_language=preextracted.detected_language,
+        )
+        finish_unreadable_web_import(
+            item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
+        )
+        return True  # Terminal evidence for this attempt; do not start a second extraction.
+
+    if preextracted.access_state in (
+        CanonicalArticle.AccessState.METADATA_ONLY,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+    ) and retain_unreadable_attempt([]):
+        return True
+
     use_markdown = (
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
         and preextracted.markdown_body is not None
@@ -374,6 +407,8 @@ def _apply_preextracted_content(
             preextracted.markdown_body or "",
             sidecar=preextracted.sidecar,
         )
+        if retain_unreadable_attempt(parsed_doc["blocks"]):
+            return True
         if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
             return False
         detected_lang_pre = (
@@ -410,7 +445,7 @@ def _apply_preextracted_content(
             raw_blocks.append(raw_entry)
 
         if not raw_blocks and preextracted.access_state not in terminal_empty_block_states:
-            return False
+            return retain_unreadable_attempt([])
 
         built_blocks = build_content_blocks(raw_blocks)
         serialized_blocks = []
@@ -429,6 +464,8 @@ def _apply_preextracted_content(
                     block_dict[meta_key] = raw_blocks[idx][meta_key]
             serialized_blocks.append(block_dict)
 
+        if retain_unreadable_attempt(serialized_blocks):
+            return True
         detected_lang_pre = (
             preextracted.detected_language.strip()
             if preextracted.detected_language and preextracted.detected_language.strip()
@@ -707,7 +744,15 @@ def find_existing_readable_import(request: Any,
         )
     except TenantIsolationError:
         return missing
-    if not document or not _compute_word_count_from_blocks(document.get("blocks") or []):
+    except Exception as exc:
+        if not is_storage_read_error(exc):
+            raise
+        return missing
+    if (
+        not document
+        or not stored_body_matches_article_edition(item.article, document)
+        or not has_readable_text_blocks(document.get("blocks") or [])
+    ):
         return missing
     return Status(
         200,
@@ -867,22 +912,26 @@ def import_content_url(
                 preextracted=payload.preextracted_content,
             )
         except Exception:
+            article.refresh_from_db()
             persisted_from_edge = False
 
-    # Fallback: in live runtime (outside pytest unit tests), extract directly if Edge SSOT
-    # payload was not provided (e.g. direct backend call or Edge timeout).
-    if (
-        not persisted_from_edge
-        and not os.environ.get("PYTEST_CURRENT_TEST")
-        and not _article_has_stored_content(article)
+    # Existing web content must be reopened by its real owner before reporting
+    # READY. An unreadable stored pointer never starts a second extraction.
+    # A real miss keeps the existing live-only extraction fallback.
+    has_stored_content = _article_has_stored_content(article)
+    if not persisted_from_edge and (
+        (has_stored_content and article.source_type == CanonicalArticle.SourceType.WEB)
+        or (not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
     ):
         try:
             mark_import_job_extracted(article=article, item=item, job=job)
         except Exception as exc:
-            job.status = ImportJob.Status.FAILED
-            job.error_category = type(exc).__name__[:64]
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "error_category", "completed_at"])
+            finish_unreadable_web_import(
+                item,
+                job,
+                (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, type(exc).__name__[:64]),
+                provider=job.provider_used or "",
+            )
 
     return Status(
         201,
