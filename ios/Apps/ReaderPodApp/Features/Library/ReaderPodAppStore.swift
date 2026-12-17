@@ -11,9 +11,9 @@ import UserNotifications
 public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
     public static weak var current: ReaderPodAppStore?
-    private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
-    private static let seedVersionKey = "readerpod.seedVersion"
-    private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
+    private static let onboardingDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.hasCompletedOnboarding")
+    private static let seedVersionKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.seedVersion")
+    private static let kindleEmailDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.connections.kindleEmail")
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
     private static let readerThemeDefaultsKey = "readerpod.reader.theme"
     private static let legacyReaderThemeDefaultsKey = "readerpod.appearance.readerTheme"
@@ -25,14 +25,14 @@ public final class ReaderPodAppStore {
     private static let previewStyleDefaultsKey = "readerpod.library.previewStyle"
     private static let queueSortDefaultsKey = "readerpod.library.queueSort"
     private static let personalizationEnabledDefaultsKey = "readerpod.discover.personalizationEnabled"
-    private static let dismissedDiscoverTargetsDefaultsKey = "readerpod.discover.dismissedTargets.v1"
-    private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
+    private static let dismissedDiscoverTargetsDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.discover.dismissedTargets.v1")
+    private static let readingActivityTimestampsDefaultsKey = ReaderPodLocalStorage.current.readingActivityDefaultsKey
     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
-    private static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
-    private static let annotationsDefaultsKey = "readerpod.persisted.annotations.v1"
+    private static let subscriptionsDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.persisted.subscriptions.v1")
+    private static let annotationsDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.persisted.annotations.v1")
     private static let languagePreferencesDefaultsKey = "readerpod.persisted.languagePreferences.v1"
-    internal nonisolated static let forwardingAliasDefaultsKey = "readerpod.forwarding.inboxAlias"
+    internal nonisolated static let forwardingAliasDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.forwarding.inboxAlias")
     private static let currentSeedVersion = 5
 
     private var isHydratingPersistedState: Bool = true
@@ -64,7 +64,7 @@ public final class ReaderPodAppStore {
         activeSaveCount > 0
     }
     public var kindleDeliveryEmail: String = "kindle@getreaderpod.app"
-    public var userKindleEmail: String = UserDefaults.standard.string(forKey: "readerpod.connections.kindleEmail") ?? "" {
+    public var userKindleEmail: String = UserDefaults.standard.string(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.connections.kindleEmail")) ?? "" {
         didSet {
             UserDefaults.standard.set(userKindleEmail, forKey: Self.kindleEmailDefaultsKey)
         }
@@ -372,8 +372,8 @@ public final class ReaderPodAppStore {
         }
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let fallbackURL = appSupport
-                .appendingPathComponent("ReaderPod", isDirectory: true)
-                .appendingPathComponent("readerpod.sqlite", isDirectory: false)
+                .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+                .appendingPathComponent(ReaderPodLocalStorage.current.databaseFilename, isDirectory: false)
             if let fallbackDB = try? ReaderPodDatabase.atPath(fallbackURL.path) {
                 return fallbackDB
             }
@@ -390,10 +390,10 @@ public final class ReaderPodAppStore {
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
-                UserDefaults.standard.set(email, forKey: "readerpod.account.email")
+                UserDefaults.standard.set(email, forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.account.email"))
             }
         } else {
-            UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
+            UserDefaults.standard.removeObject(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.account.email"))
         }
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil
         lastReconciledSpotlightAccountID = currentAccountID
@@ -480,9 +480,9 @@ public final class ReaderPodAppStore {
         defaults.removeObject(forKey: Self.annotationsDefaultsKey)
         defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
         defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
-        defaults.removeObject(forKey: "readerpod.gmail.followedSendersJSON")
-        defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
-        defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
+        defaults.removeObject(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.followedSendersJSON"))
+        defaults.removeObject(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.lastSyncTimestamp"))
+        defaults.removeObject(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.gmail.lastSyncCount"))
         defaults.removeObject(forKey: Self.forwardingAliasDefaultsKey)
         newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
 
@@ -1093,7 +1093,7 @@ public final class ReaderPodAppStore {
             }
             switch sort {
             case .manual:
-                if UserDefaults.standard.bool(forKey: "readerpod.queue.hasManualOrder") {
+                if UserDefaults.standard.bool(forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.queue.hasManualOrder")) {
                     if lhs.queueOrder != rhs.queueOrder {
                         return lhs.queueOrder < rhs.queueOrder
                     }
@@ -2541,7 +2541,7 @@ public final class ReaderPodAppStore {
     }
 
     public func reorderQueueItems(visibleIDs: [String], from source: IndexSet, to destination: Int) {
-        UserDefaults.standard.set(true, forKey: "readerpod.queue.hasManualOrder")
+        UserDefaults.standard.set(true, forKey: ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.queue.hasManualOrder"))
         var reordered = visibleIDs
         reordered.move(fromOffsets: source, toOffset: destination)
         for (offset, id) in reordered.enumerated() {

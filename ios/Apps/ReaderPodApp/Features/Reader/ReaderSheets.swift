@@ -278,7 +278,7 @@ final class ArticleAISummaryCache {
     private init() {
         let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let cacheFolder = cachesDirectory.appendingPathComponent("ReaderPod", isDirectory: true)
+        let cacheFolder = cachesDirectory.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         } catch {

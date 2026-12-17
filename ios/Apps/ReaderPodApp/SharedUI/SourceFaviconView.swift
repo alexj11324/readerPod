@@ -9,7 +9,7 @@ import UIKit
 /// keyed by item ID, normalized canonical URL, and normalized episode title so Queue/Inbox/Reader
 /// rows immediately render real show cover art instead of a generic platform icon.
 public enum PodcastArtworkCache {
-    private static let storageKey = "readerpod.podcast_artwork_cache.v1"
+    private static let storageKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.podcast_artwork_cache.v1")
     private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
 
     private static func normalizedKey(_ raw: String) -> String {
@@ -79,7 +79,7 @@ public final class AuthorAvatarRegistryObserver {
 /// TTL caching and zero cross-author collisions across shared-hosting or multi-author publications.
 public enum AuthorAvatarCache {
     public static let sharedStore = AuthorAvatarCacheStore(
-        storageKey: AuthorAvatarCacheStore.defaultStorageKey,
+        storageKey: ReaderPodLocalStorage.current.authorAvatarDefaultsKey,
         maxEntries: 300
     )
 

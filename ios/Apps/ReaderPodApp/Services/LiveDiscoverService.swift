@@ -597,7 +597,7 @@ public actor LiveDiscoverService {
             return nil
         }
         return cachesDir
-            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
             .appendingPathComponent("discover_feed_v1.json")
     }
 

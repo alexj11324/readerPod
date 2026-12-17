@@ -25,7 +25,7 @@ public struct ProfileSheetView: View {
         var id: String { rawValue }
     }
 
-    @AppStorage("readerpod.account.email") private var userEmail: String = ""
+    @AppStorage(ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.account.email")) private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
 
     public init(store: ReaderPodAppStore) { self.store = store }
