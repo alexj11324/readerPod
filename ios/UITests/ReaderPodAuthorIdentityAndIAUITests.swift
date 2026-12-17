@@ -138,30 +138,81 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
 
 #if targetEnvironment(simulator)
-/// Observe the app on a runner queue independent from the blocked XCTest query.
+/// Observe loopback datagrams on a runner queue separate from XCTest's AX calls.
 private final class AddSourcesRunnerWitness {
     private let route: String
-    private var tokens: [Int32] = []
+    private var receiver: (any DispatchSourceRead)?
 
     @MainActor
     init(app: XCUIApplication, route: String) {
         self.route = route
+        let descriptor = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard descriptor >= 0 else { mark("registration-failed"); return }
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            _ = Darwin.close(descriptor)
+            mark("registration-failed")
+            return
+        }
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, size)
+            }
+        }
+        let assigned = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(descriptor, $0, &size)
+            }
+        }
+        let port = UInt16(bigEndian: address.sin_port)
+        guard bound == 0, assigned == 0, port > 0 else {
+            _ = Darwin.close(descriptor)
+            mark("registration-failed")
+            return
+        }
         let nonce = UUID().uuidString
-        let prefix = "app.readerpod.test.addsources." + nonce.lowercased()
+        let prefix = nonce + "|"
+        let allowed: Set<String> = ["runner-probe", "root-appeared", "surface-appeared",
+                                    "hydrate-begin", "hydrate-finished", "main-beat"]
         let queue = DispatchQueue(label: "app.readerpod.tests.addsources.witness")
-        for event in ["runner-probe", "root-appeared", "surface-appeared", "hydrate-begin", "hydrate-finished", "main-beat"] {
-            var token: Int32 = 0
-            let status = (prefix + "." + event).withCString { name in
-                notify_register_dispatch(name, &token, queue) { _ in
-                    Self.write(route: route, event: event)
+        let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+        source.setEventHandler {
+            var buffer = [UInt8](repeating: 0, count: 128)
+            for _ in 0..<32 {
+                let count = buffer.withUnsafeMutableBytes { bytes in
+                    Darwin.recv(descriptor, bytes.baseAddress, bytes.count, 0)
+                }
+                guard count > 0 else { break }
+                let packet = String(decoding: buffer.prefix(count), as: UTF8.self)
+                guard packet.hasPrefix(prefix) else { continue }
+                let event = String(packet.dropFirst(prefix.count))
+                guard allowed.contains(event) else { continue }
+                Self.write(route: route, event: event)
+            }
+        }
+        source.setCancelHandler { _ = Darwin.close(descriptor) }
+        receiver = source
+        source.resume()
+        mark("runner-registered")
+
+        // Verify the locally bound receiver before interpreting app-origin events.
+        let probe = Data((prefix + "runner-probe").utf8)
+        _ = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { destination in
+                probe.withUnsafeBytes { bytes in
+                    Darwin.sendto(descriptor, bytes.baseAddress, bytes.count, 0, destination, size)
                 }
             }
-            if status == 0 { tokens.append(token) }
-            else { Self.write(route: route, event: "registration-failed:" + event) }
         }
-        mark("runner-registered")
-        _ = (prefix + ".runner-probe").withCString { notify_post($0) }
         app.launchEnvironment["READERPOD_TEST_ADD_SOURCES_HEARTBEAT"] = nonce
+        app.launchEnvironment["READERPOD_TEST_ADD_SOURCES_PORT"] = String(port)
     }
 
     func mark(_ event: String) {
@@ -170,8 +221,8 @@ private final class AddSourcesRunnerWitness {
 
     func stop() {
         mark("runner-finished")
-        for token in tokens { _ = notify_cancel(token) }
-        tokens.removeAll()
+        receiver?.cancel()
+        receiver = nil
     }
 
     nonisolated private static func write(route: String, event: String) {
