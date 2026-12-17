@@ -23,7 +23,6 @@ public struct MatterOverflowMenu: View {
     public let showReadStatusFilters: Bool
     public let canSelectItems: Bool
     public let onOpenFromPhone: () -> Void
-    public let onOpenFromComputer: () -> Void
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
     public let onOpenArchive: (() -> Void)?
@@ -38,7 +37,6 @@ public struct MatterOverflowMenu: View {
         showReadStatusFilters: Bool = true,
         canSelectItems: Bool = true,
         onOpenFromPhone: @escaping () -> Void = {},
-        onOpenFromComputer: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
         onOpenArchive: (() -> Void)? = nil,
@@ -52,7 +50,6 @@ public struct MatterOverflowMenu: View {
         self.showReadStatusFilters = showReadStatusFilters
         self.canSelectItems = canSelectItems
         self.onOpenFromPhone = onOpenFromPhone
-        self.onOpenFromComputer = onOpenFromComputer
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
         self.onOpenArchive = onOpenArchive
@@ -100,10 +97,6 @@ public struct MatterOverflowMenu: View {
             Section("Ways to Save") {
                 Button(action: onOpenFromPhone) {
                     Label("From Phone", systemImage: "iphone")
-                }
-
-                Button(action: onOpenFromComputer) {
-                    Label("From Computer", systemImage: "desktopcomputer")
                 }
             }
 
