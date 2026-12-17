@@ -183,7 +183,7 @@ private final class AddSourcesRunnerWitness {
                                     "hydrate-begin", "hydrate-finished", "main-beat"]
         let queue = DispatchQueue(label: "app.readerpod.tests.addsources.witness")
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
-        source.setEventHandler {
+        let receive: @Sendable () -> Void = {
             var buffer = [UInt8](repeating: 0, count: 128)
             for _ in 0..<32 {
                 let count = buffer.withUnsafeMutableBytes { bytes in
@@ -197,7 +197,9 @@ private final class AddSourcesRunnerWitness {
                 Self.write(route: route, event: event)
             }
         }
-        source.setCancelHandler { _ = Darwin.close(descriptor) }
+        let close: @Sendable () -> Void = { _ = Darwin.close(descriptor) }
+        source.setEventHandler(handler: receive)
+        source.setCancelHandler(handler: close)
         receiver = source
         source.resume()
         mark("runner-registered")
