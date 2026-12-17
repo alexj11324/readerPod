@@ -45,6 +45,8 @@ Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ord
 
 Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
 
+Add the opposite race: while an admitted Edge origin request is active, expiring the pre-origin watchdog must not launch a concurrent Django import; release the origin fixture and check that the normal single handoff uses the resolved URL. In migrated PostgreSQL, deliver an authorized readable public result to the same owner and idempotency key after a transient `TimeoutError`; the original failed job and Library item must recover without new rows. Reject unreadable, wrong-owner, mismatched-URL, already-ready, and untrusted results without overwriting stored content. Two independent requests with the same owner and URL must additionally demonstrate a single cross-request origin admission before marking #9 complete.
+
 Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
 
 ## Confirm a readable article save (#354)
@@ -52,3 +54,13 @@ Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, 
 Run `backend/apps/library/tests/test_library_api.py` and `backend/apps/library/tests/test_import_processing.py` against isolated migrated PostgreSQL. Check metadata-only or unsupported web results (including canonical article metadata persistence), image-only blocks/Markdown, missing/corrupt or stale-edition stored Markdown/sidecar/JSON payloads, ordinary first save of already captured readable public content, exact same-owner body reopen, and other-owner refusal. The stored-pointer case must not call the publisher. Existing queued/fallback rows are not completed saves; HTTP 201 acknowledges submission only.
 
 Separately on an eligible native candidate, exercise two signed test owners, no confirmed Saved state or link-only fallback save on denial/storage failure, unchanged existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), actual reopened article bytes, and an authorized offline cache reopen without an extra origin request or Library insert solely from reading.
+
+
+#### #9 owner-scoped source admission
+
+- Across independent gateway and direct Django requests and PostgreSQL connections, the same authenticated owner and normalized submitted URL acquire one origin attempt, including when the client uses a new idempotency key. Other owners do not share attempt or receipt.
+- A foreground request has a bounded deadline. The admitted work can complete in the background; the same original request can settle the original Library item/job, and replays return that receipt. An unavailable or ambiguous result never hands source acquisition to Django or permits another attempt.
+- Reusing a pre-claim idempotency key associated with a different URL returns a conflict without reserving the new URL. A forged internal marker, different owner, different submitted URL, or wrong key cannot settle the attempt. An already readable body is not overwritten; authorized private imports retain their own path.
+- Run Worker fixture tests with outbound networking disabled, plus the Django test_origin_attempt_is_single matrix on PostgreSQL 17. A SQLite replay pass does not prove concurrent PostgreSQL admission. A synthetic fixture does not prove deployed Cloudflare background execution.
+
+- A trusted cached or pre-extracted body without the origin-grant header is not an owner of a pending attempt. It can complete its own admission or repair a settled exact-key timeout, but cannot create another job/item for a claimed URL or bind that key to a different URL. The original claimant can still complete and replay its receipt.

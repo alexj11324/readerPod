@@ -83,6 +83,8 @@ export interface UrlResolutionResult {
   prefetchedHtml?: string;
   /** Content-Type header associated with `prefetchedHtml` (preserves direct text/markdown single-fetch). */
   prefetchedContentType?: string;
+  /** Last attempted native URL on this call only, not a cached claim. */
+  attemptedNativeUrl?: string;
   /** Reused by downstream extractor when Firecrawl fallback was needed, preventing double billing. */
   firecrawlScrapeData?: FirecrawlScrapePayload;
 }
@@ -96,6 +98,7 @@ export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv, CostGuardEnv {
 export interface ResolveUrlOptions {
   forceRefresh?: boolean;
   context?: "discover" | "reader" | "import";
+  singleOriginImport?: boolean;
   /** Additional publisher restrictions for scheduled metadata. Never grants access. */
   allowUrl?: (url: string) => boolean;
   /** Optional custom fetch function for deterministic tests. */
@@ -935,6 +938,7 @@ export async function resolveCanonicalUrl(
   let interstitialDetected = false;
   let prefetchedHtml: string | undefined;
   let prefetchedContentType: string | undefined;
+  let attemptedNativeUrl: string | undefined;
   let status: UrlResolutionStatus = "direct";
   let fallbackReason: string | null = null;
   let creditsUsed = 0;
@@ -942,6 +946,13 @@ export async function resolveCanonicalUrl(
   const maxHtmlBytes = Math.max(16 * 1024, Math.min(options?.maxHtmlBytes ?? URL_RESOLVER_MAX_HTML_BYTES, URL_RESOLVER_MAX_HTML_BYTES));
 
   const deadline = startedAt + Math.max(50, options?.totalTimeoutMs ?? URL_RESOLVER_TOTAL_TIMEOUT_MS);
+  const readSourceBody = async (response: Response): Promise<string> => {
+    if (!options?.singleOriginImport) return readBoundedHtml(response, maxHtmlBytes, deadline - Date.now());
+    const bytes = await readBoundedBytes(response, maxHtmlBytes + 1, deadline - Date.now());
+    // The one source body is either complete within the cap or not accepted.
+    if (bytes.byteLength > maxHtmlBytes) throw new Error("resolver_body_limit");
+    return new TextDecoder().decode(bytes);
+  };
 
   // 2. Optional adapter pre-fetch resolution (e.g. Techmeme RSS lookup)
   if (activeAdapter?.resolveBeforeFetch) {
@@ -1013,6 +1024,7 @@ export async function resolveCanonicalUrl(
 
     let resp: Response;
     try {
+      attemptedNativeUrl = currentUrl.toString();
       resp = await fetchHopSafe(
         currentUrl.toString(),
         fetchFn,
@@ -1082,10 +1094,10 @@ export async function resolveCanonicalUrl(
 
     if (isMarkdown) {
       try {
-        prefetchedHtml = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
-      } catch {
+        prefetchedHtml = await readSourceBody(resp);
+      } catch (error) {
         status = "failed";
-        fallbackReason = "body_timeout";
+        fallbackReason = error instanceof Error && error.message === "resolver_body_limit" ? "body_limit" : "body_timeout";
         break;
       }
       prefetchedContentType = contentType;
@@ -1101,10 +1113,10 @@ export async function resolveCanonicalUrl(
 
     let html: string;
     try {
-      html = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
-    } catch {
+      html = await readSourceBody(resp);
+    } catch (error) {
       status = "failed";
-      fallbackReason = "body_timeout";
+      fallbackReason = error instanceof Error && error.message === "resolver_body_limit" ? "body_limit" : "body_timeout";
       break;
     }
 
@@ -1196,6 +1208,7 @@ export async function resolveCanonicalUrl(
     ? `${firecrawlTransport.baseUrl}/scrape`
     : undefined;
   const firecrawlFallbackEligible =
+    !options?.singleOriginImport &&
     (status === "unresolved" || status === "failed") &&
     Boolean(activeAdapter) &&
     !isDiscoverContext &&
@@ -1280,6 +1293,7 @@ export async function resolveCanonicalUrl(
     wrapperMeta,
     prefetchedHtml,
     prefetchedContentType,
+    attemptedNativeUrl,
     firecrawlScrapeData,
   };
 

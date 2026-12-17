@@ -52,8 +52,7 @@ import {
   handlePublisherBrandGet,
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
-import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
-import { readingKey } from "./public-reading";
+import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
   extractPersonalApiToken,
@@ -671,6 +670,7 @@ export function buildContainerForwardRequest(
     workerSecret?: string;
     attachWorkerSecret?: boolean;
     existingReadableImport?: true;
+    edgeOriginAttempt?: string;
     discoverProjection?: "personalized" | "completed";
     discoverWindow?: string;
     bodyOverride?: string;
@@ -686,6 +686,7 @@ export function buildContainerForwardRequest(
     if (
       normalized === READING_VERIFY_TRACE ||
       normalized === "x-readerpod-import-replay" ||
+      normalized === "x-readerpod-edge-origin-attempt" ||
       normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
       normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
     ) {
@@ -721,6 +722,9 @@ export function buildContainerForwardRequest(
     }
   } else if (options.attachWorkerSecret && workerSecret) {
     headers.set("X-Worker-Secret", workerSecret);
+  }
+  if (options.edgeOriginAttempt && workerSecret) {
+    headers.set("X-ReaderPod-Edge-Origin-Attempt", options.edgeOriginAttempt);
   }
   const init: RequestInit & { duplex?: "half" } = {
     method: request.method,
@@ -919,171 +923,203 @@ export async function handleLibraryImportWithEdgeSSOT(
     }
   }
 
-  // ADR-0019 SSOT: Pre-extract public imports in-process with Edge Defuddle/Readability/FxTwitter
-  // so Django persists canonical cover/image/prose blocks directly without a conflicting BS4 scrape.
-  // Zone C private captures (`authorized_web`) bypass Edge pre-extraction completely.
-  if (isPublicHttpUrl && savedVia !== "authorized_web" && !alreadyHasPreextracted) {
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: rawUrl, context: "import" }),
-      });
-      let fallbackStarted = false;
-      const timeoutPromise = new Promise<null>((resolve) => {
-        timeoutHandle = setTimeout(() => {
-          fallbackStarted = true;
-          resolve(null);
-        }, EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS);
-      });
-      let existingImport: Response | null = null;
-      const hasBearer = /^Bearer [^\s]+$/i.test(request.headers.get("Authorization") || "");
-      const stopBeforeOrigin = new Response(null, { status: 499 });
-      const lookup = workerSecret && (verifiedApiUserId || hasBearer) ? async () => {
-        if (fallbackStarted) return stopBeforeOrigin;
-        try {
-          const replay = await fetchDjangoContainer(
-            env,
-            buildContainerForwardRequest(request, {
-              pathname: "/v1/library/imports/existing-readable",
-              verifiedApiUserId,
-              workerSecret,
-              bodyOverride: JSON.stringify(parsedBody),
-              existingReadableImport: true,
-              attachWorkerSecret: true,
-            })
-          );
-          if (fallbackStarted) return stopBeforeOrigin;
-          if (replay.status !== 200) return null;
-          existingImport = replay;
-          return replay;
-        } catch {
-          return fallbackStarted ? stopBeforeOrigin : null;
-        }
-      } : undefined;
-      const extractResp = await Promise.race<Response | null>([
-        handleWebExtract(extractReq, env, ctx, lookup, () => fallbackStarted),
-        timeoutPromise,
-      ]);
-      if (extractResp && extractResp === existingImport) return extractResp;
-
-      if (!extractResp && env.DISCOVER_PUBLIC_READING === "true" &&
-          env.DISCOVER_AUTOMATIC_READING === "true" && env.CONTENT_BUCKET) {
-        // An unfinished cache check must not be mistaken for an ordinary
-        // cache miss. Only an actual miss may use the old import fallback.
-        try {
-          if (await env.CONTENT_BUCKET.head(readingKey(rawUrl))) return withheldReading(null);
-        } catch {
-          return withheldReading(null);
-        }
-      }
-      if (extractResp?.headers.get("X-Discover-Reading") === "withheld") {
-        // Do not transform a denial into either trusted preextracted text
-        // or a second unverified server-side extraction.
-        return extractResp;
-      }
-      if (extractResp && extractResp.ok) {
-        const extracted = (await extractResp.json()) as WebExtractResponse;
-        const resolvedCanonicalUrl =
-          typeof extracted.canonical_url === "string" ? extracted.canonical_url.trim() : "";
-        if (resolvedCanonicalUrl && resolvedCanonicalUrl !== rawUrl) {
+  let originAttempt: string | undefined;
+  const finish = async (): Promise<Response> => {
+    // ADR-0019 SSOT: Pre-extract public imports in-process with Edge Defuddle/Readability/FxTwitter
+    // so Django persists canonical cover/image/prose blocks directly without a conflicting BS4 scrape.
+    // Zone C private captures (`authorized_web`) bypass Edge pre-extraction completely.
+    const mustUseEdge = isPublicHttpUrl && savedVia !== "authorized_web" && !alreadyHasPreextracted;
+    if (mustUseEdge) {
+      try {
+        const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: rawUrl, context: "import" }),
+        });
+        let rejectedClaim: Response | undefined;
+        const beginOrigin = async () => {
+          if (!workerSecret || (!verifiedApiUserId && !hasBearer)) {
+            rejectedClaim = Response.json({ code: "import_unavailable" }, { status: 503 });
+            return false;
+          }
           try {
-            const resolvedParsed = new URL(resolvedCanonicalUrl);
-            if (resolvedParsed.protocol === "http:" || resolvedParsed.protocol === "https:") {
-              parsedBody.url = resolvedParsed.toString();
-              if (!parsedBody.original_url) {
-                parsedBody.original_url = rawUrl;
-              }
+            const claim = await fetchDjangoContainer(env, buildContainerForwardRequest(request, {
+              pathname: "/v1/library/imports/origin-attempt",
+              verifiedApiUserId, workerSecret, attachWorkerSecret: true,
+              bodyOverride: JSON.stringify(parsedBody),
+            }));
+            if (claim.status !== 201) {
+              rejectedClaim = claim;
+              return false;
+            }
+            const body: unknown = await claim.json();
+            const id = (body as { attempt_id?: unknown } | null)?.attempt_id;
+            if (typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+              originAttempt = id;
+              return true;
             }
           } catch {
-            // Keep rawUrl if canonical_url is malformed
+            // A lost admission response is ambiguous. Never fetch without a confirmed grant.
+          }
+          rejectedClaim = Response.json({ code: "import_unavailable" }, { status: 503 });
+          return false;
+        };
+        let existingImport: Response | null = null;
+        const hasBearer = /^Bearer [^\s]+$/i.test(request.headers.get("Authorization") || "");
+        const lookup = workerSecret && (verifiedApiUserId || hasBearer) ? async () => {
+          try {
+            const replay = await fetchDjangoContainer(
+              env,
+              buildContainerForwardRequest(request, {
+                pathname: "/v1/library/imports/existing-readable",
+                verifiedApiUserId,
+                workerSecret,
+                bodyOverride: JSON.stringify(parsedBody),
+                existingReadableImport: true,
+                attachWorkerSecret: true,
+              })
+            );
+            if (replay.status !== 200) return null;
+            existingImport = replay;
+            return replay;
+          } catch {
+            return null;
+          }
+        } : undefined;
+        const extractResp = await handleWebExtract(extractReq, env, ctx, lookup, undefined, beginOrigin);
+        if (rejectedClaim) return rejectedClaim;
+        if (extractResp && extractResp === existingImport) return extractResp;
+
+        if (extractResp.headers.get("X-Discover-Reading") === "withheld" || (!originAttempt && !extractResp.ok)) {
+          // Do not transform a denial into either trusted preextracted text
+          // or a second unverified server-side extraction.
+          return extractResp;
+        }
+        if (extractResp.ok) {
+          const extracted = (await extractResp.json()) as WebExtractResponse;
+          const resolvedCanonicalUrl =
+            typeof extracted.canonical_url === "string" ? extracted.canonical_url.trim() : "";
+          if (resolvedCanonicalUrl && resolvedCanonicalUrl !== rawUrl) {
+            try {
+              const resolvedParsed = new URL(resolvedCanonicalUrl);
+              if (resolvedParsed.protocol === "http:" || resolvedParsed.protocol === "https:") {
+                parsedBody.url = resolvedParsed.toString();
+                if (!parsedBody.original_url) {
+                  parsedBody.original_url = rawUrl;
+                }
+              }
+            } catch {
+              // Keep rawUrl if canonical_url is malformed
+            }
+          }
+
+          const normalizedBlocks = (Array.isArray(extracted.blocks) ? extracted.blocks : [])
+            .filter((b) => PREEXTRACTED_ALLOWED_BLOCK_TYPES.has(b.block_type))
+            .map((b, idx) => ({
+              locator_id: b.locator_id,
+              position: typeof b.position === "number" ? b.position : idx,
+              block_type: b.block_type,
+              level: b.level ?? null,
+              plain_text: typeof b.plain_text === "string" ? b.plain_text : "",
+              media_ref: b.media_ref ?? b.image_url ?? b.poster ?? null,
+              ...(Array.isArray(b.rich_spans) && b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
+              ...(b.media_meta ? { media_meta: b.media_meta } : {}),
+              ...(b.block_type === "video"
+                ? {
+                    type: b.type ?? ("video" as const),
+                    video_url: b.video_url ?? null,
+                    embed_url: b.embed_url ?? null,
+                    poster: b.poster ?? b.media_ref ?? b.image_url ?? null,
+                    image_url: b.image_url ?? b.poster ?? b.media_ref ?? null,
+                    duration_seconds: b.duration_seconds ?? null,
+                    provider: b.provider ?? null,
+                  }
+                : {}),
+            }));
+
+          const accessState =
+            extracted.access_state === "paywall_preview" || extracted.access_state === "paywall_direct"
+              ? "paywall_preview"
+              : extracted.access_state === "partial_extraction"
+                ? "partial_extraction"
+                : extracted.access_state === "fetch_failed"
+                  ? "fetch_failed"
+                  : "public_full";
+          const isTerminalNonFullState =
+            accessState === "paywall_preview" ||
+            accessState === "partial_extraction" ||
+            accessState === "fetch_failed";
+
+          if (normalizedBlocks.length > 0 || isTerminalNonFullState) {
+            parsedBody.preextracted_content = {
+              title: extracted.title || null,
+              authors: Array.isArray(extracted.authors) ? extracted.authors : [],
+              published_at: extracted.published_at || null,
+              detected_language: inferPreextractedLanguage(normalizedBlocks, extracted.title),
+              access_state: accessState,
+              fallback_reason:
+                extracted.fallback_reason ||
+                (extracted.paywall_policy === "allowlist_handoff"
+                  ? "paywall_allowlist_handoff"
+                  : null),
+              word_count: extracted.quality_signals?.word_count ?? null,
+              hero_image_url: extracted.hero_image_url || null,
+              extractor_provider: extracted.extractor_provider || "dom_defuddle",
+              ...(extracted.content_format ? { content_format: extracted.content_format } : {}),
+              ...(typeof extracted.markdown_body === "string"
+                ? { markdown_body: extracted.markdown_body }
+                : {}),
+              ...(typeof extracted.content_sha256 === "string"
+                ? { content_sha256: extracted.content_sha256 }
+                : {}),
+              ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
+              blocks: normalizedBlocks,
+            };
+            attachWorkerSecret = true;
           }
         }
-
-        const normalizedBlocks = (Array.isArray(extracted.blocks) ? extracted.blocks : [])
-          .filter((b) => PREEXTRACTED_ALLOWED_BLOCK_TYPES.has(b.block_type))
-          .map((b, idx) => ({
-            locator_id: b.locator_id,
-            position: typeof b.position === "number" ? b.position : idx,
-            block_type: b.block_type,
-            level: b.level ?? null,
-            plain_text: typeof b.plain_text === "string" ? b.plain_text : "",
-            media_ref: b.media_ref ?? b.image_url ?? b.poster ?? null,
-            ...(Array.isArray(b.rich_spans) && b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
-            ...(b.media_meta ? { media_meta: b.media_meta } : {}),
-            ...(b.block_type === "video"
-              ? {
-                  type: b.type ?? ("video" as const),
-                  video_url: b.video_url ?? null,
-                  embed_url: b.embed_url ?? null,
-                  poster: b.poster ?? b.media_ref ?? b.image_url ?? null,
-                  image_url: b.image_url ?? b.poster ?? b.media_ref ?? null,
-                  duration_seconds: b.duration_seconds ?? null,
-                  provider: b.provider ?? null,
-                }
-              : {}),
-          }));
-
-        const accessState =
-          extracted.access_state === "paywall_preview" || extracted.access_state === "paywall_direct"
-            ? "paywall_preview"
-            : extracted.access_state === "partial_extraction"
-              ? "partial_extraction"
-              : extracted.access_state === "fetch_failed"
-                ? "fetch_failed"
-                : "public_full";
-        const isTerminalNonFullState =
-          accessState === "paywall_preview" ||
-          accessState === "partial_extraction" ||
-          accessState === "fetch_failed";
-
-        if (normalizedBlocks.length > 0 || isTerminalNonFullState) {
-          parsedBody.preextracted_content = {
-            title: extracted.title || null,
-            authors: Array.isArray(extracted.authors) ? extracted.authors : [],
-            published_at: extracted.published_at || null,
-            detected_language: inferPreextractedLanguage(normalizedBlocks, extracted.title),
-            access_state: accessState,
-            fallback_reason:
-              extracted.fallback_reason ||
-              (extracted.paywall_policy === "allowlist_handoff"
-                ? "paywall_allowlist_handoff"
-                : null),
-            word_count: extracted.quality_signals?.word_count ?? null,
-            hero_image_url: extracted.hero_image_url || null,
-            extractor_provider: extracted.extractor_provider || "dom_defuddle",
-            ...(extracted.content_format ? { content_format: extracted.content_format } : {}),
-            ...(typeof extracted.markdown_body === "string"
-              ? { markdown_body: extracted.markdown_body }
-              : {}),
-            ...(typeof extracted.content_sha256 === "string"
-              ? { content_sha256: extracted.content_sha256 }
-              : {}),
-            ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
-            blocks: normalizedBlocks,
-          };
-          attachWorkerSecret = true;
-        }
-      }
-    } catch {
-      // Non-fatal: fall through cleanly so Django's fallback extractor handles the import
-    } finally {
-      if (timeoutHandle !== undefined) {
-        clearTimeout(timeoutHandle);
+      } catch {
+        if (!originAttempt) return Response.json({ code: "import_unavailable" }, { status: 503 });
+        // An admitted origin attempt cannot fall back to Django source acquisition.
       }
     }
-  }
 
-  return fetchDjangoContainer(
-    env,
-    buildContainerForwardRequest(request, {
-      verifiedApiUserId,
-      workerSecret,
-      attachWorkerSecret,
-      bodyOverride: JSON.stringify(parsedBody),
-    })
-  );
+
+    if (mustUseEdge && !originAttempt && !parsedBody.preextracted_content) {
+      return Response.json({ code: "import_unavailable" }, { status: 503 });
+    }
+    if (originAttempt || (mustUseEdge && parsedBody.preextracted_content)) {
+      // For an internal extraction/cache result, bind the claim to the URL we
+      // actually received, never to caller-supplied provenance.
+      parsedBody.original_url = rawUrl;
+    }
+    return fetchDjangoContainer(
+      env,
+      buildContainerForwardRequest(request, {
+        verifiedApiUserId,
+        workerSecret,
+        attachWorkerSecret: Boolean(attachWorkerSecret || originAttempt),
+        edgeOriginAttempt: originAttempt,
+        bodyOverride: JSON.stringify(parsedBody),
+      })
+    );
+  };
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = finish();
+    ctx?.waitUntil(work.catch(() => undefined));
+    const deadline = new Promise<Response>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        resolve(Response.json({ code: "import_pending", message: "The import has not finished yet." }, {
+          status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "3" },
+        }));
+      }, EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS);
+    });
+    return await Promise.race([work, deadline]);
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  }
 }
 
 export function checkEdgeRateLimit(
@@ -4517,6 +4553,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       endpointPath === "/v1/internal/release-ready" ||
       endpointPath === OWNER_SESSION_PATH ||
       endpointPath === "/v1/library/imports/existing-readable" ||
+      endpointPath === "/v1/library/imports/origin-attempt" ||
       endpointPath === "/v1/extended/internal" ||
       endpointPath.startsWith("/v1/extended/internal/")
     ) {
