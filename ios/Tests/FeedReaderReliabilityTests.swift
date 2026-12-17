@@ -82,12 +82,18 @@ final class FeedReaderReliabilityTests: XCTestCase {
         store.items = [original, other]
         store.reconcileLibraryReads(for: first.lease, with: .init(items: [], nextCursor: "more"))
         XCTAssertEqual(store.items[0].bodyContext, first)
+        XCTAssertEqual(store.items[0].bodyCompleteness, .full)
         store.reconcileLibraryReads(for: first.lease, with: .init(items: []))
         XCTAssertNil(store.items[0].bodyContext)
+        XCTAssertEqual(store.items[0].bodyCompleteness, .empty)
         XCTAssertEqual(store.items[0].blocks, original.blocks, "Do not delete local content")
         XCTAssertEqual(store.items[1].bodyContext, second)
         store.reconcileLibraryReads(for: second.lease, with: nil)
         XCTAssertNil(store.items[1].bodyContext)
+        XCTAssertEqual(store.items[1].bodyCompleteness, .empty)
+        store.reloadFromDatabase()
+        XCTAssertEqual(store.item(for: original.id)?.bodyCompleteness, .empty)
+        XCTAssertEqual(store.item(for: original.id)?.blocks, [])
     }
 
     func testCopyUsesTheDisplayedSignedLibraryEditionOnly() async throws {
@@ -121,6 +127,15 @@ final class FeedReaderReliabilityTests: XCTestCase {
         local.state = .queue
         XCTAssertEqual(local.copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
         XCTAssertNil(local.copyableCode(block, displayedIn: preview, lease: first.lease))
+        for page: LibraryItemListResponseDTO? in [.init(items: []), nil] {
+            store.items = [visible, local]
+            store.reconcileLibraryReads(for: first.lease, with: page)
+            let revoked = store.items[0]
+            XCTAssertNil(revoked.copyableCode(block, displayedIn: visible, lease: first.lease))
+            XCTAssertNil(revoked.copyableCode(block, displayedIn: revoked, lease: first.lease))
+            XCTAssertEqual(store.items[1].copyableCode(block, displayedIn: local, lease: first.lease), block.plainText)
+        }
+        store.items = []
         var stale = preview
         stale.canonicalURL = "https://example.org/changed"
         XCTAssertNil(stale.copyableCode(block, displayedIn: preview, lease: first.lease))
