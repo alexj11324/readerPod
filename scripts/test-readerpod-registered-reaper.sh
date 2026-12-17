@@ -9,7 +9,7 @@ bash -n "$adapter"
 git init -q "$p/repo"
 cat > "$p/repo/scripts/readerpod-xcodebuild.sh" <<'EOF'
 #!/usr/bin/env bash
-[[ $# == 2 && $1 == --reap-completed && $2 == 'print "verified helper\n";' ]] || exit 90
+[[ $# == 2 && $1 == --reap-completed && $2 == $'print "verified helper\\n";\n' ]] || exit 90
 /usr/bin/perl -e "$2"
 printf 'mock wrapper received %s\n' "$1"
 EOF
@@ -25,6 +25,10 @@ export REAL_GIT="$(command -v git)" FAKE_REPO="$p/repo"
 cat > "$p/bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ " $* " == *" cat-file blob "* ]]; then
+  [[ "${GIT_NO_REPLACE_OBJECTS:-}" == 1 && "${!#}" =~ ^[0-9a-f]{40}$ ]] || exit 97
+  exec "$REAL_GIT" "$@"
+fi
 if [[ " $* " == *" hash-object "* && "${!#}" == "$FAKE_REPO/scripts/readerpod-build-lifecycle.pl" ]]; then
   result="$("$REAL_GIT" "$@")"
   printf '%s\n' 'echo MUTABLE_WRAPPER_RAN; exit 95' > "$FAKE_REPO/scripts/readerpod-xcodebuild.sh"
