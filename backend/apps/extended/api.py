@@ -223,8 +223,8 @@ class CreateDocumentUploadRequestSchema(Schema):
 
 class DocumentUploadSessionSchema(Schema):
     document_id: UUID
-    upload_url: str
-    expires_at: datetime
+    upload_url: str | None = None
+    expires_at: datetime | None = None
 
 
 class DocumentAssetStatusSchema(Schema):

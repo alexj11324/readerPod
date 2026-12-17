@@ -699,7 +699,7 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
     }
 
     public static func isPrivateLocalDocumentCandidate(_ candidate: SpotlightArticleCandidate) -> Bool {
-        if candidate.isPrivateLocalDocument {
+        if candidate.isPrivateLocalDocument || candidate.sourceType == .pdf || candidate.sourceType == .epub {
             return true
         }
         let urlLower = candidate.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1054,6 +1054,8 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
                 return .podcast
             case .youtube:
                 return .video
+            case .pdf, .epub:
+                return .document
             case .web, .xPost, .xArticle, .wechat:
                 return .article
             }

@@ -197,7 +197,7 @@ public struct ArticleReaderView: View {
         findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
 
-    public var body: some View {
+    var readerBody: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
