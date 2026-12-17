@@ -42,6 +42,7 @@ public final class ReaderPodAppStore {
     private var ordinaryPendingLease: LiveServicesManager.ProductReadLease?
     private var ordinaryPendingSnapshot: [PendingImportRecord] = []
     private var ordinaryFlushLease: LiveServicesManager.ProductReadLease?
+    private var ordinaryCloudRefreshSequence: UInt64 = 0
     private var visibleOrdinaryReceiptIDs: Set<String> = []
     private var managedOrdinaryReceiptIDs: Set<String> = []
     private var nonPersistentOrdinaryItemIDs: Set<String> = []
@@ -770,9 +771,17 @@ public final class ReaderPodAppStore {
         let scopedSession = database.flatMap { OrdinaryImportSession(database: $0) }
         if let expectedOrdinaryLease, scopedSession?.lease != expectedOrdinaryLease { return }
         let usesSignedOrdinaryScope = authTokenProvider is ClerkAuthTokenProvider
+        let sequence: UInt64
         if usesSignedOrdinaryScope {
+            ordinaryCloudRefreshSequence &+= 1
+            sequence = ordinaryCloudRefreshSequence
             reloadOrdinaryPendingImports()
             guard scopedSession?.isCurrent == true else { return }
+        } else {
+            sequence = ordinaryCloudRefreshSequence
+        }
+        func scopeStillCurrent() -> Bool {
+            !usesSignedOrdinaryScope || (scopedSession?.isCurrent == true && ordinaryCloudRefreshSequence == sequence)
         }
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
@@ -781,13 +790,13 @@ public final class ReaderPodAppStore {
         do {
             let apiClient: ReaderPodAPIClient
             if usesSignedOrdinaryScope, let scopedSession {
-                guard scopedSession.isCurrent else { return }
+                guard scopeStillCurrent() else { return }
                 apiClient = try await LiveServicesManager.ordinaryImportClient(for: scopedSession.lease)
             } else {
                 apiClient = ordinaryAPIClient
             }
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
+            guard scopeStillCurrent() else { return }
             var ownReceiptIDs: Set<String> = []
             var pendingURLs: Set<String> = []
             if usesSignedOrdinaryScope, let scopedSession {
@@ -799,7 +808,7 @@ public final class ReaderPodAppStore {
             var hydrated: [LibraryItemViewModel] = []
             var ownedReceipts: [LibraryItemViewModel] = []
             for dto in page.items {
-                if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
+                guard scopeStillCurrent() else { return }
                 if managedOrdinaryReceiptIDs.contains(dto.id), !ownReceiptIDs.contains(dto.id) { continue }
                 // A same-URL pending intent is not a receipt and cannot hide a real
                 // result in the account's signed Library. Until exact acknowledgment
@@ -810,7 +819,7 @@ public final class ReaderPodAppStore {
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
+                    guard scopeStillCurrent() else { return }
                     if keepsOrdinaryItemInSession {
                         blocks = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown).blocks
                     } else {
@@ -820,7 +829,7 @@ public final class ReaderPodAppStore {
                         persistArticleDocumentIfMarkdown(content)
                     }
                 }
-                if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
+                guard scopeStillCurrent() else { return }
                 let vm = makeViewModel(from: dto, blocks: blocks)
                 if keepsOrdinaryItemInSession {
                     ownedReceipts.append(vm)
@@ -915,7 +924,7 @@ public final class ReaderPodAppStore {
                         if shouldPushLocalTags {
                             let itemID = updated.id
                             Task { [apiClient] in
-                                if usesSignedOrdinaryScope, scopedSession?.isCurrent != true { return }
+                                guard scopeStillCurrent() else { return }
                                 _ = try? await apiClient.updateLibraryItem(
                                     itemID: itemID,
                                     patch: UpdateLibraryItemPatch(tags: mergedTags)
@@ -933,7 +942,7 @@ public final class ReaderPodAppStore {
                 }
             }
             if usesSignedOrdinaryScope {
-                guard scopedSession?.isCurrent == true else { return }
+                guard scopeStillCurrent() else { return }
                 let receivedIDs = Set(ownedReceipts.map(\.id))
                 nonPersistentOrdinaryItemIDs.formUnion(receivedIDs)
                 items.removeAll { receivedIDs.contains($0.id) }
@@ -1086,6 +1095,7 @@ public final class ReaderPodAppStore {
     }
 
     private func clearVisibleOrdinaryReceipts() {
+        guard !visibleOrdinaryReceiptIDs.isEmpty else { return }
         storedItems.removeAll { visibleOrdinaryReceiptIDs.contains($0.id) }
         itemsRevision &+= 1
         if let selectedArticleID, visibleOrdinaryReceiptIDs.contains(selectedArticleID) {
@@ -1110,6 +1120,7 @@ public final class ReaderPodAppStore {
             do {
                 let response = try await session.submit(row)
                 guard try session.recordReceipt(response, for: row) else { break }
+                ordinaryCloudRefreshSequence &+= 1
                 received.append(response)
                 reloadOrdinaryPendingImports()
             } catch let error as ReaderPodAPIError {
