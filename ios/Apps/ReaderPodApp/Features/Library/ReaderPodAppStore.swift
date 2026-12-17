@@ -386,6 +386,7 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
+        reconcileConfirmedShares()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -429,6 +430,8 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
+        if let id = selectedArticleID, signedShareRows.isScoped(id) { selectedArticleID = nil }
+        items.removeAll { signedShareRows.isScoped($0.id) }
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
@@ -738,30 +741,53 @@ public final class ReaderPodAppStore {
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard apiClient != nil, let lease = LiveServicesManager.productReadLease else { return }
+        let shareGeneration = shareMutationGeneration
         do {
+            let apiClient = try await LiveServicesManager.productLibraryClient(expectedLease: lease)
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
+            guard LiveServicesManager.hasProductAdmission(lease) else { return }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
+                guard LiveServicesManager.hasProductAdmission(lease) else { return }
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
+                let isShare = dto.savedVia == .shareExtension || signedShareRows.isScoped(dto.id)
                 var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
-                    blocks = projected.blocks
-                    persistArticleDocumentIfMarkdown(content)
+                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown && !isShare) {
+                    guard LiveServicesManager.hasProductAdmission(lease) else { return }
+                    if isShare {
+                        if content.articleID == dto.articleID && content.contentVersion == dto.article.contentVersion {
+                            blocks = content.blocks
+                        }
+                    } else {
+                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                            payload: content,
+                            preferMarkdown: preferMarkdown
+                        )
+                        blocks = projected.blocks
+                        persistArticleDocumentIfMarkdown(content)
+                    }
                 }
-                let vm = makeViewModel(from: dto, blocks: blocks)
+                var vm = makeViewModel(from: dto, blocks: blocks)
+                vm.savedVia = dto.savedVia
+                vm.contentVersion = dto.article.contentVersion
                 hydrated.append(vm)
             }
+            guard LiveServicesManager.hasProductAdmission(lease) else { return }
             if !hydrated.isEmpty {
                 var merged = items
                 for remote in hydrated {
-                    if Self.isPoisonedGmailLoginItem(remote) {
+                    if signedShareRows.wasDeleted(remote.id) || Self.isPoisonedGmailLoginItem(remote) {
+                        continue
+                    }
+                    if remote.savedVia == .shareExtension || signedShareRows.isScoped(remote.id) {
+                        guard shareMutationGeneration == shareGeneration,
+                              signedShareRows.confirm(remote.id, for: lease, current: LiveServicesManager.productReadLease)
+                        else { continue }
+                        merged.removeAll { $0.id == remote.id }
+                        merged.append(remote)
                         continue
                     }
                     let remoteURL = remote.canonicalURL.lowercased()
@@ -859,6 +885,7 @@ public final class ReaderPodAppStore {
                 }
             }
             await refreshPrivateDocumentRows(lease: fileOwnerLease)
+            guard LiveServicesManager.hasProductAdmission(lease) else { return }
             await healIncompleteQueueItems()
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -987,7 +1014,6 @@ public final class ReaderPodAppStore {
     }
 
     public func flushPendingImports() async -> OfflineFlushReport {
-        ingestSharedPendingImports()
         guard let syncEngine else { return OfflineFlushReport() }
         let report = await syncEngine.flushPendingImports()
         if !report.succeeded.isEmpty {
@@ -996,50 +1022,63 @@ public final class ReaderPodAppStore {
         return report
     }
 
-    /// Immediately drains links saved via Share Extension from the shared App Group SQLite
-    /// `pending_import_queue` into the user's Queue while preserving main-app offline sync records.
-    @discardableResult
-    public func ingestSharedPendingImports() -> Int {
-        guard let database else { return 0 }
-        let pending = (try? database.fetchPendingImports()) ?? []
-        var ingestedCount = 0
-        for record in pending where record.savedVia == SavedVia.shareExtension.rawValue {
-            guard let parsed = URL(string: record.submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  let scheme = parsed.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = parsed.host, !host.isEmpty else {
-                // Purge invalid/poison non-HTTP records so they never loop forever on foreground.
-                try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
-                continue
-            }
-            if let (saved, _) = saveURL(
-                record.submittedURL,
-                tags: record.tags,
-                note: record.note,
-                savedVia: .shareExtension,
-                silentDuplicateBanner: true
-            ) {
-                if let idx = items.firstIndex(where: { $0.id == saved.id }) {
-                    var updated = items[idx]
-                    var needsPersist = false
-                    if record.isFavorite && !updated.isFavorite {
-                        updated.isFavorite = true
-                        needsPersist = true
-                    }
-                    if record.isArchived && updated.state != .archive {
-                        updated.state = .archive
-                        needsPersist = true
-                    }
-                    if needsPersist {
-                        items[idx] = updated
-                        persist(updated, includeContent: false)
-                    }
+    private var signedShareRows = ShareQueueOwnership<LiveServicesManager.ProductReadLease>()
+    private var shareMutationGeneration: UInt64 = 0
+
+    internal func showConfirmedShare(
+        _ dto: LibraryItemDTO, content: ArticleContentPayload?, expectedLease: LiveServicesManager.ProductReadLease
+    ) -> Bool {
+        guard LiveServicesManager.hasProductAdmission(expectedLease),
+              signedShareRows.confirm(dto.id, for: expectedLease, current: LiveServicesManager.productReadLease)
+        else { return false }
+        shareMutationGeneration &+= 1
+        var row = makeViewModel(from: dto, blocks: content?.blocks ?? [])
+        row.savedVia = dto.savedVia
+        if let content { row.contentVersion = content.contentVersion }
+        items.removeAll { $0.id == row.id }
+        items.insert(row, at: 0)
+        return true
+    }
+
+    internal func reconcileConfirmedShares() {
+        let lease = LiveServicesManager.productReadLease
+        if let id = selectedArticleID, !signedShareRows.allows(id, current: lease) {
+            selectedArticleID = nil
+        }
+        items.removeAll { !signedShareRows.allows($0.id, current: lease) }
+    }
+
+    private func updateSignedShare(_ id: String, patch: UpdateLibraryItemPatch?, delete: Bool = false) {
+        guard let lease = LiveServicesManager.productReadLease,
+              signedShareRows.allows(id, current: lease) else { return }
+        shareMutationGeneration &+= 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.shareMutationGeneration &+= 1 }
+            do {
+                let client = try await LiveServicesManager.productLibraryClient(expectedLease: lease)
+                if delete {
+                    try await client.deleteLibraryItem(itemID: id)
+                    guard LiveServicesManager.hasProductAdmission(lease),
+                          self.signedShareRows.confirmDeletion(id, for: lease, current: LiveServicesManager.productReadLease)
+                    else { return }
+                    self.items.removeAll { $0.id == id }
+                    if self.selectedArticleID == id { self.selectedArticleID = nil }
+                } else if let patch {
+                    let row = try await client.updateLibraryItem(itemID: id, patch: patch)
+                    guard row.id == id, let original = self.item(for: id),
+                          LiveServicesManager.hasProductAdmission(lease) else { return }
+                    var updated = self.makeViewModel(from: row, blocks: original.blocks)
+                    updated.savedVia = row.savedVia
+                    updated.contentVersion = row.article.contentVersion
+                    if updated.contentVersion != original.contentVersion { updated.blocks = [] }
+                    if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i] = updated }
                 }
-                try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
-                ingestedCount += 1
+            } catch {
+                guard LiveServicesManager.productReadLease == lease else { return }
+                self.bannerMessage = "Couldn’t update the saved link."
             }
         }
-        return ingestedCount
     }
 
     // MARK: - Filtered Queries
@@ -1053,8 +1092,9 @@ public final class ReaderPodAppStore {
         filter: LibraryFilterCriteria,
         sort: LibrarySortOption = .manual
     ) -> [LibraryItemViewModel] {
+        let lease = LiveServicesManager.productReadLease
         let matching = items.filter { item in
-            guard item.state == state else { return false }
+            guard signedShareRows.allows(item.id, current: lease), item.state == state else { return false }
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let category = filter.contentCategory, !category.matches(item) { return false }
             if let maxMinutes = filter.maxMinutes, item.estimatedMinutes > maxMinutes { return false }
@@ -1135,6 +1175,7 @@ public final class ReaderPodAppStore {
 
     public func item(for id: String?) -> LibraryItemViewModel? {
         guard let id else { return nil }
+        guard signedShareRows.allows(id, current: LiveServicesManager.productReadLease) else { return nil }
         return items.first(where: { $0.id == id })
     }
 
@@ -1477,6 +1518,11 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
+            // Server-confirmed private item IDs are not interchangeable with local URL aliases.
+            if signedShareRows.isScoped(candidate.id) {
+                kept.append(candidate)
+                continue
+            }
             let urlKey = normalizeURLKey(candidate.canonicalURL)
             let titleKey = normalizeTitleKey(
                 candidate.title,
@@ -2491,6 +2537,7 @@ public final class ReaderPodAppStore {
     // MARK: - Single-Item Triage & Reader Progress
 
     public func moveItem(_ id: String, to newState: LibraryState) {
+        if signedShareRows.isScoped(id) { updateSignedShare(id, patch: .init(state: newState)); return }
         recordUndo(actionLabel: "Moved to \(newState.rawValue.capitalized)")
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = newState
@@ -2508,18 +2555,27 @@ public final class ReaderPodAppStore {
     }
 
     public func togglePin(_ id: String) {
+        if signedShareRows.isScoped(id) {
+            if let row = item(for: id) { updateSignedShare(id, patch: .init(isPinned: !row.isPinned)) }
+            return
+        }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isPinned.toggle()
         _ = try? libraryStore?.setPinned(itemID: id, isPinned: items[index].isPinned)
     }
 
     public func toggleFavorite(_ id: String) {
+        if signedShareRows.isScoped(id) {
+            if let row = item(for: id) { updateSignedShare(id, patch: .init(isFavorite: !row.isFavorite)) }
+            return
+        }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isFavorite.toggle()
         _ = try? libraryStore?.setFavorite(itemID: id, isFavorite: items[index].isFavorite)
     }
 
     public func deleteItem(_ id: String) {
+        if signedShareRows.isScoped(id) { updateSignedShare(id, patch: nil, delete: true); return }
         recordUndo(actionLabel: "Deleted item")
         let removedArticleID = items.first(where: { $0.id == id })?.articleID
         items.removeAll { $0.id == id }
@@ -2593,7 +2649,6 @@ public final class ReaderPodAppStore {
     }
 
     public func setTags(_ tags: [String], for itemID: String) {
-        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         var seen = Set<String>()
         let normalized = tags
             .map { raw -> String in
@@ -2602,6 +2657,8 @@ public final class ReaderPodAppStore {
                 return clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
+        if signedShareRows.isScoped(itemID) { updateSignedShare(itemID, patch: .init(tags: normalized)); return }
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         items[index].tags = normalized
         persist(items[index])
         if let apiClient {
@@ -2615,6 +2672,10 @@ public final class ReaderPodAppStore {
     }
 
     public func updateNote(_ note: String, for itemID: String) {
+        if signedShareRows.isScoped(itemID) {
+            updateSignedShare(itemID, patch: .init(note: note.trimmingCharacters(in: .whitespacesAndNewlines)))
+            return
+        }
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         items[index].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         persist(items[index])
@@ -2623,6 +2684,10 @@ public final class ReaderPodAppStore {
     // MARK: - Bulk Actions with Undo
 
     public func bulkArchive(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed { updateSignedShare(id, patch: .init(state: .archive)) }
+        let ids = ids.subtracting(signed)
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Archived \(label)")
@@ -2633,6 +2698,10 @@ public final class ReaderPodAppStore {
     }
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed { updateSignedShare(id, patch: .init(state: .queue)) }
+        let ids = ids.subtracting(signed)
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Queued \(label)")
@@ -2646,7 +2715,16 @@ public final class ReaderPodAppStore {
         var clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
         while clean.hasPrefix("#") { clean.removeFirst() }
         let normalized = clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !ids.isEmpty, !normalized.isEmpty else { return }
+        guard !normalized.isEmpty else { return }
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed {
+            if let row = item(for: id) {
+                let tags = [normalized] + row.tags.filter { $0.caseInsensitiveCompare(normalized) != .orderedSame }
+                updateSignedShare(id, patch: .init(tags: tags))
+            }
+        }
+        let ids = ids.subtracting(signed)
+        guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Tagged \(label) with #\(normalized)")
         for idx in items.indices where ids.contains(items[idx].id) {
@@ -2666,6 +2744,9 @@ public final class ReaderPodAppStore {
     }
 
     public func bulkDelete(_ ids: Set<String>) {
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed { updateSignedShare(id, patch: nil, delete: true) }
+        let ids = ids.subtracting(signed)
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Deleted \(label)")
@@ -2695,7 +2776,11 @@ public final class ReaderPodAppStore {
 
     public func performUndo() {
         guard let snapshot = undoSnapshot else { return }
-        let currentIDs = Set(items.map(\.id))
+        let ordinaryItems = items.filter { !signedShareRows.isScoped($0.id) }
+        let latestSigned = items.filter {
+            signedShareRows.isScoped($0.id) && signedShareRows.allows($0.id, current: LiveServicesManager.productReadLease)
+        }
+        let currentIDs = Set(ordinaryItems.map(\.id))
         let restoredIDs = Set(snapshot.previousItems.map(\.id))
         let idsToDelete = currentIDs.subtracting(restoredIDs)
         let deletedArticleIDs = items.filter { idsToDelete.contains($0.id) }.map(\.articleID)
@@ -2705,7 +2790,7 @@ public final class ReaderPodAppStore {
         if !idsToDelete.isEmpty {
             scheduleSpotlightDelete(canonicalIDs: Array(idsToDelete) + deletedArticleIDs)
         }
-        items = snapshot.previousItems
+        items = snapshot.previousItems + latestSigned
         if let previousAnnotations = undoPreviousAnnotations {
             annotations = previousAnnotations
         }
@@ -3235,7 +3320,8 @@ public final class ReaderPodAppStore {
             self.items = seedItems
             return
         }
-        let persisted = (try? store.fetchItems(sort: .manual)) ?? []
+        let persisted = ((try? store.fetchItems(sort: .manual)) ?? [])
+            .filter { ShareQueueOwnership<LiveServicesManager.ProductReadLease>.mayHydrateLocal(savedVia: $0.savedVia) }
         let legacyStubArticleIDs: Set<String> = [
             "art-yt-cs61a",
             "art-paywall-example",
@@ -3289,11 +3375,16 @@ public final class ReaderPodAppStore {
     public func reloadFromDatabase() {
         guard let store = libraryStore,
               let persisted = try? store.fetchItems(sort: .manual) else { return }
-        self.items = persisted.map { record in
+        let currentLease = LiveServicesManager.productReadLease
+        let signed = items.filter { signedShareRows.isScoped($0.id) && signedShareRows.allows($0.id, current: currentLease) }
+        self.items = persisted.filter {
+            ShareQueueOwnership<LiveServicesManager.ProductReadLease>.mayHydrateLocal(savedVia: $0.savedVia)
+                && !signedShareRows.isScoped($0.id)
+        }.map { record in
             let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
-        }
+        } + signed
         normalizePersistedAuthors()
     }
 
@@ -3389,7 +3480,7 @@ public final class ReaderPodAppStore {
 
     private func recordUndo(actionLabel: String) {
         undoAutoDismissTask?.cancel()
-        undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
+        undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items.filter { !signedShareRows.isScoped($0.id) })
         undoPreviousAnnotations = annotations
         undoAutoDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
@@ -3408,7 +3499,8 @@ public final class ReaderPodAppStore {
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         // Private documents are reloaded from the authenticated server, not the shared device cache.
-        guard item.savedVia != .fileImport, let store = libraryStore else { return }
+        guard !signedShareRows.isScoped(item.id), item.savedVia != .fileImport,
+              let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }

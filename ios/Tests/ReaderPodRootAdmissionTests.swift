@@ -4,6 +4,14 @@ import UIKit
 import XCTest
 
 final class ReaderPodRootAdmissionTests: XCTestCase {
+    func testOnlyCurrentLeaseCanShowOrConfirmAnExistingShare() {
+        XCTAssertTrue(ReaderPodRootAdmission.ownsProductAction(1, current: 1))
+        XCTAssertFalse(ReaderPodRootAdmission.ownsProductAction(1, current: nil))
+        XCTAssertFalse(ReaderPodRootAdmission.ownsProductAction(1, current: 2))
+        XCTAssertTrue(ReaderPodRootAdmission.ownsProductAction(2, current: 2))
+        XCTAssertTrue(ReaderPodRootAdmission.discardsProductPresentation(previous: 1, current: 2))
+    }
+
     func testReturningSignedOutReaderCannotMountProductJustBecauseOnboardingWasCompleted() {
         XCTAssertEqual(ReaderPodRootAdmission.surface(hasCompletedOnboarding: true, hasActiveSession: false), .signIn)
         XCTAssertEqual(ReaderPodRootAdmission.surface(hasCompletedOnboarding: true, hasActiveSession: true), .product)

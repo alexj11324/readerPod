@@ -21,6 +21,12 @@ struct ReaderPodApp: App {
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
     @State private var saveLinkInput: String = ""
+    @State private var sharedLinkConfirmation: SharedLinkConfirmation?
+
+    private struct SharedLinkConfirmation: Sendable {
+        let payload: ImportContentRequest
+        let lease: LiveServicesManager.ProductReadLease
+    }
     @State private var invalidLinkErrorMessage: String?
     @State private var isPendingInvalidLinkAlert: Bool = false
     @State private var invalidLinkAlertTask: Task<Void, Never>?
@@ -125,6 +131,7 @@ struct ReaderPodApp: App {
     var body: some Scene {
         WindowGroup {
             AdaptiveRootView(store: store, hasActiveProductSession: activeProductLease != nil)
+                .id(activeProductLease)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
                     #if DEBUG && targetEnvironment(simulator)
@@ -133,7 +140,6 @@ struct ReaderPodApp: App {
                     updateIdleTimer()
                     isSceneActive = (scenePhase == .active)
                     store.reconcileAuthenticationState()
-                    store.ingestSharedPendingImports()
                     syncModalsFromStore()
                 }
                 .task(id: LiveServicesManager.productSessionExpiry) {
@@ -146,6 +152,9 @@ struct ReaderPodApp: App {
                 }
                 .onChange(of: activeProductLease) { previous, current in
                     if ReaderPodRootAdmission.discardsProductPresentation(previous: previous, current: current) {
+                        saveLinkInput = ""
+                        sharedLinkConfirmation = nil
+                        store.selectedArticleID = nil
                         dismissTransientOverlaysForNavigation()
                     } else if current != nil, case .signIn = activeSheet {
                         activeSheet = nil
@@ -162,7 +171,6 @@ struct ReaderPodApp: App {
                     if newPhase == .active {
                         updateIdleTimer()
                         store.reconcileAuthenticationState()
-                        store.ingestSharedPendingImports()
                         Task {
                             _ = await store.flushPendingImports()
                             await store.healIncompleteQueueItems()
@@ -172,6 +180,12 @@ struct ReaderPodApp: App {
                             await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
                             _ = await store.flushSpotlightIndexing()
                         }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+                    store.reconcileConfirmedShares()
+                    if sharedLinkConfirmation?.lease != LiveServicesManager.productReadLease {
+                        sharedLinkConfirmation = nil
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
@@ -213,65 +227,8 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
-                .onOpenURL { url in
-                    guard url.scheme?.lowercased() == "readerpod" else { return }
-                    let host = url.host?.lowercased()
-                    if host == "debug" || host == "screen" {
-                        return
-                    }
-                    if host == "oauth" {
-                        handleOAuthCallbackURL(url)
-                        return
-                    }
-                    if host == "article" {
-                        handleSpotlightDeepLinkURL(url)
-                        return
-                    }
-                    guard host == "save",
-                          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                          let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                          !targetURL.isEmpty else {
-                        store.bannerMessage = "Unsupported ReaderPod link."
-                        return
-                    }
-                    let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
-                    let tags = tagsRaw
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value ?? ""
-                    let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
-                    let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
-                    let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
-
-                    dismissTransientOverlaysForNavigation()
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    if let (saved, _) = store.saveURL(
-                        targetURL,
-                        tags: tags,
-                        note: note,
-                        savedVia: .shareExtension,
-                        silentDuplicateBanner: true
-                    ) {
-                        if let idempotencyKey,
-                           !idempotencyKey.isEmpty,
-                           let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
-                            try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
-                        }
-                        if isFavorite && !saved.isFavorite {
-                            store.toggleFavorite(saved.id)
-                        }
-                        if isArchived {
-                            store.bulkArchive([saved.id])
-                        }
-                        if store.hasCompletedOnboarding {
-                            store.selectedArticleID = saved.id
-                        } else {
-                            store.bannerMessage = "Saved to your Queue — finish signing in to read."
-                        }
-                    }
-                }
+                .onOpenURL(perform: handleIncomingURL)
+                .modifier(SharedLinkDialog(confirmation: admittedSharedLink, save: confirmSharedLink))
                 .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                     handleSpotlightUserActivity(userActivity)
                 }
@@ -531,6 +488,107 @@ struct ReaderPodApp: App {
             return rootAdmission != .signIn
         default:
             return rootAdmission == .product
+        }
+    }
+
+    private var admittedSharedLink: Binding<SharedLinkConfirmation?> {
+        Binding(
+            get: {
+                guard let confirmation = sharedLinkConfirmation,
+                      ReaderPodRootAdmission.ownsProductAction(confirmation.lease, current: activeProductLease) else { return nil }
+                return confirmation
+            },
+            set: { sharedLinkConfirmation = $0 }
+        )
+    }
+
+    private func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "readerpod" else { return }
+        let host = url.host?.lowercased()
+        if host == "debug" || host == "screen" {
+            return
+        }
+        if host == "oauth" {
+            handleOAuthCallbackURL(url)
+            return
+        }
+        if host == "article" {
+            handleSpotlightDeepLinkURL(url)
+            return
+        }
+        guard host == "save",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
+              !targetURL.isEmpty else {
+            store.bannerMessage = "Unsupported ReaderPod link."
+            return
+        }
+        guard let webURL = URLComponents(string: targetURL),
+              let scheme = webURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = webURL.host, !host.isEmpty, webURL.user == nil, webURL.password == nil,
+              let validated = webURL.url else {
+            store.bannerMessage = "Share a valid web link."
+            return
+        }
+        guard let lease = activeProductLease else {
+            sharedLinkConfirmation = nil
+            scheduleSignInPresentation(reauthenticate: false)
+            store.bannerMessage = "Sign in, then share the link again. It has not been saved."
+            return
+        }
+        let tagsValue = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
+        let tags = tagsValue.split(separator: ",").map(String.init)
+        let note = components.queryItems?.first(where: { $0.name == "note" })?.value
+        sharedLinkConfirmation = SharedLinkConfirmation(
+            payload: ImportContentRequest(
+                url: validated.absoluteString, savedVia: .shareExtension, tags: tags, note: note
+            ),
+            lease: lease
+        )
+    }
+
+    @MainActor
+    private struct SharedLinkDialog: ViewModifier {
+        @Binding var confirmation: SharedLinkConfirmation?
+        let save: @MainActor (SharedLinkConfirmation) async -> Void
+
+        private var isPresented: Binding<Bool> {
+            Binding(
+                get: { confirmation != nil },
+                set: { showing in if !showing { confirmation = nil } }
+            )
+        }
+
+        func body(content: Content) -> some View {
+            content.confirmationDialog("Save this link to your Queue?", isPresented: isPresented,
+                                       presenting: confirmation) { request in
+                Button("Save to Queue") {
+                    confirmation = nil
+                    Task { await save(request) }
+                }
+                Button("Cancel", role: .cancel) { confirmation = nil }
+            }
+        }
+    }
+
+    private func confirmSharedLink(_ confirmation: SharedLinkConfirmation) async {
+        guard ReaderPodRootAdmission.ownsProductAction(confirmation.lease, current: activeProductLease) else { return }
+        guard !store.isOfflineMode else {
+            store.bannerMessage = "Not saved. Reconnect and share the link again."
+            return
+        }
+        do {
+            let (row, content) = try await LiveServicesManager.submitSharedLink(
+                confirmation.payload, expectedLease: confirmation.lease
+            )
+            guard store.showConfirmedShare(row, content: content, expectedLease: confirmation.lease) else { return }
+            dismissTransientOverlaysForNavigation()
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
+            store.bannerMessage = "Saved to your Queue."
+        } catch {
+            guard ReaderPodRootAdmission.ownsProductAction(confirmation.lease, current: activeProductLease) else { return }
+            store.bannerMessage = "Couldn’t confirm the save. Please share the link again."
         }
     }
 
@@ -874,6 +932,10 @@ struct ReaderPodApp: App {
 
 enum ReaderPodRootAdmission {
     enum Surface: Equatable { case onboarding, signIn, product }
+
+    static func ownsProductAction<T: Equatable>(_ captured: T, current: T?) -> Bool {
+        current == captured
+    }
 
     static func discardsProductPresentation<T: Equatable>(previous: T?, current: T?) -> Bool {
         previous != nil && previous != current
