@@ -1148,7 +1148,7 @@ public extension ReaderPodAppStore {
             try? fileManager.removeItem(at: discoverCacheURL)
         }
         if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let readerPodCacheDir = cachesBase.appendingPathComponent("ReaderPod", isDirectory: true)
+            let readerPodCacheDir = cachesBase.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
             let translationCacheURL = readerPodCacheDir.appendingPathComponent("translations_v1.json", isDirectory: false)
             try? fileManager.removeItem(at: translationCacheURL)
             if let contents = try? fileManager.contentsOfDirectory(
@@ -1196,14 +1196,13 @@ public extension ReaderPodAppStore {
             IntegrationCredentialStore.delete(key)
         }
 
-        // Wipe all readerpod.* keys from standard and App Group UserDefaults
-        // (includes AuthorAvatarCache, PodcastArtworkCache, and legacy translation cache keys).
+        // Release must leave unscoped development state intact in both defaults domains.
         let standardDefaults = UserDefaults.standard
-        for key in standardDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
+        for key in standardDefaults.dictionaryRepresentation().keys where ReaderPodLocalStorage.current.ownsPrivateDefaultsKey(key) {
             standardDefaults.removeObject(forKey: key)
         }
         if let sharedDefaults = UserDefaults(suiteName: Self.appGroupIdentifier) {
-            for key in sharedDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
+            for key in sharedDefaults.dictionaryRepresentation().keys where ReaderPodLocalStorage.current.ownsPrivateDefaultsKey(key) {
                 sharedDefaults.removeObject(forKey: key)
             }
         }

@@ -10,12 +10,12 @@ import Foundation
 /// or local imported documents unless separately enabled.
 public struct SpotlightPrivacySettings: Codable, Equatable, Hashable, Sendable {
     /// Scalar UserDefaults key for opt-in Spotlight indexing (`Bool`, default `false`).
-    public static let enabledDefaultsKey = "readerpod.privacy.spotlightIndexingEnabled"
+    public static let enabledDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.privacy.spotlightIndexingEnabled")
     /// Scalar UserDefaults key for private newsletters & local docs opt-in (`Bool`, default `false`).
-    public static let includePrivateContentDefaultsKey = "readerpod.privacy.spotlightIncludePrivateContent"
+    public static let includePrivateContentDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.privacy.spotlightIncludePrivateContent")
     /// Scalar UserDefaults key holding ONLY the opaque SHA-256 account domain hash
     /// (`app.readerpod.spotlight.<hex>`) — never raw email or Clerk user ID.
-    public static let indexedAccountDomainDefaultsKey = "readerpod.privacy.spotlightIndexedDomainID"
+    public static let indexedAccountDomainDefaultsKey = ReaderPodLocalStorage.current.privateDefaultsKey("readerpod.privacy.spotlightIndexedDomainID")
 
     /// Explicit opt-in switch for Core Spotlight indexing. Defaults to `false`.
     public var isSpotlightIndexingEnabled: Bool

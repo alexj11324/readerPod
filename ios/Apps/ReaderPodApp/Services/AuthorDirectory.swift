@@ -273,7 +273,7 @@ public enum AuthorDirectory {
     private nonisolated static let cacheDirectoryURL: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("ReaderPod", isDirectory: true)
+        return base.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
     }()
 
     /// Schema-v3 (`author_directory_v3.json`) isolated store backed by `ReaderPodCore`.
@@ -282,7 +282,7 @@ public enum AuthorDirectory {
     private nonisolated static let cacheStore = AuthorRegistryCacheStore(
         cacheDirectory: cacheDirectoryURL,
         curatedSeeds: curatedSeeds,
-        migrateLegacyDefaults: true
+        migrateLegacyDefaults: ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults
     )
 
     private nonisolated static let batchHydrationCoordinator = AuthorBatchHydrationCoordinator(

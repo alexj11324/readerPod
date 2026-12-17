@@ -1563,7 +1563,7 @@ public enum LocalDocumentParser {
             return nil
         }
         return appSupport
-            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
             .appendingPathComponent("PDFs", isDirectory: true)
     }
 
