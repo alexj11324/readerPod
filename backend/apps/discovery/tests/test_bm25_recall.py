@@ -292,7 +292,8 @@ def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch)
 
 
 @pytest.mark.django_db
-def test_recommendation_acknowledges_actual_owned_catalog_signal(monkeypatch) -> None:
+@pytest.mark.parametrize("save_first", [False, True])
+def test_recommendation_acknowledges_actual_owned_catalog_signal(monkeypatch, save_first) -> None:
     now = timezone.now()
     actor = UserProfile.objects.create(clerk_user_id="recommendation_a", email="recommendation-a@example.com")
     peer = UserProfile.objects.create(clerk_user_id="recommendation_b", email="recommendation-b@example.com")
@@ -315,25 +316,43 @@ def test_recommendation_acknowledges_actual_owned_catalog_signal(monkeypatch) ->
     client = TestClient(server)
     auth = {"Authorization": "Bearer fixture-recommendation-a"}
 
-    def recommend(url):
-        return client.post("/discover/signals", json={"item_url": url, "signal": "thumbs_up"}, headers=auth)
+    def signal(url, kind):
+        return client.post("/discover/signals", json={"item_url": url, "signal": kind}, headers=auth)
 
-    unknown = recommend("https://recommendation.example.org/absent")
+    unknown = signal("https://recommendation.example.org/absent", "thumbs_up")
     assert unknown.status_code == 202
-    assert unknown.json() == {"accepted": False}
+    assert unknown.json() == {"accepted": False, "receipt": "catalog_signal_v1"}
     assert not UserSignal.objects.filter(user=actor).exists()
 
-    first = recommend(item.canonical_url)
+    if save_first:
+        first_save = signal(item.canonical_url, "save")
+        assert first_save.status_code == 202
+        assert first_save.json() == {"accepted": True}
+        legacy = UserSignal.objects.get(user=actor, catalog_item=item)
+        assert legacy.explicit_recommendation_at is None
+
+    first = signal(item.canonical_url, "thumbs_up")
     assert first.status_code == 202
-    assert first.json() == {"accepted": True}
+    assert first.json() == {"accepted": True, "receipt": "catalog_signal_v1"}
     event = UserSignal.objects.get(user=actor, catalog_item=item, event_type=UserSignal.EventType.FAVORITE)
     assert not event.is_anomaly_flagged
+    assert event.explicit_recommendation_at is not None
+    if save_first:
+        assert event.pk == legacy.pk
+        assert event.created_at == legacy.created_at
+    else:
+        later_save = signal(item.canonical_url, "save")
+        assert later_save.status_code == 202
+        assert later_save.json() == {"accepted": True}
     assert not UserSignal.objects.filter(user=peer, catalog_item=item).exists()
 
-    replay = recommend(item.canonical_url)
+    replay = signal(item.canonical_url, "thumbs_up")
     assert replay.status_code == 202
-    assert replay.json() == {"accepted": True}
-    assert list(UserSignal.objects.filter(user=actor, catalog_item=item).values_list("pk", flat=True)) == [event.pk]
+    assert replay.json() == {"accepted": True, "receipt": "catalog_signal_v1"}
+    persisted = UserSignal.objects.get(user=actor, catalog_item=item)
+    assert persisted.pk == event.pk
+    assert persisted.created_at == event.created_at
+    assert persisted.explicit_recommendation_at == event.explicit_recommendation_at
 
 
 def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:

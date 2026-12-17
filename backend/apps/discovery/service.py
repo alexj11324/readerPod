@@ -583,11 +583,13 @@ def record_engagement_event(
     dwell_seconds: int | None = None,
     now: datetime | None = None,
     min_unique_users: int = MIN_TRENDING_UNIQUE_USERS,
+    explicit_recommendation: bool = False,
 ) -> bool:
     """Record a deduplicated, bot-filtered Zone A engagement signal."""
     return _record_engagement_event(
         user=user, catalog_item_id=catalog_item_id, event_type=event_type, dwell_seconds=dwell_seconds,
         now=now, min_unique_users=min_unique_users, published_body_verified=False,
+        explicit_recommendation=explicit_recommendation,
     )
 
 
@@ -600,10 +602,13 @@ def _record_engagement_event(
     dwell_seconds: int | None = None,
     now: datetime | None = None,
     min_unique_users: int = MIN_TRENDING_UNIQUE_USERS,
+    explicit_recommendation: bool = False,
 ) -> bool:
     """Only the internal, paired Worker receipt may certify a metadata-only row."""
     ts = now or timezone.now()
-    if event_type not in EVENT_WEIGHTS:
+    if event_type not in EVENT_WEIGHTS or (
+        explicit_recommendation and event_type != UserSignal.EventType.FAVORITE
+    ):
         return False
 
     # "valid_read" is measured engagement, not a compatibility URL open.
@@ -660,10 +665,23 @@ def _record_engagement_event(
                 "dwell_seconds": dwell_seconds,
                 "is_anomaly_flagged": is_anomaly,
                 "published_body_verified": True if published_body_verified and not is_anomaly else None,
+                "explicit_recommendation_at": ts if explicit_recommendation and not is_anomaly else None,
                 "created_at": ts,
             },
         )
         changed = created
+        confirmed = not explicit_recommendation
+        if explicit_recommendation and not is_anomaly and not signal.is_anomaly_flagged:
+            # A legacy Save is not a Recommend. Stamp the first genuine
+            # recommendation without changing the shared ranking event or its age.
+            confirmed = signal.explicit_recommendation_at is not None
+            if not confirmed:
+                same_signal = UserSignal.objects.filter(
+                    pk=signal.pk, user=user, catalog_item=item, event_type=event_type, is_anomaly_flagged=False
+                )
+                confirmed = bool(same_signal.filter(explicit_recommendation_at__isnull=True).update(
+                    explicit_recommendation_at=ts
+                )) or same_signal.filter(explicit_recommendation_at__isnull=False).exists()
         if not created and not is_anomaly and event_type == UserSignal.EventType.VALID_READ:
             # Compare-and-set on the exact existing key. Only one measured
             # delivery may upgrade a legacy tap; later retries do not refresh it.
@@ -685,7 +703,7 @@ def _record_engagement_event(
             UserPreference.objects.get_or_create(user=user)
             _invalidate_user_snapshots(user)
 
-    return not is_anomaly and not signal.is_anomaly_flagged
+    return not is_anomaly and not signal.is_anomaly_flagged and confirmed
 
 
 _POSITIVE_URL_SIGNAL_EVENT_TYPES: dict[str, str] = {
@@ -763,6 +781,7 @@ def record_discover_url_signal(
         event_type=_POSITIVE_URL_SIGNAL_EVENT_TYPES[normalized_signal],
         dwell_seconds=dwell_seconds,
         now=now,
+        explicit_recommendation=normalized_signal == "thumbs_up",
     )
 
 

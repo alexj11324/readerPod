@@ -5014,6 +5014,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             if (response?.status === 202) {
               const receipt: unknown = await response.json();
               if (receipt && typeof receipt === "object" && "accepted" in receipt &&
+                  "receipt" in receipt && receipt.receipt === "catalog_signal_v1" &&
                   typeof receipt.accepted === "boolean") {
                 if (receipt.accepted) {
                   // Preserve the Edge projection without a second Django write.

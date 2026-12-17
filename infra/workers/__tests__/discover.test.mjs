@@ -1065,6 +1065,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       ["committed", 202, true, true],
       ["refused", 202, false, false],
       ["bad-receipt", 503, undefined, false],
+      ["legacy-unmarked", 503, undefined, false],
       ["transport", 503, undefined, false],
     ]) {
       const bucket = makeMemoryR2Bucket();
@@ -1083,8 +1084,9 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
           djangoAttempts++;
           assert.equal(await bucket.get("discover/signals/" + actor + ".json"), null);
           if (mode === "transport") throw new Error("synthetic transport interrupted");
-          if (mode === "bad-receipt") return Response.json({accepted: "true"}, {status: 202});
-          return Response.json({accepted: mode === "committed"}, {status: 202});
+          if (mode === "bad-receipt") return Response.json({accepted: "true", receipt: "catalog_signal_v1"}, {status: 202});
+          if (mode === "legacy-unmarked") return Response.json({accepted: true}, {status: 202});
+          return Response.json({accepted: mode === "committed", receipt: "catalog_signal_v1"}, {status: 202});
         });
         const response = await worker.fetch(
           new Request("https://api.readerpod.app/v1/discover/signals", {
