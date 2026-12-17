@@ -4645,6 +4645,67 @@ for (const mode of ["offline", "shutdown"]) {
   });
 }
 
+
+test("#298 committed pending RSS survives a real pause without reviving withdrawn or reassigned identities", async t => {
+  const f = await setup(t, []);
+  f.env.JEV_MONTHLY_BUDGET_USD = "0";
+  const row = slug => ({
+    slug, name: "Synthetic " + slug, domain: slug + ".fixture.example",
+    feed_url: "https://" + slug + ".fixture.example/rss", adapter: "rss", kind: "publisher",
+    source_category: "traditional_media", is_active: true, is_withdrawn: false,
+  });
+  const resume = row("pause-resume");
+  const withdrawn = row("pause-withdrawn");
+  const replaced = row("pause-reassigned");
+  const steady = row("pause-control");
+  const rows = [resume, withdrawn, replaced, steady];
+  const requests = new Set();
+  let step = 0;
+  const baseFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/catalog/source-directory") || url.endsWith("/catalog/source-states")) {
+      return Response.json({ sources: rows });
+    }
+    const registered = rows.find(r => r.feed_url === url);
+    if (!registered) return baseFetch(input, init);
+    requests.add(url);
+    const title = "Unique public systems research at " + registered.slug + " day " + step;
+    const link = "https://" + registered.domain + "/essays/story-" + step;
+    return new Response(`<rss version="2.0"><channel><title>${title}</title><item><title>${title}</title><link>${link}</link><description>Detailed synthetic science research summary for this distinct report.</description><pubDate>${new Date(now).toUTCString()}</pubDate></item></channel></rss>`,
+      { headers: { "content-type": "application/rss+xml" } });
+  });
+  const dateAt = n => new Date(Date.parse(day) + n * 86_400_000).toISOString().slice(0, 10);
+  const collect = n => refreshDiscoverCatalog(f.env, undefined, undefined, { dailyRunDate: dateAt(n), ownerPaywallPolicy: new Set() });
+  const initial = await collect(0);
+  assert.equal(initial.feed_review_pending, 4);
+  const old = Object.fromEntries(initial.items.map(x => [x.source_domain, x.canonical_url]));
+  assert.equal(Object.keys(old).length, 4);
+
+  step = 1;
+  requests.clear();
+  for (const r of [resume, withdrawn, replaced]) r.is_active = false;
+  const paused = await collect(1);
+  assert.deepEqual([...requests], [steady.feed_url]);
+  assert.ok(paused.items.every(x => x.source_domain === steady.domain));
+  assert.equal(f.assessments.length, 0);
+
+  step = 2;
+  requests.clear();
+  resume.is_active = true;
+  withdrawn.is_withdrawn = true;
+  replaced.is_active = true;
+  replaced.feed_url += "/different-publication";
+  const latest = await collect(2);
+  assert.ok(requests.has(resume.feed_url) && requests.has(replaced.feed_url));
+  assert.equal(requests.has(withdrawn.feed_url), false);
+  const offered = latest.items.map(x => x.canonical_url);
+  assert.equal(offered.filter(u => u === old[resume.domain]).length, 1);
+  assert.equal(offered.includes(old[withdrawn.domain]), false);
+  assert.equal(offered.includes(old[replaced.domain]), false);
+  assert.ok(latest.items.some(x => x.source_domain === resume.domain && x.canonical_url !== old[resume.domain]));
+});
+
 test("single feed with >700 items (1051) drains backlog across feed rotation without dropping tails or re-reviewing Day-1 items", async t => {
   const f = await setup(t, []);
   const source = {
