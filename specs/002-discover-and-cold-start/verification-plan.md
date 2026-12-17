@@ -2,6 +2,8 @@
 
 **FR-019 refresh.** Run Django discovery tests and Worker typecheck/tests. Compare a seeded full feed to the authenticated projection; assert identical consumed cards, dismissals, saved flags and disabled preferences. Inspect captured queries for discarded rails and article bodies. Count by-key writes on warm canonical hits, verify the live author and test stale and aliased keys. Benchmark the same isolated 303-card fixture before/after (report query counts and synthetic timing separately from production). Confirm the normal signed-in merge still checks readable URLs and retains its malformed/unavailable backend fallback.
 
+**#405 retired publication path.** With synthetic raw-only state and no official object, verify typed unavailable and no raw read by the serving path. Run an ordinary acquisition tick and verify no write to the official key before the canonical publisher; then complete the queued cycle and verify the official edition, while retaining eligible older content and existing withdrawal/CAS behavior. Confirm the exact automatically deployed versions with passive readback only.
+
 [FR-014 and acceptance criteria](spec.md#issue-12-acceptance-for-substack-rss) apply to acquisition of author bibliographies. Reader-initiated article imports, access controls and other publishers' acquisition rules remain unchanged.
 
 ## Regression checks

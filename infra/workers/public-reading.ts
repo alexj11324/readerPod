@@ -1,7 +1,6 @@
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
-import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { publicArticleUrl } from "./article-address";
 export { publicArticleUrl, firstPartyArticle } from "./article-address";
 import { sha256HexSync } from "./markdown-content";
@@ -169,16 +168,8 @@ export function getSnapshotByUrl(
 export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
   if (env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) return null;
   const [obj, facts] = await Promise.all([env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY), rssOnlyOrigins(env.CONTENT_BUCKET)]);
-  if (!obj) {
-    // First rollout only. Restrict the previous serving set to the same
-    // editorial predicate for feeds, personalized results and direct opens.
-    const prior = await (await env.CONTENT_BUCKET.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
-    if (!Array.isArray(prior?.items) || prior.collection_only) return null;
-    const items = prior.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
-      !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode" ||
-      (reviewedArticle(i.canonical_url) && isAcceptedReading(i) && !rssOnlyItem(i, facts))));
-    return { ...prior, items, item_count: items.length, automated: false };
-  }
+  // Without an official edition the product must not fall back to unselected collection metadata.
+  if (!obj) return null;
   const result = await obj.json<DiscoverCatalogSnapshot>();
   if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
   const recent = currentEdition(result);
