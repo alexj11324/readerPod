@@ -102,6 +102,9 @@ def test_live_revision_removal_unavailable_and_private_library(monkeypatch):
         load_current_owner_paywall()
     assert evaluate_extraction_policy(url).decision == "open"
     assert client.get(service_path, **service).status_code == 503
+    ordinary = client.get(f"/v1/library/items/{item.id}/content", **human)
+    assert ordinary.status_code == 200
+    assert ordinary.json()["owner_paywall_decision"] == "unknown"
 
 
 @pytest.mark.parametrize("rev,domains", [(False, []), (0, []), (1, ["held.example", "held.example"]), (1, ["https://held.example"])])
@@ -174,6 +177,39 @@ def test_held_import_recovers_original_item_on_approved_removal(retry_mode, stor
     block = {"locator_id": "blk_v1_0000_1111aaaa", "position": 0, "block_type": "paragraph"}
     article_content_repo.write_article_content(private, blocks=[{**block, "plain_text": private_text}])
 
+    for approved in (None, {"revision": 1, "domains": ["not a domain"]}):
+        change = {"expires_at": timezone.now() - timedelta(seconds=1)} if approved is None else {
+            "expires_at": timezone.now() + timedelta(days=1), "payload_json": approved,
+        }
+        DiscoverRecommendationSnapshot.objects.filter(pk=row.pk).update(**change)
+        unknown = submit(retry_key, extracted)
+        assert unknown.status_code == 200
+        prior = unknown.json()["library_item"]
+        assert prior["import_status"] == "fallback"
+        assert prior["owner_paywall_recovery_pending"] is True
+        assert prior["article"]["owner_paywall_decision"] == "unknown"
+        assert prior["article"]["fallback_reason"] != "owner_paywall_policy"
+        withheld = client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner")
+        assert withheld.status_code == 503
+        assert withheld.json()["code"] == "owner_paywall_removal_unverified"
+        article.refresh_from_db()
+        assert article_content_repo.read_article_content(article, requesting_user_id=owner.id) is None
+        private_content = client.get(
+            f"/v1/library/items/{private_item.id}/content", HTTP_AUTHORIZATION="Bearer hold-owner",
+        )
+        assert private_content.json()["blocks"][0]["plain_text"] == private_text
+    if stored_edition:
+        # Another user may already retain a valid public edition. Its presence
+        # may not satisfy release of this user's known, outstanding owner hold.
+        article_content_repo.write_article_content(article, blocks=[{**block, "plain_text": stored_text}])
+        other_item = LibraryItem.objects.create(user=other, article=article, import_status="ready")
+        withheld = client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner")
+        assert withheld.status_code == 503
+        ordinary = client.get(f"/v1/library/items/{other_item.id}/content", HTTP_AUTHORIZATION="Bearer hold-other")
+        assert ordinary.status_code == 200
+        assert ordinary.json()["owner_paywall_decision"] == "unknown"
+        assert ordinary.json()["blocks"][0]["plain_text"] == stored_text
+
     DiscoverRecommendationSnapshot.objects.filter(pk=row.pk).update(payload_json={"revision": 2, "domains": []})
     stale = submit(retry_key, extracted, revision=1)
     assert stale.status_code == 503
@@ -181,10 +217,10 @@ def test_held_import_recovers_original_item_on_approved_removal(retry_mode, stor
     injected = submit(retry_key, extracted, trusted=False)
     assert injected.status_code == 200
     assert injected.json()["library_item"]["import_status"] == "fallback"
-    assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 404
     if stored_edition:
-        article_content_repo.write_article_content(article, blocks=[{**block, "plain_text": stored_text}])
+        assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 200
     else:
+        assert client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner").status_code == 404
         denied = submit(retry_key, {
             "access_state": "fetch_failed", "fallback_reason": "publisher_restricted", "blocks": [],
         }, revision=2)
@@ -217,12 +253,15 @@ def test_held_import_recovers_original_item_on_approved_removal(retry_mode, stor
     assert released.json()["import_job_id"] == saved["import_job_id"]
     assert released.json()["library_item"]["id"] == item_id
     assert released.json()["library_item"]["import_status"] == "ready"
+    assert released.json()["library_item"]["owner_paywall_recovery_pending"] is False
     assert released.json()["library_item"]["tags"] == ["unchanged-tag"]
     assert released.json()["library_item"]["article"]["access_state"] == "public_full"
+    assert released.json()["library_item"]["article"]["owner_paywall_decision"] == "not_listed"
     content = client.get(content_path, HTTP_AUTHORIZATION="Bearer hold-owner")
     assert content.status_code == 200, content.content
     assert content.json()["blocks"][0]["plain_text"] == (stored_text if stored_edition else ordinary_text)
     assert content.json()["content_version"] == article.content_version
+    assert content.json()["owner_paywall_decision"] == "not_listed"
     private_content = client.get(f"/v1/library/items/{private_item.id}/content", HTTP_AUTHORIZATION="Bearer hold-owner")
     assert private_content.json()["blocks"][0]["plain_text"] == private_text
     assert ImportJob.objects.filter(user_id=owner.id).count() == 1

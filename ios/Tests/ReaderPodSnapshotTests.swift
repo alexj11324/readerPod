@@ -130,6 +130,125 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertEqual(restricted.fallbackReason, "publisher_restricted")
     }
 
+    @MainActor
+    func testPreviouslyHeldEditionNeedsApprovedRemovalAndSameOwnerSavedBodyWithoutOriginRetry() async throws {
+        let oldBlocks = [ContentBlock(
+            locatorID: "old-view-block", position: 0, blockType: "paragraph",
+            plainText: "The text hidden while the owner hold was active."
+        )]
+        let savedBlocks = [ContentBlock(
+            locatorID: "backend-verified-edition", position: 0, blockType: "paragraph",
+            plainText: "The already saved complete edition from the authenticated Library."
+        )]
+        var item = makeSampleLibraryItem(
+            id: "held-saved-item", canonicalURL: "https://author.fixture.example/held",
+            sourceDomain: "author.fixture.example", title: "Held saved edition", authors: [],
+            accessState: .paywallPreview, blocks: oldBlocks
+        )
+        item.importStatus = "ready"
+        item.bodyCompleteness = .full
+        item.fallbackReason = "owner_paywall_policy"
+        item.ownerPaywallConfirmedInSession = true
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), seedItems: [item], apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        func owned(_ decision: String, itemID: String? = nil, status: ImportStatus = .ready) -> LibraryItemDTO {
+            LibraryItemDTO(id: itemID ?? item.id, articleID: item.articleID, state: .queue,
+                importStatus: status, article: ArticleSummaryDTO(
+                    id: item.articleID, sourceType: .web, canonicalURL: item.canonicalURL, sourceDomain: item.sourceDomain,
+                    title: item.title, accessState: .publicFull, ownerPaywallDecision: decision,
+                    contentVersion: item.contentVersion
+                ))
+        }
+        func content(version: Int? = nil, decision: String = "not_listed") -> ArticleContentPayload {
+            ArticleContentPayload(articleID: item.articleID, contentVersion: version ?? item.contentVersion,
+                ownerPaywallDecision: decision, detectedLanguage: "en", blocks: savedBlocks)
+        }
+        let noOriginRetry: @MainActor () async throws -> LibraryItemDTO = {
+            XCTFail("Do not run an import for an unverified or already complete same-owner edition")
+            return owned("not_listed")
+        }
+
+        await store.markExtractionFailed(
+            targetID: item.id, fallbackLocalID: item.id, error: .publisherRestricted, showBanner: false
+        )
+        XCTAssertTrue(try XCTUnwrap(store.item(for: item.id)).needsConfirmedOwnerPaywallRemoval,
+                      "A late publisher refusal is not a current owner decision")
+
+        await store.restorePreviouslyHeldEdition(
+            item, sessionIsCurrent: { true }, loadOwnedItem: { owned("unknown") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { XCTFail("Unknown does not authorize an owned-body read"); return content() }
+        )
+        var pending = try XCTUnwrap(store.item(for: item.id))
+        XCTAssertFalse(pending.hasOwnerPaywallBadge)
+        XCTAssertTrue(pending.needsConfirmedOwnerPaywallRemoval)
+        XCTAssertTrue(pending.suppressesReaderBody)
+        XCTAssertEqual(pending.blocks, oldBlocks, "Suppressing an old edition does not rewrite it")
+
+        await store.restorePreviouslyHeldEdition(
+            pending, sessionIsCurrent: { true }, loadOwnedItem: { owned("not_listed", itemID: "different-item") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { XCTFail("A foreign Library record does not authorize any body read"); return content() }
+        )
+        var sameSession = true
+        await store.restorePreviouslyHeldEdition(
+            pending, sessionIsCurrent: { sameSession },
+            loadOwnedItem: { sameSession = false; return owned("not_listed") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { XCTFail("Changing accounts invalidates an in-flight read"); return content() }
+        )
+
+        await store.restorePreviouslyHeldEdition(
+            pending, sessionIsCurrent: { true }, loadOwnedItem: { owned("not_listed") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { content(version: item.contentVersion + 1) }
+        )
+        await store.restorePreviouslyHeldEdition(
+            pending, sessionIsCurrent: { true }, loadOwnedItem: { owned("not_listed") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { content(decision: "unknown") }
+        )
+        pending = try XCTUnwrap(store.item(for: item.id))
+        XCTAssertTrue(pending.needsConfirmedOwnerPaywallRemoval)
+        XCTAssertTrue(pending.suppressesReaderBody)
+
+        // A legacy v1 cache key can have the same ID/version and block count
+        // while carrying a different (previously held) payload.
+        ArticleDocumentProjectionCache.shared.projectAndCache(
+            payload: ArticleContentPayload(articleID: item.articleID, contentVersion: item.contentVersion,
+                detectedLanguage: "en", blocks: oldBlocks),
+            preferMarkdown: LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+        )
+        var ownedBodyReads = 0
+        await store.restorePreviouslyHeldEdition(
+            pending, sessionIsCurrent: { true }, loadOwnedItem: { owned("not_listed") },
+            retryOwnedImport: noOriginRetry,
+            loadOwnedContent: { ownedBodyReads += 1; return content() }
+        )
+        XCTAssertEqual(ownedBodyReads, 1)
+        let restored = try XCTUnwrap(store.item(for: item.id))
+        XCTAssertEqual(restored.blocks, savedBlocks)
+        XCTAssertEqual(restored.contentVersion, item.contentVersion)
+        XCTAssertTrue(restored.hasVerifiedSavedWebBody)
+        XCTAssertFalse(restored.needsConfirmedOwnerPaywallRemoval)
+        XCTAssertFalse(restored.hasOwnerPaywallBadge)
+
+        let neverHadBody = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), seedItems: [item], apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        var ordinaryRetries = 0
+        await neverHadBody.restorePreviouslyHeldEdition(
+            item, sessionIsCurrent: { true }, loadOwnedItem: { owned("not_listed", status: .fallback) },
+            retryOwnedImport: { ordinaryRetries += 1; return owned("not_listed") },
+            loadOwnedContent: { content() }
+        )
+        XCTAssertEqual(ordinaryRetries, 1, "Only an approved removal permits the existing acquisition path")
+        XCTAssertTrue(try XCTUnwrap(neverHadBody.item(for: item.id)).hasVerifiedSavedWebBody)
+    }
+
     // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
 
     func testPaywallPreviewHandoffSectionSnapshot() throws {

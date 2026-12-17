@@ -635,6 +635,9 @@ public final class ReaderPodAppStore {
         }
         vm.ownerPaywallConfirmedInSession = art.accessState == .paywallPreview
             && art.fallbackReason == "owner_paywall_policy"
+        if dto.ownerPaywallRecoveryPending && !vm.hasOwnerPaywallBadge {
+            vm.markOwnerPaywallRemovalPending()
+        }
         return normalizeAuthors(for: vm)
     }
 
@@ -749,6 +752,17 @@ public final class ReaderPodAppStore {
             for dto in page.items {
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
+                let heldLocally = items.first {
+                    ($0.id == dto.id || $0.articleID == dto.articleID) && $0.needsConfirmedOwnerPaywallRemoval
+                }
+                if heldLocally != nil || dto.ownerPaywallRecoveryPending || dto.article.ownerPaywallDecision == "held" {
+                    var pending = makeViewModel(from: dto, blocks: heldLocally?.blocks ?? [])
+                    if !pending.hasOwnerPaywallBadge {
+                        pending.markOwnerPaywallRemovalPending()
+                    }
+                    hydrated.append(pending)
+                    continue
+                }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
                     let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -1265,6 +1279,7 @@ public final class ReaderPodAppStore {
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
                 do {
                     let importOwner = LiveServicesManager.currentUserID
+                    let importLease = LiveServicesManager.productReadLease
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
                             url: normalizedURL,
@@ -1276,9 +1291,21 @@ public final class ReaderPodAppStore {
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
                     let dto = response.libraryItem
+                    let priorHold = items.contains {
+                        ($0.id == dto.id || $0.articleID == dto.articleID) && $0.needsConfirmedOwnerPaywallRemoval
+                    }
+                    let requiresApprovedRemoval = priorHold || dto.ownerPaywallRecoveryPending
+                        || dto.article.ownerPaywallDecision == "held"
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
-                    let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
-                    guard importOwner == LiveServicesManager.currentUserID else { return }
+                    let content: ArticleContentPayload?
+                    if !requiresApprovedRemoval {
+                        content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    } else {
+                        content = nil
+                    }
+                    guard importOwner == LiveServicesManager.currentUserID,
+                          !requiresApprovedRemoval || (importLease != nil && LiveServicesManager.productReadLease == importLease)
+                    else { return }
                     let backendBlocks: [ContentBlock]
                     if let content, content.articleID == dto.articleID,
                        content.contentVersion == dto.article.contentVersion {
@@ -1300,6 +1327,9 @@ public final class ReaderPodAppStore {
                         blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
                         fallbackSummary: existingItem?.summary ?? newItem.summary
                     )
+                    if requiresApprovedRemoval && backendBlocks.isEmpty && !synced.hasOwnerPaywallBadge {
+                        synced.markOwnerPaywallRemovalPending()
+                    }
                     let hasVerifiedBackendBody = importOwner != nil
                         && synced.sourceType == .web
                         && synced.importStatus == "ready"
@@ -1354,6 +1384,7 @@ public final class ReaderPodAppStore {
                     }
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
+                    if synced.needsConfirmedOwnerPaywallRemoval { return }
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1379,6 +1410,9 @@ public final class ReaderPodAppStore {
                         }
                     }
                 } catch {
+                    if self.items.contains(where: {
+                        ($0.id == localID || $0.canonicalURL == normalizedURL) && $0.needsConfirmedOwnerPaywallRemoval
+                    }) { return }
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
                             url: normalizedURL,
@@ -1919,9 +1953,125 @@ public final class ReaderPodAppStore {
         return normalized.isEmpty ? nil : normalized
     }
 
+    /// A historic hold needs a current approval decision, not a publisher
+    /// response. Prefer authenticated saved bytes over any new extraction.
+    func restorePreviouslyHeldEdition(
+        _ before: LibraryItemViewModel,
+        sessionIsCurrent: @MainActor () -> Bool,
+        loadOwnedItem: @MainActor () async throws -> LibraryItemDTO,
+        retryOwnedImport: @MainActor () async throws -> LibraryItemDTO,
+        loadOwnedContent: @MainActor () async throws -> ArticleContentPayload
+    ) async {
+        func currentIndex() -> Int? {
+            guard sessionIsCurrent(), !Task.isCancelled else { return nil }
+            return items.firstIndex {
+                $0.id == before.id && $0.articleID == before.articleID && $0.contentVersion == before.contentVersion
+                    && $0.canonicalURL == before.canonicalURL && $0.needsConfirmedOwnerPaywallRemoval
+            }
+        }
+
+        func keepPending() {
+            guard let index = currentIndex() else { return }
+            items[index].clearOwnerBadgeAfterIncompleteRecheck()
+            persist(items[index], includeContent: false)
+        }
+
+        func isSameOwnedEdition(_ owned: LibraryItemDTO) -> Bool {
+            owned.id == before.id && owned.articleID == before.articleID
+                && owned.article.id == before.articleID && owned.article.canonicalURL == before.canonicalURL
+                && owned.article.contentVersion == before.contentVersion && owned.article.sourceType == .web
+                && owned.article.accessState != .authorizedFull && owned.savedVia != .authorizedWeb
+        }
+
+        guard currentIndex() != nil else { return }
+        do {
+            var owned = try await loadOwnedItem()
+            guard let index = currentIndex(), isSameOwnedEdition(owned) else {
+                keepPending()
+                return
+            }
+            if owned.article.ownerPaywallDecision == "held", owned.article.accessState == .paywallPreview,
+               owned.article.fallbackReason == "owner_paywall_policy" {
+                items[index].accessState = .paywallPreview
+                items[index].fallbackReason = "owner_paywall_policy"
+                items[index].ownerPaywallConfirmedInSession = true
+                persist(items[index], includeContent: false)
+                return
+            }
+            guard owned.article.ownerPaywallDecision == "not_listed" else {
+                keepPending()
+                return
+            }
+            if owned.importStatus != .ready {
+                // The existing Library importer applies the current approval
+                // atomically with the original job. A raw /extract response
+                // cannot authorize replacing a previously held saved item.
+                owned = try await retryOwnedImport()
+            }
+            guard currentIndex() != nil, isSameOwnedEdition(owned), owned.importStatus == .ready,
+                  owned.article.ownerPaywallDecision == "not_listed", owned.article.accessState == .publicFull else {
+                keepPending()
+                return
+            }
+            let content = try await loadOwnedContent()
+            guard let index = currentIndex(), content.articleID == before.articleID,
+                  content.contentVersion == before.contentVersion, content.ownerPaywallDecision == "not_listed" else {
+                keepPending()
+                return
+            }
+            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            // A cached projection with the same ID/version is not the
+            // authenticated payload (legacy cache keys can match by count).
+            let projected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            var restored = items[index]
+            restored.accessState = .publicFull
+            restored.fallbackReason = nil
+            restored.ownerPaywallConfirmedInSession = false
+            restored.importStatus = "ready"
+            restored.blocks = projected.blocks
+            restored.bodyCompleteness = .full
+            guard restored.hasVerifiedSavedWebBody else {
+                keepPending()
+                return
+            }
+            items[index] = restored
+            ArticleDocumentProjectionCache.shared.cacheExtracted(
+                articleID: restored.articleID, contentVersion: restored.contentVersion,
+                blocks: projected.blocks, markdownBody: content.markdownBody, contentSha256: content.contentSha256,
+                tables: projected.tablesByLocator, codeLanguages: projected.codeLanguageByLocator,
+                locatorAliases: projected.locatorAliases
+            )
+            persistArticleDocumentIfMarkdown(content)
+            persist(restored, includeContent: true)
+        } catch {
+            keepPending()
+        }
+    }
+
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
+            return
+        }
+        if item.needsConfirmedOwnerPaywallRemoval {
+            guard !isOfflineMode, let apiClient, let lease = LiveServicesManager.productReadLease else {
+                if let index = items.firstIndex(where: { $0.id == itemID }) {
+                    items[index].clearOwnerBadgeAfterIncompleteRecheck()
+                    persist(items[index], includeContent: false)
+                }
+                return
+            }
+            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            await restorePreviouslyHeldEdition(
+                item, sessionIsCurrent: { LiveServicesManager.productReadLease == lease },
+                loadOwnedItem: { try await apiClient.getLibraryItem(itemID: itemID) },
+                retryOwnedImport: {
+                    try await apiClient.importContentUrl(
+                        ImportContentRequest(url: item.canonicalURL, savedVia: .manual, tags: [], note: "")
+                    ).libraryItem
+                },
+                loadOwnedContent: { try await apiClient.getArticleContent(itemID: itemID, preferMarkdown: preferMarkdown) }
+            )
             return
         }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
@@ -2030,10 +2180,7 @@ public final class ReaderPodAppStore {
             hasSubstantialContent: hasSubstantialContent
         )
         // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
-        // An owner's hold is a live decision, not a permanent property of this
-        // local item. Reopening online verifies it even within the same session.
-        let recheckOwnerPolicy = refreshedItemForCheck.hasOwnerPaywallBadge && !isOfflineMode
-        let needsExtraction = !hasCompletedTranscript && (recheckOwnerPolicy || (!isReadyPaywallHandoff && (
+        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || isLegacyPaywallNeedingHeal
                 || isLegacyXScrape
@@ -2043,7 +2190,7 @@ public final class ReaderPodAppStore {
                 || isVideoArticleMissingVideoBlock
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
-        )))
+        )
         if needsExtraction,
            let targetURL = isLegacyPaywallNeedingHeal
             ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL))
@@ -2183,11 +2330,13 @@ public final class ReaderPodAppStore {
                   $0.id == initial.id && $0.articleID == initial.articleID && $0.contentVersion == initial.contentVersion
               }) else { return }
         var updated = items[idx]
-        if updated.hasOwnerPaywallBadge {
-            // A failed recheck provides no current owner decision.
+        if updated.needsConfirmedOwnerPaywallRemoval {
+            // A late raw extraction failure cannot revoke historical hold
+            // provenance or answer for the authenticated Library edition.
             updated.clearOwnerBadgeAfterIncompleteRecheck()
             items[idx] = updated
             persist(updated, includeContent: false)
+            return
         }
         if case .publisherRestricted = error, updated.sourceType == .web {
             updated.recordVerifiedPublisherRestriction()
@@ -2238,6 +2387,12 @@ public final class ReaderPodAppStore {
             return
         }
         var updated = items[idx]
+        if updated.needsConfirmedOwnerPaywallRemoval
+            && (extracted.accessState != .paywallPreview || extracted.fallbackReason != "owner_paywall_policy") {
+            // Raw extraction can race a Library refresh, but cannot lift its
+            // historical hold. Only the exact signed Library readback may.
+            return
+        }
         let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
@@ -2373,13 +2528,6 @@ public final class ReaderPodAppStore {
             updated.fallbackReason = extracted.fallbackReason
             updated.ownerPaywallConfirmedInSession = true
             updated.importStatus = "fallback"
-            items[idx] = updated
-            persist(updated, includeContent: false)
-            return
-        }
-        let hadOwnerBadge = updated.hasOwnerPaywallBadge
-        if hadOwnerBadge && extracted.accessState == .partialExtraction {
-            updated.clearOwnerBadgeAfterIncompleteRecheck()
             items[idx] = updated
             persist(updated, includeContent: false)
             return

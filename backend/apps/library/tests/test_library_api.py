@@ -1481,9 +1481,11 @@ def test_saved_article_projects_policy_without_inventing_origin_restriction(
     url, state, reason, expected_state, expected_reason, monkeypatch,
 ):
     from apps.discovery import metadata_policy
-    from apps.library.api import _serialize_article
+    from apps.discovery.owner_paywall_snapshot import OwnerPaywallSnapshot
+    from apps.library import api as library_api
 
     monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
+    monkeypatch.setattr(library_api, "current_owner_paywall", lambda: OwnerPaywallSnapshot(1, frozenset({"ft.com"})))
 
     article = CanonicalArticle(
         canonical_url=url,
@@ -1494,8 +1496,9 @@ def test_saved_article_projects_policy_without_inventing_origin_restriction(
         content_json={"blocks": [{"plain_text": "Previously stored bytes."}]},
     )
 
-    result = _serialize_article(article)
+    result = library_api._serialize_article(article)
 
     assert (result.access_state, result.fallback_reason) == (expected_state, expected_reason)
+    assert result.owner_paywall_decision == ("held" if expected_reason == "owner_paywall_policy" else "not_listed")
     assert (article.access_state, article.fallback_reason) == (state, reason)
     assert article.content_json == {"blocks": [{"plain_text": "Previously stored bytes."}]}

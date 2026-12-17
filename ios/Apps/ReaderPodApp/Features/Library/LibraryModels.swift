@@ -208,6 +208,10 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         ownerPaywallConfirmedInSession && accessState == .paywallPreview && fallbackReason == "owner_paywall_policy"
     }
 
+    var needsConfirmedOwnerPaywallRemoval: Bool {
+        sourceType == .web && (fallbackReason == "owner_paywall_policy" || fallbackReason == "owner_paywall_removal_unverified")
+    }
+
     var readerPresentationAccess: AccessState {
         accessState == .paywallPreview && !hasOwnerPaywallBadge ? .fetchFailed : accessState
     }
@@ -225,7 +229,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         if accessState == .paywallPreview { return true }
         return sourceType == .web && accessState == .fetchFailed &&
             (fallbackReason == "publisher_restricted" || fallbackReason == "article_identity_conflict" ||
-             fallbackReason == "article_public_access_unverified")
+             fallbackReason == "article_public_access_unverified" || fallbackReason == "owner_paywall_removal_unverified")
     }
 
     mutating func recordVerifiedPublisherRestriction() {
@@ -236,9 +240,14 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     }
 
     mutating func clearOwnerBadgeAfterIncompleteRecheck() {
-        guard hasOwnerPaywallBadge else { return }
+        guard needsConfirmedOwnerPaywallRemoval else { return }
+        markOwnerPaywallRemovalPending()
+    }
+
+    mutating func markOwnerPaywallRemovalPending() {
+        guard sourceType == .web else { return }
         accessState = .fetchFailed
-        fallbackReason = "article_public_access_unverified"
+        fallbackReason = "owner_paywall_removal_unverified"
         ownerPaywallConfirmedInSession = false
         importStatus = "failed"
     }
