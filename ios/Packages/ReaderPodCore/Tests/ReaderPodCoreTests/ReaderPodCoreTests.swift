@@ -395,22 +395,19 @@ struct ReaderPodCoreTests {
         #expect(try db.fetchPendingImports().first?.idempotencyKey == legacy.idempotencyKey)
     }
 
-    @Test("A Share receipt is immediately visible only to its exact live lease")
+    @Test("Queue shares require a same-session receipt without replacing ordinary row state")
     func currentShareQueueReceiptOnly() {
-        struct Row { let id: String }
-        var queue = SessionBoundShareQueue<String, Row>(id: \.id)
-        let baseline = [Row(id: "normal")]
-        #expect(!queue.record(Row(id: "stale"), for: "alice-session-1", current: nil))
-        #expect(queue.record(Row(id: "alice"), for: "alice-session-1", current: "alice-session-1"))
-        #expect(queue.queue(from: baseline, current: "alice-session-1").map(\.id) == ["alice", "normal"])
-        #expect(queue.row(for: "alice", current: "alice-session-1")?.id == "alice")
-        #expect(queue.row(for: "alice", current: "bob-session-1") == nil)
-        #expect(queue.queue(from: baseline + [Row(id: "alice")], current: nil).map(\.id) == ["normal"])
-        queue.discardUnlessCurrent("bob-session-1")
-        #expect(!queue.record(Row(id: "stale"), for: "alice-session-1", current: "bob-session-1"))
-        #expect(queue.record(Row(id: "bob"), for: "bob-session-1", current: "bob-session-1"))
-        #expect(queue.queue(from: baseline, current: "bob-session-1").map(\.id) == ["bob", "normal"])
-        #expect(queue.row(for: "alice", current: "alice-session-2") == nil)
+        var ownership = ShareQueueOwnership<String>()
+        #expect(!ownership.confirm("stale", for: "alice-1", current: nil))
+        #expect(ownership.confirm("alice", for: "alice-1", current: "alice-1"))
+        #expect(ownership.allows("alice", current: "alice-1"))
+        #expect(!ownership.allows("alice", current: "bob-1"))
+        #expect(!ownership.allows("alice", current: nil))
+        #expect(!ownership.allows("alice", current: "alice-2"))
+        #expect(ownership.confirm("alice", for: "alice-2", current: "alice-2"))
+        #expect(ownership.allows("alice", current: "alice-2"))
+        #expect(!ownership.confirm("alice", for: "alice-1", current: "alice-2"))
+        #expect(ownership.allows("ordinary", current: "bob-1"))
     }
 
     // MARK: - ReaderPodAPIClient Contract Compliance

@@ -260,15 +260,20 @@ public enum LiveServicesManager {
         return result
     }
 
-    // Share handoff has no unowned offline queue or local-success path.
-    static func submitSharedLink(_ payload: ImportContentRequest, expectedLease: ProductReadLease) async throws -> (LibraryItemDTO, ArticleContentPayload?) {
+    static func productLibraryClient(expectedLease: ProductReadLease) async throws -> ReaderPodAPIClient {
+
         guard productReadLease == expectedLease,
               let token = try await preparedProductToken(),
               hasProductAdmission(expectedLease), !Task.isCancelled else {
             throw URLError(.userAuthenticationRequired)
         }
-        let client = ReaderPodAPIClient(baseURL: apiBaseURL,
+        return ReaderPodAPIClient(baseURL: apiBaseURL,
             tokenProvider: StaticAuthTokenProvider(token: token), transport: ReaderPodURLSessions.api)
+    }
+
+    // Share handoff has no unowned offline queue or local-success path.
+    static func submitSharedLink(_ payload: ImportContentRequest, expectedLease: ProductReadLease) async throws -> (LibraryItemDTO, ArticleContentPayload?) {
+        let client = try await productLibraryClient(expectedLease: expectedLease)
         let receipt = try await client.importContentUrl(payload, idempotencyKey: "ios-share-\(UUID().uuidString)")
         let row = receipt.libraryItem
         guard hasProductAdmission(expectedLease), !Task.isCancelled,

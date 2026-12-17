@@ -206,42 +206,23 @@ public actor OfflineImportSyncEngine {
     }
 }
 
-// A just-confirmed Share must not enter the unpartitioned local replica.
-public struct SessionBoundShareQueue<Lease: Equatable, Row> {
-    private var lease: Lease?
-    private var rows: [Row] = []
-    private let id: KeyPath<Row, String>
-    private var offeredIDs: Set<String> = []
+// Tracks authorisation, not a second Queue. A new same-owner session must
+// receive a fresh signed row, rather than inherit a previous receipt.
+public struct ShareQueueOwnership<Lease: Equatable> {
+    private var confirmed: [String: Lease] = [:]
 
-    public init(id: KeyPath<Row, String>) { self.id = id }
+    public init() {}
 
-    public mutating func record(_ row: Row, for expected: Lease, current: Lease?) -> Bool {
-        guard current == expected else { return false }
-        discardUnlessCurrent(current)
-        lease = expected
-        let key = row[keyPath: id]
-        offeredIDs.insert(key)
-        rows.removeAll { $0[keyPath: id] == key }
-        rows.insert(row, at: 0)
+    public mutating func confirm(_ id: String, for expected: Lease, current: Lease?) -> Bool {
+        guard expected == current else { return false }
+        confirmed[id] = expected
         return true
     }
 
-    public mutating func discardUnlessCurrent(_ current: Lease?) {
-        guard lease != current else { return }
-        rows.removeAll()
-        lease = nil
-    }
+    public func isScoped(_ id: String) -> Bool { confirmed[id] != nil }
 
-    public func isShareReceipt(_ key: String) -> Bool { offeredIDs.contains(key) }
-
-    public func row(for key: String, current: Lease?) -> Row? {
-        guard lease != nil, lease == current else { return nil }
-        return rows.first { $0[keyPath: id] == key }
-    }
-
-    public func queue(from baseline: [Row], current: Lease?) -> [Row] {
-        let ordinary = baseline.filter { !offeredIDs.contains($0[keyPath: id]) }
-        guard lease != nil, lease == current else { return ordinary }
-        return rows + ordinary
+    public func allows(_ id: String, current: Lease?) -> Bool {
+        guard let expected = confirmed[id] else { return true }
+        return current == expected
     }
 }

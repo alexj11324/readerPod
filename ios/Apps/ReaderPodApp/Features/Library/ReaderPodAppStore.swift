@@ -426,8 +426,8 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
-        if let id = selectedArticleID, confirmedShares.isShareReceipt(id) { selectedArticleID = nil }
-        confirmedShares.discardUnlessCurrent(nil)
+        if let id = selectedArticleID, signedShareRows.isScoped(id) { selectedArticleID = nil }
+        items.removeAll { signedShareRows.isScoped($0.id) }
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
@@ -631,29 +631,51 @@ public final class ReaderPodAppStore {
 
     public func refreshFromCloud() async {
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard apiClient != nil, let lease = LiveServicesManager.productReadLease else { return }
+        let shareGeneration = shareMutationGeneration
         do {
+            let apiClient = try await LiveServicesManager.productLibraryClient(expectedLease: lease)
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            guard !page.items.isEmpty else { return }
+            guard LiveServicesManager.hasProductAdmission(lease), !page.items.isEmpty else { return }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
+                guard LiveServicesManager.hasProductAdmission(lease) else { return }
+                let isShare = dto.savedVia == .shareExtension || signedShareRows.isScoped(dto.id)
                 var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                        payload: content,
-                        preferMarkdown: preferMarkdown
-                    )
-                    blocks = projected.blocks
-                    persistArticleDocumentIfMarkdown(content)
+                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown && !isShare) {
+                    guard LiveServicesManager.hasProductAdmission(lease) else { return }
+                    if isShare {
+                        if content.articleID == dto.articleID && content.contentVersion == dto.article.contentVersion {
+                            blocks = content.blocks
+                        }
+                    } else {
+                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                            payload: content,
+                            preferMarkdown: preferMarkdown
+                        )
+                        blocks = projected.blocks
+                        persistArticleDocumentIfMarkdown(content)
+                    }
                 }
-                let vm = makeViewModel(from: dto, blocks: blocks)
+                var vm = makeViewModel(from: dto, blocks: blocks)
+                vm.savedVia = dto.savedVia
+                vm.contentVersion = dto.article.contentVersion
                 hydrated.append(vm)
             }
+            guard LiveServicesManager.hasProductAdmission(lease) else { return }
             if !hydrated.isEmpty {
                 var merged = items
                 for remote in hydrated {
                     if Self.isPoisonedGmailLoginItem(remote) {
+                        continue
+                    }
+                    if remote.savedVia == .shareExtension || signedShareRows.isScoped(remote.id) {
+                        guard shareMutationGeneration == shareGeneration,
+                              signedShareRows.confirm(remote.id, for: lease, current: LiveServicesManager.productReadLease)
+                        else { continue }
+                        merged.removeAll { $0.id == remote.id }
+                        merged.append(remote)
                         continue
                     }
                     let remoteURL = remote.canonicalURL.lowercased()
@@ -886,28 +908,61 @@ public final class ReaderPodAppStore {
         return report
     }
 
-    private var confirmedShares = SessionBoundShareQueue<LiveServicesManager.ProductReadLease, LibraryItemViewModel>(id: \.id)
+    private var signedShareRows = ShareQueueOwnership<LiveServicesManager.ProductReadLease>()
+    private var shareMutationGeneration: UInt64 = 0
 
     internal func showConfirmedShare(
         _ dto: LibraryItemDTO, content: ArticleContentPayload?, expectedLease: LiveServicesManager.ProductReadLease
     ) -> Bool {
-        guard LiveServicesManager.hasProductAdmission(expectedLease) else { return false }
-        let blocks = content?.blocks ?? []
-        var row = makeViewModel(from: dto, blocks: blocks)
+        guard LiveServicesManager.hasProductAdmission(expectedLease),
+              signedShareRows.confirm(dto.id, for: expectedLease, current: LiveServicesManager.productReadLease)
+        else { return false }
+        shareMutationGeneration &+= 1
+        var row = makeViewModel(from: dto, blocks: content?.blocks ?? [])
         row.savedVia = dto.savedVia
-        if let content {
-            row.contentVersion = content.contentVersion
-        }
-        return confirmedShares.record(row, for: expectedLease, current: LiveServicesManager.productReadLease)
+        if let content { row.contentVersion = content.contentVersion }
+        items.removeAll { $0.id == row.id }
+        items.insert(row, at: 0)
+        return true
     }
 
     internal func reconcileConfirmedShares() {
-        let current = LiveServicesManager.productReadLease
-        if let id = selectedArticleID, confirmedShares.isShareReceipt(id),
-           confirmedShares.row(for: id, current: current) == nil {
+        let lease = LiveServicesManager.productReadLease
+        if let id = selectedArticleID, !signedShareRows.allows(id, current: lease) {
             selectedArticleID = nil
         }
-        confirmedShares.discardUnlessCurrent(current)
+        items.removeAll { !signedShareRows.allows($0.id, current: lease) }
+    }
+
+    private func updateSignedShare(_ id: String, patch: UpdateLibraryItemPatch?, delete: Bool = false) {
+        guard let lease = LiveServicesManager.productReadLease,
+              signedShareRows.allows(id, current: lease) else { return }
+        shareMutationGeneration &+= 1
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.shareMutationGeneration &+= 1 }
+            do {
+                let client = try await LiveServicesManager.productLibraryClient(expectedLease: lease)
+                if delete {
+                    try await client.deleteLibraryItem(itemID: id)
+                    guard LiveServicesManager.hasProductAdmission(lease) else { return }
+                    self.items.removeAll { $0.id == id }
+                    if self.selectedArticleID == id { self.selectedArticleID = nil }
+                } else if let patch {
+                    let row = try await client.updateLibraryItem(itemID: id, patch: patch)
+                    guard row.id == id, let original = self.item(for: id),
+                          LiveServicesManager.hasProductAdmission(lease) else { return }
+                    var updated = self.makeViewModel(from: row, blocks: original.blocks)
+                    updated.savedVia = row.savedVia
+                    updated.contentVersion = row.article.contentVersion
+                    if updated.contentVersion != original.contentVersion { updated.blocks = [] }
+                    if let i = self.items.firstIndex(where: { $0.id == id }) { self.items[i] = updated }
+                }
+            } catch {
+                guard LiveServicesManager.productReadLease == lease else { return }
+                self.bannerMessage = "Couldn’t update the saved link."
+            }
+        }
     }
 
     // MARK: - Filtered Queries
@@ -921,8 +976,9 @@ public final class ReaderPodAppStore {
         filter: LibraryFilterCriteria,
         sort: LibrarySortOption = .manual
     ) -> [LibraryItemViewModel] {
-        let matching = confirmedShares.queue(from: items, current: LiveServicesManager.productReadLease).filter { item in
-            guard item.state == state else { return false }
+        let lease = LiveServicesManager.productReadLease
+        let matching = items.filter { item in
+            guard signedShareRows.allows(item.id, current: lease), item.state == state else { return false }
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let category = filter.contentCategory, !category.matches(item) { return false }
             if let maxMinutes = filter.maxMinutes, item.estimatedMinutes > maxMinutes { return false }
@@ -1003,9 +1059,7 @@ public final class ReaderPodAppStore {
 
     public func item(for id: String?) -> LibraryItemViewModel? {
         guard let id else { return nil }
-        if confirmedShares.isShareReceipt(id) {
-            return confirmedShares.row(for: id, current: LiveServicesManager.productReadLease)
-        }
+        guard signedShareRows.allows(id, current: LiveServicesManager.productReadLease) else { return nil }
         return items.first(where: { $0.id == id })
     }
 
@@ -1348,6 +1402,11 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
+            // Server-confirmed private item IDs are not interchangeable with local URL aliases.
+            if signedShareRows.isScoped(candidate.id) {
+                kept.append(candidate)
+                continue
+            }
             let urlKey = normalizeURLKey(candidate.canonicalURL)
             let titleKey = normalizeTitleKey(
                 candidate.title,
@@ -2362,6 +2421,7 @@ public final class ReaderPodAppStore {
     // MARK: - Single-Item Triage & Reader Progress
 
     public func moveItem(_ id: String, to newState: LibraryState) {
+        if signedShareRows.isScoped(id) { updateSignedShare(id, patch: .init(state: newState)); return }
         recordUndo(actionLabel: "Moved to \(newState.rawValue.capitalized)")
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = newState
@@ -2379,18 +2439,27 @@ public final class ReaderPodAppStore {
     }
 
     public func togglePin(_ id: String) {
+        if signedShareRows.isScoped(id) {
+            if let row = item(for: id) { updateSignedShare(id, patch: .init(isPinned: !row.isPinned)) }
+            return
+        }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isPinned.toggle()
         _ = try? libraryStore?.setPinned(itemID: id, isPinned: items[index].isPinned)
     }
 
     public func toggleFavorite(_ id: String) {
+        if signedShareRows.isScoped(id) {
+            if let row = item(for: id) { updateSignedShare(id, patch: .init(isFavorite: !row.isFavorite)) }
+            return
+        }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isFavorite.toggle()
         _ = try? libraryStore?.setFavorite(itemID: id, isFavorite: items[index].isFavorite)
     }
 
     public func deleteItem(_ id: String) {
+        if signedShareRows.isScoped(id) { updateSignedShare(id, patch: nil, delete: true); return }
         recordUndo(actionLabel: "Deleted item")
         let removedArticleID = items.first(where: { $0.id == id })?.articleID
         items.removeAll { $0.id == id }
@@ -2495,6 +2564,10 @@ public final class ReaderPodAppStore {
 
     public func bulkArchive(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed { updateSignedShare(id, patch: .init(state: .archive)) }
+        let ids = ids.subtracting(signed)
+        guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Archived \(label)")
         for idx in items.indices where ids.contains(items[idx].id) {
@@ -2504,6 +2577,10 @@ public final class ReaderPodAppStore {
     }
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let signed = ids.filter { signedShareRows.isScoped($0) }
+        for id in signed { updateSignedShare(id, patch: .init(state: .queue)) }
+        let ids = ids.subtracting(signed)
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Queued \(label)")
@@ -3160,11 +3237,13 @@ public final class ReaderPodAppStore {
     public func reloadFromDatabase() {
         guard let store = libraryStore,
               let persisted = try? store.fetchItems(sort: .manual) else { return }
-        self.items = persisted.map { record in
+        let currentLease = LiveServicesManager.productReadLease
+        let signed = items.filter { signedShareRows.isScoped($0.id) && signedShareRows.allows($0.id, current: currentLease) }
+        self.items = persisted.filter { $0.savedVia != SavedVia.shareExtension.rawValue && !signedShareRows.isScoped($0.id) }.map { record in
             let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
-        }
+        } + signed
         normalizePersistedAuthors()
     }
 
@@ -3278,7 +3357,7 @@ public final class ReaderPodAppStore {
     }
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
-        guard !confirmedShares.isShareReceipt(item.id), let store = libraryStore else { return }
+        guard !signedShareRows.isScoped(item.id), let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }
