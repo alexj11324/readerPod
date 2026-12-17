@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from django.db.models import Case, CharField, F, Q, QuerySet, When, Window
+from django.db.models import Case, CharField, Exists, F, OuterRef, Q, QuerySet, When, Window
 from django.db.models.functions import Lower, RowNumber, Substr
 from django.utils import timezone
 from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
 from apps.discovery import metadata_policy
-from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.models import (
+    ArticleDecision,
+    AuthorArticle,
+    AuthorIdentity,
+    AuthorProfile,
+    CatalogItem,
+    DiscoverySource,
+)
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
     SUBSTACK_RSS_LAYER,
-    editorial_candidates,
     is_substack_host,
     normalize_domain,
     substack_archive_domains,
@@ -102,20 +110,68 @@ class ReadingCandidatePage(Schema):
     scanned: int
 
 
+def _domain_suffixes(domains: Iterable[str]) -> set[str]:
+    """Return every domain and parent domain suffix that could match an exclusion rule."""
+    suffixes: set[str] = set()
+    for domain in domains:
+        candidate = domain
+        while candidate:
+            if candidate in suffixes:
+                break
+            suffixes.add(candidate)
+            dot = candidate.find(".")
+            if dot < 0:
+                break
+            candidate = candidate[dot + 1 :]
+    return suffixes
+
+
+def _is_excluded_domain(domain: str, excluded: set[str]) -> bool:
+    """Check exact or parent-domain membership in O(domain labels) instead of O(len(excluded))."""
+    if not excluded:
+        return False
+    candidate = domain
+    while candidate:
+        if candidate in excluded:
+            return True
+        dot = candidate.find(".")
+        if dot < 0:
+            return False
+        candidate = candidate[dot + 1 :]
+    return False
+
+
 def _rolling_publications(domains: set[str]) -> set[str]:
     """Resolve custom RSS-only publications in bulk, including legacy archive ledgers."""
-    hosts = domains | {f"www.{domain}" for domain in domains}
-    identities = AuthorIdentity.objects.filter(platform="substack").values_list(
-        "domain", "feed_url"
+    suffixes = _domain_suffixes(domains)
+    if not suffixes:
+        return set()
+    hosts = suffixes | {f"www.{domain}" for domain in suffixes}
+    # Bound Substack identity checks to candidate domain suffixes plus non-hosted /feed aliases,
+    # avoiding unbounded full-table scans of unrelated *.substack.com rows on every verify POST.
+    identities = (
+        AuthorIdentity.objects.filter(platform="substack")
+        .annotate(_domain_lower=Lower("domain"))
+        .filter(
+            Q(_domain_lower__in=hosts)
+            | (
+                Q(feed_url__icontains="/feed")
+                & ~Q(feed_url__icontains=".substack.com/")
+                & ~Q(feed_url__icontains="//substack.com/")
+            )
+        )
+        .values_list("domain", "feed_url")
     )
-    found = substack_identity_domains(identities)
+    found = substack_identity_domains(identities) & suffixes
     # A work can also have a bibliography source under a separate provenance UUID.
     feeds = DiscoverySource.objects.filter(
         Q(source_category=DiscoverySource.SourceCategory.SUBSTACK)
         | Q(source_kind=DiscoverySource.SourceKind.SUBSTACK_CURATED),
         site_domain__in=hosts,
     )
-    found.update(normalize_domain(d) for d in feeds.values_list("site_domain", flat=True))
+    found.update(
+        d for d in (normalize_domain(raw) for raw in feeds.values_list("site_domain", flat=True)) if d in suffixes
+    )
     # A personal primary site may hold the old archive cursor for an alias.
     # Both the primary and identity domain lookups use registry indexes.
     alias_owners = AuthorIdentity.objects.filter(domain__in=hosts).values("author_id")
@@ -124,7 +180,7 @@ def _rolling_publications(domains: set[str]) -> set[str]:
         .exclude(next_archive_urls=[])
         .values_list("next_archive_urls", flat=True)
     ):
-        found.update(substack_archive_domains(urls))
+        found.update(substack_archive_domains(urls) & suffixes)
     return found
 
 
@@ -133,19 +189,47 @@ def reading_text(title: str, summary: str) -> tuple[str, str]:
     return title.strip()[:500], summary[:420]
 
 
-def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
+def _candidate(
+    row: dict,
+    excluded: set[str],
+    *,
+    domain_cache: dict[str, str] | None = None,
+    substack_cache: dict[str, bool] | None = None,
+) -> ReadingCandidate | None:
     url = row["canonical_url"]
     domain = public_host(url)
+    if not domain:
+        return None
     # Source names may be publisher aliases or author registry labels. The active
     # provenance UUID and the catalog, source and article hosts must all agree.
-    if not domain or any(
-        domain != publisher_domain(row[key])
-        for key in ("source_domain", "source__site_domain", "article__source_domain")
+    for key in ("source_domain", "source__site_domain", "article__source_domain"):
+        raw_domain = row[key]
+        if domain_cache is not None:
+            resolved = domain_cache.get(raw_domain)
+            if resolved is None:
+                resolved = publisher_domain(raw_domain)
+                domain_cache[raw_domain] = resolved
+        else:
+            resolved = publisher_domain(raw_domain)
+        if domain != resolved:
+            return None
+    feed_url = row["source__feed_url"]
+    if substack_cache is not None:
+        feed_is_substack = substack_cache.get(feed_url)
+        if feed_is_substack is None:
+            feed_is_substack = is_substack_host(feed_url)
+            substack_cache[feed_url] = feed_is_substack
+    else:
+        feed_is_substack = is_substack_host(feed_url)
+    if feed_is_substack or is_substack_host(domain):
+        return None
+    try:
+        feed_host = (urlsplit(feed_url or "").hostname or "").lower().removesuffix(".")
+    except ValueError:
+        feed_host = ""
+    if _is_excluded_domain(domain, excluded) or (
+        feed_host and _is_excluded_domain(feed_host, excluded)
     ):
-        return None
-    if is_substack_host(row["source__feed_url"]) or is_substack_host(domain):
-        return None
-    if any(domain == d or domain.endswith("." + d) for d in excluded):
         return None
     title, summary = reading_text(row["title"], row["summary"])
     if not title:
@@ -156,7 +240,7 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
         author = author.get("name", "")
     topics = row["topics"] if isinstance(row["topics"], list) else []
     cover = row["cover_image_url"]
-    return ReadingCandidate(
+    return ReadingCandidate.model_construct(
         id=row["id"],
         canonical_url=url,
         title=title,
@@ -176,47 +260,68 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
 
 
 def _public_reading_rows(
-    payload: _PublicReadingWindow, now: datetime, *, metadata: bool = False
+    payload: _PublicReadingWindow,
+    now: datetime,
+    *,
+    metadata: bool = False,
+    full_reading: bool = False,
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
     excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
     if not metadata:
         # Existing body gates and the mixed-version Worker remain fail closed.
         excluded |= KNOWN_PAYWALLED_DOMAINS
+    manual = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk"), manually_overridden=True)
+    substack_rss = AuthorArticle.objects.filter(
+        catalog_item_id=OuterRef("pk"), acquisition_layer=SUBSTACK_RSS_LAYER
+    )
+    rights_states = [
+        CatalogItem.RightsState.METADATA_ONLY,
+        CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+    ]
+    access_states = [
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.METADATA_ONLY,
+    ]
+    if not full_reading:
+        rights_states.append(CatalogItem.RightsState.PARTIAL_PREVIEW)
+        access_states.append(CanonicalArticle.AccessState.PAYWALL_PREVIEW)
     # Filter common blocked hosts in SQL, then check subdomains and stored host
     # provenance on each bounded page. Never project any article body or user data.
     rows = (
-        editorial_candidates()
-        .filter(
+        CatalogItem.objects.filter(
+            ~Exists(manual),
+            ~Exists(substack_rss),
             content_kind=CatalogItem.ContentKind.ARTICLE,
             triage_action=CatalogItem.TriageAction.PASS,
+            is_dead_link=False,
+            is_suppressed=False,
+            canonical_duplicate_of__isnull=True,
+            rights_state__in=rights_states,
             source__is_active=True,
             source__is_withdrawn=False,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__access_state__in=access_states,
             article__source_type=CanonicalArticle.SourceType.WEB,
             article__owner_user__isnull=True,
             article__canonical_url=F("canonical_url"),
             article__url_hash=F("url_hash"),
         )
         .exclude(published_at__gt=now)
-        .exclude(author_articles__acquisition_layer=SUBSTACK_RSS_LAYER)
         .exclude(source__source_category=DiscoverySource.SourceCategory.SUBSTACK)
         .exclude(source__source_kind=DiscoverySource.SourceKind.SUBSTACK_CURATED)
         .exclude(source_domain__in=excluded | {f"www.{domain}" for domain in excluded})
         .exclude(Q(source_domain="substack.com") | Q(source_domain__endswith=".substack.com"))
         .filter(Q(quality_score__isnull=True) | Q(quality_score__range=(0.0, 1.0)))
     )
-    return rows, excluded
+    return metadata_policy.exclude_owner_paywall_domains(rows), excluded
 
 
 def _full_reading_rows(
     window: _PublicReadingWindow, now: datetime, *, metadata: bool = False,
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """Keep lawful previews in the metadata catalog, never as full-read verification."""
-    rows, excluded = _public_reading_rows(window, now, metadata=metadata)
-    return rows.exclude(
-        Q(rights_state=CatalogItem.RightsState.PARTIAL_PREVIEW)
-        | Q(article__access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
-    ), excluded
+    return _public_reading_rows(window, now, metadata=metadata, full_reading=True)
 
 
 def _inventory_through(value: datetime, now: datetime) -> datetime:
@@ -426,8 +531,14 @@ def _public_page(
         excluded.update(
             _rolling_publications({normalize_domain(row["source_domain"]) for row in page})
         )
-    return ReadingCandidatePage(
-        items=[item for row in page if (item := _candidate(row, excluded))],
+    domain_cache: dict[str, str] = {}
+    substack_cache: dict[str, bool] = {}
+    return ReadingCandidatePage.model_construct(
+        items=[
+            item
+            for row in page
+            if (item := _candidate(row, excluded, domain_cache=domain_cache, substack_cache=substack_cache))
+        ],
         next_cursor=next_cursor,
         scanned=len(page),
     )

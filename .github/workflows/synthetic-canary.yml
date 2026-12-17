@@ -1,4 +1,4 @@
-name: Synthetic Canary (L3 Live Extraction & Author Gate)
+name: Synthetic Canary (Live Health & Sign-In Boundary)
 
 on:
   schedule:
@@ -18,9 +18,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - name: Run L3 Synthetic Canary Gate
+      - name: Check public health and protected product routes
         env:
-          EDGE_BASE_URL: https://readerpod-edge-gateway.orvilo-preview.workers.dev
-          CANARY_TIMEOUT_SECONDS: "20"
-        run: bash scripts/synthetic-canary.sh
+          EDGE_BASE_URL: https://getreaderpod.app
+        run: |
+          set -euo pipefail
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          status="$(curl -sS --max-time 20 -o "$response" -w '%{http_code}' "$EDGE_BASE_URL/health")"
+          [[ "$status" == 200 ]]
+          jq -e '.status == "ok" and .gateway == "cloudflare-worker"' "$response" >/dev/null
+
+          expect_sign_in() {
+            local method="$1" path="$2" code
+            shift 2
+            code="$(curl -sS --max-time 20 -o "$response" -w '%{http_code}' -X "$method" "$@" "$EDGE_BASE_URL$path")"
+            [[ "$code" == 401 ]] ||
+              { printf 'Expected sign-in on %s %s, received %s\n' "$method" "$path" "$code" >&2; exit 1; }
+            jq -e '(.code == "UNAUTHORIZED" or .code == "sign_in_required") and
+                   (has("items") or has("cards") or has("blocks") | not)' "$response" >/dev/null
+          }
+
+          # Empty bodies cannot trigger provider work on a previous gateway.
+          expect_sign_in GET /v1/discover/feed
+          expect_sign_in GET /v1/authors/resolve
+          expect_sign_in POST /v1/extract -H 'Content-Type: application/json' -d '{}'
+          expect_sign_in POST /v1/translations/blocks -H 'Content-Type: application/json' -d '{}'

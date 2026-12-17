@@ -1,4 +1,5 @@
-import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -26,6 +27,10 @@ import {
   type EmailTemplatePayloads,
 } from "./email-templates";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
+import {
+  hasExistingOwnerReceipt, hideSignedProductFromSharedCaches, isProductOperatorRequest,
+  isRetiredCatalogRefresh, isSignedProductRoute, OWNER_SESSION_PATH,
+} from "./product-access";
 import { handleEntityResolve } from "./entity-resolver";
 import {
   handleAuthorArticlesPage,
@@ -52,6 +57,7 @@ import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
   extractPersonalApiToken,
+  handleForwardingInbox,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
   retiredIntegration,
@@ -69,7 +75,11 @@ import {
   beginFeedObservation, type DiscoverResponseObservation, type FeedReviewSink,
 } from "./discover-observability";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
-import { handleListDynamicVoices } from "./voices";
+import {
+  handleListDynamicVoices,
+  handleVoicePreview,
+  validateVoiceForSynthesis,
+} from "./voices";
 import {
   generateArticleSummary,
   handleAISummarySseStream,
@@ -87,8 +97,18 @@ import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
-import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import { isPrivateVisibilityZone, normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
+import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
+import {
+  DISCOVER_OPERATING_POLICY_R2_KEY,
+  OPERATING_POLICY_DIGEST_HEADER,
+  OPERATING_POLICY_REVISION_HEADER,
+  cacheDiscoverOperatingPolicy,
+  canonicalPolicyJson,
+  invalidateDiscoverOperatingPolicyCache,
+  parseDiscoverOperatingPolicy,
+} from "./discover-operating-policy";
 import {
   publishedReadingEventKey,
   handleDiscoverFeed,
@@ -128,11 +148,21 @@ import {
 } from "./discover-catalog-sync";
 import type { AiBindingLike } from "./jev";
 import {
-  admitEdgeFishTtsCall,
+  EDGE_SKU_REGISTRY,
   EdgeBudgetAdmissionError,
+  admitEdgeFishTtsCall,
+  effectiveEdgeTier,
+  estimateEdgeCostMicroUsd,
+  isCloudflareGatewayEndpoint,
+  isEdgeCostKillSwitchActive,
+  reconcileEdgeAdmission,
+  resolveEdgeSafetyLimits,
   type CostGuardEnv,
+  type EdgeLiveAdmissionHandle,
+  type EdgeSkuPricingSpec,
 } from "./cost-budget-guard";
 import {
+  hasMarkdownTranslationSyntax,
   parseMarkdownToCanonicalDocument,
   verifyMarkdownMarkerIntegrity,
   type MarkdownSidecar,
@@ -163,7 +193,7 @@ export interface Env
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
-    | ManualDiscoverCollectionJob
+    | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -209,6 +239,7 @@ export interface Env
   FISH_TTS_MODEL?: string;
   FISH_TTS_HEDGE_DELAY_MS?: string;
   MIMO_TTS_MODEL?: string;
+  EDGE_MIMO_TTS_APPROVED?: string;
   APIFY_API_TOKEN?: string;
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
@@ -247,8 +278,10 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_KEYS = 2_000;
 const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   extract: 30,
-  translation: 40,
+  translation: 120,
   coreader: 25,
+  tts: 40,
+  stt: 20,
   entities: 40,
   classify: 40,
   integrations: 40,
@@ -365,6 +398,57 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
 }
 
+const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
+const PRODUCT_ACCOUNT_CAPABILITY = "readerpod-native-setup-v1";
+
+async function initializeNativeProductAccount(request: Request, env: Env, url: URL): Promise<Response> {
+  const headers = {"Cache-Control":"private, no-store",Vary:"Authorization","Referrer-Policy":"no-referrer"};
+  const denied = () => Response.json({code:"sign_in_required"},{status:401,headers:{...headers,"WWW-Authenticate":"Bearer"}});
+  const invalid = () => Response.json({code:"invalid_account_initialization"},{status:400,headers});
+  const unavailable = () => Response.json({code:"account_initialization_unavailable"},{status:503,headers});
+  const authorization = request.headers.get("Authorization") || "";
+  const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization);
+  // This one explicit product setup endpoint accepts no delegated/admin or personal API credential.
+  if (!match || authorization.length > 16392 || request.headers.has("X-Worker-Secret") ||
+      request.headers.has("X-ReaderPod-Api-User-Id")) return denied();
+  const identity = await verifyClerkJWT(match[1], env);
+  if (!identity.ok || !identity.sub) return denied();
+  if (request.method !== "POST") {
+    return Response.json({code:"method_not_allowed"},{status:405,headers:{...headers,Allow:"POST"}});
+  }
+  if (url.pathname !== PRODUCT_ACCOUNT_INITIALIZATION || url.search ||
+      request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return invalid();
+  try {
+    const body = await readBoundedBytes(new Response(request.body),65,8000);
+    if (!body.length || body.length > 64 ||
+        !/^\s*\{\s*\}\s*$/.test(new TextDecoder("utf-8",{fatal:true}).decode(body))) return invalid();
+  } catch {
+    return invalid();
+  }
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return unavailable();
+
+  const reply = await fetchPairedDiscoverBackend(env,new Request(new URL(PRODUCT_ACCOUNT_INITIALIZATION,url),{
+    method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2"},
+    body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+  })).catch(()=>null);
+  if (reply?.status === 401) return denied();
+  const cache = (reply?.headers.get("Cache-Control") || "").split(",").map(v=>v.trim().toLowerCase());
+  if (reply?.status !== 200 || reply.headers.get("X-ReaderPod-Native-Setup") !== PRODUCT_ACCOUNT_CAPABILITY ||
+      !cache.includes("private") || !cache.includes("no-store") || cache.includes("public")) return unavailable();
+  try {
+    const bytes = await readBoundedBytes(reply,129,8000);
+    if (bytes.length > 128) return unavailable();
+    const receipt = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+    if (receipt?.policy !== "readerpod-account-v1" || receipt.ready !== true ||
+        Object.keys(receipt).length !== 2) return unavailable();
+    return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+  } catch {
+    return unavailable();
+  }
+}
+
 function hasValidWorkerSecret(request: Request, env: Env): boolean {
   return hasValidInternalWorkerSecret(request, env);
 }
@@ -417,10 +501,40 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
   }
 }
 
+async function checkExistingProductOwner(
+  request: Request, env: Env, verifiedApiUserId: string | undefined,
+): Promise<"active" | "denied" | "unavailable"> {
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return "unavailable";
+  const authorization = request.headers.get("Authorization");
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (!authorization || (verifiedApiUserId && !workerSecret)) return "unavailable";
+  // A credential travels only to the fixed private Django binding, never to a
+  // product URL, another origin, a cache, or a caller-supplied redirect.
+  const headers = new Headers({Authorization: authorization});
+  if (verifiedApiUserId) {
+    headers.set("X-Worker-Secret", workerSecret);
+    headers.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
+  }
+  try {
+    const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
+      headers, redirect: "manual", signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)]),
+    });
+    const reply = await fetchPairedDiscoverBackend(env, check);
+    if (reply?.status === 401 || reply?.status === 403) return "denied";
+    if (hasExistingOwnerReceipt(reply)) return "active";
+  } catch {
+    // Unavailable authority is not an anonymous product fallback.
+  }
+  return "unavailable";
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireSignedIdentity = false,
 ): Promise<
   | {
       ok: true;
@@ -434,7 +548,7 @@ export async function verifyOptionalEdgeAuth(
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireSignedIdentity || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -528,10 +642,13 @@ export async function verifyOptionalEdgeAuth(
   return { ok: true, trustedWorker: false, authType: "anonymous" };
 }
 
+const activeRequestIdStore = new AsyncLocalStorage<string>();
+
 export function buildContainerForwardRequest(
   request: Request,
   options: {
     pathname?: string;
+    requestId?: string;
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
@@ -548,7 +665,12 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
     const normalized = key.replaceAll("_", "-");
-    if (normalized === READING_VERIFY_TRACE || normalized === "x-readerpod-import-replay") {
+    if (
+      normalized === READING_VERIFY_TRACE ||
+      normalized === "x-readerpod-import-replay" ||
+      normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
+      normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
+    ) {
       headers.delete(key);
     }
   }
@@ -572,7 +694,7 @@ export function buildContainerForwardRequest(
     headers.set("X-ReaderPod-Discover-Projection-Version", "3");
     if (options.discoverWindow) headers.set("X-ReaderPod-Discover-Window", options.discoverWindow);
   }
-  headers.set("X-Request-Id", resolveSafeRequestId(request));
+  headers.set("X-Request-Id", options.requestId || activeRequestIdStore.getStore() || resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
@@ -953,6 +1075,8 @@ export function checkEdgeRateLimit(
     | "extract"
     | "translation"
     | "coreader"
+    | "tts"
+    | "stt"
     | "entities"
     | "classify"
     | "integrations"
@@ -1016,6 +1140,46 @@ export function checkEdgeRateLimit(
 }
 
 const VERTEX_MODEL = "gemini-3.8-flash";
+const MAX_TRANSLATION_BLOCKS_PER_REQUEST = 64;
+const SINGLE_CALL_MAX_BLOCKS = 6;
+const SINGLE_CALL_MAX_CHARS = 3200;
+const FIRST_CHUNK_MAX_BLOCKS = 4;
+const FIRST_CHUNK_MAX_CHARS = 1600;
+const REMAINING_CHUNK_MAX_BLOCKS = 8;
+const REMAINING_CHUNK_MAX_CHARS = 3600;
+const TRANSLATION_MAX_CONCURRENT_CHUNKS = 3;
+
+interface TranslationBlockInput {
+  locator_id: string;
+  text: string;
+}
+
+interface DeferredTranslationEntry {
+  promise: Promise<string | null>;
+  settle: (value: string | null) => void;
+}
+
+const inFlightBlockTranslations = new Map<string, Promise<string | null>>();
+
+export function resetInFlightTranslationsForTests(): void {
+  inFlightBlockTranslations.clear();
+}
+
+function createDeferredTranslation(): DeferredTranslationEntry {
+  let resolved = false;
+  let resolveFn: ((value: string | null) => void) | null = null;
+  const promise = new Promise<string | null>((resolve) => {
+    resolveFn = resolve;
+  });
+  return {
+    promise,
+    settle(value: string | null) {
+      if (resolved) return;
+      resolved = true;
+      resolveFn?.(value);
+    },
+  };
+}
 
 function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
   return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
@@ -1023,6 +1187,42 @@ function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
 
 function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boolean {
   return translationModelId(env) === normalizeAIGatewayModelId();
+}
+
+function stripNonProseForQualityCheck(text: string): string {
+  // Remove inline code spans so code identifiers do not distort target-script checks.
+  const withoutCode = text.replace(/`+[^`\n]+`+/g, " ");
+  // Unwrap Markdown links `[label](url)` -> `label` (handling balanced parentheses in URLs).
+  let unwrapped = "";
+  let i = 0;
+  while (i < withoutCode.length) {
+    if (withoutCode[i] === "]" && withoutCode[i + 1] === "(") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < withoutCode.length && depth > 0 && withoutCode[j] !== "\n") {
+        if (withoutCode[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (withoutCode[j] === "(") depth += 1;
+        else if (withoutCode[j] === ")") depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        i = j;
+        continue;
+      }
+    }
+    unwrapped += withoutCode[i];
+    i += 1;
+  }
+  return unwrapped
+    .replace(/\[([^\]]+)\]/g, "$1")
+    .replace(/(?:https?:\/\/|mailto:)[^\s)>\]]+/gi, " ")
+    .replace(/^\s*\|[\s:|-]+\|\s*$/gm, " ")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function isTranslationQualityValid(
@@ -1034,24 +1234,26 @@ export function isTranslationQualityValid(
   const dst = translatedText.trim();
   if (!dst) return false;
 
-  const latinCount = (src.match(/[A-Za-z]/g) || []).length;
+  const srcProse = stripNonProseForQualityCheck(src);
+  const dstProse = stripNonProseForQualityCheck(dst);
+  const latinCount = (srcProse.match(/[A-Za-z]/g) || []).length;
   // 1. Target script check (prevent returning untranslated English when translating to CJK/JA/KO)
   if (latinCount >= 12) {
     if (targetLang.startsWith("zh")) {
-      const hanCount = (dst.match(/[\u4e00-\u9fff]/g) || []).length;
+      const hanCount = (dstProse.match(/[\u4e00-\u9fff]/g) || []).length;
       if (hanCount < 2) return false;
     } else if (targetLang === "ja") {
-      const jpCount = (dst.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length;
+      const jpCount = (dstProse.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length;
       if (jpCount < 2) return false;
     } else if (targetLang === "ko") {
-      const koCount = (dst.match(/[\uac00-\ud7af]/g) || []).length;
+      const koCount = (dstProse.match(/[\uac00-\ud7af]/g) || []).length;
       if (koCount < 2) return false;
     }
   }
 
-  // 2. Anti-summarization & anti-bloat length ratio check for non-trivial paragraphs
-  if (src.length >= 120) {
-    const ratio = dst.length / src.length;
+  // 2. Anti-summarization & anti-bloat length ratio check for non-trivial prose paragraphs
+  if (srcProse.length >= 120) {
+    const ratio = dstProse.length / srcProse.length;
     if (targetLang.startsWith("zh") || targetLang === "ja" || targetLang === "ko") {
       // English -> CJK typically compresses to ~0.25x-0.55x chars; reject <0.12x (summarized/omitted) or >1.4x (hallucinated bloat)
       if (ratio < 0.12 || ratio > 1.4) return false;
@@ -1063,12 +1265,24 @@ export function isTranslationQualityValid(
   return true;
 }
 
+async function computeTranslationContextDigest(
+  articleTitle?: string,
+  articleContext?: string
+): Promise<string> {
+  const titleNorm = normalizeCacheText(articleTitle || "");
+  const contextNorm = normalizeCacheText((articleContext || "").slice(0, 2000));
+  return titleNorm || contextNorm
+    ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
+    : "none";
+}
+
 export async function computeTranslationCacheKeys(params: {
   targetLang: string;
   text: string;
   contentFormat?: TranslationContentFormat;
   articleTitle?: string;
   articleContext?: string;
+  contextDigest?: string;
   promptVersion?: string;
   model?: string;
 }): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
@@ -1077,12 +1291,10 @@ export async function computeTranslationCacheKeys(params: {
   const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
   const model = params.model || normalizeAIGatewayModelId();
   const normalizedText = normalizeCacheText(params.text);
-  const titleNorm = normalizeCacheText(params.articleTitle || "");
-  const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
   const contextDigest =
-    titleNorm || contextNorm
-      ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
-      : "none";
+    params.contextDigest !== undefined
+      ? params.contextDigest
+      : await computeTranslationContextDigest(params.articleTitle, params.articleContext);
 
   const v2Hash = await sha256Hex(
     `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
@@ -1120,8 +1332,6 @@ function resolveValidatedTranslation(
     return { ok: false, text: "", reason: markerCheck.reason || "marker_integrity_failed" };
   }
 
-  // In plain mode, verifyMarkdownMarkerIntegrity already protects against broken Markdown markers
-  // without false positives on plain prose; in markdown_v1 mode it enforces full link/code/math/emphasis parity.
   void contentFormat;
   return { ok: true, text: effectiveText };
 }
@@ -1129,7 +1339,7 @@ function resolveValidatedTranslation(
 async function lookupTranslationCacheWithFallback(params: {
   bucket: R2Bucket;
   ctx?: Pick<ExecutionContext, "waitUntil">;
-  block: { locator_id: string; text: string };
+  block: TranslationBlockInput;
   targetLang: string;
   contentFormat: TranslationContentFormat;
   v2Key: string;
@@ -1155,8 +1365,12 @@ async function lookupTranslationCacheWithFallback(params: {
     // Fall through cleanly on transient R2 read error
   }
 
-  // 2. Read-only v1 fallback (only for the legacy Gemini model that historically wrote those entries)
+  // 2. Read-only v1 fallback (only for the legacy Gemini model and only when legacy plain text
+  //    can plausibly satisfy the request — skip guaranteed-miss v1 GETs for Markdown-formatted blocks)
   if (!allowV1Fallback) return null;
+  if (contentFormat === "markdown_v1" && hasMarkdownTranslationSyntax(block.text)) {
+    return null;
+  }
   try {
     const cachedV1 = await bucket.get(v1Key);
     if (cachedV1) {
@@ -1184,10 +1398,213 @@ async function lookupTranslationCacheWithFallback(params: {
   return null;
 }
 
+export function partitionTranslationChunks(
+  blocks: TranslationBlockInput[]
+): TranslationBlockInput[][] {
+  if (blocks.length === 0) return [];
+  const totalChars = blocks.reduce((acc, b) => acc + b.text.length, 0);
+  if (blocks.length <= SINGLE_CALL_MAX_BLOCKS && totalChars <= SINGLE_CALL_MAX_CHARS) {
+    return [blocks];
+  }
+
+  const chunks: TranslationBlockInput[][] = [];
+  let current: TranslationBlockInput[] = [];
+  let currentChars = 0;
+
+  for (const block of blocks) {
+    const isFirstChunk = chunks.length === 0;
+    const maxBlocks = isFirstChunk ? FIRST_CHUNK_MAX_BLOCKS : REMAINING_CHUNK_MAX_BLOCKS;
+    const maxChars = isFirstChunk ? FIRST_CHUNK_MAX_CHARS : REMAINING_CHUNK_MAX_CHARS;
+    if (current.length > 0 && (current.length >= maxBlocks || currentChars + block.text.length > maxChars)) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(block);
+    currentChars += block.text.length;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+async function runWithBoundedConcurrency<T>(
+  items: T[],
+  maxConcurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(maxConcurrency, items.length));
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        await worker(items[idx], idx);
+      }
+    })
+  );
+}
+
+function persistVerifiedBlockToR2(params: {
+  bucket: R2Bucket | undefined;
+  ctx?: Pick<ExecutionContext, "waitUntil">;
+  r2Key: string | undefined;
+  translatedText: string;
+  targetLang: string;
+  contentFormat: TranslationContentFormat;
+  providerModel: string;
+}): Promise<void> | null {
+  const { bucket, ctx, r2Key, translatedText, targetLang, contentFormat, providerModel } = params;
+  if (!bucket || !r2Key) return null;
+  return scheduleR2Write(
+    ctx,
+    bucket.put(
+      r2Key,
+      JSON.stringify({
+        translated_text: translatedText,
+        target_lang: targetLang,
+        content_format: contentFormat,
+        prompt_version: TRANSLATION_PROMPT_VERSION,
+        provider_model: providerModel,
+        cached_at: new Date().toISOString(),
+      }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    )
+  );
+}
+
+interface TranslationCachePlan {
+  blockWriteKeys: Map<string, string>;
+  verified: Map<string, string>;
+  r2HitLocators: string[];
+  coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }>;
+  missBlocks: TranslationBlockInput[];
+  ownedInFlight: Map<string, DeferredTranslationEntry>;
+  cacheLookupMs: number;
+}
+
+async function resolveTranslationCacheAndSingleFlight(params: {
+  blocks: TranslationBlockInput[];
+  env: Env;
+  ctx?: Pick<ExecutionContext, "waitUntil">;
+  targetLang: string;
+  articleTitle: string;
+  articleContext: string;
+  contentFormat: TranslationContentFormat;
+  bypassSharedCache?: boolean;
+}): Promise<TranslationCachePlan> {
+  const { blocks, env, ctx, targetLang, articleTitle, articleContext, contentFormat, bypassSharedCache } = params;
+  const startedAt = Date.now();
+  const blockWriteKeys = new Map<string, string>();
+  const verified = new Map<string, string>();
+  const r2HitLocators: string[] = [];
+  const coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }> = [];
+  const missBlocks: TranslationBlockInput[] = [];
+  const ownedInFlight = new Map<string, DeferredTranslationEntry>();
+
+  if (bypassSharedCache) {
+    return {
+      blockWriteKeys,
+      verified,
+      r2HitLocators,
+      coalescedWaiters,
+      missBlocks: [...blocks],
+      ownedInFlight,
+      cacheLookupMs: 0,
+    };
+  }
+
+  const bucket = env.CONTENT_BUCKET;
+  const model = translationModelId(env);
+  const allowV1Fallback = canUseLegacyTranslationV1Cache(env);
+  const contextDigest = await computeTranslationContextDigest(articleTitle, articleContext);
+
+  const lookups = await Promise.all(
+    blocks.map(async (block) => {
+      const keys = await computeTranslationCacheKeys({
+        targetLang,
+        text: block.text,
+        contentFormat,
+        contextDigest,
+        model,
+      });
+      blockWriteKeys.set(block.locator_id, keys.v2Key);
+      const cachedText = bucket
+        ? await lookupTranslationCacheWithFallback({
+            bucket,
+            ctx,
+            block,
+            targetLang,
+            contentFormat,
+            v2Key: keys.v2Key,
+            v1Key: keys.v1Key,
+            allowV1Fallback,
+          })
+        : null;
+      return { block, v2Key: keys.v2Key, cachedText };
+    })
+  );
+
+  for (const entry of lookups) {
+    if (entry.cachedText) {
+      verified.set(entry.block.locator_id, entry.cachedText);
+      r2HitLocators.push(entry.block.locator_id);
+      continue;
+    }
+    const existingFlight = inFlightBlockTranslations.get(entry.v2Key);
+    if (existingFlight) {
+      coalescedWaiters.push({ block: entry.block, promise: existingFlight });
+      continue;
+    }
+    const deferred = createDeferredTranslation();
+    inFlightBlockTranslations.set(entry.v2Key, deferred.promise);
+    ownedInFlight.set(entry.v2Key, deferred);
+    missBlocks.push(entry.block);
+  }
+
+  return {
+    blockWriteKeys,
+    verified,
+    r2HitLocators,
+    coalescedWaiters,
+    missBlocks,
+    ownedInFlight,
+    cacheLookupMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+function settleOwnedInFlight(
+  ownedInFlight: Map<string, DeferredTranslationEntry>,
+  r2Key: string | undefined,
+  value: string | null
+): void {
+  if (!r2Key) return;
+  const entry = ownedInFlight.get(r2Key);
+  if (!entry) return;
+  ownedInFlight.delete(r2Key);
+  if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
+    inFlightBlockTranslations.delete(r2Key);
+  }
+  entry.settle(value);
+}
+
+function releaseRemainingOwnedInFlight(ownedInFlight: Map<string, DeferredTranslationEntry>): void {
+  for (const [r2Key, entry] of ownedInFlight.entries()) {
+    if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
+      inFlightBlockTranslations.delete(r2Key);
+    }
+    entry.settle(null);
+  }
+  ownedInFlight.clear();
+}
+
 async function translateBlocksOnce(
   env: Env,
   targetLang: string,
-  blocks: Array<{ locator_id: string; text: string }>,
+  blocks: TranslationBlockInput[],
   articleTitle: string,
   articleContext: string,
   strictSingleRetry: boolean = false,
@@ -1221,6 +1638,34 @@ async function translateBlocksOnce(
   return result;
 }
 
+function shouldBypassSharedTranslationCache(
+  request: Request,
+  body: { visibility_zone?: string | null; privacy_zone?: string | null; cache_bypass?: boolean }
+): boolean {
+  const headerZone = request.headers.get("X-ReaderPod-Visibility-Zone");
+  if (headerZone !== null && headerZone.trim() !== "") {
+    if (headerZone.trim().toLowerCase() !== "public") return true;
+  }
+  if (body.visibility_zone !== undefined && body.visibility_zone !== null) {
+    if (String(body.visibility_zone).trim().toLowerCase() !== "public") return true;
+  }
+  if (isPrivateVisibilityZone(body.visibility_zone ?? undefined, body.privacy_zone ?? undefined)) {
+    return true;
+  }
+  return body.cache_bypass === true;
+}
+
+function createPrivateBypassTranslationPlan(blocks: TranslationBlockInput[]): TranslationCachePlan {
+  return {
+    blockWriteKeys: new Map<string, string>(),
+    verified: new Map<string, string>(),
+    r2HitLocators: [],
+    coalescedWaiters: [],
+    missBlocks: blocks,
+    ownedInFlight: new Map<string, DeferredTranslationEntry>(),
+    cacheLookupMs: 0,
+  };
+}
 
 export async function handleLiveBlockTranslationStream(
   request: Request,
@@ -1232,30 +1677,86 @@ export async function handleLiveBlockTranslationStream(
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
-    blocks?: Array<{ locator_id: string; text: string }>;
+    visibility_zone?: string | null;
+    privacy_zone?: string | null;
+    cache_bypass?: boolean;
+    blocks?: TranslationBlockInput[];
   };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return Response.json(
       { code: "INVALID_REQUEST", message: "Invalid JSON body" },
-      { status: 400 }
+      { status: 400, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 
+  const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim().slice(0, 2000);
   const contentFormat: TranslationContentFormat =
     body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-  const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
+  const blocks = (body.blocks || [])
+    .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
+    .filter((b) => b.locator_id && b.text?.trim());
 
   const encoder = new TextEncoder();
-  const upstreamAbort = new AbortController();
-  let closed = false;
-
   const sseLine = (payload: Record<string, unknown>): Uint8Array =>
     encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+
+  if (blocks.length === 0) {
+    const emptyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          sseLine({
+            type: "done",
+            validated_count: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+          })
+        );
+        controller.close();
+      },
+    });
+    return new Response(emptyStream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        "X-ReaderPod-Cache": bypassSharedCache ? "BYPASS" : "HIT",
+        ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
+      },
+    });
+  }
+
+  // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+  // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+  const plan = bypassSharedCache
+    ? createPrivateBypassTranslationPlan(blocks)
+    : await resolveTranslationCacheAndSingleFlight({
+        blocks,
+        env,
+        ctx,
+        targetLang,
+        articleTitle,
+        articleContext,
+        contentFormat,
+      });
+
+  const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
+  const providerModel = translationModelId(env);
+  const initialCacheHeader = bypassSharedCache
+    ? "BYPASS"
+    : plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
+      ? "HIT"
+      : plan.r2HitLocators.length > 0 || plan.coalescedWaiters.length > 0
+        ? "PARTIAL"
+        : "MISS";
+
+  const upstreamAbort = new AbortController();
+  let closed = false;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -1279,195 +1780,184 @@ export async function handleLiveBlockTranslationStream(
       };
 
       try {
-        if (blocks.length === 0) {
+        let cacheHits = 0;
+        const verified = plan.verified;
+        for (const locatorId of plan.r2HitLocators) {
+          const text = verified.get(locatorId);
+          if (!text) continue;
+          cacheHits += 1;
           safeEnqueue(
             sseLine({
-              type: "done",
-              validated_count: 0,
-              cache_hits: 0,
-              cache_misses: 0,
+              type: "block",
+              locator_id: locatorId,
+              translated_text: text,
+              cached: true,
             })
           );
-          safeClose();
-          return;
         }
 
-        const bucket = env.CONTENT_BUCKET;
-        const blockWriteKeys = new Map<string, string>();
-        const verified = new Map<string, string>();
-        const missBlocks: Array<{ locator_id: string; text: string }> = [];
-        let cacheHits = 0;
+        const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
 
-        if (bucket) {
-          const lookups = await Promise.all(
-            blocks.map(async (block) => {
-              const keys = await computeTranslationCacheKeys({
-                targetLang,
-                text: block.text,
-                contentFormat,
-                articleTitle,
-                articleContext,
-                model: translationModelId(env),
-              });
-              blockWriteKeys.set(block.locator_id, keys.v2Key);
-              const cachedText = await lookupTranslationCacheWithFallback({
-                bucket,
-                ctx,
-                block,
-                targetLang,
-                contentFormat,
-                v2Key: keys.v2Key,
-                v1Key: keys.v1Key,
-                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-              });
-              return { block, cachedText };
-            })
+        // Resolve any concurrent single-flight coalesced blocks (0 duplicate LLM calls!)
+        if (plan.coalescedWaiters.length > 0 && !closed) {
+          const settled = await Promise.all(
+            plan.coalescedWaiters.map(async (waiter) => ({
+              block: waiter.block,
+              text: await waiter.promise,
+            }))
           );
-
-          for (const entry of lookups) {
-            if (entry.cachedText) {
-              verified.set(entry.block.locator_id, entry.cachedText);
-              cacheHits += 1;
-              safeEnqueue(
-                sseLine({
-                  type: "block",
-                  locator_id: entry.block.locator_id,
-                  translated_text: entry.cachedText,
-                  cached: true,
-                })
+          for (const item of settled) {
+            if (closed) break;
+            if (item.text) {
+              const validated = resolveValidatedTranslation(
+                item.block.text,
+                item.text,
+                targetLang,
+                contentFormat
               );
-            } else {
-              missBlocks.push(entry.block);
+              if (validated.ok) {
+                verified.set(item.block.locator_id, validated.text);
+                cacheHits += 1;
+                safeEnqueue(
+                  sseLine({
+                    type: "block",
+                    locator_id: item.block.locator_id,
+                    translated_text: validated.text,
+                    cached: true,
+                  })
+                );
+                continue;
+              }
             }
+            // Leader failed or cancelled before producing this block: fall back cleanly to translating it here.
+            const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
+            if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
+              const deferred = createDeferredTranslation();
+              inFlightBlockTranslations.set(r2Key, deferred.promise);
+              plan.ownedInFlight.set(r2Key, deferred);
+            }
+            pendingMissBlocks.push(item.block);
           }
-        } else {
-          missBlocks.push(...blocks);
         }
 
-        const cacheMisses = missBlocks.length;
-        const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
+        const cacheMisses = pendingMissBlocks.length;
+        const pendingR2Writes: Promise<unknown>[] = [];
 
-        if (missBlocks.length > 0 && !closed) {
+        const commitAndPersistBlock = (
+          block: TranslationBlockInput,
+          rawTranslatedText: string
+        ): boolean => {
+          if (verified.has(block.locator_id)) return false;
+          const validated = resolveValidatedTranslation(
+            block.text,
+            rawTranslatedText.trim(),
+            targetLang,
+            contentFormat
+          );
+          if (!validated.ok) return false;
+          verified.set(block.locator_id, validated.text);
+          const r2Key = plan.blockWriteKeys.get(block.locator_id);
+          settleOwnedInFlight(plan.ownedInFlight, r2Key, validated.text);
+          safeEnqueue(
+            sseLine({
+              type: "block",
+              locator_id: block.locator_id,
+              translated_text: validated.text,
+              cached: false,
+            })
+          );
+          const writePromise = persistVerifiedBlockToR2({
+            bucket,
+            ctx,
+            r2Key,
+            translatedText: validated.text,
+            targetLang,
+            contentFormat,
+            providerModel,
+          });
+          if (writePromise) pendingR2Writes.push(writePromise);
+          return true;
+        };
+
+        if (pendingMissBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
             targetLang,
             articleTitle,
             articleContext,
             contentFormat,
           });
-          const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
-          const missBlockById = new Map(missBlocks.map((block) => [block.locator_id, block]));
-          const seenStreamIds = new Set<string>();
+          const chunks = partitionTranslationChunks(pendingMissBlocks);
 
-          const commitTranslatedItem = (locatorId: string, rawTranslatedText: string) => {
-            const block = missBlockById.get(locatorId);
-            if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) return;
-            seenStreamIds.add(locatorId);
-            const validated = resolveValidatedTranslation(
-              block.text,
-              rawTranslatedText.trim(),
-              targetLang,
-              contentFormat
-            );
-            if (!validated.ok) return;
-            verified.set(locatorId, validated.text);
-            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
-            safeEnqueue(
-              sseLine({
-                type: "block",
-                locator_id: locatorId,
-                translated_text: validated.text,
-                cached: false,
-              })
-            );
-          };
+          await runWithBoundedConcurrency(
+            chunks,
+            TRANSLATION_MAX_CONCURRENT_CHUNKS,
+            async (chunkBlocks) => {
+              if (closed) return;
+              const chunkBlockById = new Map(chunkBlocks.map((b) => [b.locator_id, b]));
+              const seenStreamIds = new Set<string>();
+              const userPrompt = buildStreamTranslationUserPrompt(chunkBlocks);
 
-          try {
-            const result = streamBlockTranslationsStructured({
-              env,
-              instructions: systemInstruction,
-              userPrompt,
-              blockCount: missBlocks.length,
-              abortSignal: upstreamAbort.signal,
-            });
-            for await (const item of result.elementStream) {
-              if (closed) break;
-              commitTranslatedItem(item.locator_id.trim(), item.translated_text);
-            }
+              try {
+                const result = streamBlockTranslationsStructured({
+                  env,
+                  instructions: systemInstruction,
+                  userPrompt,
+                  blockCount: chunkBlocks.length,
+                  abortSignal: upstreamAbort.signal,
+                });
+                for await (const item of result.elementStream) {
+                  if (closed) break;
+                  const locatorId = item.locator_id.trim();
+                  const block = chunkBlockById.get(locatorId);
+                  if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) continue;
+                  seenStreamIds.add(locatorId);
+                  commitAndPersistBlock(block, item.translated_text);
+                }
 
-            if (!closed) {
-              const finishReason = await result.finishReason;
-              if (finishReason !== "stop") {
-                throw new Error(`AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`);
-              }
-            }
-          } catch (err) {
-            if (err instanceof EdgeBudgetAdmissionError) throw err;
-            // Fall through to bounded individual retries for blocks that remain unverified.
-          }
-
-          // Bounded individual fallback for any blocks missed or failing quality/marker validation
-          const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
-          if (!closed && failedBlocks.length > 0) {
-            const retryTargets = failedBlocks.slice(0, 4);
-            await Promise.all(
-              retryTargets.map(async (block) => {
-                if (closed) return;
-                try {
-                  const singleMap = await translateBlocksOnce(
-                    env,
-                    targetLang,
-                    [block],
-                    articleTitle,
-                    articleContext,
-                    true,
-                    contentFormat
-                  );
-                  const rawCandidate = singleMap.get(block.locator_id) || "";
-                  const validated = resolveValidatedTranslation(
-                    block.text,
-                    rawCandidate,
-                    targetLang,
-                    contentFormat
-                  );
-                  if (validated.ok) {
-                    verified.set(block.locator_id, validated.text);
-                    newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
-                    safeEnqueue(
-                      sseLine({
-                        type: "block",
-                        locator_id: block.locator_id,
-                        translated_text: validated.text,
-                        cached: false,
-                      })
+                if (!closed) {
+                  const finishReason = await result.finishReason;
+                  if (finishReason !== "stop") {
+                    throw new Error(
+                      `AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`
                     );
                   }
-                } catch (err) {
-                  if (err instanceof EdgeBudgetAdmissionError) throw err;
-                  // Ignore single-block retry error
                 }
-              })
-            );
-          }
+              } catch (err) {
+                if (err instanceof EdgeBudgetAdmissionError) throw err;
+                // Fall through to bounded individual retries for blocks that remain unverified.
+              }
 
-          if (bucket && newlyVerified.length > 0) {
-            const cachedAt = new Date().toISOString();
-            const writes = newlyVerified.map((item) => {
-              const r2Key = blockWriteKeys.get(item.locator_id);
-              if (!r2Key) return Promise.resolve();
-              return bucket.put(
-                r2Key,
-                JSON.stringify({
-                  translated_text: item.translated_text,
-                  target_lang: targetLang,
-                  content_format: contentFormat,
-                  prompt_version: TRANSLATION_PROMPT_VERSION,
-                  provider_model: translationModelId(env),
-                  cached_at: cachedAt,
-                }),
-                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-              );
-            });
-            await scheduleR2Write(ctx, Promise.all(writes));
+              // Bounded individual fallback for any blocks missed or failing quality/marker validation
+              const failedBlocks = chunkBlocks.filter((b) => !verified.has(b.locator_id));
+              if (!closed && failedBlocks.length > 0) {
+                const retryTargets = failedBlocks.slice(0, 4);
+                await Promise.all(
+                  retryTargets.map(async (block) => {
+                    if (closed) return;
+                    try {
+                      const singleMap = await translateBlocksOnce(
+                        env,
+                        targetLang,
+                        [block],
+                        articleTitle,
+                        articleContext,
+                        true,
+                        contentFormat
+                      );
+                      const rawCandidate = singleMap.get(block.locator_id) || "";
+                      commitAndPersistBlock(block, rawCandidate);
+                    } catch (err) {
+                      if (err instanceof EdgeBudgetAdmissionError) throw err;
+                      // Ignore single-block retry error
+                    }
+                  })
+                );
+              }
+            }
+          );
+
+          if (pendingR2Writes.length > 0) {
+            await Promise.all(pendingR2Writes);
           }
         }
 
@@ -1488,11 +1978,14 @@ export async function handleLiveBlockTranslationStream(
           })
         );
         safeClose();
+      } finally {
+        releaseRemainingOwnedInFlight(plan.ownedInFlight);
       }
     },
     cancel() {
       closed = true;
       upstreamAbort.abort();
+      releaseRemainingOwnedInFlight(plan.ownedInFlight);
     },
   });
 
@@ -1500,8 +1993,11 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
       "X-Accel-Buffering": "no",
+      "X-ReaderPod-Cache": initialCacheHeader,
+      ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
+      "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
     },
   });
 }
@@ -1511,210 +2007,254 @@ export async function handleLiveBlockTranslation(
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">
 ): Promise<Response> {
+  const startedAt = Date.now();
   try {
     const body = (await request.json()) as {
       target_lang?: string;
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
-      blocks?: Array<{ locator_id: string; text: string }>;
+      visibility_zone?: string | null;
+      privacy_zone?: string | null;
+      cache_bypass?: boolean;
+      blocks?: TranslationBlockInput[];
     };
+    const bypassSharedCache = shouldBypassSharedTranslationCache(request, body);
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
     const articleContext = (body.article_context || "").trim().slice(0, 2000);
     const contentFormat: TranslationContentFormat =
       body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
-    const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
+      const blocks = (body.blocks || [])
+      .slice(0, MAX_TRANSLATION_BLOCKS_PER_REQUEST)
+      .filter((b) => b.locator_id && b.text?.trim());
+    const providerModel = translationModelId(env);
+
     if (blocks.length === 0) {
-      return Response.json({
-        target_lang: targetLang,
-        provider_model: translationModelId(env),
-        validated_count: 0,
-        retried_count: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        blocks: [],
-      });
-    }
-
-    const bucket = env.CONTENT_BUCKET;
-    const blockWriteKeys = new Map<string, string>();
-    const verified = new Map<string, string>();
-    const missBlocks: Array<{ locator_id: string; text: string }> = [];
-    let cacheHits = 0;
-
-    if (bucket) {
-      const lookups = await Promise.all(
-        blocks.map(async (block) => {
-          const keys = await computeTranslationCacheKeys({
-            targetLang,
-            text: block.text,
-            contentFormat,
-            articleTitle,
-            articleContext,
-            model: translationModelId(env),
-          });
-          blockWriteKeys.set(block.locator_id, keys.v2Key);
-          const cachedText = await lookupTranslationCacheWithFallback({
-            bucket,
-            ctx,
-            block,
-            targetLang,
-            contentFormat,
-            v2Key: keys.v2Key,
-            v1Key: keys.v1Key,
-            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-          });
-          return { block, cachedText };
-        })
+      return Response.json(
+        {
+          target_lang: targetLang,
+          provider_model: providerModel,
+          validated_count: 0,
+          retried_count: 0,
+          cache_hits: 0,
+          cache_misses: 0,
+          blocks: [],
+        },
+        bypassSharedCache
+          ? {
+              headers: {
+                "Cache-Control": "private, no-store",
+                Vary: "Authorization",
+                "X-ReaderPod-Cache": "BYPASS",
+              },
+            }
+          : undefined
       );
-
-      for (const entry of lookups) {
-        if (entry.cachedText) {
-          verified.set(entry.block.locator_id, entry.cachedText);
-          cacheHits += 1;
-        } else {
-          missBlocks.push(entry.block);
-        }
-      }
-    } else {
-      missBlocks.push(...blocks);
     }
 
-    const cacheMisses = missBlocks.length;
-    let retriedCount = 0;
-
-    if (missBlocks.length > 0) {
-      let batchMap = new Map<string, string>();
-      try {
-        batchMap = await translateBlocksOnce(
+    // Private / Zone B & C requests strictly bypass shared Zone A R2 cache and
+    // cross-request single-flight coalescing; authorized public Zone A keeps full caching.
+    const plan = bypassSharedCache
+      ? createPrivateBypassTranslationPlan(blocks)
+      : await resolveTranslationCacheAndSingleFlight({
+          blocks,
           env,
+          ctx,
           targetLang,
-          missBlocks,
           articleTitle,
           articleContext,
-          false,
-          contentFormat
-        );
-      } catch (err) {
-        if (err instanceof EdgeBudgetAdmissionError) throw err;
-        // Structured batch generation can fail as a whole; bounded single-block retries below
-        // still give independent paragraphs a chance without caching malformed output.
-      }
-      const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
-      const failedBlocks: Array<{ locator_id: string; text: string }> = [];
+          contentFormat,
+        });
 
-      for (const b of missBlocks) {
-        const rawCandidate = batchMap.get(b.locator_id) || "";
-        const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
-        if (validated.ok) {
-          verified.set(b.locator_id, validated.text);
-          newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
-        } else {
-          failedBlocks.push(b);
+    const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
+    const verified = plan.verified;
+    let cacheHits = plan.r2HitLocators.length;
+    const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
+    let retriedCount = 0;
+
+    try {
+      // Wait for any single-flight coalesced blocks first (0 duplicate LLM calls!)
+      if (plan.coalescedWaiters.length > 0) {
+        const settled = await Promise.all(
+          plan.coalescedWaiters.map(async (waiter) => ({
+            block: waiter.block,
+            text: await waiter.promise,
+          }))
+        );
+        for (const item of settled) {
+          if (item.text) {
+            const validated = resolveValidatedTranslation(
+              item.block.text,
+              item.text,
+              targetLang,
+              contentFormat
+            );
+            if (validated.ok) {
+              verified.set(item.block.locator_id, validated.text);
+              cacheHits += 1;
+              continue;
+            }
+          }
+          const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
+          if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
+            const deferred = createDeferredTranslation();
+            inFlightBlockTranslations.set(r2Key, deferred.promise);
+            plan.ownedInFlight.set(r2Key, deferred);
+          }
+          pendingMissBlocks.push(item.block);
         }
       }
 
-      // Batch-split fallback: retry failed/missing paragraphs individually (up to 4)
-      if (failedBlocks.length > 0) {
-        const retryTargets = failedBlocks.slice(0, 4);
-        retriedCount = retryTargets.length;
-        const retryResults = await Promise.all(
-          retryTargets.map(async (block) => {
+      const cacheMisses = pendingMissBlocks.length;
+      const pendingR2Writes: Promise<unknown>[] = [];
+
+      const recordVerified = (block: TranslationBlockInput, text: string): void => {
+        verified.set(block.locator_id, text);
+        const r2Key = plan.blockWriteKeys.get(block.locator_id);
+        settleOwnedInFlight(plan.ownedInFlight, r2Key, text);
+        const writePromise = persistVerifiedBlockToR2({
+          bucket,
+          ctx,
+          r2Key,
+          translatedText: text,
+          targetLang,
+          contentFormat,
+          providerModel,
+        });
+        if (writePromise) pendingR2Writes.push(writePromise);
+      };
+
+      if (pendingMissBlocks.length > 0) {
+        const chunks = partitionTranslationChunks(pendingMissBlocks);
+        await runWithBoundedConcurrency(
+          chunks,
+          TRANSLATION_MAX_CONCURRENT_CHUNKS,
+          async (chunkBlocks) => {
+            let batchMap = new Map<string, string>();
             try {
-              const singleMap = await translateBlocksOnce(
+              batchMap = await translateBlocksOnce(
                 env,
                 targetLang,
-                [block],
+                chunkBlocks,
                 articleTitle,
                 articleContext,
-                true,
+                false,
                 contentFormat
               );
-              const rawCandidate = singleMap.get(block.locator_id) || "";
-              const validated = resolveValidatedTranslation(
-                block.text,
-                rawCandidate,
-                targetLang,
-                contentFormat
-              );
-              if (validated.ok) {
-                return { locator_id: block.locator_id, translated_text: validated.text };
-              }
             } catch (err) {
               if (err instanceof EdgeBudgetAdmissionError) throw err;
-              // Leave out invalid translation rather than returning garbage
+              // Structured batch generation can fail as a whole; bounded single-block retries below
+              // still give independent paragraphs a chance without caching malformed output.
             }
-            return null;
-          })
-        );
-        for (const r of retryResults) {
-          if (r) {
-            verified.set(r.locator_id, r.translated_text);
-            newlyVerified.push(r);
+
+            const failedBlocks: TranslationBlockInput[] = [];
+            for (const b of chunkBlocks) {
+              const rawCandidate = batchMap.get(b.locator_id) || "";
+              const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
+              if (validated.ok) {
+                recordVerified(b, validated.text);
+              } else {
+                failedBlocks.push(b);
+              }
+            }
+
+            // Batch-split fallback: retry failed/missing paragraphs individually (up to 4 per chunk)
+            if (failedBlocks.length > 0) {
+              const retryTargets = failedBlocks.slice(0, 4);
+              retriedCount += retryTargets.length;
+              const retryResults = await Promise.all(
+                retryTargets.map(async (block) => {
+                  try {
+                    const singleMap = await translateBlocksOnce(
+                      env,
+                      targetLang,
+                      [block],
+                      articleTitle,
+                      articleContext,
+                      true,
+                      contentFormat
+                    );
+                    const rawCandidate = singleMap.get(block.locator_id) || "";
+                    const validated = resolveValidatedTranslation(
+                      block.text,
+                      rawCandidate,
+                      targetLang,
+                      contentFormat
+                    );
+                    if (validated.ok) {
+                      return { block, translatedText: validated.text };
+                    }
+                  } catch (err) {
+                    if (err instanceof EdgeBudgetAdmissionError) throw err;
+                    // Leave out invalid translation rather than returning garbage
+                  }
+                  return null;
+                })
+              );
+              for (const r of retryResults) {
+                if (r) {
+                  recordVerified(r.block, r.translatedText);
+                }
+              }
+            }
           }
+        );
+
+        if (pendingR2Writes.length > 0) {
+          await Promise.all(pendingR2Writes);
         }
       }
 
-      if (bucket && newlyVerified.length > 0) {
-        const cachedAt = new Date().toISOString();
-        const writes = newlyVerified.map((item) => {
-          const r2Key = blockWriteKeys.get(item.locator_id);
-          if (!r2Key) return Promise.resolve();
-          return bucket.put(
-            r2Key,
-            JSON.stringify({
-              translated_text: item.translated_text,
-              target_lang: targetLang,
-              content_format: contentFormat,
-              prompt_version: TRANSLATION_PROMPT_VERSION,
-              provider_model: translationModelId(env),
-              cached_at: cachedAt,
-            }),
-            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-          );
-        });
-        await scheduleR2Write(ctx, Promise.all(writes));
+      const orderedOutput = blocks
+        .filter((b) => verified.has(b.locator_id))
+        .map((b) => ({
+          locator_id: b.locator_id,
+          translated_text: verified.get(b.locator_id)!,
+        }));
+
+      if (orderedOutput.length === 0 && cacheMisses > 0) {
+        throw new Error("Translation upstream failed for every requested block");
       }
-    }
 
-    const orderedOutput = blocks
-      .filter((b) => verified.has(b.locator_id))
-      .map((b) => ({
-        locator_id: b.locator_id,
-        translated_text: verified.get(b.locator_id)!,
-      }));
-
-    if (orderedOutput.length === 0 && cacheMisses > 0) {
-      throw new Error("Translation upstream failed for every requested block");
-    }
-
-    return Response.json(
-      {
-        target_lang: targetLang,
-        provider_model: translationModelId(env),
-        validated_count: orderedOutput.length,
-        retried_count: retriedCount,
-        cache_hits: cacheHits,
-        cache_misses: cacheMisses,
-        blocks: orderedOutput,
-      },
-      {
-        headers: {
-          "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+      const totalMs = Math.max(0, Date.now() - startedAt);
+      return Response.json(
+        {
+          target_lang: targetLang,
+          provider_model: providerModel,
+          validated_count: orderedOutput.length,
+          retried_count: retriedCount,
+          cache_hits: cacheHits,
+          cache_misses: cacheMisses,
+          blocks: orderedOutput,
         },
-      }
-    );
+        {
+          headers: {
+            "X-ReaderPod-Cache": bypassSharedCache
+              ? "BYPASS"
+              : cacheMisses === 0 && cacheHits > 0
+                ? "HIT"
+                : cacheHits > 0
+                  ? "PARTIAL"
+                  : "MISS",
+            ...(bypassSharedCache ? { "Cache-Control": "private, no-store", Vary: "Authorization" } : {}),
+            "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+          },
+        }
+      );
+    } finally {
+      releaseRemainingOwnedInFlight(plan.ownedInFlight);
+    }
   } catch (err) {
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
-        { status: err.httpStatus }
+        { status: err.httpStatus, headers: { "Cache-Control": "private, no-store" } }
       );
     }
     return Response.json(
       { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
+      { status: 502, headers: { "Cache-Control": "private, no-store" } }
     );
   }
 }
@@ -1763,13 +2303,15 @@ export async function handleLiveCoReaderAsk(
       force_refresh?: boolean;
       allow_external_context?: boolean;
       response_language?: string;
+      visibility_zone?: string;
+      privacy_zone?: string;
       history?: Array<{ role?: string; content?: string; text?: string }>;
       markdown_body?: string;
       sidecar?: MarkdownSidecar | null;
       blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
-    const question = (body.question || "").trim();
+      const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
 
     const locatorAliases = new Map<string, string>();
@@ -1837,8 +2379,9 @@ export async function handleLiveCoReaderAsk(
 
     // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
+      const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
       const bucket = env.CONTENT_BUCKET;
-      const canUseSummaryCache = Boolean(bucket);
+      const canUseSummaryCache = Boolean(bucket) && !isPrivate;
       const summaryLang = responseLanguage || "default";
       let summaryCacheKey: string | null = null;
 
@@ -1937,7 +2480,12 @@ export async function handleLiveCoReaderAsk(
           grounding_sources: [],
           cached: false,
         },
-        { headers: { "X-ReaderPod-Cache": "MISS" } }
+        {
+          headers: {
+            "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
+            ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
+          },
+        }
       );
     }
 
@@ -2014,7 +2562,7 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
   try {
     const body = (await request.json()) as {
       to?: string;
-      template?: EmailTemplateName;
+      template?: string;
       data?: Record<string, unknown>;
       from_address?: string;
       from_name?: string;
@@ -2284,14 +2832,100 @@ async function handleDiscoverySearch(request: Request, env: Env): Promise<Respon
   }
 }
 
-function decodeBase64ToUint8Array(base64Input: string): Uint8Array {
+function decodeBase64ToUint8Array(base64Input: string): Uint8Array<ArrayBuffer> {
   const cleaned = base64Input.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
   const binary = atob(cleaned);
-  const bytes = new Uint8Array(binary.length);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function extractBase64AudioPayload(data: unknown): Uint8Array<ArrayBuffer> | null {
+  if (!data || typeof data !== "object") return null;
+  const record = data as {
+    audio?: string | { base64?: string; data?: string };
+    base64?: string;
+    data?: string;
+  };
+  const base64Audio =
+    typeof record.audio === "string"
+      ? record.audio
+      : typeof record.audio?.base64 === "string"
+        ? record.audio.base64
+        : typeof record.audio?.data === "string"
+          ? record.audio.data
+          : typeof record.base64 === "string"
+            ? record.base64
+            : typeof record.data === "string"
+              ? record.data
+              : null;
+  if (!base64Audio) return null;
+  try {
+    const decoded = decodeBase64ToUint8Array(base64Audio);
+    return decoded.byteLength > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function secureRandomUnit(): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0] / 0x100000000;
+}
+
+function parseRetryAfterSeconds(headerValue: string | null, maxSeconds = 8): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.min(numeric, maxSeconds);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const deltaSec = Math.max(0, (dateMs - Date.now()) / 1000);
+    return Math.min(deltaSec, maxSeconds);
+  }
+  return null;
+}
+
+function computeTtsRetryDelayMs(attempt: number, retryAfterSeconds: number | null, maxMs = 4_000): number {
+  const jitterMs = Math.round(25 + secureRandomUnit() * 125);
+  if (retryAfterSeconds !== null) {
+    return Math.min(Math.round(retryAfterSeconds * 1000) + jitterMs, maxMs);
+  }
+  return Math.min(250 * 2 ** attempt + jitterMs, maxMs);
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): ArrayBuffer {
+  const buffer = new ArrayBuffer(totalBytes);
+  const merged = new Uint8Array(buffer);
+  let offset = 0;
+  for (const part of chunks) {
+    merged.set(part, offset);
+    offset += part.byteLength;
+  }
+  return buffer;
 }
 
 const FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS = 25_000;
@@ -2299,29 +2933,73 @@ const FISH_FREE_HEDGE_DELAY_MS = 1_200;
 const FISH_PAID_HEDGE_DELAY_MS = 2_500;
 const VERCEL_FISH_TIMEOUT_MS = 45_000;
 const MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS = 10_000;
+const FISH_NATIVE_MAX_CONCURRENCY = 5;
+const MAX_TTS_CACHE_BYTES = 25 * 1024 * 1024; // 25 MiB cap prevents unbounded Worker buffering
 
-interface OpenedAudioStream {
-  stream: ReadableStream<Uint8Array>;
-  contentType: string;
+let activeFishNativeStreams = 0;
+
+export function getActiveFishNativeConcurrencyForTests(): number {
+  return activeFishNativeStreams;
+}
+
+export function resetFishNativeConcurrencyForTests(): void {
+  activeFishNativeStreams = 0;
+}
+
+function tryAcquireFishNativeSlot(maxSlots = FISH_NATIVE_MAX_CONCURRENCY): (() => void) | null {
+  if (activeFishNativeStreams >= maxSlots) {
+    return null;
+  }
+  activeFishNativeStreams += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeFishNativeStreams = Math.max(0, activeFishNativeStreams - 1);
+  };
+}
+
+type AudioStreamAttemptResult =
+  | { ok: true; stream: ReadableStream<Uint8Array>; contentType: string }
+  | { ok: false; status: number; retryAfterSeconds: number | null; aborted: boolean };
+
+type AudioBytesAttemptResult =
+  | { ok: true; bytes: ArrayBuffer; contentType: string }
+  | { ok: false; status: number; retryAfterSeconds: number | null; aborted: boolean };
+
+function isRetryableTtsStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
 }
 
 /**
  * Opens an upstream HTTP audio stream and waits up to `firstByteTimeoutMs` for BOTH HTTP 200
  * headers AND the first non-empty audio byte chunk before committing to the stream.
- * Once the first chunk arrives, the remaining bytes flow directly to the client with zero buffering.
+ * Once the first chunk arrives, remaining bytes flow directly to the client while keeping
+ * `externalSignal` wired and releasing any concurrency slot cleanly on EOF, error, or cancel.
  */
 async function openAudioStreamWithFirstByteTimeout(
   url: string,
   init: RequestInit,
   firstByteTimeoutMs: number,
-  externalSignal?: AbortSignal
-): Promise<OpenedAudioStream | null> {
+  externalSignal?: AbortSignal,
+  onRelease?: () => void
+): Promise<AudioStreamAttemptResult> {
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    onRelease?.();
+  };
+
   if (externalSignal?.aborted) {
-    return null;
+    releaseOnce();
+    return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
   }
+
   const controller = new AbortController();
   let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let timedOut = false;
 
   const onExternalAbort = () => {
     try {
@@ -2335,47 +3013,62 @@ async function openAudioStreamWithFirstByteTimeout(
   };
   externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
+  const detachAndRelease = () => {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    releaseOnce();
+  };
+
   try {
-    const firstBytePromise = (async (): Promise<{
-      firstChunk: Uint8Array;
-      reader: ReadableStreamDefaultReader<Uint8Array>;
-      contentType: string;
-    } | null> => {
+    type FirstByteOutcome =
+      | { ok: true; firstChunk: Uint8Array; reader: ReadableStreamDefaultReader<Uint8Array>; contentType: string }
+      | { ok: false; status: number; retryAfterSeconds: number | null };
+
+    const firstBytePromise = (async (): Promise<FirstByteOutcome> => {
       try {
         const resp = await fetch(url, { ...init, signal: controller.signal });
         if (!resp.ok || !resp.body) {
-          return null;
+          const retryAfterSeconds = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
+          resp.body?.cancel().catch(() => {});
+          return { ok: false, status: resp.status || 502, retryAfterSeconds };
         }
         const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
         // Reject unexpected JSON error/wrapper payloads on a raw audio stream endpoint
         if (rawContentType.includes("application/json")) {
-          return null;
+          resp.body.cancel().catch(() => {});
+          return { ok: false, status: 502, retryAfterSeconds: null };
         }
         const localReader = resp.body.getReader();
         reader = localReader;
         while (true) {
           const { done, value } = await localReader.read();
-          if (done) return null;
+          if (done) {
+            return { ok: false, status: 502, retryAfterSeconds: null };
+          }
           if (value && value.byteLength > 0) {
             const contentType = rawContentType.startsWith("audio/")
               ? rawContentType.split(";")[0].trim()
               : "audio/mpeg";
-            return { firstChunk: value, reader: localReader, contentType };
+            return { ok: true, firstChunk: value, reader: localReader, contentType };
           }
         }
       } catch {
-        return null;
+        return {
+          ok: false,
+          status: externalSignal?.aborted ? 499 : timedOut ? 504 : 503,
+          retryAfterSeconds: null,
+        };
       }
     })();
 
-    const timeoutPromise = new Promise<null>((resolve) => {
+    const timeoutPromise = new Promise<FirstByteOutcome>((resolve) => {
       firstByteTimer = setTimeout(() => {
+        timedOut = true;
         try {
           controller.abort();
         } catch {
           // Ignore abort errors
         }
-        resolve(null);
+        resolve({ ok: false, status: 504, retryAfterSeconds: null });
       }, firstByteTimeoutMs);
     });
 
@@ -2384,11 +3077,17 @@ async function openAudioStreamWithFirstByteTimeout(
       clearTimeout(firstByteTimer);
       firstByteTimer = undefined;
     }
-    if (!opened) {
+    if (!opened.ok) {
       if (reader) {
         reader.cancel().catch(() => {});
       }
-      return null;
+      detachAndRelease();
+      return {
+        ok: false,
+        status: opened.status,
+        retryAfterSeconds: opened.retryAfterSeconds,
+        aborted: Boolean(externalSignal?.aborted),
+      };
     }
 
     const activeReader = opened.reader;
@@ -2401,15 +3100,20 @@ async function openAudioStreamWithFirstByteTimeout(
           return;
         }
         try {
-          const { done, value } = await activeReader.read();
-          if (done) {
-            streamController.close();
-            return;
-          }
-          if (value && value.byteLength > 0) {
-            streamController.enqueue(value);
+          while (true) {
+            const { done, value } = await activeReader.read();
+            if (done) {
+              detachAndRelease();
+              streamController.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              streamController.enqueue(value);
+              return;
+            }
           }
         } catch (err) {
+          detachAndRelease();
           streamController.error(err);
         }
       },
@@ -2420,20 +3124,25 @@ async function openAudioStreamWithFirstByteTimeout(
           // Ignore abort errors
         }
         activeReader.cancel().catch(() => {});
+        detachAndRelease();
       },
     });
 
-    return { stream, contentType: opened.contentType };
+    return { ok: true, stream, contentType: opened.contentType };
   } catch {
-    if (reader) {
-      reader.cancel().catch(() => {});
-    }
-    return null;
-  } finally {
-    externalSignal?.removeEventListener("abort", onExternalAbort);
     if (firstByteTimer !== undefined) {
       clearTimeout(firstByteTimer);
     }
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+    detachAndRelease();
+    return {
+      ok: false,
+      status: externalSignal?.aborted ? 499 : 503,
+      retryAfterSeconds: null,
+      aborted: Boolean(externalSignal?.aborted),
+    };
   }
 }
 
@@ -2441,38 +3150,49 @@ async function openAudioStreamWithFirstByteTimeout(
  * Official Fish Audio HTTP chunked streaming (`POST /v1/tts`, `Transfer-Encoding: chunked`).
  * Sends the entire paragraph intact with `condition_on_previous_chunks: true`, `latency: "balanced"`,
  * and `cf-aig-skip-cache: true` (so Cloudflare AI Gateway does not buffer the audio stream; our Worker
- * caches full MP3s in R2 on EOF via `ReadableStream.tee()`).
+ * caches complete MP3s in R2 on clean EOF). Enforces Fish's 5-slot per-isolate concurrency ceiling.
  */
 async function openFishAudioNativeStream(
   env: Env,
   text: string,
   voice: string,
   language: string,
+  endpoint: string,
   externalSignal?: AbortSignal
-): Promise<OpenedAudioStream | null> {
+): Promise<AudioStreamAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
+  }
 
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
-  const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
-
+  let admission: EdgeLiveAdmissionHandle;
   try {
-    const admission = admitEdgeFishTtsCall(env, {
+    admission = admitEdgeFishTtsCall(env, {
       skuId: "fish_audio:s3-pro-free",
       text,
       endpoint,
     });
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      actualUnits: text.length,
-      succeeded: true,
-      reason: "fish_native_tts_admitted",
-    });
-  } catch {
-    return null;
+  } catch (err) {
+    const status = err instanceof EdgeBudgetAdmissionError ? err.httpStatus : 403;
+    return {
+      ok: false,
+      status,
+      retryAfterSeconds: status === 429 ? 1 : null,
+      aborted: false,
+    };
   }
 
+  const releaseSlot = tryAcquireFishNativeSlot();
+  if (!releaseSlot) {
+    reconcileEdgeAdmission(admission, {
+      succeeded: false,
+      cancelled: true,
+      reason: "fish_native_concurrency_limit",
+    });
+    return { ok: false, status: 429, retryAfterSeconds: 1, aborted: false };
+  }
+
+  const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
@@ -2500,52 +3220,72 @@ async function openFishAudioNativeStream(
     payload.language = language;
   }
 
-  return openAudioStreamWithFirstByteTimeout(
-    endpoint,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    },
-    FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
-    externalSignal
-  );
+  let openedOk = false;
+  try {
+    const attempt = await openAudioStreamWithFirstByteTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
+      externalSignal,
+      releaseSlot
+    );
+    openedOk = attempt.ok;
+    return attempt;
+  } finally {
+    if (openedOk) {
+      reconcileEdgeAdmission(admission, {
+        actualUnits: text.length,
+        succeeded: true,
+        reason: "fish_native_tts_opened",
+      });
+    } else {
+      reconcileEdgeAdmission(admission, {
+        succeeded: false,
+        cancelled: true,
+        reason: "fish_native_tts_failed",
+      });
+    }
+  }
 }
 
 /**
  * Same-voice Fish Audio `s3-pro` synthesis via Vercel AI Gateway (`POST /v4/ai/speech-model`).
- * Sends the entire unsplit paragraph with `conditionOnPreviousChunks: true` and generous 45s timeout.
- * Note: Vercel AI Gateway currently only exposes non-streaming JSON for `fish-audio/s3-pro`,
- * so this serves as our same-voice hedged route when native Fish HTTP streaming queues up.
+ * Sends the entire unsplit paragraph with `conditionOnPreviousChunks: true` and bounded
+ * jittered retries honoring `Retry-After` on 429/5xx (never retrying 400/401/403/404).
  */
 async function synthesizeViaVercelFishS3Pro(
   env: Env,
   text: string,
   voice: string,
   language: string,
+  endpoint: string,
   maxAttempts = 2,
   externalSignal?: AbortSignal
-): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+): Promise<AudioBytesAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
+  }
 
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
-
+  let admission: EdgeLiveAdmissionHandle;
   try {
-    const admission = admitEdgeFishTtsCall(env, {
+    admission = admitEdgeFishTtsCall(env, {
       skuId: "vercel_ai_gateway:fish-audio/s3-pro",
       text,
       endpoint,
     });
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      actualUnits: text.length,
-      succeeded: true,
-      reason: "vercel_fish_tts_admitted",
-    });
-  } catch {
-    return null;
+  } catch (err) {
+    const status = err instanceof EdgeBudgetAdmissionError ? err.httpStatus : 403;
+    return {
+      ok: false,
+      status,
+      retryAfterSeconds: status === 429 ? 1 : null,
+      aborted: false,
+    };
   }
 
   const headers: Record<string, string> = {
@@ -2579,122 +3319,136 @@ async function synthesizeViaVercelFishS3Pro(
   }
   const serializedPayload = JSON.stringify(payload);
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (externalSignal?.aborted) return null;
-    try {
-      const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
-      const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: serializedPayload,
-        signal,
-      });
-      if (!resp.ok) {
-        if ((resp.status === 429 || resp.status >= 500) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
-          await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+  let lastStatus = 503;
+  let lastRetryAfter: number | null = null;
+  let synthesized = false;
+
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (externalSignal?.aborted) {
+        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+      }
+      try {
+        const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
+        const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: serializedPayload,
+          signal,
+        });
+        if (!resp.ok) {
+          lastStatus = resp.status;
+          lastRetryAfter = parseRetryAfterSeconds(resp.headers.get("Retry-After"));
+          if (isRetryableTtsStatus(resp.status) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
+            const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, lastRetryAfter), externalSignal);
+            if (!slept) {
+              return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+            }
+            continue;
+          }
+          return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
+        }
+
+        const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+        if (rawContentType.includes("application/json")) {
+          const decoded = extractBase64AudioPayload(await resp.json());
+          if (!decoded) {
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          }
+          synthesized = true;
+          return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
+        }
+
+        const rawBytes = await resp.arrayBuffer();
+        if (rawBytes.byteLength === 0) {
+          return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+        }
+
+        // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
+        const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
+        if (firstByte === 0x7b) {
+          try {
+            const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as unknown;
+            const decoded = extractBase64AudioPayload(parsed);
+            if (decoded) {
+              synthesized = true;
+              return { ok: true, bytes: decoded.buffer, contentType: "audio/mpeg" };
+            }
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          } catch {
+            return { ok: false, status: 502, retryAfterSeconds: null, aborted: false };
+          }
+        }
+
+        const contentType = rawContentType.startsWith("audio/")
+          ? rawContentType.split(";")[0].trim()
+          : "audio/mpeg";
+        synthesized = true;
+        return { ok: true, bytes: rawBytes, contentType };
+      } catch {
+        if (externalSignal?.aborted) {
+          return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+        }
+        lastStatus = 503;
+        if (attempt + 1 < maxAttempts) {
+          const slept = await abortableSleep(computeTtsRetryDelayMs(attempt, null), externalSignal);
+          if (!slept) {
+            return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+          }
           continue;
         }
-        return null;
+        return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
       }
-
-      const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
-      if (rawContentType.includes("application/json")) {
-        const data = (await resp.json()) as {
-          audio?: string | { base64?: string; data?: string };
-          base64?: string;
-          data?: string;
-        };
-        const base64Audio =
-          typeof data.audio === "string"
-            ? data.audio
-            : typeof data.audio?.base64 === "string"
-              ? data.audio.base64
-              : typeof data.audio?.data === "string"
-                ? data.audio.data
-                : typeof data.base64 === "string"
-                  ? data.base64
-                  : typeof data.data === "string"
-                    ? data.data
-                    : null;
-        if (!base64Audio) return null;
-        const decoded = decodeBase64ToUint8Array(base64Audio);
-        if (decoded.byteLength === 0) return null;
-        return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
-      }
-
-      const rawBytes = await resp.arrayBuffer();
-      if (rawBytes.byteLength === 0) return null;
-
-      // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
-      const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
-      if (firstByte === 0x7b) {
-        try {
-          const textBody = new TextDecoder().decode(rawBytes);
-          const data = JSON.parse(textBody) as {
-            audio?: string | { base64?: string; data?: string };
-            base64?: string;
-            data?: string;
-          };
-          const base64Audio =
-            typeof data.audio === "string"
-              ? data.audio
-              : typeof data.audio?.base64 === "string"
-                ? data.audio.base64
-                : typeof data.audio?.data === "string"
-                  ? data.audio.data
-                  : typeof data.base64 === "string"
-                    ? data.base64
-                    : typeof data.data === "string"
-                      ? data.data
-                      : null;
-          if (base64Audio) {
-            const decoded = decodeBase64ToUint8Array(base64Audio);
-            if (decoded.byteLength > 0) {
-              return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
-            }
-          }
-          return null;
-        } catch {
-          return null;
-        }
-      }
-
-      const contentType = rawContentType.startsWith("audio/")
-        ? rawContentType.split(";")[0].trim()
-        : "audio/mpeg";
-      return { bytes: rawBytes, contentType };
-    } catch {
-      if (externalSignal?.aborted) return null;
-      if (attempt + 1 < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-        continue;
-      }
-      return null;
+    }
+    return { ok: false, status: lastStatus, retryAfterSeconds: lastRetryAfter, aborted: false };
+  } finally {
+    if (synthesized) {
+      reconcileEdgeAdmission(admission, {
+        actualUnits: text.length,
+        succeeded: true,
+        reason: "vercel_fish_tts_ok",
+      });
+    } else {
+      reconcileEdgeAdmission(admission, {
+        succeeded: false,
+        cancelled: true,
+        reason: "vercel_fish_tts_failed",
+      });
     }
   }
-  return null;
 }
 
 type HedgedFishTtsResult =
   | { kind: "stream"; stream: ReadableStream<Uint8Array>; contentType: string; ttsProvider: "fish_audio_stream" }
-  | { kind: "bytes"; bytes: ArrayBuffer; contentType: string; ttsProvider: "vercel_fish_s3_pro" };
+  | { kind: "bytes"; bytes: ArrayBuffer; contentType: string; ttsProvider: "vercel_fish_s3_pro" }
+  | { kind: "error"; status: number; retryAfterSeconds: number | null; aborted: boolean };
 
 /**
  * Same-voice parallel hedge across Fish Audio's two exact-same `s3-pro` endpoints:
  *   1. T=0ms: Official Fish Audio HTTP chunked streaming (`custom-fish-audio/v1/tts`).
  *      If byte 1 arrives within `hedgeDelayMs`, ZERO secondary request is sent (0% overhead).
- *   2. T=hedgeDelayMs (or immediately if native fails fast): Same-voice `fish-audio/s3-pro` via
- *      Vercel AI Gateway launches in parallel while keeping native streaming alive.
+ *   2. T=hedgeDelayMs (or immediately if native fails fast / hits 5-slot cap): Same-voice
+ *      `fish-audio/s3-pro` via Vercel AI Gateway launches in parallel while keeping native alive.
  *   3. Whichever exact-same-voice route produces playable audio FIRST wins and aborts the loser.
+ *   4. Request cancellation aborts BOTH branches immediately without leaking concurrency slots.
  * NEVER falls back to `edge_tts` or any different voice.
  */
 async function openHedgedFishAudioTts(
   env: Env,
   text: string,
   voice: string,
-  language: string
-): Promise<HedgedFishTtsResult | null> {
+  language: string,
+  endpoints: {
+    nativeEndpoint: string | null;
+    vercelEndpoint: string | null;
+  },
+  requestSignal?: AbortSignal
+): Promise<HedgedFishTtsResult> {
+  if (requestSignal?.aborted) {
+    return { kind: "error", status: 499, retryAfterSeconds: null, aborted: true };
+  }
+
   const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
   const defaultDelay = model.endsWith("-free") ? FISH_FREE_HEDGE_DELAY_MS : FISH_PAID_HEDGE_DELAY_MS;
   const configured = Number(env.FISH_TTS_HEDGE_DELAY_MS);
@@ -2703,12 +3457,14 @@ async function openHedgedFishAudioTts(
       ? Math.round(configured)
       : defaultDelay;
 
-  return new Promise<HedgedFishTtsResult | null>((resolve) => {
+  return new Promise<HedgedFishTtsResult>((resolve) => {
     let settled = false;
-    let nativeDone = false;
+    let nativeDone = !endpoints.nativeEndpoint;
     let vercelStarted = false;
-    let vercelDone = false;
+    let vercelDone = !endpoints.vercelEndpoint;
     let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    let nativeFailure: { status: number; retryAfterSeconds: number | null } | null = null;
+    let vercelFailure: { status: number; retryAfterSeconds: number | null } | null = null;
 
     const nativeAbort = new AbortController();
     const vercelAbort = new AbortController();
@@ -2720,28 +3476,55 @@ async function openHedgedFishAudioTts(
       }
     };
 
-    const finish = (result: HedgedFishTtsResult | null) => {
+    const onRequestAbort = () => {
+      try {
+        nativeAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      try {
+        vercelAbort.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      finish({ kind: "error", status: 499, retryAfterSeconds: null, aborted: true });
+    };
+
+    const finish = (result: HedgedFishTtsResult) => {
       if (settled) return;
       settled = true;
       clearTimer();
+      requestSignal?.removeEventListener("abort", onRequestAbort);
       resolve(result);
     };
 
-    const maybeFinishNull = () => {
-      if (nativeDone && vercelStarted && vercelDone) {
-        finish(null);
+    requestSignal?.addEventListener("abort", onRequestAbort, { once: true });
+
+    const maybeFinishError = () => {
+      if (nativeDone && (vercelDone || !endpoints.vercelEndpoint)) {
+        const rateLimited =
+          vercelFailure?.status === 429 ||
+          (nativeFailure?.status === 429 && (!vercelFailure || vercelFailure.status === 429));
+        const retryAfterSeconds = vercelFailure?.retryAfterSeconds ?? nativeFailure?.retryAfterSeconds ?? null;
+        finish({
+          kind: "error",
+          status: rateLimited ? 429 : 503,
+          retryAfterSeconds,
+          aborted: Boolean(requestSignal?.aborted),
+        });
       }
     };
 
     const startVercel = () => {
-      if (settled || vercelStarted) return;
+      if (settled || vercelStarted || !endpoints.vercelEndpoint) return;
       vercelStarted = true;
       clearTimer();
-      void synthesizeViaVercelFishS3Pro(env, text, voice, language, 2, vercelAbort.signal)
+      const vercelEndpoint = endpoints.vercelEndpoint;
+      void synthesizeViaVercelFishS3Pro(env, text, voice, language, vercelEndpoint, 2, vercelAbort.signal)
         .then((vercelResult) => {
           vercelDone = true;
           if (settled) return;
-          if (vercelResult && vercelResult.bytes.byteLength > 0) {
+          if (vercelResult.ok && vercelResult.bytes.byteLength > 0) {
             try {
               nativeAbort.abort();
             } catch {
@@ -2755,26 +3538,47 @@ async function openHedgedFishAudioTts(
             });
             return;
           }
-          maybeFinishNull();
+          if (!vercelResult.ok) {
+            vercelFailure = {
+              status: vercelResult.status,
+              retryAfterSeconds: vercelResult.retryAfterSeconds,
+            };
+          }
+          maybeFinishError();
         })
         .catch(() => {
           vercelDone = true;
-          maybeFinishNull();
+          vercelFailure = { status: 503, retryAfterSeconds: null };
+          maybeFinishError();
         });
     };
 
-    hedgeTimer = setTimeout(startVercel, hedgeDelayMs);
+    if (!endpoints.nativeEndpoint) {
+      startVercel();
+      return;
+    }
 
-    void openFishAudioNativeStream(env, text, voice, language, nativeAbort.signal)
-      .then((fishStream) => {
+    if (endpoints.vercelEndpoint) {
+      hedgeTimer = setTimeout(startVercel, hedgeDelayMs);
+    }
+
+    void openFishAudioNativeStream(
+      env,
+      text,
+      voice,
+      language,
+      endpoints.nativeEndpoint,
+      nativeAbort.signal
+    )
+      .then((fishResult) => {
         nativeDone = true;
         if (settled) {
-          if (fishStream) {
-            fishStream.stream.cancel().catch(() => {});
+          if (fishResult.ok) {
+            fishResult.stream.cancel().catch(() => {});
           }
           return;
         }
-        if (fishStream) {
+        if (fishResult.ok) {
           try {
             vercelAbort.abort();
           } catch {
@@ -2782,26 +3586,31 @@ async function openHedgedFishAudioTts(
           }
           finish({
             kind: "stream",
-            stream: fishStream.stream,
-            contentType: fishStream.contentType,
+            stream: fishResult.stream,
+            contentType: fishResult.contentType,
             ttsProvider: "fish_audio_stream",
           });
           return;
         }
+        nativeFailure = {
+          status: fishResult.status,
+          retryAfterSeconds: fishResult.retryAfterSeconds,
+        };
         // Native stream failed fast — launch same-voice Vercel immediately without waiting for hedgeTimer
-        if (!vercelStarted) {
+        if (endpoints.vercelEndpoint && !vercelStarted) {
           startVercel();
         } else {
-          maybeFinishNull();
+          maybeFinishError();
         }
       })
       .catch(() => {
         nativeDone = true;
+        nativeFailure = { status: 503, retryAfterSeconds: null };
         if (settled) return;
-        if (!vercelStarted) {
+        if (endpoints.vercelEndpoint && !vercelStarted) {
           startVercel();
         } else {
-          maybeFinishNull();
+          maybeFinishError();
         }
       });
   });
@@ -2809,20 +3618,21 @@ async function openHedgedFishAudioTts(
 
 /**
  * Direct Cloudflare AI Gateway HTTP stream for Xiaomi MiMo TTS (`POST custom-xiaomi-mimo/v1/audio/speech`).
+ * Retries once with bounded jittered backoff on HTTP 429 (honoring `Retry-After`) before byte 1.
  */
 async function openXiaomiMimoStream(
   env: Env,
   text: string,
-  voice: string
-): Promise<OpenedAudioStream | null> {
+  voice: string,
+  endpoint: string,
+  externalSignal?: AbortSignal
+): Promise<AudioStreamAttemptResult> {
   const token = (env.CF_AIG_TOKEN || "").trim();
-  if (!token) return null;
+  if (!token) {
+    return { ok: false, status: 503, retryAfterSeconds: null, aborted: false };
+  }
 
-  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
   const model = (env.MIMO_TTS_MODEL || "mimo-v2.6-tts").trim() || "mimo-v2.6-tts";
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-xiaomi-mimo/v1/audio/speech`;
-
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
@@ -2833,56 +3643,187 @@ async function openXiaomiMimoStream(
     headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;
   }
 
-  return openAudioStreamWithFirstByteTimeout(
-    endpoint,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        voice,
-        input: text,
-        response_format: "mp3",
-      }),
-    },
-    MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS
-  );
+  const body = JSON.stringify({
+    model,
+    voice,
+    input: text,
+    response_format: "mp3",
+  });
+
+  const maxAttempts = 2;
+  let lastResult: AudioStreamAttemptResult = {
+    ok: false,
+    status: 503,
+    retryAfterSeconds: null,
+    aborted: false,
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const result = await openAudioStreamWithFirstByteTimeout(
+      endpoint,
+      { method: "POST", headers, body },
+      MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS,
+      externalSignal
+    );
+    if (result.ok || result.aborted) {
+      return result;
+    }
+    lastResult = result;
+    if (result.status === 429 && attempt + 1 < maxAttempts) {
+      const slept = await abortableSleep(
+        computeTtsRetryDelayMs(attempt, result.retryAfterSeconds),
+        externalSignal
+      );
+      if (!slept) {
+        return { ok: false, status: 499, retryAfterSeconds: null, aborted: true };
+      }
+      continue;
+    }
+    return result;
+  }
+  return lastResult;
 }
 
-async function drainStreamToArrayBuffer(stream: ReadableStream<Uint8Array>): Promise<ArrayBuffer | null> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        chunks.push(value);
-        totalBytes += value.byteLength;
-      }
-    }
-    if (totalBytes === 0) return null;
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const part of chunks) {
-      merged.set(part, offset);
-      offset += part.byteLength;
-    }
-    return merged.buffer as ArrayBuffer;
-  } catch {
-    return null;
-  } finally {
-    reader.releaseLock();
+type EdgeTtsSkuId =
+  | "fish_audio:s3-pro-free"
+  | "vercel_ai_gateway:fish-audio/s3-pro"
+  | "xiaomi_mimo:mimo-v2.6-tts";
+
+/**
+ * Direct O(1) fail-closed policy check for Edge TTS synthesis (Fish / Vercel Fish / MiMo).
+ * Enforces kill-switch, SKU registry approval, promo expiry (`2027-01-01T08:00:00Z`),
+ * input length bounds, per-action cost cap, and Cloudflare AI Gateway routing without
+ * allocating throwaway per-request audit ledgers or prematurely reconciling before `fetch()`.
+ */
+function evaluateEdgeTtsPolicy(
+  env: Env,
+  params: {
+    skuId: EdgeTtsSkuId;
+    charCount: number;
+    endpoint: string;
+    nowMs?: number;
   }
+): EdgeSkuPricingSpec {
+  const nowMs = params.nowMs ?? Date.now();
+  if (isEdgeCostKillSwitchActive(env)) {
+    throw new EdgeBudgetAdmissionError("Global cost kill-switch is active.", {
+      reason: "kill_switch_active",
+      skuId: params.skuId,
+      httpStatus: 503,
+    });
+  }
+  const spec = EDGE_SKU_REGISTRY[params.skuId];
+  if (!spec) {
+    throw new EdgeBudgetAdmissionError(`Unknown Edge TTS SKU '${params.skuId}'.`, {
+      reason: "unknown_sku",
+      skuId: params.skuId,
+      httpStatus: 403,
+    });
+  }
+  if (spec.gatewayRequired && !isCloudflareGatewayEndpoint(params.endpoint)) {
+    throw new EdgeBudgetAdmissionError(
+      `Direct gateway bypass detected for '${params.skuId}'.`,
+      {
+        reason: "gateway_bypass_detected",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+  if (spec.maxInputUnits !== null && params.charCount > spec.maxInputUnits) {
+    throw new EdgeBudgetAdmissionError(
+      `TTS input length ${params.charCount} exceeds SKU limit ${spec.maxInputUnits}.`,
+      {
+        reason: "input_limit_exceeded",
+        skuId: params.skuId,
+        httpStatus: 400,
+      }
+    );
+  }
+
+  const mimoExplicitlyApproved =
+    params.skuId === "xiaomi_mimo:mimo-v2.6-tts" &&
+    (env.EDGE_MIMO_TTS_APPROVED || "").trim().toLowerCase() === "true";
+
+  if (spec.approvalStatus === "unapproved" && !mimoExplicitlyApproved) {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' is unapproved pending account pricing/commercial verification (fail-closed).`,
+      {
+        reason: "unapproved_sku",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+  if (mimoExplicitlyApproved) {
+    return spec;
+  }
+
+  const tier = effectiveEdgeTier(spec, nowMs);
+  if (tier === "zero_unit_cost" || tier === "time_limited_free") {
+    return spec;
+  }
+  if (tier === "unknown") {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' has unknown pricing or expired promo without verified post-promo price (fail-closed).`,
+      {
+        reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "missing_price",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+
+  const allowPaidPostPromo =
+    (env.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
+  if (!allowPaidPostPromo) {
+    throw new EdgeBudgetAdmissionError(
+      `SKU '${params.skuId}' requires paid execution (${tier}) without EDGE_TTS_ALLOW_PAID_POST_PROMO=true.`,
+      {
+        reason: spec.billingTier === "time_limited_free" ? "promo_expired" : "paid_fallback_disallowed",
+        skuId: params.skuId,
+        httpStatus: 403,
+      }
+    );
+  }
+
+  const estimatedMicroUsd = estimateEdgeCostMicroUsd(params.skuId, Math.max(1, params.charCount), nowMs);
+  if (estimatedMicroUsd === null) {
+    throw new EdgeBudgetAdmissionError(`Unit price missing for '${params.skuId}'.`, {
+      reason: "missing_price",
+      skuId: params.skuId,
+      httpStatus: 403,
+    });
+  }
+  const perActionCap = resolveEdgeSafetyLimits(env).perActionMicroUsd;
+  if (perActionCap !== undefined && perActionCap !== null && estimatedMicroUsd > perActionCap) {
+    throw new EdgeBudgetAdmissionError(
+      `Estimated TTS cost ${estimatedMicroUsd} microUSD exceeds per-action cap ${perActionCap} microUSD.`,
+      {
+        reason: "action_budget_exceeded",
+        skuId: params.skuId,
+        httpStatus: 429,
+      }
+    );
+  }
+
+  return spec;
 }
 
 export async function handleCachedTtsSynthesize(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  upstreamFetcher?: (req: Request) => Promise<Response>
+  upstreamFetcher?: (req: Request) => Promise<Response>,
+  options?: { nowMs?: number }
 ): Promise<Response> {
+  if (request.signal?.aborted) {
+    return Response.json(
+      { code: "TTS_REQUEST_CANCELLED", message: "TTS synthesis request was cancelled." },
+      { status: 499, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
   const rawBody = await request.text();
   interface TtsProxyBody {
     text?: string;
@@ -2892,27 +3833,66 @@ export async function handleCachedTtsSynthesize(
     language?: string;
     lang?: string;
     speed?: number | string;
+    visibility_zone?: string;
+    privacy_zone?: string;
   }
 
   let parsedBody: TtsProxyBody | null = null;
-
   try {
     parsedBody = JSON.parse(rawBody) as TtsProxyBody | null;
   } catch {
     parsedBody = null;
   }
 
-  const rawText = (parsedBody?.text || "").trim();
+  const rawText = typeof parsedBody?.text === "string" ? parsedBody.text.trim() : "";
+  if (!parsedBody || !rawText) {
+    return Response.json(
+      { code: "INVALID_TTS_REQUEST", message: "Request body must be valid JSON with a non-empty text field." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   const normalizedText = normalizeCacheText(rawText);
-  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
-  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
-  const lang = (parsedBody?.language || parsedBody?.lang || "").trim();
-  const bucket = env.CONTENT_BUCKET;
+  const rawProvider = (parsedBody.provider || "edge_tts").trim();
+  if (
+    rawProvider !== "fish_audio" &&
+    rawProvider !== "xiaomi_mimo" &&
+    rawProvider !== "edge_tts"
+  ) {
+    return Response.json(
+      { code: "INVALID_TTS_PROVIDER", message: `Unsupported TTS provider '${rawProvider}'.` },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const rawVoice = (parsedBody.voice_id || parsedBody.voice || "en-US-AriaNeural").trim();
+  const lang = (parsedBody.language || parsedBody.lang || "").trim();
+
+  const voiceCheck = validateVoiceForSynthesis({
+    provider: rawProvider,
+    voiceId: rawVoice,
+    language: lang,
+  });
+  if (!voiceCheck.ok) {
+    return Response.json(
+      {
+        code: voiceCheck.code,
+        provider: rawProvider,
+        voice_id: rawVoice,
+        fallback_voice_id: voiceCheck.fallbackVoiceId,
+        message: voiceCheck.message,
+      },
+      { status: voiceCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const requestedProvider = voiceCheck.provider;
+  const requestedVoice = voiceCheck.providerVoiceId;
+  const isPrivate = isPrivateVisibilityZone(parsedBody.visibility_zone, parsedBody.privacy_zone);
+  const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
   let r2Key: string | null = null;
 
   if (bucket && normalizedText) {
     const speed =
-      parsedBody?.speed !== undefined && parsedBody?.speed !== null ? String(parsedBody.speed) : "1";
+      parsedBody.speed !== undefined && parsedBody.speed !== null ? String(parsedBody.speed) : "1";
     const hash = await sha256Hex(`${requestedProvider}|${requestedVoice}|${lang}|${speed}|${normalizedText}`);
     r2Key = `cache/tts/v1/${hash}.bin`;
 
@@ -2953,7 +3933,7 @@ export async function handleCachedTtsSynthesize(
     ttsProvider: string,
     status = 200
   ): Promise<Response> => {
-    if (bucket && r2Key && audioBytes.byteLength > 0) {
+    if (bucket && r2Key && audioBytes.byteLength > 0 && !request.signal?.aborted) {
       await scheduleR2Write(
         ctx,
         bucket.put(r2Key, audioBytes, {
@@ -2966,68 +3946,234 @@ export async function handleCachedTtsSynthesize(
       status,
       headers: {
         "Content-Type": contentType,
-        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
         "X-ReaderPod-TTS-Provider": ttsProvider,
+        ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
       },
     });
   };
 
+  /**
+   * Single pass-through streaming wrapper (no `ReadableStream.tee()`):
+   * - Streams upstream audio bytes to the client immediately with zero extra TTFB delay.
+   * - Persists complete MP3 bytes to R2 ONLY on clean EOF.
+   * - On client cancel, request abort, or upstream mid-stream error, immediately cancels/aborts
+   *   the upstream reader (releasing concurrency slots) and discards partial bytes (never cached).
+   */
   const streamAndCacheResponse = (
     bodyStream: ReadableStream<Uint8Array>,
     contentType: string,
     ttsProvider: string,
     status = 200
   ): Response => {
-    let responseBody: ReadableStream<Uint8Array> = bodyStream;
-    if (bucket && r2Key) {
-      const [clientBranch, cacheBranch] = bodyStream.tee();
-      responseBody = clientBranch;
-      const cacheKeyToWrite = r2Key;
-      const cacheWritePromise = drainStreamToArrayBuffer(cacheBranch).then(async (fullBytes) => {
-        if (fullBytes && fullBytes.byteLength > 0) {
-          await bucket.put(cacheKeyToWrite, fullBytes, {
-            httpMetadata: { contentType },
-            customMetadata: { ttsProvider },
-          });
+    const reader = bodyStream.getReader();
+    const cacheKeyToWrite = bucket && r2Key ? r2Key : null;
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let exceededCap = false;
+    let finalized = false;
+
+    const onRequestAbort = () => {
+      if (finalized) return;
+      finalized = true;
+      chunks.length = 0;
+      reader.cancel("client_aborted").catch(() => {});
+    };
+
+    const cleanup = () => {
+      request.signal?.removeEventListener("abort", onRequestAbort);
+    };
+
+    request.signal?.addEventListener("abort", onRequestAbort, { once: true });
+
+    const responseBody = new ReadableStream<Uint8Array>({
+      async pull(streamController) {
+        if (finalized || request.signal?.aborted) {
+          finalized = true;
+          chunks.length = 0;
+          cleanup();
+          reader.cancel("client_aborted").catch(() => {});
+          streamController.close();
+          return;
         }
-      });
-      if (ctx) {
-        ctx.waitUntil(cacheWritePromise.catch(() => {}));
-      } else {
-        // In unit tests without ExecutionContext, start draining immediately so cache populates on EOF
-        cacheWritePromise.catch(() => {});
-      }
-    }
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              finalized = true;
+              reader.releaseLock();
+              cleanup();
+              if (bucket && cacheKeyToWrite && totalBytes > 0 && !exceededCap && !request.signal?.aborted) {
+                const fullBytes = concatUint8Arrays(chunks, totalBytes);
+                chunks.length = 0;
+                const putPromise = bucket.put(cacheKeyToWrite, fullBytes, {
+                  httpMetadata: { contentType },
+                  customMetadata: { ttsProvider },
+                });
+                if (ctx) {
+                  void scheduleR2Write(ctx, putPromise);
+                } else {
+                  await scheduleR2Write(undefined, putPromise);
+                }
+              } else {
+                chunks.length = 0;
+              }
+              streamController.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              if (cacheKeyToWrite && !exceededCap) {
+                if (totalBytes + value.byteLength <= MAX_TTS_CACHE_BYTES) {
+                  chunks.push(value);
+                  totalBytes += value.byteLength;
+                } else {
+                  exceededCap = true;
+                  chunks.length = 0;
+                }
+              }
+              streamController.enqueue(value);
+              return;
+            }
+          }
+        } catch (err) {
+          finalized = true;
+          chunks.length = 0;
+          cleanup();
+          reader.cancel().catch(() => {});
+          streamController.error(err);
+        }
+      },
+      cancel(reason) {
+        finalized = true;
+        chunks.length = 0;
+        cleanup();
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+
     return new Response(responseBody, {
       status,
       headers: {
         "Content-Type": contentType,
-        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
         "X-ReaderPod-TTS-Provider": ttsProvider,
+        ...(isPrivate ? { "Cache-Control": "private, no-store" } : {}),
       },
     });
   };
 
+  const policyErrorResponse = (err: EdgeBudgetAdmissionError, provider: string): Response => {
+    const code = err.reason === "kill_switch_active" ? "KILL_SWITCH_ACTIVE" : "TTS_BILLING_NOT_APPROVED";
+    return Response.json(
+      {
+        code,
+        reason: err.reason,
+        provider,
+        voice_id: requestedVoice,
+        message: err.message,
+      },
+      { status: err.httpStatus, headers: { "Cache-Control": "no-store" } }
+    );
+  };
+
+  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
+  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
+
   // STRICT SAME-VOICE POLICY (Zero silent cross-voice fallback):
   //   `fish_audio`:
-  //     Parallel same-voice hedge between:
-  //     1. Official Fish Audio HTTP chunked stream (`POST custom-fish-audio/v1/tts`, `condition_on_previous_chunks: true`, `cf-aig-skip-cache: true`)
-  //     2. Same-voice Fish Audio `s3-pro` via Vercel AI Gateway (`POST custom-vercel-ai-gateway/v4/ai/speech-model`, unsplit)
-  //     NEVER falls back to `edge_tts` or any other voice. Returns explicit 503 JSON on failure.
-  if (requestedProvider === "fish_audio" && rawText) {
+  //     1. Fail-closed upfront policy check (kill-switch, promo expiry, input bounds, gateway URL).
+  //     2. Parallel same-voice hedge between Fish native HTTP chunked stream and Vercel Fish s3-pro.
+  //     NEVER falls back to `edge_tts` or any different voice.
+  if (requestedProvider === "fish_audio") {
     if (env.CF_AIG_TOKEN) {
-      const winner = await openHedgedFishAudioTts(env, rawText, requestedVoice, lang);
-      if (winner) {
-        if (winner.kind === "stream") {
-          return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
+      const nativeEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
+      const vercelEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
+
+      let allowedNative: string | null = null;
+      let allowedVercel: string | null = null;
+      let firstPolicyErr: EdgeBudgetAdmissionError | null = null;
+
+      try {
+        evaluateEdgeTtsPolicy(env, {
+          skuId: "fish_audio:s3-pro-free",
+          charCount: rawText.length,
+          endpoint: nativeEndpoint,
+          nowMs: options?.nowMs,
+        });
+        allowedNative = nativeEndpoint;
+      } catch (err) {
+        if (err instanceof EdgeBudgetAdmissionError) {
+          firstPolicyErr = err;
         }
+      }
+
+      try {
+        evaluateEdgeTtsPolicy(env, {
+          skuId: "vercel_ai_gateway:fish-audio/s3-pro",
+          charCount: rawText.length,
+          endpoint: vercelEndpoint,
+          nowMs: options?.nowMs,
+        });
+        allowedVercel = vercelEndpoint;
+      } catch (err) {
+        if (err instanceof EdgeBudgetAdmissionError && !firstPolicyErr) {
+          firstPolicyErr = err;
+        }
+      }
+
+      if (!allowedNative && !allowedVercel) {
+        return firstPolicyErr
+          ? policyErrorResponse(firstPolicyErr, "fish_audio")
+          : Response.json(
+              {
+                code: "TTS_BILLING_NOT_APPROVED",
+                provider: "fish_audio",
+                voice_id: requestedVoice,
+                message: "Fish Audio synthesis is currently disabled by billing policy.",
+              },
+              { status: 403, headers: { "Cache-Control": "no-store" } }
+            );
+      }
+
+      const winner = await openHedgedFishAudioTts(
+        env,
+        rawText,
+        requestedVoice,
+        lang,
+        { nativeEndpoint: allowedNative, vercelEndpoint: allowedVercel },
+        request.signal
+      );
+      if (winner.kind === "stream") {
+        return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
+      }
+      if (winner.kind === "bytes") {
         return persistBytesAndReturn(winner.bytes, winner.contentType, winner.ttsProvider);
+      }
+      if (winner.aborted) {
+        return Response.json(
+          { code: "TTS_REQUEST_CANCELLED", provider: "fish_audio", voice_id: requestedVoice, message: "Request cancelled." },
+          { status: 499, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (winner.status === 429) {
+        const retryAfter = String(Math.max(1, Math.ceil(winner.retryAfterSeconds ?? 2)));
+        return Response.json(
+          {
+            code: "TTS_RATE_LIMITED",
+            provider: "fish_audio",
+            voice_id: requestedVoice,
+            retry_after_seconds: Number(retryAfter),
+            message: "Fish Audio rate limit reached. Please retry shortly.",
+          },
+          { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": retryAfter } }
+        );
       }
     } else if (upstreamFetcher) {
       const sameVoiceReq = new Request(request.url, {
         method: request.method,
         headers: request.headers,
         body: rawBody,
+        signal: request.signal,
       });
       const upstreamResp = await fetchUpstream(sameVoiceReq);
       if (upstreamResp.ok && upstreamResp.body) {
@@ -3047,30 +4193,78 @@ export async function handleCachedTtsSynthesize(
     );
   }
 
-  // `xiaomi_mimo`: stream directly via Cloudflare AI Gateway BYOK (ZERO fallback to edge_tts)
-  if (requestedProvider === "xiaomi_mimo" && rawText) {
-    if (env.CF_AIG_TOKEN) {
-      const mimoStream = await openXiaomiMimoStream(env, rawText, requestedVoice);
-      if (mimoStream) {
-        return streamAndCacheResponse(mimoStream.stream, mimoStream.contentType, "xiaomi_mimo_stream");
+  // `xiaomi_mimo`: fail-closed billing governance + direct Cloudflare AI Gateway stream (ZERO fallback to edge_tts)
+  if (requestedProvider === "xiaomi_mimo") {
+    const mimoEndpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-xiaomi-mimo/v1/audio/speech`;
+    try {
+      evaluateEdgeTtsPolicy(env, {
+        skuId: "xiaomi_mimo:mimo-v2.6-tts",
+        charCount: rawText.length,
+        endpoint: mimoEndpoint,
+        nowMs: options?.nowMs,
+      });
+    } catch (err) {
+      if (err instanceof EdgeBudgetAdmissionError) {
+        return policyErrorResponse(err, "xiaomi_mimo");
       }
       return Response.json(
         {
-          code: "TTS_UPSTREAM_UNAVAILABLE",
+          code: "TTS_BILLING_NOT_APPROVED",
           provider: "xiaomi_mimo",
           voice_id: requestedVoice,
-          message: "Selected MiMo voice is temporarily unavailable. Please try again.",
+          message: "MiMo TTS is currently disabled by billing policy.",
         },
-        { status: 503, headers: { "Cache-Control": "no-store" } }
+        { status: 403, headers: { "Cache-Control": "no-store" } }
       );
     }
+
+    if (env.CF_AIG_TOKEN) {
+      const mimoResult = await openXiaomiMimoStream(env, rawText, requestedVoice, mimoEndpoint, request.signal);
+      if (mimoResult.ok) {
+        return streamAndCacheResponse(mimoResult.stream, mimoResult.contentType, "xiaomi_mimo_stream");
+      }
+      if (mimoResult.aborted) {
+        return Response.json(
+          { code: "TTS_REQUEST_CANCELLED", provider: "xiaomi_mimo", voice_id: requestedVoice, message: "Request cancelled." },
+          { status: 499, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (mimoResult.status === 429) {
+        const retryAfter = String(Math.max(1, Math.ceil(mimoResult.retryAfterSeconds ?? 2)));
+        return Response.json(
+          {
+            code: "TTS_RATE_LIMITED",
+            provider: "xiaomi_mimo",
+            voice_id: requestedVoice,
+            retry_after_seconds: Number(retryAfter),
+            message: "MiMo TTS rate limit reached. Please retry shortly.",
+          },
+          { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": retryAfter } }
+        );
+      }
+    }
+
+    return Response.json(
+      {
+        code: "TTS_UPSTREAM_UNAVAILABLE",
+        provider: "xiaomi_mimo",
+        voice_id: requestedVoice,
+        message: "Selected MiMo voice is temporarily unavailable. Please try again.",
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
-  // `edge_tts` (or explicit container fallback when CF_AIG_TOKEN is absent): stream from Django StreamingHttpResponse
+  // `edge_tts`: stream from Django StreamingHttpResponse with canonical voice ID and abort propagation
+  const forwardBody =
+    requestedVoice !== rawVoice
+      ? JSON.stringify({ ...parsedBody, provider: requestedProvider, voice_id: requestedVoice })
+      : rawBody;
   const forwarded = new Request(request.url, {
     method: request.method,
     headers: request.headers,
-    body: rawBody,
+    body: forwardBody,
+    signal: request.signal,
   });
 
   const upstream = await fetchUpstream(forwarded);
@@ -3097,6 +4291,7 @@ export class DjangoBackendContainer extends Container<Env> {
   private readonly releaseContainer: Parameters<typeof nativeReleaseContainerFetch>[0];
   private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
+  pingEndpoint = "localhost/v1/health";
   sleepAfter = "10m";
 
   override fetch(request: Request) {
@@ -3151,6 +4346,10 @@ export class DjangoBackendContainer extends Container<Env> {
             INTERNAL_WORKER_SECRET: workerSharedSecret,
           }
         : {}),
+      ...(env.EMAIL_WORKER_SECRET ? { EMAIL_WORKER_SECRET: env.EMAIL_WORKER_SECRET } : {}),
+      ...(env.READERPOD_NEWSLETTER_DOMAIN
+        ? { READERPOD_NEWSLETTER_DOMAIN: env.READERPOD_NEWSLETTER_DOMAIN }
+        : {}),
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
       ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
       ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
@@ -3198,7 +4397,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await this.handleFetch(request, env, ctx, observation);
+      let response = await activeRequestIdStore.run(requestId, () =>
+        this.handleFetch(request, env, ctx, observation)
+      );
+      let productPath = "";
+      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
+      catch { /* Malformed paths have already been rejected. */ }
+      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+        response = hideSignedProductFromSharedCaches(response, productPath);
+      }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
@@ -3224,7 +4431,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
-    if (endpointPath === "/v1/internal/release-ready") {
+    if (
+      endpointPath === "/v1/internal/release-ready" ||
+      endpointPath === OWNER_SESSION_PATH ||
+      endpointPath === "/v1/library/imports/existing-readable" ||
+      endpointPath === "/v1/extended/internal" ||
+      endpointPath.startsWith("/v1/extended/internal/")
+    ) {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
     if (endpointPath === "/v1/ops/release-ready") {
@@ -3266,7 +4479,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
     }
 
+    if (endpointPath === PRODUCT_ACCOUNT_INITIALIZATION) {
+      return initializeNativeProductAccount(request,env,url);
+    }
+
     let verifiedApiUserId: string | undefined;
+    let verifiedApiTokenScopes: string[] | undefined;
     if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
       if (!verified.ok || !verified.userId) {
@@ -3282,29 +4500,70 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       verifiedApiUserId = verified.userId;
+      verifiedApiTokenScopes = verified.scopes;
     }
 
-    if (RETIRED_EXPORT.test(endpointPath) ||
-        endpointPath === "/v1/integrations/kindle/send" ||
-        endpointPath === "/v1/integrations/sync/notion" ||
-        endpointPath === "/v1/integrations/sync/notion/import" ||
-        endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
-      if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
-      return retiredIntegration();
+    if (
+      endpointPath === "/v1/integrations/forwarding/inbox" ||
+      endpointPath === "/v1/extended/newsletters/inbox"
+    ) {
+      if (request.method !== "GET") {
+        return Response.json(
+          { ok: false, code: "METHOD_NOT_ALLOWED", message: "Only GET is supported for forwarding inbox." },
+          { status: 405, headers: { "Cache-Control": "private, no-store", Allow: "GET", Vary: "Authorization" } }
+        );
+      }
+      const limited = checkEdgeRateLimit(request, env, "integrations");
+      if (limited) return limited;
+      const correlationId = activeRequestIdStore.getStore() || resolveSafeRequestId(request);
+      return handleForwardingInbox(request, env, {
+        verifiedApiUserId,
+        verifiedApiTokenScopes,
+        fetchBackend:
+          env.DJANGO_BACKEND || containerFetchOverride
+            ? (backendReq) => {
+                const headers = new Headers(backendReq.headers);
+                headers.set("X-Request-Id", correlationId);
+                return fetchDjangoContainer(env, new Request(backendReq, { headers }));
+              }
+            : undefined,
+      });
     }
+
+    let productSubject: string | undefined;
+    const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
+      endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
+      endpointPath === "/v1/integrations/sync/notion/import";
+    const isStaticRetirement = retiredIntegrationPath ||
+      (request.method === "POST" && endpointPath === "/v1/articles/classify");
+    const productOperator = hasValidWorkerSecret(request, env) &&
+      isProductOperatorRequest(request.method, endpointPath, url);
+    if (isSignedProductRoute(request.method, endpointPath) && !productOperator) {
+      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!access.ok) return access.response;
+      if (!access.userId) {
+        return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+      }
+      if (!isStaticRetirement) {
+        const admission = await checkExistingProductOwner(request, env, verifiedApiUserId);
+        if (admission === "denied") {
+          return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
+        }
+        if (admission !== "active") return Response.json({code:"account_access_unavailable"}, {status: 503});
+      }
+      productSubject = access.userId;
+    }
+
+    if (retiredIntegrationPath) return retiredIntegration();
+    if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
-      const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
-      if (tpl === "kindle_setup") return retiredIntegration();
+      const requestedTemplate = url.searchParams.get("template") || "welcome";
+      if (requestedTemplate === "kindle_setup") return retiredIntegration();
       const samplePayloads: EmailTemplatePayloads = {
         welcome: { userName: "Alex", appUrl: "https://getreaderpod.app" },
         verification_code: { code: "482910", expiresMinutes: 10 },
         support_receipt: { ticketId: "RP-1042", topic: "Bilingual Reader", messagePreview: "Love the bilingual mode!" },
-        kindle_setup: { kindleEmail: "reader@kindle.com" },
         reading_digest: {
           userName: "Alex",
           periodLabel: "Weekly Digest",
@@ -3313,8 +4572,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           ],
         },
       };
-      const payload = samplePayloads[tpl] || samplePayloads.welcome;
-      const rendered = renderEmailTemplate(tpl in samplePayloads ? tpl : "welcome", payload as never);
+      const tpl = Object.hasOwn(samplePayloads, requestedTemplate) ? requestedTemplate as EmailTemplateName : "welcome";
+      const rendered = renderEmailTemplate(tpl, samplePayloads[tpl]);
       return new Response(rendered.html, {
         status: 200,
         headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -3396,17 +4655,45 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       return handleLiveCoReaderAsk(request, env, true, ctx);
     }
+    const synthesizeAuthorizedClip = (clip: Request) => handleCachedTtsSynthesize(clip, env, ctx, forwarded =>
+      fetchDjangoContainer(env, buildContainerForwardRequest(forwarded, {
+        pathname: "/v1/reader-audio/audio/synthesize",
+        verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+      })));
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "tts");
+      if (limited) return limited;
+      return synthesizeAuthorizedClip(request);
     }
     if (
       request.method === "GET" &&
       (url.pathname === "/v1/reader-audio/audio/voices" || url.pathname === "/v1/reader-audio/voices")
     ) {
       return handleListDynamicVoices(request);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      const voicePreviewMatch = /^\/v1\/reader-audio\/(?:audio\/)?voices\/([^/]+)\/preview$/.exec(
+        url.pathname
+      );
+      if (voicePreviewMatch) {
+        return handleVoicePreview(
+          request,
+          voicePreviewMatch[1],
+          env,
+          ctx,
+          (synthReq) => {
+            const headers = new Headers(synthReq.headers);
+            const authorization = request.headers.get("Authorization");
+            if (authorization) headers.set("Authorization", authorization);
+            return synthesizeAuthorizedClip(new Request(synthReq, {headers}));
+          }
+        );
+      }
     }
     if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
       return handleAuthorResolve(request, ctx, env);
@@ -3538,11 +4825,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "GET" &&
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
-      const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
-      const forceCatalogSync =
-        refreshParam === "catalog" ||
-        url.searchParams.get("force_sync") === "1" ||
-        url.searchParams.get("force_sync") === "true";
+      const forceCatalogSync = isRetiredCatalogRefresh(endpointPath, url);
       if (forceCatalogSync && !hasValidWorkerSecret(request, env)) {
         return Response.json(
           {
@@ -3557,7 +4840,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
         });
       }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedDiscoverUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
@@ -3655,10 +4938,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
-              const filter = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
-              if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              const selection = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
+              if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
-              const payload = normalizeBackendDiscoverSectionPayload(raw, filter);
+              const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
+              const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
+              if (recommendationKeys && Array.isArray(payload.cards)) {
+                payload.cards = finalDiscoverRecommendations(
+                  payload.cards as ExposureCard[],
+                  recommendationKeys,
+                  selection.operatingPolicy,
+                );
+                payload.items = payload.cards;
+              }
               // A backend continuation promises another candidate window, not
               // another public, undisputed article. Never turn a short page
               // into an implicit end or advertise an unverified aggregate.
@@ -3693,7 +4985,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -3755,15 +5047,61 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = productSubject;
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
     }
-    // Only in-process Library import can call this authenticated backend read.
-    if (url.pathname === "/v1/library/imports/existing-readable" ||
-        url.pathname === "/v1/library/imports/existing-readable/") {
-      return new Response(null, { status: 404 });
+    if (
+      url.pathname === "/v1/discover/catalog/operating-policy" ||
+      url.pathname.startsWith("/v1/discover/catalog/operating-policy/")
+    ) {
+      const hasUserContext =
+        Boolean(verifiedApiUserId) ||
+        Boolean((request.headers.get("Authorization") || "").trim()) ||
+        Boolean((request.headers.get("X-ReaderPod-Api-User-Id") || "").trim());
+      if (!hasValidWorkerSecret(request, env) || hasUserContext) {
+        if (request.method === "POST" && (env.DJANGO_BACKEND || containerFetchOverride)) {
+          return fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(request, {
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          );
+        }
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Service authentication required for operating policy." },
+          { status: 401, headers: { "Cache-Control": "private, no-store" } }
+        );
+      }
+      const upstream = await fetchDjangoContainer(
+        env,
+        buildContainerForwardRequest(request, {
+          attachWorkerSecret: true,
+          workerSecret: getConfiguredWorkerSecret(env),
+        })
+      );
+      if (request.method === "POST" && upstream.status === 200) {
+        invalidateDiscoverOperatingPolicyCache(env.CONTENT_BUCKET);
+        try {
+          const parsed = (await upstream.clone().json()) as { policy?: unknown };
+          if (parsed && typeof parsed === "object" && parsed.policy) {
+            const validated = parseDiscoverOperatingPolicy(parsed.policy);
+            if (env.CONTENT_BUCKET) {
+              await env.CONTENT_BUCKET.put(
+                DISCOVER_OPERATING_POLICY_R2_KEY,
+                canonicalPolicyJson(validated),
+                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+              );
+              cacheDiscoverOperatingPolicy(env.CONTENT_BUCKET, validated);
+            }
+          }
+        } catch {
+          // PostgreSQL commit remains authoritative; next fresh read will reconcile.
+        }
+      }
+      return upstream;
     }
     if (
       request.method === "POST" &&
@@ -3775,12 +5113,28 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/stt/transcribe" || url.pathname === "/v1/reader-audio/audio/transcribe")
     ) {
+      const hasWorkerSecret = hasValidWorkerSecret(request, env);
+      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
+      if (!hasWorkerSecret && !hasAuthHeader) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
+          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
+        );
+      }
+      const sttAuthEnv =
+        env.CLERK_JWKS_URL || env.CLERK_ISSUER
+          ? Object.assign(Object.create(env) as Env, { EDGE_REQUIRE_AUTH: "true" })
+          : env;
+      const auth = await verifyOptionalEdgeAuth(request, sttAuthEnv, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "stt");
+      if (limited) return limited;
       return handleCachedSttTranscribe(request, env, ctx, (forwarded) =>
         fetchDjangoContainer(
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId,
+            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )
@@ -3897,7 +5251,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | JevRefreshMessage
       | ReadingJob
       | DailyReadingJob
-      | ManualDiscoverCollectionJob
+      | ManualDiscoverCollectionMessage
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3953,21 +5307,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         message.ack();
       } else if (body?.kind === "discover_manual_collect") {
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
-        const job = message.body as ManualDiscoverCollectionJob;
+        const job = message.body as ManualDiscoverCollectionMessage;
         try {
           const outcome = await runManualDiscoverCollection(env, job, message.attempts);
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
-          if (outcome === "held") observeManualIntakeAdmission(job, message.attempts, "terminal_origin_hold");
           message.ack();
         } catch (error) {
-          if (error instanceof ManualOwnerProofPending) {
+          if (error instanceof ManualIdentityUnavailable) {
             const delay = manualOwnerProofRetryDelay(job, error);
             if (delay === null) {
               observeManualIntakeAdmission(job, message.attempts, "retry_window_closed");
               message.ack();
             } else {
-              observeManualIntakeAdmission(job, message.attempts,
-                error.retryKind === "throttled" ? "throttled_retry" : "transient_retry");
+              observeManualIntakeAdmission(job, message.attempts, "transient_retry");
               message.retry({ delaySeconds: delay });
             }
           } else {
@@ -4082,7 +5434,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    await handleInboundForwardedEmail(message, env, ctx);
+    await handleInboundForwardedEmail(message, env, ctx, {
+      fetchBackend:
+        env.DJANGO_BACKEND || containerFetchOverride
+          ? (backendReq) => fetchDjangoContainer(env, backendReq)
+          : undefined,
+    });
   },
 });
 

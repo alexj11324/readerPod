@@ -5,12 +5,13 @@ from typing import Any, Literal
 from uuid import UUID
 
 from django.conf import settings
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from ninja import Header, Router, Schema, Status
 from ninja.security import HttpBearer
 from pydantic import Field
 
+from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AiPodcastEpisode,
@@ -23,6 +24,7 @@ from apps.extended.service import (
     ACTIVE_EXPORT_PROVIDERS,
     AiPodcastQuotaExceededError,
     DocumentSizeLimitError,
+    ForwardingInboxAccessError,
     ProEntitlementRequiredError,
     authenticate_browser_extension_token,
     complete_document_upload,
@@ -30,13 +32,16 @@ from apps.extended.service import (
     connect_gmail_oauth,
     create_ai_podcast_episode,
     create_document_upload,
+    disable_newsletter_alias,
     disconnect_export_integration,
     disconnect_gmail_oauth,
+    document_binary_store,
     get_gmail_status,
     get_or_provision_newsletter_alias,
     import_from_browser_extension,
     ingest_inbound_newsletter,
     issue_browser_extension_token,
+    list_owned_forwarded_newsletters,
     rotate_newsletter_alias,
     serialize_ai_podcast,
     serialize_document_status,
@@ -59,7 +64,16 @@ class ExtensionImportAuth(HttpBearer):
         return authenticate_browser_extension_token(token)
 
 
+class EmailWorkerSecretAuth(HttpBearer):
+    """Authenticates internal Cloudflare Email Routing Worker inbound deliveries before schema parsing."""
+
+    def authenticate(self, request: Any, token: str) -> str | None:
+        return "email_worker" if _verify_email_worker_auth(request) else None
+
+
 extension_import_auth = ExtensionImportAuth()
+existing_clerk_auth = ExistingClerkBearerAuth()
+email_worker_auth = EmailWorkerSecretAuth()
 
 
 class ErrorResponseSchema(Schema):
@@ -93,11 +107,55 @@ class InboundNewsletterPayloadSchema(Schema):
     spf_pass: bool
     dkim_pass: bool
     received_at: datetime | None = None
+    list_id: str | None = None
+    snippet: str | None = None
+    hero_image_url: str | None = None
+    markdown_body: str | None = None
+    blocks: list[dict[str, Any]] | None = None
+    sidecar: dict[str, Any] | None = None
 
 
 class InboundNewsletterResponseSchema(Schema):
     status: Literal["queued", "rejected_blocked_sender", "ignored_duplicate"]
     job_id: UUID | None = None
+
+
+class ForwardedNewsletterItemSchema(Schema):
+    id: str
+    thread_id: str | None = None
+    title: str
+    sender_name: str
+    sender_email: str
+    list_id: str | None = None
+    received_at: str
+    snippet: str
+    html_content: str | None = None
+    plain_text: str
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    markdown_body: str | None = None
+    content_format: str | None = None
+    content_sha256: str | None = None
+    sidecar: dict[str, Any] | None = None
+    hero_image_url: str | None = None
+    word_count: int
+    estimated_read_minutes: int
+    source: Literal["forwarding"] = "forwarding"
+    url: str | None = None
+
+
+class ForwardingInboxResponseSchema(Schema):
+    ok: Literal[True] = True
+    token: str
+    forwarding_address: str
+    count: int
+    items: list[ForwardedNewsletterItemSchema]
+
+
+class ForwardingInboxErrorSchema(Schema):
+    ok: Literal[False] = False
+    code: str
+    error_code: str
+    message: str
 
 
 class GmailConnectionSchema(Schema):
@@ -165,8 +223,8 @@ class CreateDocumentUploadRequestSchema(Schema):
 
 class DocumentUploadSessionSchema(Schema):
     document_id: UUID
-    upload_url: str
-    expires_at: datetime
+    upload_url: str | None = None
+    expires_at: datetime | None = None
 
 
 class DocumentAssetStatusSchema(Schema):
@@ -237,16 +295,29 @@ def _get_current_user(request: Any) -> UserProfile:
 
 
 def _verify_email_worker_auth(request: Any) -> bool:
-    expected = getattr(
-        settings,
-        "EMAIL_WORKER_SECRET",
-        os.environ.get("EMAIL_WORKER_SECRET", "dev-email-worker-secret"),
-    )
+    # Distinct inbound email ingestion service credential; never accept user-proxied headers
+    # or hardcoded fallback secrets when EMAIL_WORKER_SECRET is not configured.
+    if _extract_header(request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID"):
+        return False
+    configured = getattr(settings, "EMAIL_WORKER_SECRET", None)
+    if configured is None:
+        configured = os.environ.get("EMAIL_WORKER_SECRET", "")
+    expected = str(configured).strip()
+    if not expected:
+        return False
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         return False
     provided = auth_header[len("Bearer ") :].strip()
-    return bool(expected) and secrets.compare_digest(provided, expected)
+    return bool(provided) and secrets.compare_digest(provided, expected)
+
+
+def _private_json(payload: dict[str, Any], status: int = 200) -> JsonResponse:
+    return JsonResponse(
+        payload,
+        status=status,
+        headers={"Cache-Control": "private, no-store", "Vary": "Authorization"},
+    )
 
 
 def _serialize_alias(alias: NewsletterAlias) -> NewsletterAliasSchema:
@@ -293,7 +364,7 @@ def _serialize_integration(integration: ExportIntegration) -> ExportIntegrationS
 def get_newsletter_alias(request: Any):
     user = _get_current_user(request)
     alias = get_or_provision_newsletter_alias(user)
-    return Status(200, _serialize_alias(alias))
+    return _private_json(_serialize_alias(alias).model_dump(mode="json"), status=200)
 
 
 @router.post(
@@ -304,7 +375,23 @@ def get_newsletter_alias(request: Any):
 def rotate_newsletter_alias_endpoint(request: Any):
     user = _get_current_user(request)
     alias = rotate_newsletter_alias(user)
-    return Status(201, _serialize_alias(alias))
+    return _private_json(_serialize_alias(alias).model_dump(mode="json"), status=201)
+
+
+@router.delete(
+    "/newsletters/alias",
+    response={200: NewsletterAliasSchema, 404: ErrorResponseSchema},
+    operation_id="disableNewsletterAlias",
+)
+def disable_newsletter_alias_endpoint(request: Any):
+    user = _get_current_user(request)
+    alias = disable_newsletter_alias(user)
+    if alias is None:
+        return _private_json(
+            {"error_code": "not_found", "message": "No newsletter forwarding alias found."},
+            status=404,
+        )
+    return _private_json(_serialize_alias(alias).model_dump(mode="json"), status=200)
 
 
 @router.post(
@@ -319,24 +406,53 @@ def update_blocked_newsletter_senders_endpoint(
     alias = update_blocked_newsletter_senders(
         user=user, action=payload.action, sender=payload.sender
     )
-    return Status(200, _serialize_alias(alias))
+    return _private_json(_serialize_alias(alias).model_dump(mode="json"), status=200)
+
+
+@router.get(
+    "/newsletters/inbox",
+    auth=existing_clerk_auth,
+    response={
+        200: ForwardingInboxResponseSchema,
+        400: ForwardingInboxErrorSchema,
+        403: ForwardingInboxErrorSchema,
+    },
+    operation_id="getForwardedNewsletterInbox",
+)
+def get_forwarded_newsletter_inbox(
+    request: Any,
+    token: str | None = None,
+    address: str | None = None,
+    limit: int = 25,
+):
+    user = _get_current_user(request)
+    requested = (token or "").strip() or (address or "").strip() or None
+    try:
+        payload = list_owned_forwarded_newsletters(
+            user=user,
+            requested_alias=requested,
+            limit=limit,
+        )
+    except ForwardingInboxAccessError as exc:
+        return _private_json(
+            {
+                "ok": False,
+                "code": exc.code,
+                "error_code": exc.code,
+                "message": exc.message,
+            },
+            status=exc.status_code,
+        )
+    return _private_json(payload, status=200)
 
 
 @router.post(
     "/internal/newsletters/inbound",
-    auth=None,
+    auth=email_worker_auth,
     response={202: InboundNewsletterResponseSchema, 401: ErrorResponseSchema},
     operation_id="ingestInboundNewsletterEmail",
 )
 def ingest_inbound_newsletter_email(request: Any, payload: InboundNewsletterPayloadSchema):
-    if not _verify_email_worker_auth(request):
-        return Status(
-            401,
-            ErrorResponseSchema(
-                error_code="invalid_worker_secret",
-                message="Invalid Cloudflare Email Routing Worker secret.",
-            ),
-        )
     res = ingest_inbound_newsletter(payload.model_dump())
     return Status(202, InboundNewsletterResponseSchema(**res))
 
@@ -557,6 +673,52 @@ def get_document_asset(request: Any, document_id: UUID):
             ErrorResponseSchema(error_code="not_found", message="Document not found."),
         )
     return Status(200, DocumentAssetStatusSchema(**serialize_document_status(doc)))
+
+
+def _safe_download_filename(filename: str | None, fallback: str) -> str:
+    base = os.path.basename((filename or "").replace("\\", "/")).strip()
+    cleaned = "".join(
+        ch for ch in base if 32 <= ord(ch) < 127 and ch not in {'"', "\\", "/", ";"}
+    ).strip()
+    return cleaned or fallback
+
+
+@router.get(
+    "/documents/{document_id}/download",
+    response={404: ErrorResponseSchema},
+    operation_id="downloadDocumentAsset",
+)
+def download_document_asset(request: Any, document_id: UUID):
+    user = _get_current_user(request)
+    doc = ExtendedDocument.objects.filter(
+        id=document_id,
+        user=user,
+        drm_status=ExtendedDocument.DrmStatus.DRM_FREE,
+    ).first()
+    if doc is None or not doc.r2_binary_key.startswith(f"private/{user.id}/"):
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document not found."),
+        )
+    raw_bytes = document_binary_store.get_bytes(doc.r2_binary_key)
+    if raw_bytes is None:
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document binary not found."),
+        )
+    content_type = (
+        "application/pdf"
+        if doc.asset_kind == ExtendedDocument.AssetKind.PDF
+        else "application/epub+zip"
+    )
+    safe_name = _safe_download_filename(doc.original_filename, f"{doc.id}.{doc.asset_kind}")
+    response = HttpResponse(raw_bytes, content_type=content_type)
+    response["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["X-ReaderPod-Source-Type"] = doc.asset_kind
+    return response
 
 
 # --- Export Integrations ---

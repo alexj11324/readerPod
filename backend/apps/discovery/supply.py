@@ -25,17 +25,18 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import feedparser
 import httpx
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from apps.discovery.jev.client import JevDecisionClient
-from apps.discovery.metadata_policy import discover_owner_paywall_held
+from apps.discovery.metadata_policy import discover_owner_paywall_held, source_polling_disposition
+
+if TYPE_CHECKING:
+    from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
@@ -44,8 +45,12 @@ from apps.discovery.models import (
     DiscoverySource,
     ExternalTrendSignal,
 )
+from apps.discovery.public_metadata import directory_feed_key
 from apps.discovery.registry import normalize_domain
-from apps.discovery.source_capture_review import preserve_source_reviews
+from apps.discovery.source_capture_review import (
+    discover_polling_source_rows,
+    preserve_source_reviews,
+)
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
@@ -514,6 +519,8 @@ def _unwrap_techmeme_link(link: str, raw_desc: str) -> str | None:
 
 def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) -> list[RawCandidateItem]:
     """Parse RSS/Atom XML into honest RawCandidateItems (missing pubDate -> None, never now())."""
+    import feedparser
+
     parsed = feedparser.parse(raw_xml)
     candidates: list[RawCandidateItem] = []
     for idx, entry in enumerate((parsed.entries or [])[:max_items], start=1):
@@ -862,7 +869,13 @@ def _upsert_v2_candidate(
 
     domain = normalize_domain(urlsplit(canonical_url).hostname or source.site_domain)
     policy = evaluate_extraction_policy(domain)
-    if discover_owner_paywall_held(canonical_url) or policy.is_blocklisted:
+    if (
+        policy.is_blocklisted
+        or any(
+            discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
+            for value in (source.site_domain, source.feed_url, canonical_url)
+        )
+    ):
         return None, False
 
     # RSS is metadata. No generic personal allowlist is a public full-body grant.
@@ -1002,7 +1015,12 @@ def run_daily_discover_pipeline(
         for src in (list(sources) if sources is not None else list(DiscoverySource.objects.all()))
         if src.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
     ]
-    client = jev_client or JevDecisionClient()
+    if jev_client is not None:
+        client = jev_client
+    else:
+        from apps.discovery.jev.client import JevDecisionClient
+
+        client = JevDecisionClient()
 
     sources_eligible = 0
     sources_synced = 0
@@ -1020,10 +1038,51 @@ def run_daily_discover_pipeline(
     per_source_metrics: dict[str, dict[str, Any]] = {}
     new_items: list[CatalogItem] = []
 
+    inactive_alias_keys: set[str] = set()
+    withdrawn_alias_keys: set[str] = set()
+    for alias_url, alias_active, alias_withdrawn in (
+        discover_polling_source_rows()
+        .filter(Q(is_active=False) | Q(is_withdrawn=True))
+        .values_list("feed_url", "is_active", "is_withdrawn")
+    ):
+        key = directory_feed_key(alias_url)
+        if not key:
+            continue
+        if alias_withdrawn:
+            withdrawn_alias_keys.add(key)
+        if not alias_active:
+            inactive_alias_keys.add(key)
     for src in all_sources:
-        if not src.is_active or src.is_withdrawn:
+        key = directory_feed_key(src.feed_url)
+        if not key:
+            continue
+        if src.is_withdrawn:
+            withdrawn_alias_keys.add(key)
+        if not src.is_active:
+            inactive_alias_keys.add(key)
+
+    for src in all_sources:
+        feed_key = directory_feed_key(src.feed_url)
+        effective_withdrawn = src.is_withdrawn or (bool(feed_key) and feed_key in withdrawn_alias_keys)
+        effective_active = src.is_active and not (bool(feed_key) and feed_key in inactive_alias_keys)
+        disposition = source_polling_disposition(
+            site_domain=src.site_domain,
+            feed_url=src.feed_url,
+            is_active=effective_active,
+            is_withdrawn=effective_withdrawn,
+        )
+        if disposition in {"paused", "withdrawn"}:
             sources_skipped_inactive += 1
-            per_source_metrics[src.name] = {"status": "skipped_inactive"}
+            per_source_metrics[src.name] = {"status": "skipped_inactive", "disposition": disposition}
+            continue
+        if disposition == "policy_hold" or any(
+            evaluate_extraction_policy(value).is_blocklisted for value in (src.site_domain, src.feed_url)
+        ):
+            sources_skipped_inactive += 1
+            per_source_metrics[src.name] = {
+                "status": "policy_hold" if disposition == "policy_hold" else "skipped_policy",
+                "disposition": disposition,
+            }
             continue
         sources_eligible += 1
         max_items = max(1, min(src.daily_candidate_budget or 35, 200))

@@ -1,3 +1,4 @@
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { DjangoBackendContainer, buildContainerForwardRequest, setClerkJwtVerifierForTests,
@@ -65,6 +66,8 @@ function mounted(t, count = 5) {
   setClerkJwtVerifierForTests(async token => token === "clerk-local-fixture"
     ? {ok:true,sub:"reader-fixture"} : {ok:false,reason:"invalid"});
   setContainerFetchForTests(async req => {
+    const proof=existingOwnerReceipt(req,bearer.Authorization);
+    if (proof) return proof;
     const path = new URL(req.url).pathname;
     if (path === "/v1/library/imports") {
       f.copies.push(await req.json());
@@ -92,7 +95,7 @@ function mounted(t, count = 5) {
     setClerkJwtVerifierForTests(null);
     assert.equal(f.unexpected,0,"checking a cached body never starts a new origin/provider call");
   });
-  f.request = async (path,headers = {},body) => {
+  f.request = async (path,headers = bearer,body) => {
     const req = new Request("https://api.readerpod.app/v1/" + path, body
       ? {method:"POST",headers:{"Content-Type":"application/json",...headers},body:JSON.stringify(body)}
       : {headers});
@@ -108,14 +111,16 @@ test("current authority gates guest, signed and overlaid cards and reserve, not 
   const f = mounted(t);
   const ok = f.items.at(-1).canonical_url;
   const bad = f.items.slice(0,-1).map(i => i.canonical_url);
-  assert.equal((await f.request(home)).data.item_count,5);
+  const guest=await f.request(home,{});
+  assert.equal(guest.status,401);
+  assert.equal(guest.data.item_count,undefined);
   assert.equal((await f.request(home,bearer)).data.item_count,5);
   // Withdrawal, same-host source replacement, changed content, partial access.
   f.grant.rows.shift();
   f.grant.rows[0].source_id = f.grant.rows[1].source_id;
   f.grant.rows[1].title += " (changed)";
   f.grant.rows.splice(2,1);
-  for (const headers of [{},bearer]) {
+  for (const headers of [bearer]) {
     for (const path of [home, "discover/sections/top_picks?limit=8","discover/sections/for_you?limit=8",
       "discover/related?topics=science"]) {
       const r = await f.request(path,headers);
@@ -139,14 +144,14 @@ test("trusted public prose is never copied, re-fetched or admitted as a new visi
   assert.equal(f.copies[0].preextracted_content.blocks.length,3);
   assert.equal((await f.event(url)).status,202);
   for (const context of ["discover","reader","import",undefined]) {
-    const active = await f.request("extract",{},{url,context});
+    const active = await f.request("extract",bearer,{url,context});
     assert.equal(active.status,200);
     assert.equal(active.headers.get("X-Discover-Reading"),"verified");
     assert.equal(active.data.blocks.length,3);
   }
   f.grant.rows.shift();
   for (const context of ["discover","reader","import",undefined]) {
-    const denied = await f.request("extract",{},{url,context});
+    const denied = await f.request("extract",bearer,{url,context});
     assert.equal(denied.status,404);
     assert.equal(denied.headers.get("X-Discover-Reading"),"withheld");
     assert.equal(denied.data.code,"NO_PUBLIC_BODY");
@@ -172,7 +177,7 @@ test("offline, stale, malformed and unrelated authority answers cannot renew an 
   ]) {
     f.check = failure;
     for (const context of ["discover",undefined]) {
-      const r = await f.request("extract",{},{url,context});
+      const r = await f.request("extract",bearer,{url,context});
       assert.equal(r.status,503);
       assert.equal(r.headers.get("X-Discover-Reading"),"withheld");
       assert.equal(r.data.blocks,undefined);
@@ -181,12 +186,13 @@ test("offline, stale, malformed and unrelated authority answers cannot renew an 
     assert.equal((await f.event(url)).status,503);
   }
   f.check = () => new Response(null,{status:503});
-  for (const headers of [{},bearer]) assert.equal((await f.request(home,headers)).status,503);
+  assert.equal((await f.request(home,{})).status,401);
+  assert.equal((await f.request(home,bearer)).status,503);
   f.check = f.grant.verify;
-  assert.equal((await f.request("extract",{},{url})).status,200);
+  assert.equal((await f.request("extract",bearer,{url})).status,200);
   delete f.items[0].catalog_source_id;
   const before = f.grant.calls.length;
-  assert.equal((await f.request("extract",{},{url})).status,404);
+  assert.equal((await f.request("extract",bearer,{url})).status,404);
   assert.equal(f.grant.calls.length,before,"no lookup by host for a legacy unbound body");
   assert.equal(f.copies.length,0);
   assert.equal(f.writes.length,0);
@@ -239,7 +245,7 @@ test("foreground verification traces one primary RPC without accepting a caller 
   const header = { [READING_VERIFY_TRACE]: forged, [READING_VERIFY_TRACE.replaceAll("-", "_")]: forged };
   const forwarded = buildContainerForwardRequest(new Request("https://reader.invalid/health", {headers:header}));
   for (const name of Object.keys(header)) assert.equal(forwarded.headers.get(name),null);
-  assert.equal((await f.request(home,header)).data.item_count, 2);
+  assert.equal((await f.request(home,{...bearer,...header})).data.item_count, 2);
   assert.equal(observed.length,1);
   assert.notEqual(observed[0].marker,forged);
   assert.match(observed[0].marker,/^[0-9a-f]{32}$/);
@@ -297,4 +303,106 @@ test("physical retraction requires a typed current exact source+article revocati
   assert.deepEqual([...revoked],[f.items[0]]);
   f.check = () => Response.json(page([a]),{headers:{...headers,Age:"10"}});
   await assert.rejects(() => explicitlyRevokedArticles(f.env,f.items), /invalid_reading_catalog_verification/);
+});
+
+test("servingAuthority shares one rss-only R2 read across mixed imported and daily lanes", async t => {
+  const { servingAuthority } = await import("../serving-authority.ts");
+  const { DISCOVER_CATALOG_R2_KEY } = await import("../discover-metadata.ts");
+  const { sourceStateDigest } = await import("../discover.ts");
+  const f = mounted(t, 2);
+  const dailyItem = f.items[1];
+  delete dailyItem.catalog_source_id;
+  const feedUrl = `https://${dailyItem.source_domain}/feed.xml`;
+  const sourceRow = {
+    slug: dailyItem.source_slug,
+    name: dailyItem.source_name,
+    domain: dailyItem.source_domain,
+    feed_url: feedUrl,
+    adapter: "rss",
+    source_category: "independent_blog",
+    topics: ["science"],
+    is_active: true,
+    is_withdrawn: false,
+  };
+  dailyItem.daily_feed_key = sourceStateDigest({
+    slug: sourceRow.slug,
+    name: sourceRow.name,
+    domain: sourceRow.domain,
+    feedUrl,
+    adapter: "rss",
+    isActive: true,
+  });
+  let rssOnlyReads = 0;
+  const origGet = f.env.CONTENT_BUCKET.get;
+  f.env.CONTENT_BUCKET.get = async key => {
+    if (key === "discover/rss-only/v1.json") {
+      rssOnlyReads += 1;
+      return { key, etag: '"e1"', json: async () => [] };
+    }
+    if (key === DISCOVER_CATALOG_R2_KEY) {
+      return {
+        key,
+        etag: '"raw-1"',
+        version: "v1",
+        size: 100,
+        uploaded: new Date(),
+        json: async () => ({
+          version: 1,
+          generated_at: f.snapshot.generated_at,
+          run_completed_at: f.snapshot.run_completed_at,
+          daily_run_date: f.snapshot.daily_run_date,
+          items: [dailyItem],
+        }),
+      };
+    }
+    return origGet(key);
+  };
+  const origCheck = f.check;
+  f.check = (input, init) => {
+    if (String(input).endsWith("/v1/discover/catalog/source-directory")) {
+      return Response.json({ ok: true, sources: [sourceRow] });
+    }
+    return origCheck(input, init);
+  };
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/v1/discover/catalog/reading-candidates") || url.endsWith("/v1/discover/catalog/source-directory")) {
+      return f.check(input, init);
+    }
+    f.unexpected++;
+    throw Error("Unexpected fetch: " + url);
+  };
+  const check = await servingAuthority(f.env, f.snapshot, f.items);
+  assert.ok(check);
+  assert.equal(check(f.items[0]), true);
+  assert.equal(check(f.items[1]), true);
+  assert.equal(rssOnlyReads, 1, "mixed imported + daily authority lanes must share one per-request rss-only read");
+});
+
+test("signed-in Discover refresh succeeds via traced verify POST, invalid token fails 401 before catalog POST, and signed-out #307 init denies 401", async t => {
+  const f = mounted(t, 4);
+  const signedRefresh = await f.request("discover/feed?limit_per_section=8&refresh=1", bearer);
+  assert.equal(signedRefresh.status, 200);
+  assert.equal(signedRefresh.data.home_read_policy, "completed-v3");
+  assert.equal(signedRefresh.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(signedRefresh.headers.get("Vary"), "Authorization");
+  assert.equal(f.grant.calls.length, 1);
+
+  let deniedBackendCalls = 0;
+  setContainerFetchForTests(async () => {
+    deniedBackendCalls++;
+    return Response.json({ code: "unexpected_private_backend" }, { status: 500 });
+  });
+  const callsBeforeDenied = f.grant.calls.length;
+  const invalidRefresh = await f.request("discover/feed?limit_per_section=8&refresh=1", {
+    Authorization: "Bearer invalid-token",
+  });
+  assert.equal(invalidRefresh.status, 401);
+  assert.equal(invalidRefresh.data.code, "UNAUTHORIZED");
+  assert.equal(f.grant.calls.length, callsBeforeDenied, "invalid auth must fail closed before catalog verify POST");
+
+  const signedOutInit = await f.request("users/session/initialize", {}, {});
+  assert.equal(signedOutInit.status, 401);
+  assert.deepEqual(signedOutInit.data, { code: "sign_in_required" });
+  assert.equal(deniedBackendCalls, 0, "invalid refresh and signed-out setup do not reach Django");
 });

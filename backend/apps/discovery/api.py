@@ -6,7 +6,6 @@ from uuid import UUID
 from django.http import HttpResponse
 from django.utils.cache import patch_vary_headers
 from ninja import Header, Query, Router, Schema, Status
-from ninja.security.base import AuthBase
 from pydantic import Field
 
 from apps.accounts.auth import ClerkBearerAuth, _get_worker_shared_secret
@@ -69,33 +68,8 @@ EngagementEventTypeLiteral = Literal[
 ]
 
 
-class _AnonymousSentinel:
-    """Marker returned by OptionalClerkBearerAuth when no Authorization header is sent."""
-
-
-ANONYMOUS = _AnonymousSentinel()
-
-
-class OptionalClerkBearerAuth(AuthBase):
-    """Allows unauthenticated Zone A cold-start requests while still validating Bearer tokens if sent."""
-
-    openapi_type = "http"
-    openapi_scheme = "bearer"
-
-    def __init__(self) -> None:
-        self._bearer = ClerkBearerAuth()
-
-    def __call__(self, request: Any) -> UserProfile | _AnonymousSentinel | None:
-        auth_header = request.headers.get("Authorization") or request.META.get("HTTP_AUTHORIZATION")
-        if not auth_header:
-            return ANONYMOUS
-        parts = auth_header.split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return None
-        return self._bearer.authenticate(request, parts[1].strip())
-
-
-optional_clerk_auth = OptionalClerkBearerAuth()
+# Shared with the author and publisher registry route decorators.
+optional_clerk_auth = ClerkBearerAuth()
 
 
 class AuthorSchema(Schema):
@@ -339,15 +313,10 @@ def get_discover_section_detail(
     limit: int = Query(default=20, ge=1, le=50),
     topics: str | None = Query(default=None),
 ):
-    if section_key not in VALID_SECTION_KEYS:
-        return Status(
-            404,
-            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
-        )
     user = _get_optional_user(request)
     if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
-        # Internal projection only. The public Worker replaces all caller-supplied
-        # projection headers and the same optional Clerk verifier runs first.
+        # Keep the Worker's signed completion contract after retiring Django's
+        # historical Top Picks selection. No cards are selected by this request.
         private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
         if user is None:
             return HttpResponse(status=401, headers=private)
@@ -361,6 +330,11 @@ def get_discover_section_detail(
         receipt = HttpResponse(status=204, headers=private)
         _confirm_private_discovery_policy(receipt)
         return receipt
+    if section_key not in VALID_SECTION_KEYS:
+        return Status(
+            404,
+            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
+        )
     try:
         payload = get_discover_section_page(
             section_key=section_key,

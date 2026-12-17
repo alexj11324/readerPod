@@ -9,15 +9,15 @@ from django.http import HttpResponse
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
+from apps.accounts.auth import ExistingClerkBearerAuth
 from apps.accounts.models import UserProfile
 from apps.sync.models import ExportJob
 from apps.sync.service import (
+    REQUIRED_CONFIRMATION_PHRASE,
     RecentHistoryChanged,
     create_and_build_export,
-    get_erasure_status_by_token,
     get_or_create_entitlement,
     get_sync_snapshot,
-    initiate_and_execute_erasure,
     process_revenuecat_webhook,
     pull_sync_deltas,
     push_sync_mutations,
@@ -184,34 +184,7 @@ class ExportJobSchema(Schema):
 
 class CreateErasureRequestSchema(Schema):
     confirmation_phrase: str
-    recent_auth_token: str
-
-
-class ErasureAuditReceiptSchema(Schema):
-    receipt_id: UUID
-    user_id_sha256: str
-    pg_rows_deleted: dict[str, int]
-    deleted_r2_prefixes: list[str]
-    r2_objects_deleted: int
-    r2_verified_empty: bool
-    clerk_deleted: bool
-    completed_at: datetime
-
-
-class ErasureRequestStatusSchema(Schema):
-    job_id: UUID
-    status: Literal[
-        "pending",
-        "purging_pg",
-        "purging_r2",
-        "verifying_r2",
-        "deleting_clerk",
-        "completed",
-        "failed",
-    ]
-    receipt_token: str | None = None
-    requested_at: datetime
-    receipt: ErasureAuditReceiptSchema | None = None
+    recent_auth_token: str | None = None
 
 
 def _get_current_user(request: Any) -> UserProfile:
@@ -234,18 +207,10 @@ def _verify_revenuecat_webhook_auth(request: Any) -> bool:
     return bool(expected) and secrets.compare_digest(provided, expected)
 
 
-# The parent router already mounts /sync. Keep the old, double-prefixed paths
-# callable for existing clients without advertising them to new SDKs.
 @router.post(
     "/push",
     response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
     operation_id="pushSyncMutations",
-)
-@router.post(
-    "/sync/push",
-    response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
-    url_name="legacy_sync_push",
-    include_in_schema=False,
 )
 def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
     user = _get_current_user(request)
@@ -265,12 +230,6 @@ def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
     response={200: SyncPullResponseSchema},
     operation_id="pullSyncDeltas",
 )
-@router.get(
-    "/sync/pull",
-    response={200: SyncPullResponseSchema},
-    url_name="legacy_sync_pull",
-    include_in_schema=False,
-)
 def pull_sync_deltas_endpoint(
     request: Any,
     cursor: Annotated[int, Query(ge=0)],
@@ -286,12 +245,6 @@ def pull_sync_deltas_endpoint(
     "/snapshot",
     response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
     operation_id="getSyncSnapshot",
-)
-@router.get(
-    "/sync/snapshot",
-    response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
-    url_name="legacy_sync_snapshot",
-    include_in_schema=False,
 )
 def get_sync_snapshot_endpoint(
     request: Any,
@@ -425,86 +378,56 @@ def get_personal_data_export(request: Any, job_id: UUID):
     return Status(200, ExportJobSchema(**serialize_export_job(job)))
 
 
-@router.post(
-    "/account/erasure-requests",
-    response={202: ErasureRequestStatusSchema, 400: ErrorResponseSchema},
-    operation_id="requestPermanentAccountErasure",
-)
-def request_permanent_account_erasure(request: Any, payload: CreateErasureRequestSchema):
-    user = _get_current_user(request)
-    try:
-        erasure_req, receipt, receipt_token = initiate_and_execute_erasure(
-            user=user,
-            confirmation_phrase=payload.confirmation_phrase,
-            recent_auth_token=payload.recent_auth_token,
-        )
-    except ValueError as exc:
-        return Status(
-            400,
-            ErrorResponseSchema(error_code="invalid_erasure_request", message=str(exc)),
-        )
-
+def _account_erasure_unavailable(response: HttpResponse):
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
     return Status(
-        202,
-        ErasureRequestStatusSchema(
-            job_id=erasure_req.id,
-            status=erasure_req.status,  # type: ignore[arg-type]
-            receipt_token=receipt_token,
-            requested_at=erasure_req.requested_at,
-            receipt=ErasureAuditReceiptSchema(
-                receipt_id=receipt.receipt_id,
-                user_id_sha256=receipt.user_id_sha256,
-                pg_rows_deleted=dict(receipt.pg_rows_deleted_json),
-                deleted_r2_prefixes=list(receipt.r2_deleted_prefixes_json),
-                r2_objects_deleted=receipt.r2_objects_deleted,
-                r2_verified_empty=receipt.r2_verified_empty,
-                clerk_deleted=receipt.clerk_deleted,
-                completed_at=receipt.completed_at,
-            ),
+        503,
+        ErrorResponseSchema(
+            error_code="account_erasure_unavailable",
+            message="Account deletion is currently unavailable. Your request did not start.",
         ),
     )
 
 
+@router.post(
+    "/account/erasure-requests",
+    auth=ExistingClerkBearerAuth(),
+    response={400: ErrorResponseSchema, 503: ErrorResponseSchema},
+    operation_id="requestPermanentAccountErasure",
+)
+def request_permanent_account_erasure(
+    request: Any,
+    payload: CreateErasureRequestSchema,
+    response: HttpResponse,
+):
+    _get_current_user(request)
+    if payload.confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
+        response["Cache-Control"] = "private, no-store"
+        response["Vary"] = "Authorization"
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_erasure_request",
+                message="Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.",
+            ),
+        )
+    # Never delete data or fabricate a completion receipt before verified Clerk/Apple
+    # identity deletion and signed iOS release acceptance are wired (#336).
+    return _account_erasure_unavailable(response)
+
+
 @router.get(
     "/account/erasure-requests/{job_id}",
-    auth=None,
-    response={200: ErasureRequestStatusSchema, 404: ErrorResponseSchema},
+    auth=ExistingClerkBearerAuth(),
+    response={503: ErrorResponseSchema},
     operation_id="getAccountErasureStatus",
 )
 def get_account_erasure_status(
     request: Any,
     job_id: UUID,
-    receipt_token: str = Query(...),
+    response: HttpResponse,
 ):
-    found = get_erasure_status_by_token(job_id=job_id, receipt_token=receipt_token)
-    if found is None:
-        return Status(
-            404,
-            ErrorResponseSchema(
-                error_code="not_found",
-                message="Erasure request not found or invalid receipt token.",
-            ),
-        )
-    erasure_req, receipt = found
-    receipt_schema = None
-    if receipt is not None:
-        receipt_schema = ErasureAuditReceiptSchema(
-            receipt_id=receipt.receipt_id,
-            user_id_sha256=receipt.user_id_sha256,
-            pg_rows_deleted=dict(receipt.pg_rows_deleted_json),
-            deleted_r2_prefixes=list(receipt.r2_deleted_prefixes_json),
-            r2_objects_deleted=receipt.r2_objects_deleted,
-            r2_verified_empty=receipt.r2_verified_empty,
-            clerk_deleted=receipt.clerk_deleted,
-            completed_at=receipt.completed_at,
-        )
-    return Status(
-        200,
-        ErasureRequestStatusSchema(
-            job_id=erasure_req.id,
-            status=erasure_req.status,  # type: ignore[arg-type]
-            receipt_token=None,
-            requested_at=erasure_req.requested_at,
-            receipt=receipt_schema,
-        ),
-    )
+    _get_current_user(request)
+    # Reject unauthenticated/query-token lookups and never reissue unverified historical receipts (#336).
+    return _account_erasure_unavailable(response)

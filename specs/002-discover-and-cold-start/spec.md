@@ -8,6 +8,8 @@
 
 **FR-019 latency acceptance (2026-12-14).** On a signed-in Discover refresh, keep all Edge browsing rails, live Django personalization and dismissals, publication and reading permission checks. Do not request a fresh crawl. A hybrid response must not require computing discarded Django rails or rewriting identical author index entries. Preserve corrective writes when canonical metadata differs. Direct Django calls still return the full feed. A backend failure retains the existing bounded Edge fallback; a missing public proof never grants access.
 
+**#405 completed rollout retirement.** In automatic production Discover, the current official publication, not the raw capture catalog, is its serving authority. A missing current edition returns the existing unavailable result. Raw capture and legacy editorial history remain stored, but neither an interactive reader nor the scheduler can promote a legacy raw snapshot as a public edition. Previously issued official editions and eligibility for older works retain existing authority and protections.
+
 **Status**: Active — Updated with 2026-12-09 Discover V2 Product Contract (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`; `ADR-0011` & `ADR-0014`)
 
 > **2026-12-09 Discover V2 Superseding Contract (Binding)**:
@@ -190,7 +192,7 @@ The owner chose the current public RSS feed and future feed updates as the full 
 - **SC-002 (Truthful Reason Coverage)**: 100% of rendered Discover cards carry a non-empty, truthful `reason` label backed by a verifiable signal (`editorial_pick`, `external_trending`, `platform_trending`, `because_you_read`, `favorite_author`, `topic_match`, `timeless_classic`) with 0 fabricated popularity counts or fake AI scores.
 - **SC-003 (Immediate Feedback & Reset)**: 100% of `"Not Interested"` actions (article, author, source, or topic) and personalization reset/disable actions exclude suppressed targets on the very next `GET /v1/discover/feed` response without modifying user `Queue`/`Inbox`/`Archive` items.
 - **SC-004 (Zone A Isolation & Quality Gate)**: Security and ingestion tests confirm 0 Zone B/C private or paywalled articles appear in `DiscoveryCatalogItem`, and 100% of simulated HTTP 404/410 or paywall-converted URLs are suppressed by dead-link/quality checks.
-- **SC-005 (Observable Baselines)**: Reproducible baselines for catalog freshness (median article age), section diversity (max share from a single domain <= 25% per carousel), and `GET /v1/discover/feed` p50/p95 latency are measured and recorded before locking production SLAs.
+- **SC-005 (Observable Baselines)**: Reproducible baselines for catalog freshness (median article age), final distinct-recommendation diversity (source ceilings in ADR-0299), and `GET /v1/discover/feed` p50/p95 latency are measured and recorded before locking production SLAs.
 - **SC-006 (Native iPhone & iPad Acceptance)**: Real iPhone and iPad simulator/device verification confirms smooth outer vertical scroll + horizontal carousel snapping with next-item peek, strict 4-tab IA, Dark/Light + Dynamic Type + VoiceOver + Reduce Motion compliance, and offline snapshot rendering.
 
 - **SC-007 (7-Day Zero-Background-AI & Budget Compliance Gate)**: Production-equivalent 7-day daily run trace + client action verification proves `0` Discover calls to translation, summary, TTS, STT, embedding, Google Ranking API, paid search, and paid X APIs; once-per-24h idempotent source collection; zero duplicate Jev classifications on duplicate candidates; all active sources (including XWorkMind) collected without license gates; shared Jev spend bounded under the `$5/mo` hard cap; and all user-initiated on-demand Reader/Folio/TTS/STT/translation flows working with authorized R2 cache hits.
@@ -323,6 +325,19 @@ Acceptance: older qualifying work remains reachable beyond the daily selection. 
 ## Operator readback for exact daily source intake (#298)
 
 Inspect one exact UTC partition and canonical publisher from the existing completed intake ledger. Verify the final source-settlement digest and completion time against that partition. Report distinct captured articles only from valid, bound completed evidence. Missing, malformed, unsealed, incomplete, skipped, unmatched, or 304-only input is not zero. A publisher selector is not a priority designation; a topic such as World is not a publisher. Capture counts are separate from editorial eligibility and publication. No publisher fetch or database write is allowed.
+
+### Publisher exposure, not eligibility (Issue #299; ADR-0299)
+
+- After editorial selection and the existing current source/body admission checks, form one daily recommendation slate from both newly approved and still-current historical works. Keep the full qualified catalog and approval list unchanged; a diversity omission is neither a rejection nor a removal. A different ranking day may select older, still-qualified works that the reader has not completed.
+- Use the actual distinct final recommendation count as denominator: count × 100 must be at most count of all cards × 5 for each ordinary publisher, or × 10 for an explicitly owner-designated publisher (initially Reuters). Acquire neither extra articles nor a minimum publisher allocation. An infeasible slate can be empty. Distinguish an editorial publisher from its feeds and aggregators; `World` is a topic.
+- Across repeated releases of a UTC day, at most two distinct article works per independent site may ever enter the slate. Removing a work later does not free a third independent slot that day. At UTC rollover, a previous slate cannot issue yesterday's independent slots before today's slate is written; earlier still-current works can still be chosen in today's slate. The same published admission list is reused on every reader refresh and page, and ratios are recalculated after each response's authorized/unread selection. Older still-qualified works remain eligible on later days. Preserve the existing per-day completion record; the ratio rule must not rewrite a prior day's record. An explicit publisher visit is not a recommendation.
+- Verify 0/below/at/over, insufficient diversity, post-filter shrinkage, known aliases, concurrent releases/retries, separate days, previous unread carried works, no mutation of pool, and continuity of page scanning without pretending sparse pages have more results.
+
+## #405: One public recommendation authority
+
+The Worker selects Worth Reading (Top Picks) from the current published recommendation catalog. Django no longer selects the old Top Picks or Timeless Classics shelves; generic requests for those old Django sections return `section_not_found`. Preserve historical editorial records and normally eligible catalog works. Keep Django's signed bodyless Top Picks completion response, personalized projections, other shelves, and current ranking unchanged.
+
+Verify against seeded historical records and a separate current publication, using two signed isolated readers. A completed article must disappear only for the reader who completed it. Normal protected publication and post-release verification stay separate; do not use production user activity or add a release gate to prove this change.
 
 ### Typed nonattempt reasons
 

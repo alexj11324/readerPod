@@ -7,7 +7,7 @@ import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-
 // A completed day requires per-article receipts and an approved serving projection.
 import { isEdgeCostKillSwitchActive } from "./cost-budget-guard";
 import {
-  assessCatalogBatch, dailyDiscoverCollectionState, isRecentAssessment, refreshDiscoverCatalog,
+  assessCatalogBatch, CURATED_DISCOVER_SOURCES, dailyDiscoverCollectionState, isRecentAssessment, refreshDiscoverCatalog,
   type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { inspectRecoveryOrigin } from "./discover-reading";
@@ -20,7 +20,7 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
@@ -28,6 +28,15 @@ import {
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
+import { PUBLICATION_INDEXES } from "./publication-index";
+import {
+  buildDiscoverRecommendations, discoverExposureKey, readDiscoverRecommendationGate,
+  finalDiscoverRecommendations, ordinaryRecommendationPublishers,
+} from "./discover-exposure";
+import {
+  loadDiscoverOperatingPolicy,
+  type DiscoverOperatingPolicy,
+} from "./discover-operating-policy";
 
 type Stage = "free" | "recovery";
 // Only the active publisher directory may establish a direct relationship.
@@ -132,7 +141,7 @@ function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
 }
 
 export type DailyReadingPhase = "start" | "completion" | "retraction" | "marker" |
-  "catalog" | "lease" | "prior" | "collection" | "enqueue";
+  "catalog" | "lease" | "collection" | "enqueue";
 
 // Never send an arbitrary exception message, name, body, key, or request.
 export function dailyReadingFailureCode(error: unknown) {
@@ -186,18 +195,6 @@ export async function scheduleDailyReading(
   if (!current || classificationUnavailable(current)) {
     phase?.("lease");
     if (!await claim(env, day, "collection", 14 * 60)) return;
-    phase?.("prior");
-    // Freeze the previous reviewed set before overwriting the raw collection
-    // on first deployment. No reader can observe a partially built release.
-    if (!await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY)) {
-      const prior = await publishedReading(env);
-      if (prior && !prior.automated) {
-        // A legacy chart entry has no verified episode directory yet.
-        const items = prior.items.filter(i => i.content_kind !== "podcast_episode")
-          .map(i => ({ ...i, jev_answers: undefined }));
-        await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, item_count: items.length, podcast_item_count: 0, automated: true }), createOnce);
-      }
-    }
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
     if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
@@ -586,15 +583,33 @@ function totals(receipts: Map<string, R2Object>) {
   return counts;
 }
 
+// A withdrawal narrows the current slate, without issuing any new slots or
+// changing historical daily receipts, hashes, bodies or eligibility policy.
+function narrowRecommendations(
+  release: DiscoverCatalogSnapshot,
+  remaining: Item[],
+  operatingPolicy?: DiscoverOperatingPolicy,
+) {
+  const gate = readDiscoverRecommendationGate(release, operatingPolicy);
+  if (gate.state === "invalid") throw new Error("invalid_discover_recommendations");
+  if (gate.state === "legacy") return undefined;
+  return { ...release.recommendations!,
+    keys: finalDiscoverRecommendations(remaining, gate.keys, operatingPolicy).map(item => discoverExposureKey(item)!) };
+}
+
 async function publish(
   env: DailyEnv, input: DailyPublicationInput, selection: Selection,
   free: Map<string, R2Object>, paid: Map<string, R2Object>,
 ) {
   const { day, items } = selection;
   const { current, catalog } = input;
+  const baseOperatingPolicy = await loadDiscoverOperatingPolicy(env, { fresh: true });
   const previous = await input.previous();
   if (previous && (!previous.automated || !Array.isArray(previous.items))) throw Error("invalid_reading_publication");
   if (previous?.daily_run_date && previous.daily_run_date > day) throw Error("cycle_expired");
+  if (previous && readDiscoverRecommendationGate(previous, baseOperatingPolicy).state === "invalid") {
+    throw new Error("invalid_discover_recommendations");
+  }
   const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
   const candidates: Item[] = [];
   for (const item of items) {
@@ -692,6 +707,7 @@ async function publish(
       const items = previous.items.filter(item => !newlyUnproved.has(digestOf(item)));
       const held = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({
         ...previous, items, item_count: items.length, unproved_prior_approvals: unprovedPrior,
+        recommendations: narrowRecommendations(previous, items, baseOperatingPolicy),
       }), { ...objectOptions, onlyIf: { etagMatches: current.etag } });
       if (!held) throw new Error("publication_changed");
     }
@@ -699,8 +715,20 @@ async function publish(
       excluded_at_release: candidates.length, held: true };
   }
   if (day !== today()) throw new Error("cycle_expired");
+  // Reuse directory evidence already used for verification. Carry-forward
+  // works are in the ranked input, alongside new approvals, never replaced.
+  const confirmed = await evidence.directory().catch(() => null);
+  const operatingPolicy = confirmed?.operatingPolicy ?? baseOperatingPolicy;
+  const ordinary = ordinaryRecommendationPublishers(CURATED_DISCOVER_SOURCES, [
+    ...(confirmed?.ordinaryRecommendationHosts ?? []),
+    ...PUBLICATION_INDEXES.map(source => source.domain),
+  ], operatingPolicy);
+  const recommendations = buildDiscoverRecommendations(
+    ready.sort(compareValue), day, ordinary, previous?.recommendations, operatingPolicy,
+  );
+  if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
-    ...catalog, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
+    ...catalog, daily_run_date: day, recommendations, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
     jev_last_error: selection.error, generated_at: effectiveAt, unproved_prior_approvals: unprovedPrior,
@@ -712,6 +740,8 @@ async function publish(
   if (!supplemental) throw new Error("catalog_verification_unavailable");
   return {
     articles: articles.length, podcasts: podcasts.length,
+    recommendation_count: recommendations.keys.length,
+    recommendation_keys: recommendations.keys,
     pool_articles: pool.size, retained_articles: pool.size - articles.length,
     new_articles: articles.filter(i => !isArchive(i)).length,
     archive_articles: articles.filter(isArchive).length,
@@ -740,11 +770,13 @@ async function retractInactive(env: DailyEnv) {
   const release = await current.json<DiscoverCatalogSnapshot>();
   const day = release.daily_run_date;
   if (!day || !isFreshProof(new Date(release.run_completed_at || ""))) return;
+  const operatingPolicy = await loadDiscoverOperatingPolicy(env, { fresh: true });
   const items = await removeExplicitRevocations(env, release.items);
   const podcastCount = items.filter(i => i.content_kind === "podcast_episode").length;
   if (items.length !== release.items.length || (podcastCount && !release.podcast_sources_checked)) {
     await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,
       JSON.stringify({ ...release, items, item_count: items.length, generated_at: stamp(),
+        recommendations: narrowRecommendations(release, items, operatingPolicy),
         podcast_item_count: podcastCount, podcast_sources_checked: podcastCount > 0 }),
       { ...objectOptions, onlyIf: { etagMatches: current.etag } });
   }
@@ -823,7 +855,8 @@ async function finish(
     ...objectOptions, onlyIf: last ? { etagMatches: last.etag } : { etagDoesNotMatch: "*" },
   })) throw new Error("reading_progress_conflict");
   await env.CONTENT_BUCKET.put(prefix(day) + (pendingQualification ? "released.json" : "complete.json"), JSON.stringify(receipt), createOnce);
-  console.log(pendingQualification ? "discover_publication_pending_review" : "discover_publication_complete", JSON.stringify(receipt));
+  const logged = { ...receipt, published: { ...published, recommendation_keys: undefined } };
+  console.log(pendingQualification ? "discover_publication_pending_review" : "discover_publication_complete", JSON.stringify(logged));
   await discardExpiredWork(env, day).catch(() => console.warn("discover_cleanup_failed", day));
 }
 

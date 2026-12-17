@@ -61,7 +61,8 @@ def ext_users(db):
 
 
 @pytest.fixture
-def ext_client(monkeypatch, ext_users):
+def ext_client(monkeypatch, settings, ext_users):
+    settings.EMAIL_WORKER_SECRET = "dev-email-worker-secret"
     token_map = {
         "tok-alice": ext_users["alice"],
         "tok-bob": ext_users["bob"],

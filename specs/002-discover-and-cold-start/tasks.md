@@ -8,6 +8,8 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 **FR-019 refresh.** R1: narrow only the authenticated hybrid forwarding path. R2: bound and reuse personalized candidate work without loading bodies. R3: remove duplicate author index writes from batch reads. R4: exercise parity, query shape, isolation, fallback and offline timing per verification plan.
 
+**#405 publication retirement.** Verify raw-only input returns unavailable and the cron tick only captures/enqueues, then verify ordinary release publishes validated output through the existing writer, including previously eligible historical works. Keep unrelated ranking and account behavior intact.
+
 > **2026-12-09 Discover V2 Task Alignment**: Superseded tasks (`T006` embedding generator, `pgvector` HNSW dependency, Google Ranking API, Discover background AI pre-warming) are replaced by Phase V2 tasks below.
 
 ## Phase V2: 2026-12-09 Discover V2 Implementation (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`)
@@ -74,7 +76,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 ## Phase 4: User Story 4 — Explainable Personalization, "Not Interested" & Reset Controls (Priority: P2)
 
 ### Tests for User Story 4
-- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying diversity caps <= 25%, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
+- [ ] T011 [P] [US4] Contract & ranking tests for `GET /v1/discover/feed`, `GET /v1/discover/sections/{section_key}`, `POST /v1/discover/feedback`, `GET/PATCH /v1/discover/preferences`, and `POST /v1/discover/preferences/reset` (verifying final publisher exposure per ADR-0299, immediate `"Not Interested"` exclusion, and instant reset fallback) in `backend/apps/discovery/tests/test_discover_api.py`
 
 ### Implementation for User Story 4
 - [ ] T012 [US4] Implement section assembly & explainable reranker (`Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, `Timeless Classics`) combining topic/author affinity, PlanetScale `pgvector` semantic recall, freshness decay, domain diversity caps, and truthful `RecommendationReason` generation in `backend/apps/discovery/ranking.py`
@@ -199,6 +201,11 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [x] Add read-only command, shared settlement digest, and PostgreSQL-backed test cases.
 - [ ] Run matched Linux PostgreSQL acceptance and verify a naturally completed receipt after normal protected release. Do not replay intake.
+
+## #299: final publisher exposure
+
+- [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
+- [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.
 
 - [x] Add typed nonattempt reason preservation and cover exact legacy digest omission, Worker intake outcomes, and authenticated Django final acknowledgement. Separate Linux tests: 121 PostgreSQL 17.12 tests and the focused Worker capture fixture passed on the exact candidate; draft/merge/release are separate.
 - [ ] Execute the matched, opt-in Worker-to-Django-to-PostgreSQL loopback fixture in an approved isolated network with external egress blocked. Record an actual fresh natural batch under the released pair; no manual replay or authorization changes.

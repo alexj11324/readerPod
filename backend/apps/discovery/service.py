@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import logging
@@ -6,11 +8,10 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
-import feedparser
 import httpx
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Exists, OuterRef, Q, QuerySet
@@ -18,8 +19,10 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
+
+if TYPE_CHECKING:
+    from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.metadata_policy import exclude_owner_paywall_domains
 from apps.discovery.models import (
     ArticlePairRelation,
@@ -76,12 +79,10 @@ PROVIDER_DISPLAY_NAMES: dict[str, str] = {
 }
 
 SECTION_META: dict[str, tuple[str, str | None, str]] = {
-    "top_picks": ("Top Picks", "Curated long-form essays and reports", "carousel_hero"),
     "for_you": ("For You", "Tailored to your reading interests", "carousel_standard"),
     "because_you_read": ("Because You Read", None, "carousel_standard"),
     "trending": ("Trending", "Widely read right now", "carousel_standard"),
     "favorite_authors": ("Favorite Authors", "Recent writing from authors you read", "carousel_compact"),
-    "timeless_classics": ("Timeless Classics", "Enduring essays worth revisiting", "carousel_compact"),
 }
 
 VALID_SECTION_KEYS = tuple(SECTION_META.keys())
@@ -312,6 +313,8 @@ def ingest_rss_source(
         source.last_polled_at = timezone.now()
         source.save(update_fields=["consecutive_failures", "last_polled_at", "updated_at"])
         raise
+
+    import feedparser
 
     parsed = feedparser.parse(raw_xml)
     ingested: list[CatalogItem] = []
@@ -1184,7 +1187,7 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
     if not pref.personalization_enabled:
         return []
     qs = _reader_signals(user).select_related("catalog_item").filter(
-        catalog_item_id__in=_active_discover_base_qs().values("id"),
+        Exists(_active_discover_base_qs().select_related(None).filter(pk=OuterRef("catalog_item_id"))),
     )
     if pref.last_reset_at is not None:
         qs = qs.filter(created_at__gt=pref.last_reset_at)
@@ -1541,6 +1544,7 @@ def _assemble_section_candidates(
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
+    stable_scoring_clock: bool = False,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     # Keep the canonical visibility/access predicates, but do not fetch article
@@ -1566,77 +1570,6 @@ def _assemble_section_candidates(
             recency_cache[key] = rows
         return rows
 
-    if section_key == "top_picks":
-        picks = (
-            EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(
-                section_key=EditorialPick.SectionKey.TOP_PICKS,
-                is_active=True,
-                starts_at__lte=now,
-            )
-            .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")[:30]
-        )
-        candidates: list[tuple[CatalogItem, dict[str, Any]]] = []
-        for pick in picks:
-            if not suppression.is_suppressed(pick.catalog_item):
-                candidates.append(
-                    (
-                        pick.catalog_item,
-                        {
-                            "reason_type": "editorial_pick",
-                            "label": "Editorial Pick",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        return candidates, None
-
-    if section_key == "timeless_classics":
-        picks = (
-            EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(
-                section_key=EditorialPick.SectionKey.TIMELESS_CLASSICS,
-                is_active=True,
-                starts_at__lte=now,
-            )
-            .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")[:40]
-        )
-        seen: set[UUID] = set()
-        candidates = []
-        for pick in picks:
-            if not suppression.is_suppressed(pick.catalog_item):
-                seen.add(pick.catalog_item.id)
-                candidates.append(
-                    (
-                        pick.catalog_item,
-                        {
-                            "reason_type": "timeless_classic",
-                            "label": "Timeless Classic",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        for item in base_qs.filter(is_timeless_classic=True).order_by("-quality_score", "-published_at")[:60]:
-            if item.id not in seen and not suppression.is_suppressed(item):
-                candidates.append(
-                    (
-                        item,
-                        {
-                            "reason_type": "timeless_classic",
-                            "label": "Timeless Classic",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
-        return candidates, None
-
     if section_key == "trending":
         # Stored rollups can predate this evidence policy, outlive a 24-hour
         # window or lose a reader. SQL verifies distinct readers privately:
@@ -1651,7 +1584,7 @@ def _assemble_section_candidates(
         )
         platform_rows = (
             PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
+            .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(
                 Exists(current_quorum),
                 window_bucket=PlatformEngagementSignal.WindowBucket.HOURS_24,
@@ -1680,7 +1613,7 @@ def _assemble_section_candidates(
 
         ext_rows = (
             ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
+            .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(captured_at__gt=since, captured_at__lte=now)
             .order_by("external_rank", "-external_score", "-captured_at", "catalog_item_id")[:50]
         )
@@ -1721,11 +1654,17 @@ def _assemble_section_candidates(
         if not recent_signals and not preferred_topics:
             return [], None
 
+        signal_ref_now = (
+            max((sig.created_at for sig in recent_signals), default=None)
+            if stable_scoring_clock
+            else now
+        )
         # Time-decayed topic & author affinity from real events + explicit topics
         topic_affinity: dict[str, float] = {t: 1.5 for t in preferred_topics}
         author_affinity: dict[str, float] = {}
+        sig_clock = signal_ref_now or now
         for sig in recent_signals:
-            age_days = max(0.0, (now - sig.created_at).total_seconds() / 86400.0)
+            age_days = max(0.0, (sig_clock - sig.created_at).total_seconds() / 86400.0)
             decay = math.exp(-math.log(2.0) * age_days / 14.0)
             w = EVENT_WEIGHTS.get(sig.event_type, 1.0) * decay
             for t in sig.catalog_item.topics or []:
@@ -1764,6 +1703,15 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
         )
         recall_pool = _merge_plain_recall_items(recall_pool, structured_hits)
+        if stable_scoring_clock and recall_pool:
+            anchor_times = [
+                item.discovered_at for item in recall_pool if item.discovered_at is not None
+            ]
+            if signal_ref_now is not None:
+                anchor_times.append(signal_ref_now)
+            score_now = max(anchor_times) if anchor_times else now
+        else:
+            score_now = now
 
         pre_ranked: list[tuple[float, CatalogItem, dict[str, Any]]] = []
         for item in recall_pool:
@@ -1783,7 +1731,7 @@ def _assemble_section_candidates(
             score = compute_discover_rank_score(
                 published_at=item.published_at,
                 discovered_at=item.discovered_at,
-                now=now,
+                now=score_now,
                 timeliness_type=str(rf.get("timeliness_type") or "timely_discussion"),
                 jev_composite_score=item.quality_score,
                 triage_action=item.triage_action,
@@ -1898,6 +1846,11 @@ def _assemble_section_candidates(
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
+        related_score_now = (
+            max((item.discovered_at for item in recall_pool if item.discovered_at is not None), default=now)
+            if stable_scoring_clock and recall_pool
+            else now
+        )
 
         scored_related: list[tuple[float, CatalogItem, dict[str, Any]]] = []
         for item in recall_pool:
@@ -1922,7 +1875,7 @@ def _assemble_section_candidates(
                 + compute_discover_rank_score(
                     published_at=item.published_at,
                     discovered_at=item.discovered_at,
-                    now=now,
+                    now=related_score_now,
                     timeliness_type=str(rf.get("timeliness_type") or "timely_discussion"),
                     jev_composite_score=item.quality_score,
                     triage_action=item.triage_action,
@@ -2178,6 +2131,7 @@ def get_discover_section_page(
         now=ts,
         jev_client=jev_client,
         preferred_topics_override=query_topics,
+        stable_scoring_clock=(now is None),
     )
     windows = _diversified_windows(candidates, limit)
     ordered_ids = [[str(item.article_id) for item, _ in window] for window in windows]
@@ -2195,16 +2149,72 @@ def get_discover_section_page(
     edition = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
     if expected_edition is not None and expected_edition != _cursor_consistency_tag(offset, edition):
         raise ValueError("Outdated pagination cursor; refresh this selection")
+
+    ranked_count = sum(map(len, windows))
+
+    def _for_you_tail_qs() -> QuerySet[CatalogItem]:
+        base_qs = _active_discover_base_qs().select_related(None)
+        if user is not None:
+            base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
+        read_ids = {
+            sig.catalog_item_id
+            for sig in recent_signals
+            if sig.event_type in _READ_EVENTS and sig.catalog_item.content_kind in _WRITTEN_CONTENT
+        }
+        phase1_ids = {item.id for item, _ in candidates}
+        excluded_pks = phase1_ids | read_ids
+        suppressed_uuids: set[UUID] = set()
+        for raw_id in suppression.articles:
+            try:
+                suppressed_uuids.add(UUID(raw_id))
+            except ValueError:
+                continue
+        if excluded_pks or suppressed_uuids:
+            base_qs = base_qs.exclude(id__in=list(excluded_pks | suppressed_uuids))
+        if suppressed_uuids:
+            base_qs = base_qs.exclude(article_id__in=list(suppressed_uuids))
+        if suppression.sources:
+            base_qs = base_qs.exclude(source_domain__in=list(suppression.sources))
+        return base_qs.annotate(
+            _catalog_recency_at=Coalesce("published_at", "discovered_at")
+        ).order_by("-_catalog_recency_at", "-discovered_at", "pk")
+
     # All continuations are checked against current membership and ordering.
-    position = offset
-    page_slice = []
-    for window in windows:
-        if position < len(window):
-            page_slice = window[position:]
-            break
-        position -= len(window)
-    end = offset + len(page_slice)
-    next_cursor = _encode_cursor(end, edition) if end < sum(map(len, windows)) else None
+    page_slice: list[tuple[CatalogItem, dict[str, Any]]] = []
+    if offset < ranked_count:
+        position = offset
+        for window in windows:
+            if position < len(window):
+                page_slice = window[position:]
+                break
+            position -= len(window)
+        end = offset + len(page_slice)
+        if end < ranked_count:
+            next_cursor = _encode_cursor(end, edition)
+        elif section_key == "for_you" and candidates and _for_you_tail_qs().exists():
+            next_cursor = _encode_cursor(end, edition)
+        else:
+            next_cursor = None
+    elif offset > 0 and section_key == "for_you" and candidates:
+        # Bounded SQL continuation over the remaining shared qualified pool past
+        # Phase 1 recall so long catalogs traverse completely with zero full scans.
+        tail_offset = offset - ranked_count
+        raw_batch = list(_for_you_tail_qs()[tail_offset : tail_offset + limit + 1])
+        has_more_tail = len(raw_batch) > limit
+        window_rows = raw_batch[:limit]
+        tail_reason = {
+            "reason_type": "editorial_pick",
+            "label": "Discover pick",
+            "is_external_signal": False,
+            "anchor_article_id": None,
+        }
+        page_slice = [(item, tail_reason) for item in window_rows if not suppression.is_suppressed(item)]
+        next_offset = offset + len(window_rows)
+        next_cursor = _encode_cursor(next_offset, edition) if has_more_tail and window_rows else None
+    elif offset > 0:
+        raise ValueError("Outdated pagination cursor; refresh this selection")
+    else:
+        next_cursor = None
 
     saved_article_ids: set[UUID] = set()
     if user is not None:

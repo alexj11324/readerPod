@@ -13,3 +13,5 @@ DEBUG_INFORMATION_FORMAT = dwarf
 
 // Optional gitignored developer-local overrides
 #include? "Local.xcconfig"
+
+#include "WorktreeCache.xcconfig"

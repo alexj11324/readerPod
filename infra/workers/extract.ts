@@ -25,6 +25,7 @@ import { classifyArticleTopics, type ClassifyEnv } from "./classify";
 import {
   convertLegacyBlocksToMarkdown,
   extractFigureCaptionsFromDom,
+  figureRenditionKey,
   htmlToCanonicalMarkdown,
   isDirectMarkdownResponse,
   joinMarkdownFragments,
@@ -46,8 +47,12 @@ import {
   normalizePublisherDomain,
   seedOrEnqueuePublisherBrandFromExtract,
 } from "./publisher-brand";
-import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
-import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import {
+  admitEdgeExtractionFallback,
+  reconcileEdgeAdmission,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
+import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   isPrivateOrBlockedHost,
   matchUrlResolverAdapter,
@@ -885,6 +890,11 @@ const NOISE_CLASS_ID_RE =
 const NOISE_IMAGE_ATTR_RE =
   /(作者头像|头像|二维码|avatar|head[-_]?img|profile[-_]?pic|author[-_]?photo|author[-_]?img|qrcode|qr[-_]?code|emoji|emoticon|favicon|site[-_]?logo|brand[-_]?logo|badge|spacer|pixel|tracking|1x1|blank\.gif)/i;
 
+// Human-written alt/title/caption text should only be rejected for unambiguous UI chrome labels,
+// never for editorial subjects like "Google Pixel 9" or "Eye tracking heatmap".
+const NOISE_IMAGE_ALT_RE =
+  /(作者头像|头像|二维码|\b(?:author[-_ ]?avatar|head[-_ ]?img|profile[-_ ]?pic(?:ture)?|author[-_ ]?photo|author[-_ ]?img|favicon|site[-_ ]?logo|brand[-_ ]?logo|spacer|tracking[-_ ]?pixel|1x1|blank\.gif)\b)/i;
+
 const NOISE_IMAGE_URL_RE =
   /(\.svg(?:[?#]|$)|\.ico(?:[?#]|$)|wx_fmt=svg|\/avatar\/|\/avatars\/|gravatar\.com\/avatar|qrcode|qr_code|\/emoji\/|\/emojis\/|pixel\.gif|spacer\.gif|blank\.gif|1x1\.|doubleclick\.net|google-analytics\.com|facebook\.com\/tr)/i;
 
@@ -1700,7 +1710,11 @@ function extractOpaqueMediaId(urlString: string): { host: string; mediaId: strin
 function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
   const keyA = normalizeImageLookupKey(urlA);
   const keyB = normalizeImageLookupKey(urlB);
-  if (keyA === keyB) return true;
+  if (urlA === urlB) return true;
+  const renditionA = figureRenditionKey(urlA);
+  if (renditionA !== null && renditionA === figureRenditionKey(urlB)) return true;
+  // A shared endpoint is not proof that its query-selected images match.
+  if (keyA.split("?")[0] === keyB.split("?")[0]) return false;
   // Filename heuristics would collapse unrelated files behind the same optimizer.
   if (keyA.includes("?url=") || keyB.includes("?url=")) return false;
   const stemA = normalizedEditorialAssetStem(urlA);
@@ -1739,8 +1753,8 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   const cls = img.getAttribute("class") || "";
   const id = img.getAttribute("id") || "";
   const title = img.getAttribute("title") || "";
-  const combined = `${alt} ${cls} ${id} ${title}`;
-  if (NOISE_IMAGE_ATTR_RE.test(combined)) return true;
+  if (NOISE_IMAGE_ATTR_RE.test(`${cls} ${id}`)) return true;
+  if (NOISE_IMAGE_ALT_RE.test(`${alt} ${title}`)) return true;
 
   const wAttr = img.getAttribute("width") || img.getAttribute("data-w");
   const hAttr = img.getAttribute("height") || img.getAttribute("data-h");
@@ -1831,13 +1845,13 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
   for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
     const resolved = resolveImgElementSrc(img, baseUrl);
     if (!resolved || isNoiseImage(img, resolved)) continue;
-    seen.add(normalizeImageLookupKey(resolved));
+    seen.add(figureRenditionKey(resolved) ?? resolved);
   }
   return seen.size;
 }
 
 function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: string): void {
-  // 1. Promote lazy image attributes to `src` before Readability inspects them
+  // 1. Promote lazy image attributes and preferred non-AVIF <picture> sources to `src` before Defuddle/Readability
   const imgs = Array.from(root.querySelectorAll("img"));
   for (const img of imgs) {
     const resolved = resolveImgElementSrc(img, baseUrl);
@@ -1846,6 +1860,14 @@ function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: str
       continue;
     }
     img.setAttribute("src", resolved);
+    img.removeAttribute("srcset");
+    img.removeAttribute("srcSet");
+    const picture = img.closest("picture");
+    if (picture) {
+      for (const sourceEl of Array.from(picture.querySelectorAll("source"))) {
+        sourceEl.remove();
+      }
+    }
   }
 
   // 2. Remove obvious non-article containers
@@ -1902,13 +1924,13 @@ function convertArticleHtmlToFilteredBlocks(
 
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizeImageLookupKey(b.media_ref);
+      const key = figureRenditionKey(b.media_ref) ?? b.media_ref;
       if (seenImageKeys.has(key)) continue;
       seenImageKeys.add(key);
 
       const cleanedCaption = cleanTextWhitespace(b.plain_text || "");
       const safeCaption =
-        cleanedCaption && !NOISE_IMAGE_ATTR_RE.test(cleanedCaption) && cleanedCaption.length <= 240
+        cleanedCaption && !NOISE_IMAGE_ALT_RE.test(cleanedCaption) && cleanedCaption.length <= 240
           ? cleanedCaption
           : "";
       blocks.push({
@@ -2278,6 +2300,29 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
   const isWeChat = cleanHost.includes("weixin.qq.com");
+
+  // Never feed tagless raw plaintext into linkedom/Readability or label it a rich HTML parse.
+  if (!/<[a-z!/][^>]*>/i.test(rawHtml || "")) {
+    const fallbackTitle = cleanFallbackTitle(effectiveUrl);
+    return {
+      title: fallbackTitle,
+      authors: cleanHost ? [cleanHost] : [],
+      site_name: null,
+      theme_color: null,
+      author_avatar_url: null,
+      author_profile_url: null,
+      summary: fallbackTitle,
+      hero_image_url: null,
+      published_at: null,
+      estimated_reading_minutes: 0,
+      blocks: [],
+      quality_signals: computeQualitySignals(0, [], null),
+      canonical_url: effectiveUrl,
+      extractor_provider: "dom_readability",
+      access_state: "fetch_failed",
+      fallback_reason: "raw_plaintext_not_html",
+    };
+  }
 
   const { document: origDoc } = parseHTML(rawHtml);
   const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
@@ -2989,7 +3034,8 @@ async function fetchHtmlWithTimeout(
       contentType.startsWith("audio/") ||
       contentType.startsWith("video/") ||
       contentType.startsWith("image/") ||
-      contentType.includes("application/pdf")
+      contentType.includes("application/pdf") ||
+      /\btext\/plain\b/.test(contentType)
     ) {
       throw new UnsupportedContentTypeError(contentType);
     }
@@ -3040,6 +3086,39 @@ class UnsupportedContentTypeError extends Error {
     super(`Unsupported content type: ${contentType}`);
     this.contentType = contentType;
   }
+}
+
+function buildUpstreamHttpErrorResponse(
+  err: HttpStatusError,
+  skippedProviders?: string[]
+): Response {
+  const status = err.status;
+  const errorCategory =
+    status === 401
+      ? "http_401"
+      : status === 403
+        ? "http_403"
+        : status === 404 || status === 410
+          ? "http_404"
+          : status === 429
+            ? "http_429"
+            : status >= 500 && status <= 599
+              ? "http_5xx"
+              : "http_other";
+  const accessState = status === 401 || status === 403 ? "access_restricted" : "fetch_failed";
+  return Response.json(
+    {
+      code: "UPSTREAM_HTTP_ERROR",
+      status,
+      upstream_status: status,
+      error_category: errorCategory,
+      access_state: accessState,
+      fallback_reason: `http_${status}`,
+      message: err.message,
+      ...(skippedProviders ? { skipped_providers: skippedProviders } : {}),
+    },
+    { status: 502 }
+  );
 }
 
 const EXA_CONTENTS_TIMEOUT_MS = 15_000;
@@ -3170,13 +3249,13 @@ async function buildExtractResponseFromMarkdown(params: {
   for (const b of parsedDoc.blocks) {
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizeImageLookupKey(b.media_ref);
+      const key = figureRenditionKey(b.media_ref) ?? b.media_ref;
       if (seenImages.has(key)) continue;
       seenImages.add(key);
 
       const cleanedCaption = cleanTextWhitespace(b.plain_text || "");
       const safeCaption =
-        cleanedCaption && !NOISE_IMAGE_ATTR_RE.test(cleanedCaption) && cleanedCaption.length <= 240
+        cleanedCaption && !NOISE_IMAGE_ALT_RE.test(cleanedCaption) && cleanedCaption.length <= 240
           ? cleanedCaption
           : "";
       rawBlocks.push({
@@ -4550,8 +4629,11 @@ export async function handleWebExtract(
       html?: string;
       force_refresh?: boolean;
       context?: "discover" | "reader" | "import";
+      visibility_zone?: string;
+      privacy_zone?: string;
     };
     const isDiscoverContext = body.context === "discover";
+    const isPrivate = isPrivateVisibilityZone(body.visibility_zone, body.privacy_zone);
     const rawUrl = (body.url || "").trim();
     if (!rawUrl) {
       return Response.json({ code: "INVALID_REQUEST", message: "url is required" }, { status: 400 });
@@ -4588,7 +4670,7 @@ export async function handleWebExtract(
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
-    if (env?.DISCOVER_PUBLIC_READING === "true") {
+    if (env?.DISCOVER_PUBLIC_READING === "true" && !isPrivate) {
       const automatic = env.DISCOVER_AUTOMATIC_READING === "true";
       if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
           (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
@@ -4721,10 +4803,10 @@ export async function handleWebExtract(
       }
     }
 
-    // Zone A Shared R2 Extraction Cache v6 (markdown_v1 single envelope; bypassed on force_refresh or supplied html)
+    // Zone A Shared R2 Extraction Cache v6 (markdown_v1 single envelope; bypassed on force_refresh, supplied html, or Zone B/C private)
     const bucket = env?.CONTENT_BUCKET;
     let extractCacheKey: string | null = null;
-    if (bucket && !suppliedHtml.trim()) {
+    if (bucket && !suppliedHtml.trim() && !isPrivate) {
       const normalizedKeyUrl = canonicalizeUrlForExtractCache(effectiveUrl);
       const urlHash = await sha256Hex(normalizedKeyUrl);
       extractCacheKey = `cache/extract/v6/${urlHash}.json`;
@@ -4861,6 +4943,15 @@ export async function handleWebExtract(
 
       if (!stage1Result) {
         if (!html.trim()) {
+          const resolverHttpMatch =
+            urlResolution?.status === "failed" &&
+            !urlResolution.cacheHit &&
+            !parsedUrl.hostname.toLowerCase().includes("weixin.qq.com")
+              ? /^http_(401|403|404|410)$/.exec(urlResolution.fallbackReason || "")
+              : null;
+          if (resolverHttpMatch) {
+            throw new HttpStatusError(Number.parseInt(resolverHttpMatch[1], 10));
+          }
           // Reuse HTML or direct text/markdown prefetched by the URL resolver when not truncated at the 512KB cap
           if (
             urlResolution?.prefetchedHtml &&
@@ -4963,16 +5054,27 @@ export async function handleWebExtract(
                 (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true",
               endpoint: browserRunUrl,
             })
-          : { allowed: false };
+          : { allowed: false as const, handle: undefined };
         if (!browserRunUrl || !browserGate.allowed) {
           skippedProviders.push("cf_browser_run");
         } else {
-          const browserResult = await fetchCfBrowserRunFallback(
-            effectiveUrl,
-            browserRunUrl,
-            env?.CF_BROWSER_RUN_TOKEN
-          );
-          bestResult = pickRicherExtraction(bestResult, browserResult);
+          let browserSucceeded = false;
+          try {
+            const browserResult = await fetchCfBrowserRunFallback(
+              effectiveUrl,
+              browserRunUrl,
+              env?.CF_BROWSER_RUN_TOKEN
+            );
+            browserSucceeded = browserResult !== null;
+            bestResult = pickRicherExtraction(bestResult, browserResult);
+          } finally {
+            reconcileEdgeAdmission(browserGate.handle, {
+              actualUnits: browserSucceeded ? 1 : undefined,
+              succeeded: browserSucceeded,
+              cancelled: !browserSucceeded,
+              reason: browserSucceeded ? "cf_browser_run_ok" : "cf_browser_run_failed",
+            });
+          }
         }
       }
 
@@ -4992,7 +5094,7 @@ export async function handleWebExtract(
                 isDiscoverContext,
                 allowPaidExtractionFallback: allowPaidCloudFallback,
               })
-            : { allowed: false };
+            : { allowed: false as const };
           if (!exaKey || !exaGate.allowed) {
             skippedProviders.push("exa_contents");
           } else {
@@ -5013,12 +5115,23 @@ export async function handleWebExtract(
                     allowPaidExtractionFallback: allowPaidCloudFallback,
                     endpoint: firecrawlEndpoint,
                   })
-                : { allowed: false };
+                : { allowed: false as const, handle: undefined };
             if (firecrawlTransport.mode === "unconfigured" || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
               skippedProviders.push("firecrawl");
             } else {
-              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
-              bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+              let firecrawlSucceeded = false;
+              try {
+                const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
+                firecrawlSucceeded = firecrawlResult !== null;
+                bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+              } finally {
+                reconcileEdgeAdmission(firecrawlGate.handle, {
+                  actualUnits: firecrawlSucceeded ? 1 : undefined,
+                  succeeded: firecrawlSucceeded,
+                  cancelled: !firecrawlSucceeded,
+                  reason: firecrawlSucceeded ? "firecrawl_extract_ok" : "firecrawl_extract_failed",
+                });
+              }
             }
           }
 
@@ -5044,15 +5157,7 @@ export async function handleWebExtract(
 
     if (!bestResult) {
       if (stage1Error instanceof HttpStatusError) {
-        return Response.json(
-          {
-            code: "UPSTREAM_HTTP_ERROR",
-            status: stage1Error.status,
-            message: stage1Error.message,
-            skipped_providers: skippedProviders,
-          },
-          { status: 502 }
-        );
+        return buildUpstreamHttpErrorResponse(stage1Error, skippedProviders);
       }
       throw stage1Error ?? new Error("Extraction failed across all configured providers");
     }
@@ -5190,20 +5295,23 @@ export async function handleWebExtract(
     return Response.json(finalPayload, {
       status: 200,
       headers: {
-        "Cache-Control": "no-store",
-        "X-ReaderPod-Cache": "MISS",
+        "Cache-Control": isPrivate ? "private, no-store" : "no-store",
+        "X-ReaderPod-Cache": isPrivate ? "BYPASS" : "MISS",
       },
     });
   } catch (err) {
     if (err instanceof HttpStatusError) {
-      return Response.json(
-        { code: "UPSTREAM_HTTP_ERROR", status: err.status, message: err.message },
-        { status: 502 }
-      );
+      return buildUpstreamHttpErrorResponse(err);
     }
     if (err instanceof UnsupportedContentTypeError) {
       return Response.json(
-        { code: "UNSUPPORTED_CONTENT_TYPE", content_type: err.contentType, message: err.message },
+        {
+          code: "UNSUPPORTED_CONTENT_TYPE",
+          error_category: "unsupported_content_type",
+          access_state: "unsupported_format",
+          content_type: err.contentType,
+          message: err.message,
+        },
         { status: 422 }
       );
     }

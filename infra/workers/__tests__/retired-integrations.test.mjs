@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import { handleIntegrationsRoute, verifyPersonalApiToken, sha256Hex } from "../integrations.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const api="https://api.readerpod.invalid/v1/";
 const secret="synthetic-secret-for-guard";
@@ -10,6 +11,9 @@ const auth={Authorization:"Bearer verified-j25-fixture-owner"};
 function syntheticClerk(t) {
   setClerkJwtVerifierForTests(async token=>({ok:token==="verified-j25-fixture-owner",sub:"actor-a"}));
   t.after(()=>setClerkJwtVerifierForTests(null));
+}
+function withActiveOwnerProof(backend) {
+  return async request => existingOwnerReceipt(request,auth.Authorization) ?? backend(request);
 }
 function request(path,body,extra=auth){
   return new Request(api+path,{method:"POST",headers:{...extra,"Content-Type":"application/json"},
@@ -56,23 +60,24 @@ test("retired mail setup never substitutes welcome or sends, unrelated digest st
   const body={to:"test@example.invalid",template:"kindle_setup",data:{kindleEmail:"fixture@kindle.com"}};
   assert.equal((await worker.fetch(request("email/send-template",body,{}),env,{})).status,401);
   await rejected(await worker.fetch(request("email/send-template",body,workerAuth),env,{}));
-  await rejected(await worker.fetch(new Request(api+"email/preview?template=kindle_setup"),env,{}));
+  assert.equal((await worker.fetch(new Request(api+"email/preview?template=kindle_setup"),env,{})).status,401);
+  await rejected(await worker.fetch(new Request(api+"email/preview?template=kindle_setup",{headers:workerAuth}),env,{}));
   await rejected(await worker.fetch(request("email/send-template",body,workerAuth),{...env,EMAIL:undefined},{}));
   assert.equal(sent.length,0);
   const welcome=await worker.fetch(request("email/send-template",{to:body.to,template:"welcome",data:{userName:"QA",appUrl:"https://example.invalid"}},workerAuth),env,{});
   assert.equal(welcome.status,200);
   assert.equal(sent.length,1);
-  const preview=await worker.fetch(new Request(api+"email/preview?template=reading_digest"),env,{});
+  const preview=await worker.fetch(new Request(api+"email/preview?template=reading_digest",{headers:workerAuth}),env,{});
   assert.equal(preview.status,200);
   assert.doesNotMatch(await preview.text(),/kindle|notion/i);
 });
 
-test("old scopes cannot be issued, rediscovered or silently upgraded, original records survive",async()=>{
+test("old scopes cannot be issued or upgraded, and only the owner can revoke the retained legacy token",async()=>{
   const cache=new Map();
   const env={ WORKER_SHARED_SECRET:secret,
     CONTENT_BUCKET:{ get:async key=>cache.has(key)?{
       json:async()=>JSON.parse(cache.get(key)),text:async()=>cache.get(key)}:null,
-      put:async(key,value)=>cache.set(key,value) } };
+      put:async(key,value)=>cache.set(key,value),delete:async key=>cache.delete(key) } };
   const issue=scopes=>handleIntegrationsRoute(request("integrations/tokens",{name:"old app",scopes},workerAuth),env);
   for(const scopes of [["kindle"],["read","Kindle"],["notion"]]) await rejected(await issue(scopes));
   assert.equal((await issue("kindle")).status,400);
@@ -99,6 +104,18 @@ test("old scopes cannot be issued, rediscovered or silently upgraded, original r
     assert.deepEqual(rows[0].scopes,scopes.length>1?["read"]:[]);
     assert.equal(cache.get(ownerKey),before);
   }
+  const revoke = headers => handleIntegrationsRoute(
+    new Request(api+"integrations/tokens/"+created.id,{method:"DELETE",headers}),env);
+  assert.equal((await revoke({...workerAuth,"X-ReaderPod-User-Id":"actor-b"})).status,404);
+  assert.equal((await verify()).ok,true);
+  const revoked = await revoke(workerAuth);
+  assert.equal(revoked.status,200);
+  assert.equal((await revoked.json()).revoked,true);
+  assert.equal((await verify()).ok,false);
+  const historical = JSON.parse(cache.get(ownerKey)).tokens[0];
+  assert.equal(historical.id,created.id);
+  assert.deepEqual(historical.scopes,["kindle","read"]);
+  assert.ok(historical.revoked_at);
 });
 
 // The decommissioning Worker must be safe before the Django rollout, during
@@ -146,13 +163,13 @@ test("mixed Django discovery reveals only active export providers; no old valida
     Response.json({bad:"missing"}),Response.json({integrations:[null]}),
     new Response(null,{status:304}),Response.json({code:"auth"},{status:401}),
   ];
-  setContainerFetchForTests(async req=>{
+  setContainerFetchForTests(withActiveOwnerProof(async req=>{
     assert.equal(req.method,"GET");
     assert.equal(req.headers.get("If-None-Match"),null);
     assert.equal(req.headers.get("If-Modified-Since"),null);
     assert.equal(req.headers.get("X-ReaderPod-Api-User-Id"),null);
     return payloads[seen++];
-  });
+  }));
   t.after(()=>setContainerFetchForTests(null));
   for(const [status,items] of [[200,live],[200,live],[200,[]],[503],[503],[503],[401]]){
     const req=new Request(url,{headers:{...auth,"If-None-Match":'"stale"',
@@ -169,8 +186,9 @@ test("mixed Django discovery reveals only active export providers; no old valida
 });
 
 test("retiring integrations does not suppress active targets or generic exports",async t=>{
+  syntheticClerk(t);
   let count=0;
-  setContainerFetchForTests(async req=>{count++;return Response.json({path:new URL(req.url).pathname})});
+  setContainerFetchForTests(withActiveOwnerProof(async req=>{count++;return Response.json({path:new URL(req.url).pathname})}));
   t.after(()=>setContainerFetchForTests(null));
   for(const path of ["extended/exports/integrations/readwise/trigger","sync/portability/exports","extended/exports/integrations/obsidian"]){
     const req = path.endsWith("obsidian") ? new Request(api+path,{method:"PUT",headers:auth,body:"{}"}) : request(path,{});

@@ -57,7 +57,12 @@ def publisher_api_client(monkeypatch, db):
 
     test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_publisher_brand_api")
     test_api.add_router("/publishers", publishers_router)
-    return TestClient(test_api)
+    class SignedProductReads(TestClient):
+        def get(self, path, *args, **kwargs):
+            kwargs.setdefault("headers", {"Authorization": "Bearer tok-alice"})
+            return super().get(path, *args, **kwargs)
+
+    return SignedProductReads(test_api)
 
 
 def test_publisher_profile_brand_defaults_and_admin_configuration():

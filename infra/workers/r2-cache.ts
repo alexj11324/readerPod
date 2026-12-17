@@ -21,3 +21,21 @@ export function scheduleR2Write(
   }
   return safe;
 }
+
+/**
+ * Returns true when a caller marks content as Zone B/C private so Edge handlers
+ * bypass shared Zone A R2 caches (`cache/*`) and emit `Cache-Control: private, no-store`.
+ */
+export function isPrivateVisibilityZone(
+  visibilityZone?: unknown,
+  privacyZone?: unknown
+): boolean {
+  for (const candidate of [visibilityZone, privacyZone]) {
+    if (typeof candidate !== "string") continue;
+    const normalized = candidate.trim().toLowerCase();
+    if (normalized === "private" || normalized === "zone_b" || normalized === "zone_c") {
+      return true;
+    }
+  }
+  return false;
+}

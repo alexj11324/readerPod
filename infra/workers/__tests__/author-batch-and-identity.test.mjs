@@ -12,7 +12,8 @@ import {
   computeCompositeAuthorId,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import worker from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -229,9 +230,14 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
 
       bucket.resetMetrics();
 
+      const token = "fixture-authenticated-author-batch";
+      const authorization = "Bearer " + token;
+      setClerkJwtVerifierForTests(async value => ({ok:value===token,sub:"fixture-author-reader"}));
+      setContainerFetchForTests(async request =>
+        existingOwnerReceipt(request,authorization) ?? assert.fail("Unexpected non-proof request during R2 batch"));
       const req = new Request("https://api.readerpod.app/v1/authors/batch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: authorization },
         body: JSON.stringify({
           authors: [
             { key: "atl-annie", domain: "theatlantic.com", author_name: "Annie Lowrey" },
@@ -296,6 +302,8 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
       // Dedup verified: 8 unique composite lookups, not 9; each hit may resolve one canonical by-id backreference.
       assert.equal(bucket.getCount, 14);
     } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }
   });

@@ -2192,3 +2192,336 @@ def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sy
     assert "Synthetic legacy feed" not in stored.per_source_metrics
     replicate()
     assert DiscoverDailyRunLedger.objects.filter(run_date=day).count() == 1
+
+
+def test_removing_owner_paywall_membership_cannot_write_source_lifecycle(catalog_sync_client, monkeypatch):
+    from apps.discovery import metadata_policy
+
+    domain = "policy-toggle.example.org"
+    sources = [
+        DiscoverySource.objects.create(
+            name=f"Fixture {name}", site_domain=domain,
+            feed_url=f"https://{domain}/{name}", is_active=active, is_withdrawn=withdrawn,
+        )
+        for name, active, withdrawn in (
+            ("active", True, False), ("manual-pause", False, False),
+            ("withdrawn", False, True), ("old-unlabelled", False, False),
+        )
+    ]
+    before = {s.feed_url: (s.is_active, s.is_withdrawn, s.updated_at) for s in sources}
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    for domains, held in ((frozenset({domain}), True), (frozenset(), False)):
+        monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", domains)
+        assert metadata_policy.discover_owner_paywall_held(domain) is held
+        for path in ("/discover/catalog/source-states", "/discover/catalog/source-directory?purpose=acquisition"):
+            response = catalog_sync_client.get(path, headers=headers)
+            assert response.status_code == 200
+            observed = {
+                row["feed_url"]: (row["is_active"], row["is_withdrawn"])
+                for row in response.json()["sources"] if row["feed_url"] in before
+            }
+            assert observed == {key: values[:2] for key, values in before.items()}
+        assert {
+            s.feed_url: (s.is_active, s.is_withdrawn, s.updated_at)
+            for s in DiscoverySource.objects.filter(pk__in=[source.pk for source in sources])
+        } == before
+
+
+def test_django_source_disposition_and_manual_sync_restore_only_active_paywall_overlay(
+    catalog_sync_client, monkeypatch,
+):
+    from django.utils import timezone
+
+    from apps.discovery import metadata_policy
+    from apps.discovery.author_arrivals import author_feed_directory
+    from apps.discovery.models import AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    from apps.discovery.registry import _author_bibliography_source_key
+
+    domain = "manual-overlay.example.org"
+    open_domain = "open-alias.example.org"
+    held = frozenset({domain})
+    removed = frozenset()
+
+    # 1. Exact precedence parity with Worker sourcePollingDisposition.
+    assert metadata_policy.source_polling_disposition(
+        site_domain=domain, feed_url=f"https://{domain}/rss", is_active=True, is_withdrawn=False, policy=held,
+    ) == "policy_hold"
+    assert metadata_policy.source_polling_disposition(
+        site_domain=open_domain, feed_url=f"https://feeds.{domain}/rss", is_active=True, is_withdrawn=False, policy=held,
+    ) == "policy_hold"
+    assert metadata_policy.source_polling_disposition(
+        site_domain=domain, feed_url=f"https://{domain}/rss", is_active=True, is_withdrawn=False, policy=removed,
+    ) == "active"
+    for policy in (held, removed):
+        assert metadata_policy.source_polling_disposition(
+            site_domain=domain, feed_url=f"https://{domain}/rss", is_active=False, is_withdrawn=False, policy=policy,
+        ) == "paused"
+        assert metadata_policy.source_polling_disposition(
+            site_domain=domain, feed_url=f"https://{domain}/rss", is_active=False, is_withdrawn=True, policy=policy,
+        ) == "withdrawn"
+        assert metadata_policy.source_polling_disposition(
+            site_domain=domain, feed_url=f"https://{domain}/rss", is_active=True, is_withdrawn=True, policy=policy,
+        ) == "withdrawn"
+
+    # 2. Manual refresh upsert-batch obeys paywall overlay + canonical alias vetoes + lifecycle flags.
+    active_matched = DiscoverySource.objects.create(
+        name="Manual Matched", site_domain=domain, feed_url=f"https://feeds.{domain}/rss", is_active=True,
+    )
+    active_by_feed = DiscoverySource.objects.create(
+        name="Manual By Feed", site_domain=open_domain, feed_url=f"https://syndication.{domain}/rss", is_active=True,
+    )
+    paused = DiscoverySource.objects.create(
+        name="Manual Paused", site_domain=domain, feed_url=f"https://{domain}/paused", is_active=False,
+    )
+    withdrawn = DiscoverySource.objects.create(
+        name="Manual Withdrawn", site_domain=domain, feed_url=f"https://{domain}/withdrawn",
+        is_active=False, is_withdrawn=True,
+    )
+    conflict_active = DiscoverySource.objects.create(
+        name="Manual Conflict", site_domain=domain, feed_url=f"https://{domain}/conflict", is_active=True,
+    )
+    DiscoverySource.objects.create(
+        name="Manual Conflict Paused Alias", site_domain=domain,
+        feed_url=f"https://{domain}/conflict/", is_active=False,
+    )
+
+    def manual_batch(sync_suffix: str, source: DiscoverySource, item_domain: str, slug_path: str):
+        return catalog_sync_client.post(
+            "/discover/catalog/upsert-batch",
+            headers=_AUTH,
+            json={
+                "run_date": "2026-12-16",
+                "sync_key": f"free-refresh:manual:{sync_suffix}",
+                "sources": [],
+                "items": [
+                    {
+                        "manual_feed_url": source.feed_url,
+                        "canonical_url": f"https://{item_domain}/{slug_path}",
+                        "title": f"Manual Story {slug_path}",
+                        "summary": "",
+                        "source_slug": f"slug-{slug_path}",
+                        "source_name": source.name,
+                        "source_domain": item_domain,
+                    }
+                ],
+            },
+        )
+
+    # While excluded: active sources are blocked without mutating is_active.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", held)
+    for idx, (src, host) in enumerate(((active_matched, domain), (active_by_feed, open_domain))):
+        resp = manual_batch(f"held-{idx}", src, host, f"held-{idx}")
+        assert resp.status_code == 200
+        assert resp.json()["blocked_items"] == 1
+        assert resp.json()["items_upserted"] == 0
+        src.refresh_from_db()
+        assert src.is_active is True
+
+    # After removal: both active sources automatically succeed; paused, withdrawn, and alias-vetoed stay blocked.
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", removed)
+    for idx, (src, host) in enumerate(((active_matched, domain), (active_by_feed, open_domain))):
+        resp = manual_batch(f"restored-{idx}", src, host, f"restored-{idx}")
+        assert resp.status_code == 200
+        assert resp.json()["blocked_items"] == 0
+        assert resp.json()["items_upserted"] == 1
+    for idx, src in enumerate((paused, withdrawn, conflict_active)):
+        resp = manual_batch(f"stays-off-{idx}", src, domain, f"stays-off-{idx}")
+        assert resp.status_code == 200
+        assert resp.json()["blocked_items"] == 1
+        assert resp.json()["items_upserted"] == 0
+
+    # 3. Author bibliography feed directory & pending Jev route also restore cleanly on overlay removal.
+    author_domain = "author-overlay.example.org"
+    active_author = AuthorProfile.objects.create(
+        display_name="Active Overlay Writer",
+        normalized_name="active overlay writer",
+        primary_domain=author_domain,
+        feed_url=f"https://{author_domain}/feed.xml",
+    )
+    active_author_src = DiscoverySource.objects.create(
+        name="Active Author Bib",
+        site_domain=author_domain,
+        feed_url=_author_bibliography_source_key(active_author.feed_url),
+        discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+        is_active=True,
+    )
+    paused_author_domain = "paused-author-overlay.example.org"
+    paused_author = AuthorProfile.objects.create(
+        display_name="Paused Overlay Writer",
+        normalized_name="paused overlay writer",
+        primary_domain=paused_author_domain,
+        feed_url=f"https://{paused_author_domain}/feed.xml",
+    )
+    DiscoverySource.objects.create(
+        name="Paused Author Bib",
+        site_domain=paused_author_domain,
+        feed_url=_author_bibliography_source_key(paused_author.feed_url),
+        discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+        is_active=False,
+    )
+    pending_article = CanonicalArticle.objects.create(
+        url_hash="h_pending_author_overlay",
+        canonical_url=f"https://{author_domain}/essay-1",
+        source_domain=author_domain,
+        title="Pending Author Essay",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    CatalogItem.objects.create(
+        article=pending_article,
+        source=active_author_src,
+        url_hash="h_pending_author_overlay",
+        canonical_url=pending_article.canonical_url,
+        title="Pending Author Essay",
+        source_name=author_domain,
+        source_domain=author_domain,
+        rights_basis="author_feed_or_archive_metadata_only",
+        rights_state=CatalogItem.RightsState.METADATA_ONLY,
+        discovered_at=timezone.now(),
+    )
+
+    monkeypatch.setattr(
+        metadata_policy,
+        "DISCOVER_OWNER_PAYWALL_DOMAINS",
+        frozenset({author_domain, paused_author_domain}),
+    )
+    assert author_feed_directory().feeds == []
+    pending_held = catalog_sync_client.get(
+        "/discover/catalog/author-pending?since=2020-01-01T00:00:00Z", headers=_AUTH,
+    )
+    assert pending_held.status_code == 200
+    assert pending_held.json()["items"] == []
+
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", removed)
+    assert [f.source_domain for f in author_feed_directory().feeds] == [author_domain]
+    pending_restored = catalog_sync_client.get(
+        "/discover/catalog/author-pending?since=2020-01-01T00:00:00Z", headers=_AUTH,
+    )
+    assert pending_restored.status_code == 200
+    assert [row["canonical_url"] for row in pending_restored.json()["items"]] == [pending_article.canonical_url]
+    active_author_src.refresh_from_db()
+    assert active_author_src.is_active is True
+def test_source_directory_bounds_author_and_substack_lookups_while_keeping_collisions_and_vetoes(
+    catalog_sync_client,
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    DiscoverySource.objects.bulk_create([
+        DiscoverySource(name="Upper Author", feed_url="https://upper-author.example/feed", site_domain="upper-author.example"),
+        DiscoverySource(name="Colliding Site", feed_url="https://collide.example/feed", site_domain="collide.example"),
+        DiscoverySource(name="Custom Sub Feed", feed_url="https://custom-sub.example/rss", site_domain="custom-sub.example"),
+    ])
+    AuthorProfile.objects.create(
+        display_name="Upper Writer",
+        normalized_name="upper writer",
+        primary_domain="WWW.UPPER-AUTHOR.EXAMPLE",
+        feed_url="https://upper-author.example/feed",
+    )
+    AuthorProfile.objects.create(
+        display_name="Writer One",
+        normalized_name="writer one",
+        primary_domain="collide.example",
+        feed_url="https://collide.example/feed",
+    )
+    AuthorProfile.objects.create(
+        display_name="Writer Two",
+        normalized_name="writer two",
+        primary_domain="collide.example",
+        feed_url="https://collide.example/feed",
+    )
+    alias_owner = AuthorProfile.objects.create(
+        display_name="Substack Owner",
+        normalized_name="substack owner",
+        primary_domain="hosted-only.substack.com",
+    )
+    AuthorIdentity.objects.create(
+        author=alias_owner,
+        domain="hosted-only.substack.com",
+        platform="substack",
+        feed_url="https://www.custom-sub.example/feed",
+    )
+    noise_authors = AuthorProfile.objects.bulk_create([
+        AuthorProfile(
+            display_name=f"Noise {i}",
+            normalized_name=f"noise {i}",
+            primary_domain=f"unrelated-author-{i}.example",
+            feed_url=f"https://unrelated-author-{i}.example/feed",
+        )
+        for i in range(150)
+    ])
+    AuthorIdentity.objects.bulk_create([
+        AuthorIdentity(
+            author=author,
+            domain=f"hosted-{i}.substack.com",
+            platform="substack",
+            feed_url=f"https://hosted-{i}.substack.com/feed",
+        )
+        for i, author in enumerate(noise_authors)
+    ])
+
+    with CaptureQueriesContext(connection) as queries:
+        response = catalog_sync_client.get("/discover/catalog/source-directory", headers=_AUTH)
+
+    assert response.status_code == 200
+    # 1 operating_policy PK read (#301) + 1 DiscoverySource query + 2 bounded IN lookups (#292)
+    assert len(queries) <= 4
+    author_sql = next(q["sql"] for q in queries if "discovery_author_profile" in q["sql"])
+    assert " IN (" in author_sql
+    by_domain = {row["domain"]: row for row in response.json()["sources"]}
+    assert by_domain["upper-author.example"]["default_author"] == "Upper Writer"
+    assert by_domain["upper-author.example"]["kind"] == "author"
+    assert by_domain["collide.example"]["default_author"] is None
+    assert by_domain["collide.example"]["kind"] == "publisher"
+    assert by_domain["custom-sub.example"]["source_category"] == "substack"
+
+
+def test_signed_in_recent_signals_uses_correlated_exists_not_full_catalog_in_subquery():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.accounts.models import UserProfile
+    from apps.discovery.models import UserPreference, UserSignal
+    from apps.discovery.service import _get_user_recent_signals
+    from apps.extraction.security import canonicalize_url
+    from apps.library.models import CanonicalArticle
+
+    user = UserProfile.objects.create(clerk_user_id="user_exists_check_292", email="exists@example.com")
+    pref = UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=["science"])
+    src = DiscoverySource.objects.create(
+        name="Active Feed", feed_url="https://exists-feed.example/rss", site_domain="exists-feed.example",
+    )
+    active_url, active_hash = canonicalize_url("https://exists-feed.example/active")
+    hidden_url, hidden_hash = canonicalize_url("https://exists-feed.example/hidden")
+    active_art = CanonicalArticle.objects.create(
+        url_hash=active_hash, canonical_url=active_url, source_domain="exists-feed.example", title="Active",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC, access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    hidden_art = CanonicalArticle.objects.create(
+        url_hash=hidden_hash, canonical_url=hidden_url, source_domain="exists-feed.example", title="Hidden",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC, access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    active_item = CatalogItem.objects.create(
+        article=active_art, source=src, url_hash=active_hash, canonical_url=active_url, title="Active",
+        source_name="Active Feed", source_domain="exists-feed.example",
+        rights_state=CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+    )
+    hidden_item = CatalogItem.objects.create(
+        article=hidden_art, source=src, url_hash=hidden_hash, canonical_url=hidden_url, title="Hidden",
+        source_name="Active Feed", source_domain="exists-feed.example", is_suppressed=True,
+        rights_state=CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+    )
+    UserSignal.objects.create(
+        user=user, catalog_item=active_item, event_type=UserSignal.EventType.COMPLETION, dwell_seconds=60,
+    )
+    UserSignal.objects.create(
+        user=user, catalog_item=hidden_item, event_type=UserSignal.EventType.COMPLETION, dwell_seconds=60,
+    )
+
+    with CaptureQueriesContext(connection) as queries:
+        signals = _get_user_recent_signals(user, pref)
+
+    assert len(queries) == 1
+    assert [s.catalog_item_id for s in signals] == [active_item.id]
+    assert "EXISTS(" in queries[0]["sql"]
+    assert '"catalog_item_id" IN (SELECT' not in queries[0]["sql"]

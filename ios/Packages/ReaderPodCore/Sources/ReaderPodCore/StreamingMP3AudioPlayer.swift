@@ -368,6 +368,7 @@ public final class StreamingMP3AudioPlayer {
         rate: Double,
         httpClient: ResilientHTTPClient = .shared,
         onHeaderValidation: (@MainActor (HTTPURLResponse) -> String?)? = nil,
+        canContinue: (@MainActor () -> Bool)? = nil,
         onFirstAudio: (@MainActor () -> Void)? = nil,
         onComplete: (@MainActor (Data, TimeInterval) -> Void)? = nil,
         onError: (@MainActor (Error) -> Void)? = nil
@@ -384,6 +385,10 @@ public final class StreamingMP3AudioPlayer {
             do {
                 let (bytes, response) = try await httpClient.bytes(for: request)
                 guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                guard canContinue?() != false else {
+                    self.stopForNewPlayback()
+                    throw CancellationError()
+                }
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamingMP3Error.invalidHTTPResponse
                 }
@@ -405,6 +410,10 @@ public final class StreamingMP3AudioPlayer {
                 @MainActor
                 func processChunk(_ chunk: Data) throws {
                     guard self.sessionID == activeSession else { return }
+                    guard canContinue?() != false else {
+                        self.stopForNewPlayback()
+                        throw CancellationError()
+                    }
                     self.accumulatedData.append(chunk)
                     let buffers = try decoder.feed(chunk)
                     if let format = decoder.outputFormat, !buffers.isEmpty {
@@ -442,6 +451,10 @@ public final class StreamingMP3AudioPlayer {
                 }
 
                 guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                guard canContinue?() != false else {
+                    self.stopForNewPlayback()
+                    throw CancellationError()
+                }
                 if !pendingBytes.isEmpty {
                     let tail = Data(pendingBytes)
                     pendingBytes.removeAll(keepingCapacity: false)

@@ -26,19 +26,6 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
     private var inFlight: [String: InFlightEntry] = [:]
 
-    /// Dedicated non-retrying client for Edge `/v1/feeds/fetch` so deterministic upstream 403/404/429/422
-    /// responses surface immediately without amplifying retries or tripping the global breaker.
-    private let httpClient = ResilientHTTPClient(
-        configuration: ResilientHTTPClientConfiguration(
-            defaultTimeout: 16,
-            maxRetries: 0,
-            circuitBreakerFailureThreshold: 10,
-            circuitBreakerCooldownSeconds: 15
-        )
-    )
-
-    private init() {}
-
     /// Fetches a feed through Edge `POST /v1/feeds/fetch` (single-flight deduplicated),
     /// falling back to local `RSSFeedFetcher` ONLY if the Edge gateway itself is unreachable.
     public func fetchCanonicalFeed(
@@ -56,9 +43,13 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             throw RSSFeedFetcherError.invalidURL
         }
 
-        let key = "\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
+        guard let lease = await LiveServicesManager.productReadLease else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let key = "\(lease.session)|\(lease.generation)|\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
         let task = acquireTask(
             key: key,
+            lease: lease,
             feedURL: trimmed,
             validatedURL: validatedURL,
             maxEntries: maxEntries,
@@ -79,7 +70,11 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                     releaseWaiter(forKey: key, cancelIfLast: false)
                 }
             }
-            return try await task.value
+            let result = try await task.value
+            guard await LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else {
+                throw CancellationError()
+            }
+            return result
         } onCancel: {
             if releaseOnce.withLock({ released in
                 guard !released else { return false }
@@ -93,6 +88,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
 
     private func acquireTask(
         key: String,
+        lease: LiveServicesManager.ProductReadLease,
         feedURL: String,
         validatedURL: URL,
         maxEntries: Int,
@@ -114,6 +110,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             guard let self else { throw CancellationError() }
             defer { self.clearTask(forKey: key) }
             return try await self.executeEdgeFirstFetch(
+                lease: lease,
                 feedURL: feedURL,
                 validatedURL: validatedURL,
                 maxEntries: maxEntries,
@@ -150,6 +147,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
     }
 
     private func executeEdgeFirstFetch(
+        lease: LiveServicesManager.ProductReadLease,
         feedURL: String,
         validatedURL: URL,
         maxEntries: Int,
@@ -177,64 +175,76 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         )
         request.httpBody = try JSONEncoder().encode(payload)
 
+        let data: Data
+        let response: URLResponse
         do {
-            let (data, response) = try await httpClient.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
-            }
-            let responseReqID = ReliabilityPrivacySanitizer.sanitizeRequestID(
-                http.value(forHTTPHeaderField: "X-Request-Id")
-            ) ?? reqID
-
-            if http.statusCode == 200,
-               let decoded = try? JSONDecoder().decode(EdgeFeedFetchResponseDTO.self, from: data) {
-                let resolvedURL = URL(string: decoded.resolvedFeedURL) ?? validatedURL
-                let parsed = Self.mapToParsedRSSFeed(decoded, fallbackBaseURL: resolvedURL)
-                return CanonicalFeedResult(
-                    feed: parsed,
-                    resolvedFeedURL: resolvedURL,
-                    parserPath: "edge_canonical",
-                    upstreamStatus: decoded.upstreamStatus,
-                    requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(decoded.requestID) ?? responseReqID
-                )
-            }
-
-            // Deterministic Edge/upstream feed error -> surface cleanly without wasteful duplicate local scrape.
-            if let errDTO = try? JSONDecoder().decode(EdgeFeedErrorResponseDTO.self, from: data),
-               let categoryRaw = errDTO.errorCategory ?? errDTO.code {
-                let category = FeedRefreshErrorCategory.fromEdgeCode(categoryRaw)
-                if category != .unknown {
-                    throw RSSFeedFetcherError.categorized(
-                        category: category,
-                        upstreamStatus: errDTO.upstreamStatus ?? http.statusCode,
-                        retryAfterSeconds: errDTO.retryAfterSeconds,
-                        requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(errDTO.requestID) ?? responseReqID
-                    )
-                }
-            }
-
-            // Edge route missing (404 on old deployment) or transient 503 gateway -> fall back to local direct parser.
-            if http.statusCode == 404 || http.statusCode == 503 {
-                return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
-            }
-
-            throw RSSFeedFetcherError.categorized(
-                category: FeedRefreshErrorCategory.fromHTTPStatus(http.statusCode),
-                upstreamStatus: http.statusCode,
-                retryAfterSeconds: nil,
-                requestID: responseReqID
+            (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .feed, expectedLease: lease
             )
-        } catch let rssError as RSSFeedFetcherError {
-            throw rssError
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            if let urlErr = error as? URLError,
-               urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost || urlErr.code == .cancelled {
-                throw urlErr
+            guard let urlError = error as? URLError,
+                  [.timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(urlError.code) else {
+                throw error
             }
-            Self.logger.debug("Edge /v1/feeds/fetch unreachable; falling back to local parser")
-            return try await fallbackLocalFetch(urlString: feedURL, maxEntries: maxEntries, discover: discover)
+            Self.logger.debug("Edge /v1/feeds/fetch unreachable for an admitted session")
+            return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
+        }
+        let responseReqID = ReliabilityPrivacySanitizer.sanitizeRequestID(
+            http.value(forHTTPHeaderField: "X-Request-Id")
+        ) ?? reqID
+
+        if http.statusCode == 200,
+           let decoded = try? JSONDecoder().decode(EdgeFeedFetchResponseDTO.self, from: data) {
+            let resolvedURL = URL(string: decoded.resolvedFeedURL) ?? validatedURL
+            let parsed = Self.mapToParsedRSSFeed(decoded, fallbackBaseURL: resolvedURL)
+            return CanonicalFeedResult(
+                feed: parsed,
+                resolvedFeedURL: resolvedURL,
+                parserPath: "edge_canonical",
+                upstreamStatus: decoded.upstreamStatus,
+                requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(decoded.requestID) ?? responseReqID
+            )
+        }
+
+        // Deterministic Edge/upstream feed error -> surface cleanly without wasteful duplicate local scrape.
+        if let errDTO = try? JSONDecoder().decode(EdgeFeedErrorResponseDTO.self, from: data),
+           let categoryRaw = errDTO.errorCategory ?? errDTO.code {
+            let category = FeedRefreshErrorCategory.fromEdgeCode(categoryRaw)
+            if category != .unknown {
+                throw RSSFeedFetcherError.categorized(
+                    category: category,
+                    upstreamStatus: errDTO.upstreamStatus ?? http.statusCode,
+                    retryAfterSeconds: errDTO.retryAfterSeconds,
+                    requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(errDTO.requestID) ?? responseReqID
+                )
+            }
+        }
+
+        // Preserve the prior fallback only for an already admitted, unchanged account.
+        if http.statusCode == 404 || http.statusCode == 503 {
+            return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
+        }
+
+        throw RSSFeedFetcherError.categorized(
+            category: FeedRefreshErrorCategory.fromHTTPStatus(http.statusCode),
+            upstreamStatus: http.statusCode,
+            retryAfterSeconds: nil,
+            requestID: responseReqID
+        )
+    }
+
+    private func admittedFallback(
+        lease: LiveServicesManager.ProductReadLease, urlString: String, maxEntries: Int, discover: Bool
+    ) async throws -> CanonicalFeedResult {
+        try await ReaderPodProductRequest.withCurrentAdmission({
+            await LiveServicesManager.hasProductAdmission(lease)
+        }) {
+            try await self.fallbackLocalFetch(urlString: urlString, maxEntries: maxEntries, discover: discover)
         }
     }
 

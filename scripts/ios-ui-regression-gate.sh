@@ -7,7 +7,7 @@ set -euo pipefail
 # 3. Deterministic XCUITest Layout Stability, Tab Bar Isolation & Scroll-Anchor CLS Suite
 # 4. Non-blank visual screenshot attachments saved into xcresult
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT_DIR"
 
 echo "=== [1/3] SwiftLint Strict Gate ==="
@@ -17,22 +17,27 @@ echo "=== [2/3] 46-Rule iOS Architecture & Anti-Scroll-Jump Guard ==="
 bash scripts/ios-architecture-guard.sh
 
 echo "=== [3/3] XCUITest Layout Stability, Tab Bar Isolation & Scroll CLS Suite ==="
-BOOTED_UDID="${SIM_UDID:-$(xcrun simctl list devices booted | grep -oE '[0-9A-F-]{36}' | head -n 1 || true)}"
+# Use only an already-booted simulator; never provision or boot competitors.
+BOOTED_UDID="${SIM_UDID:-}"
 if [[ -z "$BOOTED_UDID" ]]; then
-  BOOTED_UDID="$(xcrun simctl list devices available | grep -E "iPhone 16 Pro|iPhone 16|iPhone 17" | grep -oE '[0-9A-F-]{36}' | head -n 1)"
-  xcrun simctl boot "$BOOTED_UDID" || true
+  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
+  exit 1
+fi
+BOOTED_DEVICES="$(xcrun simctl list devices booted | grep -oE '[0-9A-F-]{36}' || true)"
+if ! grep -Fqx -- "$BOOTED_UDID" <<< "$BOOTED_DEVICES"; then
+  echo 'Set SIM_UDID to the authorized, already-booted simulator.' >&2
+  exit 1
 fi
 
-RESULT_BUNDLE="/tmp/readerpod-layout-stability.xcresult"
-rm -rf "$RESULT_BUNDLE"
+RESULT_DIR="$ROOT_DIR/DerivedData/TestResults/layout.$(date -u +%Y%m%dT%H%M%SZ).$$"
+RESULT_BUNDLE="$RESULT_DIR/readerpod-layout-stability.xcresult"
 
-xcodebuild test \
-  -project ios/ReaderPod.xcodeproj \
+"$ROOT_DIR/scripts/readerpod-xcodebuild.sh" test \
   -scheme ReaderPodApp \
   -testPlan RuntimeAPI \
   -configuration Debug \
   -destination "platform=iOS Simulator,id=${BOOTED_UDID}" \
-  -derivedDataPath /tmp/readerpod-sim-dd \
+  -parallel-testing-enabled NO \
   -only-testing:ReaderPodUITests/ReaderPodLayoutStabilityUITests \
   -resultBundlePath "$RESULT_BUNDLE" \
   CODE_SIGNING_ALLOWED=NO

@@ -6,6 +6,8 @@
 
 **FR-019 refresh path.** Overlap the Edge feed and authenticated container as before. Request just the two Django rails the gateway consumes, keeping a separately scoped summary. Reuse the request's bounded recency candidates, fetch saved flags for rendered articles only, and avoid joining canonical article bodies into card rows. Skip composite author writes only when the live copy is identical. Keep repair for changed or aliased records. Keep the late public-reading check before merge. No new services, global user cache, migration, provider calls or permission changes.
 
+**#405 rollout bootstrap retirement.** Remove the temporary raw-input serving fallback and the scheduler’s matching one-time copy into the official key together. Keep scheduled capture and cycle enqueue, the ordinary publisher’s validation and compare-and-set, prior official edition hold, and withdrawals. This retirement introduces no new data deletion, provider work, feature flag, or release check.
+
 ## Summary (2026-12-09 Discover V2 Revision)
 
 Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Editorial Layout** within the strict 4-entrypoint primary navigation (`Discover`, `Inbox`, `Queue`, `Search`). On the backend and edge, run a **once-per-24h free-first content supply pipeline** (RSS/Atom, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, AL Daily, flagship publishers, curated Substack/Medium, Apple Podcasts Top Episodes, and free FxTwitter for X Articles; XWorkMind always enabled without license metadata/gates) retaining all qualified metadata (`420–700` raw daily candidate budget, `Top Picks` separated from `For You`), powered by **PlanetScale TIN BM25 + bounded SQL multi-channel candidate recall** + **TypeSafe Jev** (`typesafe-sdk`, `jev-1.14.0`, `$5/mo` hard cap, SQL rule fallback) for classification, anti-slop triage, semantic dedup, related recommendations, and optional selective personalized reranking. **Zero background generative AI** (zero Discover translation, summary, TTS, STT, embedding, Google Ranking API, or paid search). Approved author/media bibliography metadata shares the same PostgreSQL long-term catalog through an independent bounded provenance channel that is excluded from the daily recommendation/Jev candidate budget and survives author cache rotation.
@@ -35,7 +37,7 @@ Apply the [FR-014 source policy](spec.md#issue-12-acceptance-for-substack-rss) p
 
 **Target Platform**: Native iOS & iPadOS (single shared Swift project); Cloudflare-first backend (zero AWS).
 
-**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), domain diversity (<= 25% per carousel), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
+**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), final recommendation diversity (exact ADR-0299 ceilings), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
 
 **Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when Jev or external APIs fail.
 
@@ -186,5 +188,9 @@ Use one [reading contract](contracts/reading-lifecycle.md) across qualification,
 ## Daily intake readback (#298)
 
 Use a management command over the existing completed ledger, sharing the authenticated ingest path's canonical final settlement digest. Use existing source review evidence for lifecycle and enrollment and omit URLs from output. Exercise the PostgreSQL-backed catalog sync and source review tests. No scheduler, authorization, or schema change.
+
+## #299: final publisher exposure
+
+Use one reusable integer selector and canonical publisher identity at the current daily recommendation/response boundaries. Embed the slate and same-day already-issued independent keys in the existing CAS-protected authority object, beside rather than in place of its complete eligibility `items`; use the existing closed daily report to retain completed slate history. Gate recommendation membership separately from public body authorization or explicit publisher browsing. Apply the same ceiling after egress filtering and merge, preserve opaque continuation through examined candidate windows, and verify with isolated Linux fixtures. No new service, data store, transport, compute, production record changes, or source permission changes.
 
 Preserve nonattempt reasons as an optional source receipt property covered by the existing final settlement digest. Test real Worker capture/outbox and Django PostgreSQL final acknowledgement separately, then run the opt-in exact Worker-to-Django-to-PostgreSQL fixture only under a verified transport boundary allowing isolated loopback and denying external egress. Release only as a matched pair; new typed bytes must not silently settle on an older backend.

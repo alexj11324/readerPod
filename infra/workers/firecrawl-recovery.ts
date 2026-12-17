@@ -227,17 +227,38 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
       estimatedUnits: 1, allowPaidFallback: true, routedViaGateway: true,
       gatewayEndpoint: route.baseUrl + "/scrape", retryCount: attempts, timeoutSeconds: 20,
     });
-    if (!await unchanged() ||
-        (await bucket.get(key))?.etag !== existing?.etag || !await active()) return "changed";
-    if (attempts === 0 && !await reserveRecovery(bucket, day, digest, env, isArchive(item), previous?.etag)) return "duplicate_or_capped";
-    if (day !== today()) return "expired";
-    // The first slot reservation performs asynchronous storage I/O. It is
-    // not authorization. Keep its conservative ledger on a lost approval.
-    if (attempts === 0 && !await beforeOutbound()) return "changed";
-    const { status, payload } = await request(route, url, !!scheduled);
+    let reconciled = false;
+    let status = 0;
+    let payload: GatewayResponse | undefined;
+    try {
+      if (!await unchanged() ||
+          (await bucket.get(key))?.etag !== existing?.etag || !await active()) return "changed";
+      if (attempts === 0 && !await reserveRecovery(bucket, day, digest, env, isArchive(item), previous?.etag)) return "duplicate_or_capped";
+      if (day !== today()) return "expired";
+      // The first slot reservation performs asynchronous storage I/O. It is
+      // not authorization. Keep its conservative ledger on a lost approval.
+      if (attempts === 0 && !await beforeOutbound()) return "changed";
+      ({ status, payload } = await request(route, url, !!scheduled));
+      const exhausted = status === 402 && payload?.success === false && payload.code === "insufficient_credits" && !payload.jobId && !payload.data;
+      const success = status === 200 && payload?.success === true;
+      const noCreditCharged = exhausted || status === 0 || status === 429;
+      guard.reconcile(reservation.reservationId, {
+        actualUnits: noCreditCharged ? 0 : 1,
+        succeeded: success,
+        cancelled: noCreditCharged,
+      });
+      reconciled = true;
+    } finally {
+      if (!reconciled) {
+        guard.reconcile(reservation.reservationId, {
+          succeeded: false,
+          cancelled: true,
+          reason: "aborted_before_firecrawl_scrape",
+        });
+      }
+    }
     const exhausted = status === 402 && payload?.success === false && payload.code === "insufficient_credits" && !payload.jobId && !payload.data;
     const success = status === 200 && payload?.success === true;
-    guard.reconcile(reservation.reservationId, { actualUnits: exhausted ? 0 : 1, succeeded: success });
     await bucket.put(PREFIX + day + "/" + digest + "-" + attempts + ".json", JSON.stringify({
       slot: route.slot, status, exhausted, scheduled: !!scheduled, checked_at: new Date().toISOString(),
     }), { onlyIf: { etagDoesNotMatch: "*" } });

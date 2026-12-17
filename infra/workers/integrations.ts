@@ -2,14 +2,11 @@
  * ReaderPod Edge Integrations Worker Module
  *
  * Implements real external integrations and personal API token management:
- * - POST   /v1/integrations/kindle/send          (Send-to-Kindle via CF Email or SMTP relay)
  * - GET    /v1/integrations/gmail/connect        (Google OAuth2 authorization URL / emulator)
  * - GET    /v1/integrations/gmail/callback       (Google OAuth2 authorization code exchange)
  * - POST   /v1/integrations/gmail/senders        (Fast Matter-parity newsletter sender discovery)
  * - POST   /v1/integrations/gmail/sync           (Targeted followed-sender sync + structured HTML blocks)
  * - GET    /v1/integrations/forwarding/inbox     (Cloudflare Email Routing forwarded newsletters inbox)
- * - POST   /v1/integrations/sync/notion          (Notion Pages API v1/pages export)
- * - POST   /v1/integrations/sync/notion/import   (Notion Databases API v1/databases/:id/query import)
  * - POST   /v1/integrations/sync/readwise        (Readwise Highlights v2 API export)
  * - GET    /v1/integrations/tokens               (List active personal API tokens from R2)
  * - POST   /v1/integrations/tokens               (Mint rp_live_... token, store SHA-256 hash in R2)
@@ -30,29 +27,36 @@ export type { NewsletterContentBlock };
 
 export interface IntegrationsEnv {
   CONTENT_BUCKET?: R2Bucket;
-  EMAIL?: SendEmail;
   EDGE_REQUIRE_AUTH?: string;
+  EMAIL_WORKER_SECRET?: string;
+  READERPOD_NEWSLETTER_DOMAIN?: string;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
-  KINDLE_SMTP_RELAY_URL?: string;
-  KINDLE_SMTP_RELAY_TOKEN?: string;
-  KINDLE_FROM_EMAIL?: string;
   GMAIL_CLIENT_ID?: string;
   GMAIL_CLIENT_SECRET?: string;
   GMAIL_REDIRECT_URI?: string;
   GMAIL_API_BASE_URL?: string;
-  NOTION_API_BASE_URL?: string;
   READWISE_API_BASE_URL?: string;
+}
+
+export type ForwardingBackendFetcher = (request: Request) => Promise<Response>;
+
+export interface ForwardingInboxOptions {
+  fetchBackend?: ForwardingBackendFetcher;
+  verifiedApiUserId?: string;
+  verifiedApiTokenScopes?: string[];
+}
+
+export interface InboundEmailOptions {
+  fetchBackend?: ForwardingBackendFetcher;
 }
 
 interface R2ObjectLike {
   text?: () => Promise<string>;
   json?: <T = unknown>() => Promise<T>;
 }
-
-type R2BucketWithList = R2Bucket;
 
 export interface InboundEmailMessage {
   readonly from: string;
@@ -89,13 +93,8 @@ const GMAIL_SENDERS_BATCH_SIZE = 20;
 const GMAIL_SYNC_DEFAULT_MAX_RESULTS = 20;
 const GMAIL_SYNC_MAX_RESULTS = 30;
 const GMAIL_SYNC_BATCH_SIZE = 10;
-const FORWARDING_DOMAIN = "mail.getreaderpod.app";
-const FORWARDING_R2_PREFIX = "forwarding/inbox";
 const MAX_INBOUND_EMAIL_BYTES = 8 * 1024 * 1024;
-const DEFAULT_NOTION_API_BASE = "https://api.notion.com";
-const NOTION_API_VERSION = "2022-06-28";
 const DEFAULT_READWISE_API_BASE = "https://readwise.io";
-const KINDLE_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@(?:free\.)?kindle\.com$/i;
 const MAX_ACTIVE_TOKENS_PER_USER = 25;
 const ACTIVE_TOKEN_SCOPES = new Set(["read", "write", "sync", "inbox"]);
 const retiredScope = (scope: string) => ["kindle", "notion"].includes(scope.trim().toLowerCase());
@@ -118,15 +117,6 @@ function jsonResponse(payload: unknown, status: number = 200, extraHeaders?: Rec
   });
 }
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 function randomHex(byteCount: number): string {
   const bytes = new Uint8Array(byteCount);
   crypto.getRandomValues(bytes);
@@ -137,17 +127,6 @@ export async function sha256Hex(input: string): Promise<string> {
   const encoded = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest("SHA-256", encoded);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function utf8ToBase64(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
 }
 
 function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> | null {
@@ -189,30 +168,6 @@ function base64UrlToUtf8(input: string): string {
     bytes[i] = binary.charCodeAt(i);
   }
   return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-}
-
-function stripHtmlTags(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function slugifyFilename(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64);
-  return `${slug || "readerpod-article"}.html`;
 }
 
 function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -264,305 +219,6 @@ async function safeOptionalJsonBody<T>(request: Request): Promise<{ ok: true; da
       response: jsonResponse({ ok: false, code: "INVALID_JSON", message: "Request body must be valid JSON." }, 400),
     };
   }
-}
-
-// ============================================================================
-// 1. Send-to-Kindle: POST /v1/integrations/kindle/send
-// ============================================================================
-
-export function isValidKindleEmail(email: string): boolean {
-  const trimmed = email.trim();
-  if (!trimmed || trimmed.length > 254) return false;
-  if (/[\r\n\s]/.test(trimmed)) return false;
-  return KINDLE_EMAIL_REGEX.test(trimmed);
-}
-
-interface KindleBlockInput {
-  kind?: string;
-  text?: string;
-  plain_text?: string;
-  heading_level?: number;
-}
-
-export function buildKindleArticleHtml(params: {
-  title: string;
-  author?: string;
-  url?: string;
-  htmlContent?: string;
-  blocks?: KindleBlockInput[];
-}): { html: string; plainText: string } {
-  const safeTitle = escapeHtml(params.title);
-  const safeAuthor = params.author ? escapeHtml(params.author) : "";
-  const safeUrl = params.url ? escapeHtml(params.url) : "";
-
-  let bodyHtml = "";
-  if (params.htmlContent && params.htmlContent.trim()) {
-    bodyHtml = params.htmlContent.trim();
-  } else if (Array.isArray(params.blocks) && params.blocks.length > 0) {
-    bodyHtml = params.blocks
-      .map((block) => {
-        const text = (block.plain_text || block.text || "").trim();
-        if (!text) return "";
-        const escaped = escapeHtml(text);
-        if (block.kind === "heading") {
-          const level = Math.min(Math.max(Number(block.heading_level) || 2, 2), 4);
-          return `<h${level}>${escaped}</h${level}>`;
-        }
-        if (block.kind === "quote" || block.kind === "blockquote") {
-          return `<blockquote><p>${escaped}</p></blockquote>`;
-        }
-        return `<p>${escaped}</p>`;
-      })
-      .filter(Boolean)
-      .join("\n");
-  }
-
-  const metaParts: string[] = [];
-  if (safeAuthor) metaParts.push(`<span>By ${safeAuthor}</span>`);
-  if (safeUrl) metaParts.push(`<span><a href="${safeUrl}">${safeUrl}</a></span>`);
-  const metaHtml = metaParts.length > 0 ? `<p class="meta">${metaParts.join(" &middot; ")}</p>` : "";
-
-  const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>${safeTitle}</title>
-  <meta name="author" content="${safeAuthor || "ReaderPod"}" />
-  <style>
-    body { font-family: Georgia, serif; line-height: 1.6; max-width: 680px; margin: 0 auto; padding: 24px; color: #111; }
-    h1 { font-size: 1.75em; line-height: 1.25; margin-bottom: 0.4em; }
-    .meta { color: #555; font-size: 0.9em; margin-bottom: 1.5em; }
-    blockquote { border-left: 3px solid #999; margin: 1em 0; padding-left: 1em; color: #333; }
-    img { max-width: 100%; height: auto; }
-  </style>
-</head>
-<body>
-  <article>
-    <header>
-      <h1>${safeTitle}</h1>
-      ${metaHtml}
-    </header>
-    <section>
-      ${bodyHtml}
-    </section>
-  </article>
-</body>
-</html>`;
-
-  const plainText = [
-    params.title,
-    params.author ? `By ${params.author}` : "",
-    params.url ? params.url : "",
-    "",
-    stripHtmlTags(bodyHtml),
-  ]
-    .filter((line, idx) => idx === 3 || Boolean(line))
-    .join("\n");
-
-  return { html, plainText };
-}
-
-export async function handleKindleSend(request: Request, env: IntegrationsEnv): Promise<Response> {
-  const parsed = await safeJsonBody<{
-    to?: string;
-    kindle_email?: string;
-    email?: string;
-    title?: string;
-    author?: string;
-    url?: string;
-    html_content?: string;
-    html?: string;
-    blocks?: KindleBlockInput[];
-  }>(request);
-  if (!parsed.ok) return parsed.response;
-
-  const body = parsed.data;
-  const to = (body.to || body.kindle_email || body.email || "").trim().toLowerCase();
-  if (!isValidKindleEmail(to)) {
-    return jsonResponse(
-      {
-        ok: false,
-        code: "INVALID_KINDLE_EMAIL",
-        message: "A valid @kindle.com or @free.kindle.com email address is required.",
-      },
-      400
-    );
-  }
-
-  const title = (body.title || "").trim();
-  const htmlContent = (body.html_content || body.html || "").trim();
-  const blocks = Array.isArray(body.blocks) ? body.blocks : [];
-  if (!title) {
-    return jsonResponse({ ok: false, code: "INVALID_REQUEST", message: "Article title is required." }, 400);
-  }
-  if (!htmlContent && blocks.length === 0) {
-    return jsonResponse(
-      { ok: false, code: "INVALID_REQUEST", message: "Article html_content or blocks is required." },
-      400
-    );
-  }
-
-  const author = (body.author || "").trim() || undefined;
-  const sourceUrl = (body.url || "").trim() || undefined;
-  const { html, plainText } = buildKindleArticleHtml({
-    title,
-    author,
-    url: sourceUrl,
-    htmlContent: htmlContent || undefined,
-    blocks,
-  });
-
-  const deliveryId = `kdl_${randomHex(12)}`;
-  const filename = slugifyFilename(title);
-  const fromEmail = (env.KINDLE_FROM_EMAIL || "kindle@getreaderpod.app").trim();
-  const byteLength = new TextEncoder().encode(html).byteLength;
-
-  // Mode 1: Configurable SMTP / HTTP Relay (used in production relay or local emulator)
-  const relayUrl = (env.KINDLE_SMTP_RELAY_URL || "").trim();
-  if (relayUrl) {
-    try {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      };
-      if (env.KINDLE_SMTP_RELAY_TOKEN?.trim()) {
-        headers["Authorization"] = `Bearer ${env.KINDLE_SMTP_RELAY_TOKEN.trim()}`;
-      }
-
-      const relayResp = await fetch(relayUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          delivery_id: deliveryId,
-          to,
-          from: fromEmail,
-          subject: title,
-          text: plainText,
-          html,
-          attachments: [
-            {
-              filename,
-              content_type: "text/html; charset=utf-8",
-              content_base64: utf8ToBase64(html),
-            },
-          ],
-          metadata: {
-            title,
-            author: author ?? null,
-            url: sourceUrl ?? null,
-          },
-        }),
-      });
-
-      if (relayResp.status === 401 || relayResp.status === 403) {
-        return jsonResponse(
-          { ok: false, code: "KINDLE_RELAY_UNAUTHORIZED", message: "Kindle relay rejected credentials." },
-          401
-        );
-      }
-      if (relayResp.status === 429) {
-        const retryAfter = parseRetryAfterHeader(relayResp);
-        return jsonResponse(
-          { ok: false, code: "KINDLE_RATE_LIMITED", message: "Kindle delivery rate limited.", retry_after: retryAfter },
-          429,
-          { "Retry-After": retryAfter }
-        );
-      }
-      if (!relayResp.ok) {
-        const errText = await relayResp.text();
-        return jsonResponse(
-          {
-            ok: false,
-            code: "KINDLE_RELAY_ERROR",
-            message: `Kindle relay returned HTTP ${relayResp.status}: ${errText.slice(0, 200)}`,
-          },
-          502
-        );
-      }
-
-      let remoteDeliveryId = deliveryId;
-      try {
-        const relayData = (await relayResp.json()) as { delivery_id?: string; id?: string; message_id?: string };
-        remoteDeliveryId = relayData.delivery_id || relayData.id || relayData.message_id || deliveryId;
-      } catch {
-        // Accept empty/non-JSON 2xx responses from relays
-      }
-
-      return jsonResponse({
-        ok: true,
-        delivery_id: remoteDeliveryId,
-        to,
-        mode: "smtp_relay",
-        filename,
-        bytes: byteLength,
-      });
-    } catch (err) {
-      return jsonResponse(
-        {
-          ok: false,
-          code: "KINDLE_RELAY_ERROR",
-          message: err instanceof Error ? err.message : String(err),
-        },
-        502
-      );
-    }
-  }
-
-  // Mode 2: Cloudflare Workers Send Email binding (env.EMAIL)
-  if (env.EMAIL) {
-    try {
-      const sendResult = await env.EMAIL.send({
-        to,
-        from: { email: fromEmail, name: "ReaderPod Kindle Delivery" },
-        replyTo: "support@getreaderpod.app",
-        subject: title,
-        html,
-        text: plainText,
-        attachments: [
-          {
-            filename,
-            content: new TextEncoder().encode(html),
-            type: "text/html",
-            disposition: "attachment",
-          },
-        ],
-        headers: {
-          "X-ReaderPod-Delivery-Id": deliveryId,
-          "X-ReaderPod-Attachment-Filename": filename,
-        },
-      });
-      const resolvedId =
-        sendResult && typeof sendResult === "object" && typeof sendResult.messageId === "string" && sendResult.messageId
-          ? sendResult.messageId
-          : deliveryId;
-      return jsonResponse({
-        ok: true,
-        delivery_id: resolvedId,
-        to,
-        mode: "cloudflare_email",
-        filename,
-        bytes: byteLength,
-      });
-    } catch (err) {
-      return jsonResponse(
-        {
-          ok: false,
-          code: "KINDLE_EMAIL_ERROR",
-          message: err instanceof Error ? err.message : String(err),
-        },
-        502
-      );
-    }
-  }
-
-  return jsonResponse(
-    {
-      ok: false,
-      code: "KINDLE_DELIVERY_UNCONFIGURED",
-      message: "Kindle delivery is not configured on this edge gateway.",
-    },
-    503
-  );
 }
 
 // ============================================================================
@@ -1609,34 +1265,48 @@ export async function handleGmailSync(request: Request, env: IntegrationsEnv): P
 // ============================================================================
 
 const FORWARDING_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
+const AUTHORITATIVE_ALIAS_LOCAL_PART_RE = /^rp-[a-z0-9][a-z0-9_-]{1,60}$/;
+const PRIVATE_INBOX_HEADERS: Record<string, string> = {
+  "Cache-Control": "private, no-store",
+  Vary: "Authorization",
+};
 
 export function extractForwardingTokenFromRecipientAddress(rawTo: string): string | null {
   const trimmed = rawTo.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 254) return null;
   const angleMatch = /<([^>]+)>/.exec(trimmed);
   const address = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
   const atIndex = address.indexOf("@");
-  if (atIndex <= 0) return null;
-  const localPart = address.slice(0, atIndex).split("+")[0];
-  if (!localPart.startsWith("reader-")) return null;
-  const token = localPart.slice("reader-".length);
-  return FORWARDING_TOKEN_RE.test(token) ? token : null;
+  if (atIndex <= 0 || address.indexOf("@", atIndex + 1) !== -1) return null;
+  const domain = address.slice(atIndex + 1).trim();
+  if (!domain || /[\s/\\]/.test(domain)) return null;
+  const localPart = address.slice(0, atIndex).split("+")[0].trim();
+  return AUTHORITATIVE_ALIAS_LOCAL_PART_RE.test(localPart) ? localPart : null;
 }
 
 export function normalizeForwardingInboxToken(rawInput: string): string | null {
   const trimmed = rawInput.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 254) return null;
   const angleMatch = /<([^>]+)>/.exec(trimmed);
-  let candidate = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
+  const candidate = (angleMatch ? angleMatch[1] : trimmed).trim().toLowerCase();
   const atIndex = candidate.indexOf("@");
-  if (atIndex > 0) {
-    candidate = candidate.slice(0, atIndex);
+  let localRaw = candidate;
+  if (atIndex !== -1) {
+    if (atIndex === 0 || candidate.indexOf("@", atIndex + 1) !== -1) return null;
+    const domain = candidate.slice(atIndex + 1).trim();
+    if (!domain || /[\s/\\]/.test(domain)) return null;
+    localRaw = candidate.slice(0, atIndex);
   }
-  candidate = candidate.split("+")[0];
-  if (candidate.startsWith("reader-")) {
-    candidate = candidate.slice("reader-".length);
-  }
-  return FORWARDING_TOKEN_RE.test(candidate) ? candidate : null;
+  const localPart = localRaw.split("+")[0].trim();
+  return FORWARDING_TOKEN_RE.test(localPart) ? localPart : null;
+}
+
+function parseInboundEmailAuthResults(rawHeader: string): { spfPass: boolean; dkimPass: boolean } {
+  const lowered = rawHeader.toLowerCase();
+  return {
+    spfPass: /\bspf=pass\b/.test(lowered),
+    dkimPass: /\bdkim=pass\b/.test(lowered),
+  };
 }
 
 async function readInboundRawBytes(
@@ -1692,23 +1362,26 @@ function cleanForwardedSubject(rawSubject: string): string {
 export async function handleInboundForwardedEmail(
   message: InboundEmailMessage,
   env: IntegrationsEnv,
-  _ctx?: ExecutionContext
+  _ctx?: ExecutionContext,
+  options?: InboundEmailOptions
 ): Promise<{
   stored: boolean;
-  key?: string;
+  duplicate?: boolean;
+  jobId?: string | null;
   token?: string;
   item?: GmailNewsletterItem;
   rejectedReason?: string;
 }> {
-  const token = extractForwardingTokenFromRecipientAddress(message.to || "");
-  if (!token) {
+  const localPart = extractForwardingTokenFromRecipientAddress(message.to || "");
+  if (!localPart) {
     message.setReject("Unknown ReaderPod forwarding address.");
     return { stored: false, rejectedReason: "INVALID_RECIPIENT" };
   }
 
-  if (!env.CONTENT_BUCKET) {
-    message.setReject("ReaderPod forwarding inbox storage is temporarily unavailable.");
-    return { stored: false, rejectedReason: "STORAGE_UNCONFIGURED" };
+  const emailWorkerSecret = (env.EMAIL_WORKER_SECRET || "").trim();
+  if (!emailWorkerSecret || !options?.fetchBackend) {
+    message.setReject("ReaderPod forwarding inbox is temporarily unavailable.");
+    return { stored: false, token: localPart, rejectedReason: "BACKEND_UNCONFIGURED" };
   }
 
   const rawBytes = await readInboundRawBytes(message.raw, NEWSLETTER_MAX_INBOUND_BYTES);
@@ -1720,6 +1393,7 @@ export async function handleInboundForwardedEmail(
     return parsedMime.headers.get(name.toLowerCase()) || "";
   };
 
+  const authResults = parseInboundEmailAuthResults(getHeader("authentication-results"));
   const fromHeader = getHeader("from") || message.from || "";
   const fallbackParsedFrom = parseFromHeader(fromHeader);
   const senderEmail =
@@ -1748,10 +1422,60 @@ export async function handleInboundForwardedEmail(
     mimeFallbackReason: parsedMime.fallbackReason,
   });
 
-  const key = `${FORWARDING_R2_PREFIX}/${token}/${String(ts.ms).padStart(13, "0")}-${id}.json`;
-  await env.CONTENT_BUCKET.put(key, JSON.stringify(item));
+  const inboundPayload = {
+    recipient_local_part: localPart,
+    sender_email: senderEmail,
+    sender_name: senderName,
+    message_id: messageId || id,
+    subject: title,
+    html_body: parsedMime.html || null,
+    text_body: parsedMime.plain || null,
+    spf_pass: authResults.spfPass,
+    dkim_pass: authResults.dkimPass,
+    received_at: ts.iso,
+    list_id: listId,
+    snippet: item.snippet,
+    hero_image_url: item.hero_image_url,
+    markdown_body: item.markdown_body,
+    blocks: item.blocks,
+  };
 
-  return { stored: true, key, token, item };
+  try {
+    const backendResp = await options.fetchBackend(
+      new Request("https://internal.readerpod.local/v1/extended/internal/newsletters/inbound", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${emailWorkerSecret}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(inboundPayload),
+      })
+    );
+
+    if (!backendResp.ok) {
+      message.setReject("ReaderPod forwarding inbox could not accept this message.");
+      return { stored: false, token: localPart, rejectedReason: "BACKEND_REJECTED" };
+    }
+
+    const body = (await backendResp.json()) as { status?: string; job_id?: string | null };
+    if (body?.status === "queued") {
+      return { stored: true, jobId: body.job_id ?? null, token: localPart, item };
+    }
+    if (body?.status === "ignored_duplicate") {
+      return { stored: false, duplicate: true, jobId: null, token: localPart };
+    }
+
+    message.setReject("ReaderPod forwarding address is unavailable or sender is blocked.");
+    return {
+      stored: false,
+      token: localPart,
+      rejectedReason: body?.status || "REJECTED",
+    };
+  } catch {
+    message.setReject("ReaderPod forwarding inbox is temporarily unavailable.");
+    return { stored: false, token: localPart, rejectedReason: "BACKEND_ERROR" };
+  }
 }
 
 async function readR2Json<T>(bucket: R2Bucket, key: string): Promise<T | null> {
@@ -1770,524 +1494,210 @@ async function readR2Json<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   }
 }
 
-export async function handleForwardingInbox(request: Request, env: IntegrationsEnv): Promise<Response> {
-  if (!env.CONTENT_BUCKET) {
-    return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
+export async function handleForwardingInbox(
+  request: Request,
+  env: IntegrationsEnv,
+  options?: ForwardingInboxOptions
+): Promise<Response> {
+  // ALWAYS fail closed on end-user identity regardless of EDGE_REQUIRE_AUTH,
+  // and never accept bare service secrets or untrusted X-ReaderPod-User-Id hints.
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  const bearerMatch = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
+  if (!bearerMatch) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "UNAUTHORIZED",
+        message: "A verified Clerk JWT or personal API token is required.",
+      },
+      401,
+      { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": "Bearer" }
+    );
+  }
+
+  const bearerToken = bearerMatch[1].trim();
+  let authMode: "clerk_jwt" | "personal_api_token";
+  let verifiedApiUserId: string | undefined;
+
+  if (isPersonalApiTokenValue(bearerToken)) {
+    let scopes = options?.verifiedApiTokenScopes;
+    verifiedApiUserId = options?.verifiedApiUserId;
+    if (!verifiedApiUserId || !scopes) {
+      const verified = await verifyPersonalApiToken(request, env);
+      if (!verified.ok || !verified.userId) {
+        return jsonResponse(
+          { ok: false, code: "UNAUTHORIZED", message: "Personal API token is invalid or revoked." },
+          401,
+          { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
+        );
+      }
+      verifiedApiUserId = verified.userId;
+      scopes = verified.scopes || [];
+    }
+    if (!scopes.includes("inbox") && !scopes.includes("read")) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: "INSUFFICIENT_SCOPE",
+          message: "Personal API token requires read or inbox scope.",
+        },
+        403,
+        PRIVATE_INBOX_HEADERS
+      );
+    }
+    authMode = "personal_api_token";
+  } else {
+    const verifiedJwt = await verifyClerkJWT(bearerToken, env);
+    if (!verifiedJwt.ok || !verifiedJwt.sub) {
+      const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+      const message =
+        verifiedJwt.reason === "token_expired"
+          ? "Authorization token has expired."
+          : "Invalid or unverified Clerk JWT.";
+      return jsonResponse(
+        { ok: false, code, message },
+        401,
+        { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
+      );
+    }
+    authMode = "clerk_jwt";
   }
 
   const reqUrl = new URL(request.url);
-  const rawToken = reqUrl.searchParams.get("token") || reqUrl.searchParams.get("address") || "";
-  const token = normalizeForwardingInboxToken(rawToken);
-  if (!token) {
+  const rawToken = (reqUrl.searchParams.get("token") || "").trim();
+  const rawAddress = (reqUrl.searchParams.get("address") || "").trim();
+  if (rawToken && !normalizeForwardingInboxToken(rawToken)) {
     return jsonResponse(
       { ok: false, code: "INVALID_FORWARDING_TOKEN", message: "A valid ReaderPod forwarding token is required." },
-      400
+      400,
+      PRIVATE_INBOX_HEADERS
+    );
+  }
+  if (!rawToken && rawAddress && !normalizeForwardingInboxToken(rawAddress)) {
+    return jsonResponse(
+      { ok: false, code: "INVALID_FORWARDING_TOKEN", message: "A valid ReaderPod forwarding token is required." },
+      400,
+      PRIVATE_INBOX_HEADERS
+    );
+  }
+
+  if (!options?.fetchBackend) {
+    return jsonResponse(
+      { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+      503,
+      PRIVATE_INBOX_HEADERS
     );
   }
 
   const limit = Math.min(Math.max(Math.floor(Number(reqUrl.searchParams.get("limit")) || 25), 1), 50);
-  const prefix = `${FORWARDING_R2_PREFIX}/${token}/`;
-  const bucketWithList = env.CONTENT_BUCKET as R2BucketWithList;
-
-  const allKeys: string[] = [];
-  if (typeof bucketWithList.list === "function") {
-    let cursor: string | undefined;
-    for (let page = 0; page < 3; page += 1) {
-      const listed = await bucketWithList.list({ prefix, limit: 1000, cursor });
-      for (const obj of listed.objects || []) {
-        if (obj?.key && obj.key.endsWith(".json")) {
-          allKeys.push(obj.key);
-        }
-      }
-      if (!listed.truncated || !listed.cursor) break;
-      cursor = listed.cursor;
-    }
+  const backendUrl = new URL("/v1/extended/newsletters/inbox", reqUrl.origin);
+  backendUrl.searchParams.set("limit", String(limit));
+  if (rawToken) {
+    backendUrl.searchParams.set("token", rawToken);
+  } else if (rawAddress) {
+    backendUrl.searchParams.set("address", rawAddress);
   }
 
-  // Keys are `<13-digit-timestamp>-<id>.json`, so reverse lexicographical order is newest-first
-  const targetKeys = allKeys.sort((a, b) => b.localeCompare(a)).slice(0, limit);
-  const loaded = await Promise.all(
-    targetKeys.map((key) => readR2Json<GmailNewsletterItem>(env.CONTENT_BUCKET!, key))
-  );
+  const backendHeaders = new Headers({ Accept: "application/json" });
+  const requestId = (request.headers.get("X-Request-Id") || "").trim();
+  if (requestId) {
+    backendHeaders.set("X-Request-Id", requestId);
+  }
 
-  const items = loaded
-    .filter((item): item is GmailNewsletterItem => Boolean(item && typeof item === "object" && typeof item.id === "string"))
-    .sort((a, b) => Date.parse(b.received_at || "") - Date.parse(a.received_at || ""));
-
-  return jsonResponse({
-    ok: true,
-    token,
-    forwarding_address: `reader-${token}@${FORWARDING_DOMAIN}`,
-    count: items.length,
-    items,
-  });
-}
-
-// ============================================================================
-// 3. Notion Sync: POST /v1/integrations/sync/notion
-// ============================================================================
-
-export function extractNotionDatabaseId(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-
-  // Strip query parameters (e.g. ?v=<32hex-view-id>) and fragments first so view IDs are never matched
-  let candidate = trimmed;
-  const isHttpUrl = /^https?:\/\//i.test(candidate);
-  if (isHttpUrl) {
-    try {
-      const parsed = new URL(candidate);
-      candidate = parsed.pathname;
-    } catch {
-      candidate = candidate.split(/[?#]/, 1)[0] || "";
+  if (authMode === "personal_api_token") {
+    const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+    if (!workerSecret || !verifiedApiUserId) {
+      return jsonResponse(
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+        503,
+        PRIVATE_INBOX_HEADERS
+      );
     }
+    backendHeaders.set("X-Worker-Secret", workerSecret);
+    backendHeaders.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
   } else {
-    candidate = candidate.split(/[?#]/, 1)[0] || "";
+    backendHeaders.set("Authorization", authHeader);
   }
 
   try {
-    candidate = decodeURIComponent(candidate);
-  } catch {
-    // Preserve raw candidate when percent-encoding is malformed
-  }
-  candidate = candidate.replace(/\/+$/, "").trim();
+    const backendResp = await options.fetchBackend(
+      new Request(backendUrl.toString(), {
+        method: "GET",
+        headers: backendHeaders,
+      })
+    );
 
-  // Match canonical hyphenated UUID (8-4-4-4-12); prefer last match in path segment
-  const hyphenatedMatches = Array.from(
-    candidate.matchAll(
-      /(?:^|[^0-9a-fA-F])([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=$|[^0-9a-fA-F])/g
-    ),
-    (m) => m[1]
-  );
-  if (hyphenatedMatches.length > 0) {
-    return hyphenatedMatches[hyphenatedMatches.length - 1].toLowerCase();
-  }
-
-  // Match contiguous 32-hex Notion ID (e.g. /Reading-List-83a1b2c3d4e54f67890123456789abcd)
-  const hex32Matches = Array.from(
-    candidate.matchAll(/(?:^|[^0-9a-fA-F])([0-9a-fA-F]{32})(?=$|[^0-9a-fA-F])/g),
-    (m) => m[1]
-  );
-  if (hex32Matches.length > 0) {
-    const hex = hex32Matches[hex32Matches.length - 1].toLowerCase();
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  }
-
-  // Reject full URLs that do not contain a 32-hex Notion database UUID
-  if (isHttpUrl) {
-    return "";
-  }
-  return candidate;
-}
-
-interface NotionArticlePayload {
-  title?: string;
-  url?: string;
-  author?: string;
-  summary?: string;
-  highlights?: Array<string | { text?: string; note?: string }>;
-  notes?: Array<string | { text?: string; body?: string; note?: string }>;
-  tags?: string[];
-  published_at?: string;
-}
-
-export async function handleNotionSync(request: Request, env: IntegrationsEnv): Promise<Response> {
-  const parsed = await safeJsonBody<
-    NotionArticlePayload & {
-      api_key?: string;
-      token?: string;
-      notion_token?: string;
-      database_id?: string;
-      parent_database_id?: string;
-      article?: NotionArticlePayload;
+    if (backendResp.status === 401) {
+      return jsonResponse(
+        { ok: false, code: "UNAUTHORIZED", message: "Signed-in account verification failed." },
+        401,
+        { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": "Bearer" }
+      );
     }
-  >(request);
-  if (!parsed.ok) return parsed.response;
 
-  const body = parsed.data;
-  const apiKey = (body.api_key || body.token || body.notion_token || "").trim();
-  if (!apiKey) {
-    return jsonResponse(
-      { ok: false, code: "NOTION_TOKEN_REQUIRED", message: "Notion integration api_key is required." },
-      401
-    );
-  }
-
-  const databaseId = extractNotionDatabaseId(body.database_id || body.parent_database_id || "");
-  if (!databaseId) {
-    return jsonResponse(
-      { ok: false, code: "INVALID_REQUEST", message: "A valid Notion database_id or Notion database URL is required." },
-      400
-    );
-  }
-
-  const article = body.article && typeof body.article === "object" ? body.article : body;
-  const title = (article.title || "").trim();
-  if (!title) {
-    return jsonResponse({ ok: false, code: "INVALID_REQUEST", message: "Article title is required." }, 400);
-  }
-
-  const children: Array<Record<string, unknown>> = [];
-  const metaParts: string[] = [];
-  if (article.author?.trim()) metaParts.push(`Author: ${article.author.trim()}`);
-  if (article.url?.trim()) metaParts.push(`Source: ${article.url.trim()}`);
-  if (Array.isArray(article.tags) && article.tags.length > 0) {
-    metaParts.push(`Tags: ${article.tags.map((t) => String(t).trim()).filter(Boolean).join(", ")}`);
-  }
-
-  if (metaParts.length > 0) {
-    children.push({
-      object: "block",
-      type: "paragraph",
-      paragraph: {
-        rich_text: [{ type: "text", text: { content: metaParts.join(" | ").slice(0, 1900) } }],
-      },
-    });
-  }
-
-  if (article.summary?.trim()) {
-    children.push({
-      object: "block",
-      type: "heading_2",
-      heading_2: {
-        rich_text: [{ type: "text", text: { content: "Summary" } }],
-      },
-    });
-    children.push({
-      object: "block",
-      type: "paragraph",
-      paragraph: {
-        rich_text: [{ type: "text", text: { content: article.summary.trim().slice(0, 1900) } }],
-      },
-    });
-  }
-
-  const highlights = Array.isArray(article.highlights) ? article.highlights : [];
-  if (highlights.length > 0 && children.length < 99) {
-    children.push({
-      object: "block",
-      type: "heading_2",
-      heading_2: {
-        rich_text: [{ type: "text", text: { content: "Highlights" } }],
-      },
-    });
-    for (const h of highlights.slice(0, 50)) {
-      if (children.length >= 100) break;
-      const text = typeof h === "string" ? h.trim() : (h?.text || "").trim();
-      const note = typeof h === "string" ? "" : (h?.note || "").trim();
-      if (!text) continue;
-      children.push({
-        object: "block",
-        type: "quote",
-        quote: {
-          rich_text: [{ type: "text", text: { content: text.slice(0, 1900) } }],
-        },
-      });
-      if (note && children.length < 100) {
-        children.push({
-          object: "block",
-          type: "paragraph",
-          paragraph: {
-            rich_text: [{ type: "text", text: { content: `Note: ${note}`.slice(0, 1900) } }],
-          },
-        });
+    if (backendResp.status === 400 || backendResp.status === 403) {
+      let errPayload: { code?: string; error_code?: string; message?: string } | null = null;
+      try {
+        errPayload = (await backendResp.json()) as { code?: string; error_code?: string; message?: string };
+      } catch {
+        errPayload = null;
       }
+      const code =
+        errPayload?.code ||
+        errPayload?.error_code ||
+        (backendResp.status === 400 ? "INVALID_FORWARDING_TOKEN" : "FORWARDING_ALIAS_FORBIDDEN");
+      const message =
+        errPayload?.message ||
+        (backendResp.status === 400
+          ? "A valid ReaderPod forwarding token is required."
+          : "This forwarding inbox is not available for the signed-in account.");
+      return jsonResponse({ ok: false, code, message }, backendResp.status, PRIVATE_INBOX_HEADERS);
     }
-  }
 
-  const rawNotes: Array<string | { text?: string; body?: string; note?: string }> = [];
-  if (Array.isArray(article.notes)) {
-    rawNotes.push(...article.notes);
-  }
-  if (article !== body && Array.isArray(body.notes)) {
-    rawNotes.push(...body.notes);
-  }
-  const normalizedNotes = rawNotes
-    .map((entry) => {
-      if (typeof entry === "string") return entry.trim();
-      if (entry && typeof entry === "object") {
-        return String(entry.text || entry.body || entry.note || "").trim();
-      }
-      return "";
-    })
-    .filter(Boolean)
-    .slice(0, 50);
-
-  if (normalizedNotes.length > 0 && children.length < 99) {
-    children.push({
-      object: "block",
-      type: "heading_2",
-      heading_2: {
-        rich_text: [{ type: "text", text: { content: "Notes" } }],
-      },
-    });
-    for (const noteText of normalizedNotes) {
-      if (children.length >= 100) break;
-      children.push({
-        object: "block",
-        type: "callout",
-        callout: {
-          rich_text: [{ type: "text", text: { content: noteText.slice(0, 1900) } }],
-          icon: { type: "emoji", emoji: "📝" },
-        },
-      });
-    }
-  }
-
-  const notionBaseUrl = normalizeBaseUrl(env.NOTION_API_BASE_URL, DEFAULT_NOTION_API_BASE);
-  try {
-    const titlePropertyKey = await discoverNotionTitleProperty(notionBaseUrl, databaseId, apiKey);
-    const notionResp = await fetch(`${notionBaseUrl}/v1/pages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Notion-Version": NOTION_API_VERSION,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        parent: { database_id: databaseId },
-        properties: {
-          [titlePropertyKey]: {
-            title: [{ text: { content: title.slice(0, 200) } }],
-          },
-        },
-        children,
-      }),
-    });
-
-    if (notionResp.status === 401 || notionResp.status === 403) {
+    if (backendResp.status !== 200) {
       return jsonResponse(
-        { ok: false, code: "NOTION_UNAUTHORIZED", message: "Notion rejected the integration token." },
-        401
-      );
-    }
-    if (notionResp.status === 429) {
-      const retryAfter = parseRetryAfterHeader(notionResp);
-      return jsonResponse(
-        { ok: false, code: "NOTION_RATE_LIMITED", message: "Notion API rate limit exceeded.", retry_after: retryAfter },
-        429,
-        { "Retry-After": retryAfter }
-      );
-    }
-    if (!notionResp.ok) {
-      const errText = await notionResp.text();
-      return jsonResponse(
-        {
-          ok: false,
-          code: "NOTION_UPSTREAM_ERROR",
-          message: `Notion API HTTP ${notionResp.status}: ${errText.slice(0, 240)}`,
-        },
-        notionResp.status >= 400 && notionResp.status < 500 ? notionResp.status : 502
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+        503,
+        PRIVATE_INBOX_HEADERS
       );
     }
 
-    const notionData = (await notionResp.json()) as { id?: string; url?: string };
-    return jsonResponse({
-      ok: true,
-      provider: "notion",
-      page_id: notionData.id || null,
-      url: notionData.url || null,
-      blocks_synced: children.length,
-    });
-  } catch (err) {
-    return jsonResponse(
-      { ok: false, code: "NOTION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      502
-    );
-  }
-}
-
-interface NotionRichTextPart {
-  plain_text?: string;
-  text?: { content?: string };
-}
-
-interface NotionPropertyValue {
-  type?: string;
-  title?: NotionRichTextPart[];
-  rich_text?: NotionRichTextPart[];
-  url?: string | null;
-  multi_select?: Array<{ name?: string }>;
-}
-
-interface NotionPageObject {
-  id?: string;
-  url?: string;
-  created_time?: string;
-  last_edited_time?: string;
-  properties?: Record<string, NotionPropertyValue>;
-}
-
-function extractNotionRichText(parts: NotionRichTextPart[] | undefined): string {
-  if (!Array.isArray(parts)) return "";
-  return parts
-    .map((p) => (typeof p.plain_text === "string" ? p.plain_text : p.text?.content || ""))
-    .join("")
-    .trim();
-}
-
-async function discoverNotionTitleProperty(
-  notionBaseUrl: string,
-  databaseId: string,
-  apiKey: string
-): Promise<string> {
-  try {
-    const dbResp = await fetch(`${notionBaseUrl}/v1/databases/${encodeURIComponent(databaseId)}`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Notion-Version": NOTION_API_VERSION,
-        Accept: "application/json",
-      },
-    });
-    if (!dbResp.ok) return "Name";
-    const dbData = (await dbResp.json()) as {
-      properties?: Record<string, { type?: string }>;
+    const payload = (await backendResp.json()) as {
+      ok?: unknown;
+      token?: unknown;
+      forwarding_address?: unknown;
+      count?: unknown;
+      items?: unknown;
     };
-    if (dbData.properties && typeof dbData.properties === "object") {
-      for (const [key, prop] of Object.entries(dbData.properties)) {
-        if (prop && prop.type === "title") {
-          return key;
-        }
-      }
+    if (
+      payload?.ok !== true ||
+      typeof payload.token !== "string" ||
+      typeof payload.forwarding_address !== "string" ||
+      !Array.isArray(payload.items)
+    ) {
+      return jsonResponse(
+        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority returned an invalid payload." },
+        503,
+        PRIVATE_INBOX_HEADERS
+      );
     }
-  } catch {
-    // Fallback to default "Name" property
-  }
-  return "Name";
-}
 
-export async function handleNotionImport(request: Request, env: IntegrationsEnv): Promise<Response> {
-  const parsed = await safeJsonBody<{
-    api_key?: string;
-    token?: string;
-    notion_token?: string;
-    database_id?: string;
-    parent_database_id?: string;
-    page_size?: number;
-    start_cursor?: string;
-  }>(request);
-  if (!parsed.ok) return parsed.response;
-
-  const body = parsed.data;
-  const apiKey = (body.api_key || body.token || body.notion_token || "").trim();
-  if (!apiKey) {
     return jsonResponse(
-      { ok: false, code: "NOTION_TOKEN_REQUIRED", message: "Notion integration api_key is required." },
-      401
-    );
-  }
-
-  const databaseId = extractNotionDatabaseId(body.database_id || body.parent_database_id || "");
-  if (!databaseId) {
-    return jsonResponse(
-      { ok: false, code: "INVALID_REQUEST", message: "A valid Notion database_id or Notion database URL is required." },
-      400
-    );
-  }
-
-  const pageSize = Math.min(Math.max(Math.floor(Number(body.page_size) || 10), 1), 100);
-  const startCursor = typeof body.start_cursor === "string" ? body.start_cursor.trim() : "";
-  const queryPayload: Record<string, unknown> = { page_size: pageSize };
-  if (startCursor) {
-    queryPayload.start_cursor = startCursor;
-  }
-  const notionBaseUrl = normalizeBaseUrl(env.NOTION_API_BASE_URL, DEFAULT_NOTION_API_BASE);
-
-  try {
-    const queryResp = await fetch(`${notionBaseUrl}/v1/databases/${encodeURIComponent(databaseId)}/query`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Notion-Version": NOTION_API_VERSION,
-        "Content-Type": "application/json",
-        Accept: "application/json",
+      {
+        ok: true,
+        token: payload.token,
+        forwarding_address: payload.forwarding_address,
+        count: payload.items.length,
+        items: payload.items,
       },
-      body: JSON.stringify(queryPayload),
-    });
-
-    if (queryResp.status === 401 || queryResp.status === 403) {
-      return jsonResponse(
-        { ok: false, code: "NOTION_UNAUTHORIZED", message: "Notion rejected the integration token." },
-        401
-      );
-    }
-    if (queryResp.status === 429) {
-      const retryAfter = parseRetryAfterHeader(queryResp);
-      return jsonResponse(
-        { ok: false, code: "NOTION_RATE_LIMITED", message: "Notion API rate limit exceeded.", retry_after: retryAfter },
-        429,
-        { "Retry-After": retryAfter }
-      );
-    }
-    if (!queryResp.ok) {
-      const errText = await queryResp.text();
-      return jsonResponse(
-        {
-          ok: false,
-          code: "NOTION_UPSTREAM_ERROR",
-          message: `Notion API HTTP ${queryResp.status}: ${errText.slice(0, 240)}`,
-        },
-        queryResp.status >= 400 && queryResp.status < 500 ? queryResp.status : 502
-      );
-    }
-
-    const queryData = (await queryResp.json()) as {
-      results?: NotionPageObject[];
-      has_more?: boolean;
-      next_cursor?: string | null;
-    };
-
-    const items = (queryData.results || []).map((page) => {
-      const props = page.properties && typeof page.properties === "object" ? Object.values(page.properties) : [];
-      let title = "";
-      let sourceUrl: string | null = null;
-      const tags: string[] = [];
-      let summary = "";
-
-      for (const prop of props) {
-        if (!prop || typeof prop !== "object") continue;
-        if (prop.type === "title" && !title) {
-          title = extractNotionRichText(prop.title);
-        } else if (prop.type === "url" && !sourceUrl && typeof prop.url === "string" && prop.url.trim()) {
-          sourceUrl = prop.url.trim();
-        } else if (prop.type === "multi_select" && Array.isArray(prop.multi_select)) {
-          for (const opt of prop.multi_select) {
-            if (opt?.name?.trim()) {
-              tags.push(opt.name.trim());
-            }
-          }
-        } else if (prop.type === "rich_text" && !summary) {
-          const text = extractNotionRichText(prop.rich_text);
-          if (text) summary = text;
-        }
-      }
-
-      return {
-        id: page.id || "",
-        title: title || "(Untitled)",
-        url: page.url || null,
-        source_url: sourceUrl,
-        tags: Array.from(new Set(tags)),
-        summary,
-        created_at: page.created_time || null,
-        last_edited_at: page.last_edited_time || null,
-        source: "notion" as const,
-      };
-    });
-
-    return jsonResponse({
-      ok: true,
-      provider: "notion",
-      imported_count: items.length,
-      has_more: Boolean(queryData.has_more),
-      next_cursor: queryData.next_cursor || null,
-      items,
-    });
-  } catch (err) {
+      200,
+      PRIVATE_INBOX_HEADERS
+    );
+  } catch {
     return jsonResponse(
-      { ok: false, code: "NOTION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      502
+      { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
+      503,
+      PRIVATE_INBOX_HEADERS
     );
   }
 }
@@ -3117,9 +2527,18 @@ export async function handleRevokeApiToken(
 // Route Dispatcher for /v1/integrations/*
 // ============================================================================
 
-export async function handleIntegrationsRoute(request: Request, env: IntegrationsEnv): Promise<Response | null> {
+export async function handleIntegrationsRoute(
+  request: Request,
+  env: IntegrationsEnv,
+  forwardingOptions?: ForwardingInboxOptions
+): Promise<Response | null> {
   const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, "");
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  } catch {
+    return jsonResponse({ ok: false, code: "INVALID_PATH", message: "Invalid request path." }, 400);
+  }
 
   if (request.method === "POST" && path === "/v1/integrations/kindle/send") {
     return retiredIntegration();
@@ -3137,7 +2556,7 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleGmailSync(request, env);
   }
   if (request.method === "GET" && path === "/v1/integrations/forwarding/inbox") {
-    return handleForwardingInbox(request, env);
+    return handleForwardingInbox(request, env, forwardingOptions);
   }
   if (request.method === "POST" && path === "/v1/integrations/sync/notion") {
     return retiredIntegration();
@@ -3155,7 +2574,7 @@ export async function handleIntegrationsRoute(request: Request, env: Integration
     return handleCreateApiToken(request, env);
   }
   if (request.method === "DELETE" && path.startsWith("/v1/integrations/tokens/")) {
-    const tokenId = decodeURIComponent(path.slice("/v1/integrations/tokens/".length));
+    const tokenId = path.slice("/v1/integrations/tokens/".length);
     return handleRevokeApiToken(request, env, tokenId);
   }
 

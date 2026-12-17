@@ -18,10 +18,14 @@ export function validateOwnerPaywallProjection(value: unknown): ReadonlySet<stri
 // Build-time projection of the single owner authority, not a second denylist.
 const domains = validateOwnerPaywallProjection(projection);
 export function discoverOwnerPaywallHeld(host: string, policy: ReadonlySet<string> = domains): boolean {
-  const normalized = host.toLowerCase().replace(/\.$/, "");
-  return [...policy].some(domain => normalized === domain || normalized.endsWith("." + domain));
+  const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized) return false;
+  for (const domain of policy) {
+    if (normalized === domain || normalized.endsWith("." + domain)) return true;
+  }
+  return false;
 }
 
-export function discoverOwnerPaywallUrl(url: string): boolean {
-  try { return discoverOwnerPaywallHeld(new URL(url).hostname); } catch { return false; }
+export function discoverOwnerPaywallUrl(url: string, policy: ReadonlySet<string> = domains): boolean {
+  try { return discoverOwnerPaywallHeld(new URL(url).hostname, policy); } catch { return false; }
 }

@@ -38,6 +38,9 @@ public final class ReaderPodAppStore {
     private var isHydratingPersistedState: Bool = true
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
+    private var privateDocumentLease: LiveServicesManager.ProductReadLease?
+    private var privateDocumentVersions: [String: Int] = [:]
+    private var privateDocumentRefreshSequence: UInt64 = 0
     public var hasCompletedOnboarding: Bool {
         didSet {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
@@ -383,6 +386,7 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
+        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -596,7 +600,7 @@ public final class ReaderPodAppStore {
             .replacing(/^\[[\d:]+\]\s*/, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let summaryText = cleanedSummary.isEmpty ? (fallbackSummary ?? art.sourceDomain) : cleanedSummary
-        let vm = LibraryItemViewModel(
+        var vm = LibraryItemViewModel(
             id: dto.id,
             articleID: dto.articleID,
             sourceType: art.sourceType,
@@ -623,18 +627,125 @@ public final class ReaderPodAppStore {
             transcriptMetadata: nil,
             transcriptSegments: []
         )
+        vm.savedVia = dto.savedVia
+        if dto.savedVia == .fileImport {
+            vm.bodyCompleteness = blocks.contains { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                ? .full : .empty
+        }
         return normalizeAuthors(for: vm)
     }
 
+    private func reconcilePrivateDocuments(with lease: LiveServicesManager.ProductReadLease?) {
+        if privateDocumentLease != lease {
+            items.removeAll { $0.savedVia == .fileImport }
+            privateDocumentVersions.removeAll()
+            privateDocumentRefreshSequence &+= 1
+            privateDocumentLease = lease
+        }
+    }
+
+    func canReadPrivateDocument(_ item: LibraryItemViewModel) -> Bool {
+        guard isAuthenticated, let lease = privateDocumentLease,
+              LiveServicesManager.hasProductAdmission(lease) else { return false }
+        return items.contains {
+            $0.id == item.id && $0.articleID == item.articleID && $0.canonicalURL == item.canonicalURL
+                && $0.sourceType == item.sourceType && $0.savedVia == .fileImport && $0.accessState == .authorizedFull
+        }
+    }
+
+    private func makePrivateDocumentItem(
+        _ dto: LibraryItemDTO, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> LibraryItemViewModel {
+        let content = try await PrivateFileTransfer.content(for: dto.id, lease: lease)
+        guard content.articleID == dto.articleID, content.contentVersion == dto.article.contentVersion,
+              LiveServicesManager.hasProductAdmission(lease),
+              !Task.isCancelled else { throw CancellationError() }
+        return makeViewModel(from: dto, blocks: content.blocks)
+    }
+
+    func loadPrivateDocumentBody(for item: LibraryItemViewModel) async throws {
+        guard canReadPrivateDocument(item), let lease = privateDocumentLease,
+              let version = privateDocumentVersions[item.id] else { throw CancellationError() }
+        guard item.blocks.isEmpty else { return }
+        let content = try await PrivateFileTransfer.content(for: item.id, lease: lease)
+        guard canReadPrivateDocument(item), !Task.isCancelled, privateDocumentVersions[item.id] == version,
+              let index = items.firstIndex(where: { $0.id == item.id && $0.articleID == item.articleID })
+        else { throw CancellationError() }
+        guard content.articleID == item.articleID, content.contentVersion == version else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        if item.sourceType == .epub,
+           !content.blocks.contains(where: { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            throw URLError(.cannotDecodeContentData)
+        }
+        items[index].blocks = content.blocks
+        items[index].bodyCompleteness = content.blocks.isEmpty ? .empty : .full
+    }
+
+    private func refreshPrivateDocumentRows(lease: LiveServicesManager.ProductReadLease?) async {
+        guard let lease, LiveServicesManager.hasProductAdmission(lease) else { return }
+        privateDocumentRefreshSequence &+= 1
+        let sequence = privateDocumentRefreshSequence
+        let initialIDs = Set(items.lazy.filter { $0.savedVia == .fileImport }.map(\.id))
+        guard let files = try? await PrivateFileTransfer.libraryFiles(lease: lease),
+              LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled,
+              sequence == privateDocumentRefreshSequence,
+              initialIDs == Set(items.lazy.filter { $0.savedVia == .fileImport }.map(\.id))
+        else { return }
+        let existing = Dictionary(items.filter { $0.savedVia == .fileImport }.map { ($0.id, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        var versions: [String: Int] = [:]
+        let restored = files.compactMap { dto -> LibraryItemViewModel? in
+            guard versions[dto.id] == nil else { return nil }
+            let version = dto.article.contentVersion
+            versions[dto.id] = version
+            let old = existing[dto.id]
+            let currentEdition = old?.articleID == dto.articleID && old?.canonicalURL == dto.article.canonicalURL
+                && privateDocumentVersions[dto.id] == version
+            return makeViewModel(from: dto, blocks: currentEdition ? old?.blocks ?? [] : [])
+        }
+        privateDocumentVersions = versions
+        items.removeAll { $0.savedVia == .fileImport }
+        items.append(contentsOf: restored)
+    }
+
+    func importSelectedFile(at url: URL) async throws -> FileImportSummary {
+        guard let format = PrivateFileTransfer.format(for: url) else {
+            let entries = try await FileImportService.importFileAsync(at: url)
+            try Task.checkCancellation()
+            return importParsedEntries(entries)
+        }
+        let lease = try await LiveServicesManager.requireProductAdmission()
+        let saved = try await PrivateFileTransfer.save(url, format: format, lease: lease)
+        let dto = try await PrivateFileTransfer.libraryItem(for: saved, format: format, lease: lease)
+        guard LibraryFileDocument(canonicalURL: dto.article.canonicalURL,
+            sourceType: dto.article.sourceType, savedVia: dto.savedVia, access: dto.article.accessState) != nil
+        else { throw URLError(.cannotDecodeContentData) }
+        let item = try await makePrivateDocumentItem(dto, lease: lease)
+        if format == .epub, !item.blocks.contains(where: { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            throw FileImportError.emptyFile(url.lastPathComponent)
+        }
+        guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { throw CancellationError() }
+        reconcilePrivateDocuments(with: lease)
+        privateDocumentRefreshSequence &+= 1
+        privateDocumentVersions[item.id] = dto.article.contentVersion
+        items.removeAll { $0.id == item.id || $0.canonicalURL == item.canonicalURL }
+        items.append(item)
+        return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
+    }
+
     public func refreshFromCloud() async {
+        let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
+        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
         guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
-            guard !page.items.isEmpty else { return }
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
+                // Owned file records use their independently authenticated typed pages.
+                if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 var blocks: [ContentBlock] = []
                 if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
                     let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -690,8 +801,13 @@ public final class ReaderPodAppStore {
                             if updated.blocks.isEmpty && !existing.blocks.isEmpty {
                                 updated.blocks = existing.blocks
                             }
-                            if updated.transcriptSegments.isEmpty && !existing.transcriptSegments.isEmpty {
+                            if TranscriptReusePolicy.shouldPreserveExistingTranscript(
+                                existingSegmentCount: existing.transcriptSegments.count
+                            ) {
                                 updated.transcriptSegments = existing.transcriptSegments
+                                if let existingMetadata = existing.transcriptMetadata {
+                                    updated.transcriptMetadata = existingMetadata
+                                }
                             }
                             if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
                                 updated.estimatedMinutes = existing.estimatedMinutes
@@ -741,8 +857,9 @@ public final class ReaderPodAppStore {
                 for item in items {
                     persist(item, includeContent: !item.blocks.isEmpty)
                 }
-                await healIncompleteQueueItems()
             }
+            await refreshPrivateDocumentRows(lease: fileOwnerLease)
+            await healIncompleteQueueItems()
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
         }
@@ -1045,10 +1162,6 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Check non-destructively so `SharedCaptures/*.html` remains intact for Edge `/v1/extract`
-        // inside `LiveWebArticleExtractor.fetchAndExtractResult(url:)`.
-        let hasSafariCapture = LiveWebArticleExtractor.hasCapturedSafariHTML(for: parsed)
-
         if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
@@ -1073,8 +1186,7 @@ public final class ReaderPodAppStore {
                 persist(updated, includeContent: false)
             }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = hasSafariCapture
-                || updated.accessState != .publicFull
+            let needsReExtract = updated.accessState != .publicFull
                 || existingTextBlocks < 2
                 || updated.importStatus != "ready"
             if needsReExtract {
@@ -1090,9 +1202,7 @@ public final class ReaderPodAppStore {
                 }
             }
             if !silentDuplicateBanner {
-                if hasSafariCapture {
-                    bannerMessage = "Updating from Safari…"
-                } else if needsReExtract {
+                if needsReExtract {
                     bannerMessage = "Re-extracting article in Queue…"
                 } else if wasInQueue {
                     bannerMessage = "Already in your Queue."
@@ -1237,8 +1347,7 @@ public final class ReaderPodAppStore {
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                    if hasSafariCapture
-                        || backendTextCount < 2
+                    if backendTextCount < 2
                         || synced.accessState != .publicFull
                         || (synced.sourceType == .web && !backendHasCover) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
@@ -1248,7 +1357,7 @@ public final class ReaderPodAppStore {
                             let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
                             let improvesMedia = (extractedHasCover && !backendHasCover)
                                 || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
-                            if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
+                            if backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
                         case .failure(let error):
@@ -1267,7 +1376,7 @@ public final class ReaderPodAppStore {
                             xSaveMode: coreXSaveMode
                         )
                     }
-                    // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast (including Safari capture).
+                    // The native extractor separately checks the same active product account before any fallback.
                     switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
@@ -1298,7 +1407,7 @@ public final class ReaderPodAppStore {
             }
         }
         let resolvedItem = items.first(where: { $0.id == localID }) ?? newItem
-        bannerMessage = hasSafariCapture ? "Saving from Safari…" : "Saved to your Queue."
+        bannerMessage = "Saved to your Queue."
         return (resolvedItem, false)
     }
 
@@ -1520,6 +1629,7 @@ public final class ReaderPodAppStore {
         guard !isHealingIncompleteQueueItems else { return }
         isHealingIncompleteQueueItems = true
         defer { isHealingIncompleteQueueItems = false }
+        guard let lease = try? await LiveServicesManager.requireProductAdmission() else { return }
 
         purgePoisonedGmailItems()
         deduplicateLibraryItems()
@@ -1542,6 +1652,7 @@ public final class ReaderPodAppStore {
             return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape || isVideoArticleMissingVideoBlock
         }
         for candidate in candidates.prefix(6) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             healQueueAttemptedItemIDs.insert(candidate.id)
             await ensureExtractedIfPlaceholder(for: candidate.id)
         }
@@ -1557,12 +1668,14 @@ public final class ReaderPodAppStore {
         }
         var didUpdateArtwork = false
         for pod in podcastsMissingArtwork.prefix(12) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             podcastArtworkAttemptedItemIDs.insert(pod.id)
             if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
                 title: pod.title,
                 author: pod.authorsDisplay,
                 canonicalURL: pod.canonicalURL
             ) {
+                guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
                 PodcastArtworkCache.store(
                     url: artworkURL,
                     itemID: pod.id,
@@ -1584,6 +1697,7 @@ public final class ReaderPodAppStore {
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
             avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
             var resolvedAuthorID = candidate.authorID
@@ -1795,7 +1909,7 @@ public final class ReaderPodAppStore {
 
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
-        if Self.isEmailNewsletterItem(item) {
+        if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
             return
         }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
@@ -1885,13 +1999,25 @@ public final class ReaderPodAppStore {
             bodyCompleteness: effectiveBodyCompleteness,
             importStatus: refreshedItemForCheck.importStatus,
             proseBlockCount: proseBlockCount,
-            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem
+            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem,
+            transcriptSegmentCount: refreshedItemForCheck.transcriptSegments.count
         )
-        let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
-            && refreshedItemForCheck.transcriptSegments.isEmpty
-            && !hasSubstantialContent
-        // Issue #49: NEVER trigger full-article refetch solely because an inline image failed or is missing.
-        let needsExtraction = !isReadyPaywallHandoff && (
+        let isMediaOrTranscript = refreshedItemForCheck.sourceType == .podcast
+            || refreshedItemForCheck.sourceType == .youtube
+            || refreshedItemForCheck.isTranscriptItem
+        let hasCompletedTranscript = isMediaOrTranscript
+            && TranscriptReusePolicy.hasCompletedTranscript(
+                segmentCount: refreshedItemForCheck.transcriptSegments.count
+            )
+        let needsPodcastTranscript = TranscriptReusePolicy.shouldRefetchOriginOnOpen(
+            isMediaOrTranscript: refreshedItemForCheck.sourceType == .podcast
+                || refreshedItemForCheck.sourceType == .youtube,
+            existingSegmentCount: refreshedItemForCheck.transcriptSegments.count,
+            openAction: openAction,
+            hasSubstantialContent: hasSubstantialContent
+        )
+        // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
+        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || isLegacyPaywallNeedingHeal
                 || isLegacyXScrape
@@ -2260,7 +2386,10 @@ public final class ReaderPodAppStore {
                 )
             }
         }
-        if updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast {
+        if (updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast),
+           !TranscriptReusePolicy.shouldPreserveExistingTranscript(
+               existingSegmentCount: updated.transcriptSegments.count
+           ) {
             let parsedSegments = Self.parseTranscriptSegments(from: extracted.blocks)
             if !parsedSegments.isEmpty {
                 updated.transcriptSegments = parsedSegments
@@ -3278,7 +3407,8 @@ public final class ReaderPodAppStore {
     }
 
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
-        guard let store = libraryStore else { return }
+        // Private documents are reloaded from the authenticated server, not the shared device cache.
+        guard item.savedVia != .fileImport, let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in
             guard block.blockType != "image" else { return count }

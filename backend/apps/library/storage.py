@@ -1,12 +1,13 @@
 import hashlib
 import json
 import os
+import re
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import boto3
-from botocore.exceptions import ClientError
 from django.conf import settings
 
 from apps.extraction.markdown_content import (
@@ -18,9 +19,32 @@ from apps.extraction.markdown_content import (
     parse_translated_markdown_document,
 )
 
+_R2_ARTICLE_KEY_RE = re.compile(
+    r"^(?:public-catalog|private/(?P<owner_id>[^/]+))/(?P<article_id>[^/]+)/v(?P<version>\d+)\.(?:md|sidecar\.json|json)$"
+)
+
 
 class TenantIsolationError(PermissionError):
     """Raised when a Zone C private asset is accessed without matching owner."""
+
+
+def is_storage_read_error(exc: Exception) -> bool:
+    """Return True for storage/decode transport failures without eagerly importing botocore."""
+    if isinstance(exc, (OSError, ValueError, TypeError)):
+        return True
+    botocore_exc = sys.modules.get("botocore.exceptions")
+    if botocore_exc is not None:
+        boto_types = tuple(
+            cls
+            for cls in (
+                getattr(botocore_exc, "BotoCoreError", None),
+                getattr(botocore_exc, "ClientError", None),
+            )
+            if isinstance(cls, type) and issubclass(cls, BaseException)
+        )
+        if boto_types and isinstance(exc, boto_types):
+            return True
+    return False
 
 
 def compute_sha256_bytes(data: bytes) -> str:
@@ -29,6 +53,59 @@ def compute_sha256_bytes(data: bytes) -> str:
 
 def compute_sha256_text(text: str) -> str:
     return compute_sha256_bytes(text.encode("utf-8"))
+
+
+def parse_r2_article_key(key: str | None) -> dict[str, Any] | None:
+    """Extract canonical `(article_id, content_version, owner_user_id)` from an R2 article object key."""
+    if not key:
+        return None
+    match = _R2_ARTICLE_KEY_RE.match(key)
+    if not match:
+        return None
+    return {
+        "article_id": match.group("article_id"),
+        "content_version": int(match.group("version")),
+        "owner_user_id": match.group("owner_id"),
+    }
+
+
+def _coerce_content_version(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ValueError("Invalid boolean content_version in stored article payload")
+    return int(raw)
+
+
+def _resolve_stored_identity(
+    *,
+    expected_article_id: str,
+    expected_version: int,
+    primary_meta: dict[str, Any] | None,
+    secondary_meta: dict[str, Any] | None = None,
+    explicit_article_id: str | None = None,
+    explicit_version: int | None = None,
+) -> tuple[str, int]:
+    """Return actual `(article_id, content_version)` from stored object keys/metadata, surfacing mismatches."""
+    stored_article_id = (
+        (primary_meta["article_id"] if primary_meta is not None else None)
+        or explicit_article_id
+        or (secondary_meta["article_id"] if secondary_meta is not None else None)
+        or expected_article_id
+    )
+    if stored_article_id == expected_article_id and explicit_article_id is not None:
+        stored_article_id = explicit_article_id
+
+    if primary_meta is not None:
+        stored_version = primary_meta["content_version"]
+    elif explicit_version is not None:
+        stored_version = explicit_version
+    elif secondary_meta is not None:
+        stored_version = secondary_meta["content_version"]
+    else:
+        stored_version = expected_version
+    if stored_version == expected_version and explicit_version is not None:
+        stored_version = explicit_version
+
+    return stored_article_id, stored_version
 
 
 def build_r2_content_key(
@@ -143,6 +220,9 @@ class ContentStore:
     def __init__(self) -> None:
         self._memory: dict[str, str] = {}
         self._memory_content_types: dict[str, str] = {}
+        self._client_lock = threading.Lock()
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[str, str, str] | None = None
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -166,13 +246,27 @@ class ContentStore:
         return "memory"
 
     def _client(self) -> Any:
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
-            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
-            region_name="auto",
+        key = (
+            str(settings.CLOUDFLARE_R2_ENDPOINT or ""),
+            str(settings.CLOUDFLARE_R2_ACCESS_KEY_ID or ""),
+            str(settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY or ""),
         )
+        if self._cached_client is not None and self._cached_client_key == key:
+            return self._cached_client
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_client_key == key:
+                return self._cached_client
+            import boto3
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=key[0],
+                aws_access_key_id=key[1],
+                aws_secret_access_key=key[2],
+                region_name="auto",
+            )
+            self._cached_client_key = key
+            return self._cached_client
 
     def _local_dir(self) -> Path | None:
         raw = os.environ.get("LOCAL_R2_DIR", "").strip()
@@ -213,6 +307,8 @@ class ContentStore:
 
     def get_text(self, key: str) -> str | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return resp["Body"].read().decode("utf-8")
@@ -231,6 +327,8 @@ class ContentStore:
 
     def head_object(self, key: str) -> dict[str, Any] | None:
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             try:
                 resp = self._client().head_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
                 return {
@@ -385,11 +483,31 @@ class ArticleContentRepository:
             md_text = self.store.get_text(md_key)
             if md_text is not None:
                 sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
+                if sidecar is not None and not isinstance(sidecar, dict):
+                    raise ValueError(f"Stored sidecar payload for {sidecar_key} must be a JSON object")
                 doc = parse_markdown_to_canonical_document(md_text, sidecar=sidecar)
+                sidecar_article_id = (
+                    str(sidecar["article_id"])
+                    if isinstance(sidecar, dict) and sidecar.get("article_id") is not None
+                    else None
+                )
+                sidecar_version = (
+                    _coerce_content_version(sidecar["content_version"])
+                    if isinstance(sidecar, dict) and sidecar.get("content_version") is not None
+                    else None
+                )
+                stored_article_id, stored_version = _resolve_stored_identity(
+                    expected_article_id=str(article.id),
+                    expected_version=int(article.content_version),
+                    primary_meta=parse_r2_article_key(md_key),
+                    secondary_meta=parse_r2_article_key(sidecar_key) if sidecar_key else None,
+                    explicit_article_id=sidecar_article_id,
+                    explicit_version=sidecar_version,
+                )
                 return {
                     "schema_version": 1,
-                    "article_id": str(article.id),
-                    "content_version": int(article.content_version),
+                    "article_id": stored_article_id,
+                    "content_version": stored_version,
                     "detected_language": str(article.detected_language or "en"),
                     "content_format": CONTENT_FORMAT_MARKDOWN_V1,
                     "markdown_body": doc["markdown_body"],
@@ -398,23 +516,41 @@ class ArticleContentRepository:
                     "blocks": doc["blocks"],
                     "locator_aliases": dict((doc["sidecar"] or {}).get("locator_aliases") or {}),
                     "source": "r2_markdown",
+                    "storage_key": md_key,
+                    "sidecar_key": sidecar_key or None,
                 }
 
         # Fallback: v1 R2 JSON -> PG `content_json`
-        raw_payload: dict[str, Any] | None = None
+        raw_payload: Any = None
         source = "r2_json"
+        storage_key: str | None = None
         if article.r2_content_key:
             raw_payload = self.store.get_json(article.r2_content_key)
+            if raw_payload is not None:
+                storage_key = article.r2_content_key
         if raw_payload is None and article.content_json:
             raw_payload = article.content_json
             source = "pg_json"
+            storage_key = None
         if raw_payload is None:
             return None
+        if not isinstance(raw_payload, dict):
+            raise ValueError("Stored article content payload must be a JSON object")
+
+        raw_article_id = raw_payload.get("article_id")
+        raw_version = raw_payload.get("content_version")
+        stored_article_id, stored_version = _resolve_stored_identity(
+            expected_article_id=str(article.id),
+            expected_version=int(article.content_version),
+            primary_meta=parse_r2_article_key(storage_key) if storage_key else None,
+            explicit_article_id=str(raw_article_id) if raw_article_id is not None else None,
+            explicit_version=_coerce_content_version(raw_version) if raw_version is not None else None,
+        )
 
         return {
             "schema_version": 1,
-            "article_id": str(article.id),
-            "content_version": int(raw_payload.get("content_version", article.content_version)),
+            "article_id": stored_article_id,
+            "content_version": stored_version,
             "detected_language": str(
                 raw_payload.get("detected_language", article.detected_language or "en")
             ),
@@ -425,6 +561,7 @@ class ArticleContentRepository:
             "blocks": _normalize_v1_blocks(list(raw_payload.get("blocks") or [])),
             "locator_aliases": {},
             "source": source,
+            "storage_key": storage_key,
         }
 
     def write_article_content(
@@ -464,12 +601,11 @@ class ArticleContentRepository:
         }
         if write_v1_fallback:
             self.store.put_json(v1_key, v1_payload)
-            article.r2_content_key = v1_key
-            article.content_json = v1_payload
 
         md_key = ""
         sidecar_key = ""
-        if self._write_markdown_enabled():
+        write_markdown = self._write_markdown_enabled()
+        if write_markdown:
             md_key = build_r2_markdown_key(
                 article_id=article.id,
                 content_version=article.content_version,
@@ -499,6 +635,11 @@ class ArticleContentRepository:
                 ):
                     raise OSError(f"SHA-256 read-back mismatch for sidecar object {sidecar_key}")
 
+        # Mutate in-memory article pointers only after all storage writes & readback checks succeed.
+        if write_v1_fallback:
+            article.r2_content_key = v1_key
+            article.content_json = v1_payload
+        if write_markdown:
             article.content_format = CONTENT_FORMAT_MARKDOWN_V1
             article.r2_markdown_key = md_key
             article.r2_sidecar_key = sidecar_key
@@ -613,7 +754,7 @@ class ArticleContentRepository:
         translated_blocks: list[dict[str, Any]],
         source_blocks: list[dict[str, Any]] | None = None,
         write_v1_fallback: bool = True,
-        verify_readback: bool = True,
+        verify_readback: bool = False,
         save_artifact: bool = True,
     ) -> dict[str, Any]:
         """Persist translated content as Markdown + sidecar (plus optional v1 JSON fallback)."""

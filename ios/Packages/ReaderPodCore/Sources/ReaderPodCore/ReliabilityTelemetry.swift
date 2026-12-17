@@ -47,6 +47,7 @@ public enum ReliabilitySourceType: String, CaseIterable, Sendable {
         case .wechat: self = .wechat
         case .youtube: self = .youtube
         case .podcast: self = .podcast
+        case .pdf, .epub: self = .unknown
         }
     }
 }

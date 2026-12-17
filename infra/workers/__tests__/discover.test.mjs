@@ -1,10 +1,11 @@
 import { servingFixture } from "./fixtures/serving-authority.mjs";
+import { existingOwnerReceipt, useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
-import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests as setRawContainerFetchForTests } from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
@@ -13,6 +14,9 @@ import {
   applyPublisherDiversityCap,
   applySignalToProfile,
   buildSectionItems,
+  handleDiscoverFeed,
+  handleDiscoverRelated,
+  handleDiscoverSectionPage,
   canonicalizeUrl,
   classifyNonEssayDiscoverReason,
   extractImageUrl,
@@ -45,6 +49,18 @@ import {
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
 import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
 
+// Keep synthetic owner admission separate from the selection response under test.
+const setContainerFetchForTests = backend => setRawContainerFetchForTests(backend===null ? null :
+  async request => existingOwnerReceipt(request,request.headers.get("Authorization")) ?? backend(request));
+
+// Internal editorial algorithms remain testable; these fixtures are not a public HTTP guest view.
+function editorialOnly(request, env, ctx) {
+  const path = new URL(request.url).pathname;
+  if (path === "/v1/discover/feed") return handleDiscoverFeed(request,env,ctx);
+  if (path === "/v1/discover/related") return handleDiscoverRelated(request,env,ctx);
+  assert.ok(path.startsWith("/v1/discover/sections/"));
+  return handleDiscoverSectionPage(request,path.slice("/v1/discover/sections/".length),env,ctx);
+}
 function makeMemoryR2Bucket() {
   const store = new Map();
   const etags = new Map();
@@ -808,8 +824,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       cards: [backendCard],
     };
     const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
     try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
       setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
         const path = new URL(request.url).pathname;
         seen.push({
           path,
@@ -877,7 +898,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
       assert.equal(seen[1]?.projection, null);
 
-      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -889,6 +910,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(fallbackResp.headers.get("Cache-Control"), "private, no-store");
       assert.deepEqual(await fallbackResp.json(), { code: "discover_selection_unavailable" });
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -924,8 +946,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       ],
     };
     const seen = [];
+    const readerToken = "clerk-test-token";
+    const ownerReceipt = request => existingOwnerReceipt(request, "Bearer " + readerToken);
     try {
+      setClerkJwtVerifierForTests(async token => ({ok:token===readerToken,sub:"fixture-discover-reader"}));
       setContainerFetchForTests(async (request) => {
+        const admitted = ownerReceipt(request);
+        if (admitted) return admitted;
         seen.push({ path: new URL(request.url).pathname, search: new URL(request.url).search });
         return privateSelectionFixture(backendPayload);
       });
@@ -947,7 +974,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(seen[0]?.path, "/v1/discover/related");
       assert.ok(seen[0]?.search.includes("url=https"));
 
-      setContainerFetchForTests(async () => privateSelectionFixture({ ...backendPayload, cards: [], items: [] }));
+      setContainerFetchForTests(async request =>
+        ownerReceipt(request) ?? privateSelectionFixture({ ...backendPayload, cards: [], items: [] }));
       const emptyResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&limit=6", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -959,7 +987,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const emptyPayload = await emptyResp.json();
       assert.deepEqual(emptyPayload.cards, [], "an authoritative empty PostgreSQL result must not fall back to undismissed R2 cards");
 
-      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      setContainerFetchForTests(async request => ownerReceipt(request) ?? Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
           headers: { Authorization: "Bearer clerk-test-token" },
@@ -972,6 +1000,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(fallbackResp.headers.get("Vary"), "Authorization");
       assert.deepEqual(await fallbackResp.json(), {code:"discover_selection_unavailable"});
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -980,7 +1009,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildVariedSnapshot()));
 
-    const feedResp = await worker.fetch(
+    const feedResp = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/feed?topics=ai,science"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -1010,7 +1039,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.ok(fiveMinSection.cards[0].reading_time_minutes <= 6);
 
     // Section pagination + 404 on unknown slug
-    const page1 = await worker.fetch(
+    const page1 = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/sections/deep_reads?limit=3&cursor=0"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -1020,7 +1049,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(page1Json.cards.length, 3);
     assert.match(page1Json.next_cursor, /^edge[.]1[.]/);
 
-    const badSection = await worker.fetch(
+    const badSection = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/sections/nonexistent"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -1039,6 +1068,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         "Content-Type": "application/json",
         Authorization: "Bearer clerk-user-abc-token",
       };
+      const own = request => existingOwnerReceipt(request, authHeaders.Authorization);
+      setContainerFetchForTests(async request => own(request) ??
+        (new URL(request.url).pathname === "/v1/discover/signals"
+          ? new Response(null,{status:202}) : new Response(null,{status:503})));
       const dismissResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/signals", {
           method: "POST",
@@ -1077,7 +1110,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
       assert.equal(offlineFeed.status, 503, "no silent missing-backend downgrade");
       assert.equal(offlineFeed.headers.get("Cache-Control"), "private, no-store");
-      setContainerFetchForTests(async () => Response.json({ sections: [], personalization_state: "personalized" },
+      setContainerFetchForTests(async request => own(request) ?? Response.json({ sections: [], personalization_state: "personalized" },
         { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } }));
       const feedResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=spoofed_user", {
@@ -1105,7 +1138,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const badSig = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/signals", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
         }),
         { CONTENT_BUCKET: bucket },
@@ -1134,7 +1167,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       return new Response("<rss />", { status: 200 });
     };
     try {
-      const response = await worker.fetch(
+      const response = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed"),
         { CONTENT_BUCKET: bucket },
         { waitUntil() {} }
@@ -1154,10 +1187,16 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const bucket = makeMemoryR2Bucket();
     const env = {CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "synthetic-worker",
       IMPORT_QUEUE: {async send() { assert.fail("interactive read cannot enqueue"); }}};
+    const auth={"Authorization":"Bearer fixture-cold-reader"};
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-cold-reader",sub:"fixture-cold-owner"}));
+    setContainerFetchForTests(async ()=>new Response(null,{status:503}));
+    t.after(()=>{setClerkJwtVerifierForTests(null);setContainerFetchForTests(null);});
     for (const enabled of ["false", "true"]) {
       env.DISCOVER_AUTOMATIC_READING = enabled;
       for (const path of ["/v1/discover/feed", "/v1/discover/feed?refresh=1", "/v1/discover/sections/top_picks"]) {
-        const res = await worker.fetch(new Request("https://api.readerpod.app"+path),env,{waitUntil(){}});
+        const guest = await worker.fetch(new Request("https://api.readerpod.app"+path),env,{waitUntil(){}});
+        assert.equal(guest.status,401);
+        const res = await worker.fetch(new Request("https://api.readerpod.app"+path,{headers:auth}),env,{waitUntil(){}});
         assert.equal(res.status,503);
         assert.match(res.headers.get("Cache-Control"),/no-store/);
       }
@@ -1217,7 +1256,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(resp.status, 202);
+    assert.equal(resp.status, 401);
     assert.equal(bucket.store.has("discover/signals/forged_user.json"), false);
 
     const feedResp = await worker.fetch(
@@ -1226,15 +1265,16 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       { waitUntil() {} }
     );
     const feed = await feedResp.json();
-    assert.equal(feed.personalization_state, "cold_start_anonymous");
-    assert.ok((feedResp.headers.get("Cache-Control") || "").startsWith("public, max-age=300"));
+    assert.equal(feedResp.status,401);
+    assert.equal(feed.sections,undefined);
+    assert.equal(feedResp.headers.get("Cache-Control"),"private, no-store");
 
     const relatedResp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(relatedResp.status, 200);
+    assert.equal(relatedResp.status, 401);
     assert.equal(relatedResp.headers.get("Vary"), "Authorization");
   });
 
@@ -1261,6 +1301,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       setClerkJwtVerifierForTests(async (token) =>
         token === "clerk-test-token" ? { ok: true, sub: "clerk-user-1" } : { ok: false, reason: "invalid" }
       );
+      setContainerFetchForTests(async () => assert.fail("Queue replication must not call another backend"));
       assert.equal((await send("thumbs_down")).status, 202);
       assert.deepEqual(profile().dismissed_urls, [canonical]);
       const undo = await send("undo_not_interested");
@@ -1282,6 +1323,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.deepEqual(profile(), restored);
     } finally {
       setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
     }
   });
 
@@ -1378,6 +1420,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const bucket = makeMemoryR2Bucket();
     const replicationSeen = [];
     try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
       setContainerFetchForTests(async (request) => {
         replicationSeen.push({
           path: new URL(request.url).pathname,
@@ -1412,6 +1455,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(replicatedBody.signal, "open");
       assert.match(replicatedBody.item_url, /evergreen-ai-classic/);
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
   });
@@ -1462,7 +1506,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         }),
         env, { waitUntil(t) { tasks.push(t); } }
       );
-      assert.equal(guest.status, 202);
+      assert.equal(guest.status, 401);
       await Promise.all(tasks);
       assert.equal(sent.length, 0);
       assert.equal(queued.length, 4);
@@ -1589,7 +1633,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const snapshot = buildSyntheticSnapshot();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
 
-    const resp = await worker.fetch(
+    const resp = await editorialOnly(
       new Request(
         "https://api.readerpod.app/v1/discover/related?url=https://quantamagazine.org/articles/ai-models-1&title=AI+models+reasoning&limit=4"
       ),
@@ -1658,7 +1702,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
     try {
       // 1. Even with Google credentials set, Google Ranking API MUST NOT be invoked
-      const rulesResp = await worker.fetch(
+      const rulesResp = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
           CONTENT_BUCKET: bucket,
@@ -1675,7 +1719,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
       // 2. When opted into Jev personalized rerank with native env.AI binding, routes via readerpod-ai-gateway
       //    using ONE single batched shortlist request (not N separate requests)
-      const jevResp = await worker.fetch(
+      const jevResp = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
           AI: mockAiBinding,
@@ -1705,7 +1749,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
-  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async () => {
+  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async (t) => {
+    const authorization = useProductFixture(t);
     const xwm = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "xworkmind-overseas");
     assert.ok(xwm, "XWorkMind should be registered in source catalog");
     assert.equal(xwm.isActive, true);
@@ -1780,7 +1825,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       const searchResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discovery/search", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { ...authorization, "Content-Type": "application/json" },
           body: JSON.stringify({ query: "robotics essays" }),
         }),
         { EXA_API_KEY: "exa_test", APIFY_API_TOKEN: "apify_test" },
@@ -2032,7 +2077,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
     try {
       // Warm isolate memory first
-      const r1 = await worker.fetch(
+      const r1 = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai"),
         { CONTENT_BUCKET: bucket }
       );
@@ -2054,7 +2099,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
 
       // End-user pull-to-refresh (?refresh=1) bypasses isolate memory, reads fresh R2, never crawls upstream, sets no-store
-      const r2 = await worker.fetch(
+      const r2 = await editorialOnly(
         new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai&refresh=1"),
         { CONTENT_BUCKET: bucket }
       );
@@ -2467,7 +2512,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     snapshot.item_count = snapshot.items.length;
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
 
-    const resp = await worker.fetch(
+    const resp = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/feed?topics=science,psychology"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -2843,7 +2888,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       generated_at: new Date(now).toISOString(),
       items,
     }));
-    const response = await worker.fetch(
+    const response = await editorialOnly(
       new Request("https://api.readerpod.app/v1/discover/feed"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
@@ -2875,7 +2920,7 @@ it("applies public eligibility before ranking without modifying the source catal
   await bucket.put("discover/catalog_v1.json", JSON.stringify(catalog));
   bucket.list = async () => ({objects:[{key:readingKey(url),uploaded:new Date()}],truncated:false});
   const env = {CONTENT_BUCKET:bucket, DISCOVER_PUBLIC_READING:"true"};
-  const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/feed"),env,{waitUntil(){}});
+  const response = await editorialOnly(new Request("https://api.readerpod.app/v1/discover/feed"),env,{waitUntil(){}});
   const payload = await response.json();
   const cards = payload.sections.flatMap(s=>s.cards);
   assert.equal(payload.item_count,1);
@@ -2909,6 +2954,15 @@ async function syntheticFeed(snapshot, tail, extra = {}) {
     { CONTENT_BUCKET: bucket }, { waitUntil() {} }
   );
   return { status: response.status, body: await response.json() };
+}
+
+async function syntheticEditorial(snapshot, tail) {
+  resetDiscoverCacheForTests();
+  const bucket=makeMemoryR2Bucket();
+  await bucket.put("discover/catalog_v1.json",JSON.stringify(snapshot));
+  const response=await editorialOnly(new Request("https://api.readerpod.app/v1/discover/"+tail),
+    {CONTENT_BUCKET:bucket},{waitUntil(){}});
+  return {status:response.status,body:await response.json()};
 }
 
 describe("D-S01 • truthful selection and continuation", () => {
@@ -2953,7 +3007,7 @@ describe("D-S01 • truthful selection and continuation", () => {
     const a = snap.items[0];
     snap.items.push({ ...a, id: "same", canonical_url: a.canonical_url + "/?utm_source=feed#read" });
     snap.item_count = 4;
-    const { status, body } = await syntheticFeed(snap, "feed?topics=ai");
+    const { status, body } = await syntheticEditorial(snap, "feed?topics=ai");
     assert.equal(status, 200);
     const keys = body.sections.flatMap(s => s.cards.map(c => canonicalizeUrl(c.canonical_url)));
     assert.equal(keys.length, 3);
@@ -2984,7 +3038,7 @@ describe("D-S01 • truthful selection and continuation", () => {
     const snap = buildVariedSnapshot(5);
     snap.items = snap.items.map((a, i) => ({ ...a, source_domain: "single.example.org",
       canonical_url: "https://single.example.org/articles/" + i }));
-    const feed = await syntheticFeed(snap, "feed");
+    const feed = await syntheticEditorial(snap, "feed");
     const top = feed.body.sections.find(s => s.slug === "top_picks");
     assert.equal(top.cards.length, 1);
     assert.equal(top.has_more, true);
@@ -2993,7 +3047,7 @@ describe("D-S01 • truthful selection and continuation", () => {
       const ids = [], seen = new Set();
       let cursor = "", first;
       for (let n = 0; n < 5; n += 1) {
-        const page = await syntheticFeed(snap, path + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
+        const page = await syntheticEditorial(snap, path + (cursor ? "&cursor=" + encodeURIComponent(cursor) : ""));
         assert.equal(page.status, 200);
         assert.equal(page.body.total_count, 5);
         assert.ok(page.body.cards.length > 0 && page.body.cards.length <= 2);
@@ -3012,10 +3066,10 @@ describe("D-S01 • truthful selection and continuation", () => {
     const original = await walk();
     assert.deepEqual(await walk(), original);
     const changed = { ...snap, items: snap.items.filter(i => i.canonical_url !== original.ids[0]) };
-    assert.equal((await syntheticFeed(changed, path + "&cursor=" + encodeURIComponent(original.first))).status, 400);
-    assert.equal((await syntheticFeed(snap, path + "&cursor=1junk")).status, 400);
+    assert.equal((await syntheticEditorial(changed, path + "&cursor=" + encodeURIComponent(original.first))).status, 400);
+    assert.equal((await syntheticEditorial(snap, path + "&cursor=1junk")).status, 400);
     for (const legacy of ["5", "2", Buffer.from(JSON.stringify({offset: 2})).toString("base64url")]) {
-      const refused = await syntheticFeed(snap, path + "&cursor=" + legacy);
+      const refused = await syntheticEditorial(snap, path + "&cursor=" + legacy);
       assert.equal(refused.status, 400);
       assert.equal(refused.body.code, "invalid_cursor");
       assert.equal(refused.body.cards, undefined);
@@ -3032,11 +3086,12 @@ describe("D-S01 • truthful selection and continuation", () => {
     ];
     let calls = 0;
     try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
       setContainerFetchForTests(async () => { calls++; return Response.json({cards:[]}); });
       const refused = async (slug, token, opts = auth) => {
         const result = await syntheticFeed(snap, "sections/" + slug + "?limit=2&cursor=" + token, opts);
-        assert.equal(result.status, 400);
-        assert.equal(result.body.code, "invalid_cursor");
+        assert.equal(result.status, opts.headers?.Authorization ? 400 : 401);
+        if (opts.headers?.Authorization) assert.equal(result.body.code, "invalid_cursor");
         assert.equal(result.body.cards, undefined);
       };
       for (const slug of ["top_picks", "for_you", "because_you_read"]) {
@@ -3046,7 +3101,8 @@ describe("D-S01 • truthful selection and continuation", () => {
       await refused("top_picks", "pg.1.0123456789abcdef01234567.2");
       await refused("because_you_read", "edge.1.0123456789abcdef01234567.2");
       assert.equal(calls, 0);
-    } finally { setContainerFetchForTests(null); }
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
   });
 
   it("does not turn a successful empty Django page, invalid continuation or upstream failure into unrelated stories", async () => {
@@ -3055,6 +3111,7 @@ describe("D-S01 • truthful selection and continuation", () => {
     const cursor = "pg.1.0123456789abcdef01234567.3";
     const get = slug => syntheticFeed(snap, "sections/" + slug + "?limit=3&cursor=" + cursor, auth);
     try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
       setContainerFetchForTests(async req => privateSelectionFixture({
         section_key: new URL(req.url).pathname.split("/").at(-1),
         title: "Finished", cards: [], next_cursor: null,
@@ -3072,7 +3129,8 @@ describe("D-S01 • truthful selection and continuation", () => {
       const unavailable = await syntheticFeed(snap, "sections/for_you?limit=3", auth);
       assert.equal(unavailable.status, 503);
       assert.equal(unavailable.body.next_cursor, undefined);
-      const fallback = await syntheticFeed(snap, "sections/for_you?limit=3");
+      assert.equal((await syntheticFeed(snap,"sections/for_you?limit=3")).status,401);
+      const fallback = await syntheticEditorial(snap, "sections/for_you?limit=3");
       assert.equal(fallback.status, 200);
       const continuation = fallback.body.next_cursor;
       assert.ok(continuation);
@@ -3080,11 +3138,13 @@ describe("D-S01 • truthful selection and continuation", () => {
       setContainerFetchForTests(async () => { unexpected += 1; return Response.json({cards:[]}); });
       const resume = "sections/for_you?limit=3&cursor=" + encodeURIComponent(continuation);
       assert.equal((await syntheticFeed(snap, resume, auth)).status, 400, "do not carry a guest selection across login");
-      const next = await syntheticFeed(snap, resume);
+      assert.equal((await syntheticFeed(snap,resume)).status,401);
+      const next = await syntheticEditorial(snap, resume);
       assert.equal(next.status, 200);
       assert.equal(unexpected, 0, "an Edge continuation stays on Edge");
       assert.ok(next.body.cards.every(c => !fallback.body.cards.some(f => c.canonical_url === f.canonical_url)));
-    } finally { setContainerFetchForTests(null); }
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
   });
 });
 
@@ -3124,19 +3184,21 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     const objects = snapshot.items.map(row => ({
       key: readingKey(row.canonical_url), uploaded: new Date(Date.now() - 60_000),
     }));
-    bucket.list = async ({ cursor }) => {
-      if (mode === "ordinary-interrupted" && cursor) throw Error("PRIVATE-FIXTURE-proof");
-      if (mode === "ordinary-cycle") return { objects, truncated: true, cursor: "PRIVATE-FIXTURE-same" };
-      if (mode === "ordinary-missing") return { objects, truncated: true };
-      if (mode === "ordinary-expired") return {
-        objects: objects.map(item => ({ ...item, uploaded: new Date(0) })), truncated: false,
-      };
+    const byKey = new Map(objects.map(obj => [obj.key, obj]));
+    let headIdx = 0;
+    bucket.list = async () => {
+      throw Error("PRIVATE-FIXTURE-home-must-not-list");
+    };
+    bucket.head = async key => {
+      headIdx++;
+      if (mode === "ordinary-interrupted" && headIdx > 3) throw Error("PRIVATE-FIXTURE-proof");
+      if (mode === "ordinary-cycle") return { key: "PRIVATE-FIXTURE-wrong-key", uploaded: new Date(Date.now() - 60_000) };
+      if (mode === "ordinary-missing") return { key, uploaded: "invalid-date" };
+      if (mode === "ordinary-expired") return { key, uploaded: new Date(0) };
       if (mode === "failed-proof" || mode === "proof-timeout") {
         throw new DOMException("PRIVATE-FIXTURE-proof", mode === "proof-timeout" ? "TimeoutError" : "NetworkError");
       }
-      return !cursor && objects.length > 5
-        ? { objects: objects.slice(0, 5), truncated: true, cursor: "PRIVATE-FIXTURE-cursor" }
-        : { objects: objects.slice(5), truncated: false };
+      return byKey.get(key) ?? null;
     };
     const env = { CONTENT_BUCKET: bucket, DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
     Object.assign(env, grant.env);
@@ -3233,15 +3295,16 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     }
   };
 
-  it("counts the finished payload and physical proof pages; default deployments send no new event", async () => {
+  it("counts the finished payload with zero full-directory proof lists; default deployments send no new event", async () => {
     const signed = await call("legacy");
     assert.equal(signed.outcome, 200);
     assert.equal(signed.fields.authorized_count, 12);
     assert.equal(signed.fields.card_count, 11);
     assert.equal(signed.fields.projection, "merged");
     assert.equal(signed.fields.request_kind, "pull");
-    assert.equal(signed.fields.proof_list_attempts, 2);
-    assert.equal(signed.fields.proof_list_rows, 12);
+    assert.equal(signed.fields.public_proof, "available");
+    assert.equal(signed.fields.proof_list_attempts, 0);
+    assert.equal(signed.fields.proof_list_rows, 0);
     assert.equal(signed.fields.projection_calls, 1);
     assert.equal(signed.fields.candidate_window, 12);
     assert.equal(signed.fields.rerank_ms, undefined);
@@ -3253,13 +3316,14 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     const guest = await call("guest");
     assert.equal(guest.fields.projection_calls, 0);
     assert.equal(guest.fields.projection_ms, undefined);
-    assert.equal(guest.fields.card_count, 12);
+    assert.equal(guest.outcome,401);
+    assert.equal(guest.fields.card_count,undefined);
     assert.notEqual(guest.key, signed.key);
     assert.notEqual((await call("legacy")).key, signed.key);
     for (const mode of ["ordinary", "ordinary-guest", "ordinary-disabled"]) {
       const result = await call(mode);
       assert.equal(result.fields, undefined);
-      assert.equal(result.outcome, 200);
+      assert.equal(result.outcome, mode === "ordinary-guest" ? 401 : 200);
       if (mode === "ordinary-disabled") assert.equal(result.body.personalization_state, "personalization_disabled");
     }
     assert.equal((await call("health")).fields, undefined);
@@ -3415,6 +3479,7 @@ describe("D-A16 • honest personal pagination", () => {
       return syntheticFeed(snap, path + (cursor ? "&cursor=" + cursor : ""), auth);
     };
     try {
+      setClerkJwtVerifierForTests(async token=>({ok:["clerk-test-token","clerk-local-fixture"].includes(token),sub:"synthetic-reader"}));
       const base = {total_count:12,has_more:true,cards:rows};
       const start = await page({...base,next_cursor:token});
       assert.equal(start.status, 200);
@@ -3435,7 +3500,8 @@ describe("D-A16 • honest personal pagination", () => {
         assert.equal(refused.status, 503);
         assert.equal(refused.body.next_cursor, undefined);
       }
-    } finally { setContainerFetchForTests(null); }
+    } finally {
+      setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); }
   });
 });
 
@@ -3491,7 +3557,7 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
         assert.ok(unseen.body.cards.length > 0);
         assert.equal(requests, 2);
         const guest = await syntheticFeed(snap, path);
-        assert.equal(guest.status, 200);
+        assert.equal(guest.status, 401);
         assert.equal(requests, 2, "guest does not query the reading account");
         for (const [state, status] of [["down",503], ["old",503], ["legacy",503], ["oldPolicy",503], ["oldOrdinals",503], ["denied",403]]) {
           mode = state;
@@ -3561,12 +3627,12 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
       });
       const first = await get("0");
       const guest = await get("0", {});
-      assert.ok(first.body.next_cursor && guest.body.next_cursor);
-      assert.equal((await get(first.body.next_cursor, {})).status, 400);
-      assert.equal((await get(guest.body.next_cursor)).status, 400);
+      assert.ok(first.body.next_cursor);
+      assert.equal(guest.status,401);
+      assert.equal(guest.body.next_cursor,undefined);
+      assert.equal((await get(first.body.next_cursor, {})).status, 401);
       assert.equal((await get(first.body.next_cursor, signed, "&topics=ai")).status, 400);
       assert.equal((await get(first.body.next_cursor, signed, "&preferred_lang=zh")).status, 400);
-      assert.equal((await get(guest.body.next_cursor, {})).status, 200);
       assert.equal((await get(first.body.next_cursor)).status, 200);
       seen.length = 0;
       mask = true;
@@ -3609,12 +3675,13 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
         next_cursor:"pg.1.0123456789abcdef01234567.4"}, {headers:sealed}));
       for (const path of ["sections/top_picks", "sections/top_picks?cursor=edge.1.0123456789abcdef01234567.4",
         "sections/deep_reads", "sections/for_you", "related?topics=ai"]) {
+        headCalls.length = 0;
         resetDiscoverCacheForTests();
         const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/" + path, signed),
           {CONTENT_BUCKET:bucket, DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
         assert.equal(response.status, 503, path);
-        if (path.startsWith("related")) {
-          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)]);
+        if (path.startsWith("related") || path === "sections/for_you" || path.includes("cursor=")) {
+          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)], path);
         }
         assert.equal(response.headers.get("Cache-Control"), "private, no-store");
         assert.equal(response.headers.has(policy), false);
@@ -3660,7 +3727,7 @@ describe("D-A14 • signed-in home cohort membership", () => {
           ] }] }, { headers: { "X-ReaderPod-Discover-Policy": "completed-v3", [receipt]: keys.map((_, i) => i).join(",") } });
         });
         const guest = await syntheticFeed(snap, path);
-        assert.equal(guest.status, 200);
+        assert.equal(guest.status, 401);
         assert.equal(guest.body.home_scan, undefined);
         assert.equal(calls, 0);
         let token = "start";
@@ -3727,7 +3794,7 @@ describe("D-A14 • signed-in home cohort membership", () => {
       disabled = true;
       assert.equal((await visit(firstCursor)).status, 400);
       const guest = await syntheticFeed(snap, path, { headers: { [scan]: firstCursor } });
-      assert.equal(guest.status, 400);
+      assert.equal(guest.status, 401);
     } finally {
       setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
@@ -3754,6 +3821,8 @@ describe("D-A08 • signed-in Top Picks continuation", () => {
     try {
       setClerkJwtVerifierForTests(verify);
       setContainerFetchForTests(async req => {
+        const proof=existingOwnerReceipt(req,auth.headers.Authorization);
+        if (proof) return proof;
         calls++;
         assert.equal(req.headers.get("X-ReaderPod-Discover-Projection"), "completed");
         assert.equal(req.headers.has(receipt), false);
@@ -3766,7 +3835,8 @@ describe("D-A08 • signed-in Top Picks continuation", () => {
       });
       const guest = await syntheticFeed(snap, path);
       assert.equal(calls, 0);
-      assert.equal(guest.body.cards.length, 17);
+      assert.equal(guest.status, 401);
+      assert.equal(guest.body.cards, undefined);
       const walk = async () => {
         const pages = [];
         const found = [];
@@ -3810,20 +3880,20 @@ describe("D-A08 • signed-in Top Picks continuation", () => {
     const get = (cursor = "") => syntheticFeed(snap, path + (cursor ? "&cursor=" + cursor : ""), auth);
     try {
       setClerkJwtVerifierForTests(verify);
-      setContainerFetchForTests(async () => answer("-"));
+      setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? answer("-"));
       const initial = await get();
       assert.equal(initial.body.total_count, 25);
       const token = initial.body.next_cursor;
       const initialSecond = await get(token);
       assert.equal(initialSecond.body.cards.length, 8);
-      setContainerFetchForTests(async () => answer("0"));
+      setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? answer("0"));
       assert.equal((await get(token)).status, 400);
       const fresh = await get();
       assert.equal(fresh.body.total_count, 24);
       assert.equal(fresh.body.cards[0].canonical_url, initial.body.cards[1].canonical_url);
       for (const issue of [401, 403, 503, 200, null, "", "oops", "99", "0,0", "1,0"]) {
-        setContainerFetchForTests(async () => typeof issue === "number"
-          ? Response.json({ detail: "unknown" }, { status: issue }) : answer(issue));
+        setContainerFetchForTests(async req => existingOwnerReceipt(req,auth.headers.Authorization) ?? (typeof issue === "number"
+          ? Response.json({ detail: "unknown" }, { status: issue }) : answer(issue)));
         const r = await get();
         assert.equal(r.status, issue === 401 || issue === 403 ? issue : 503);
         assert.deepEqual(Object.keys(r.body), ["code"]);
@@ -4054,7 +4124,7 @@ describe("D-A02 • review is not a user-specific threshold", () => {
         }
         return reply ? reply(request) : Response.json({}, { status: 503 });
       });
-      const response = await worker.fetch(
+      const response = await (guest ? editorialOnly : worker.fetch.bind(worker))(
         new Request("https://api.readerpod.app/v1/discover/" + path, {
           headers: guest ? {} : { Authorization: "Bearer clerk-local-fixture" },
         }),
@@ -4218,7 +4288,7 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       return { objects: [{ key, uploaded: new Date() }], truncated: false };
     };
     const get = bucket.get.bind(bucket);
-    bucket.head = async () => { throw Error("HEAD is not full body proof"); };
+    bucket.head = async asked => (asked === key ? { key, uploaded: new Date() } : null);
     bucket.get = async asked => {
       if (asked !== key) return get(asked);
       ++receipts;
@@ -4257,10 +4327,12 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
     try {
       resetDiscoverCacheForTests();
       globalThis.fetch = grant.verify;
-      const shelf = await worker.fetch(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
+      const shelf = await editorialOnly(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
       assert.equal(shelf.status, 200);
+      assert.equal(lists, 0, "sections/top_picks must use bounded HEAD, not R2 LIST");
       const card = (await shelf.json()).cards[0];
       assert.equal(card.canonical_url, article.canonical_url);
+      bucket.head = async () => { throw Error("HEAD is not full body proof"); };
       const listStart = lists;
       setClerkJwtVerifierForTests(async token => token === "validated-reader"
         ? {ok:true, sub:"bound-reader"} : {ok:false, reason:"invalid"});

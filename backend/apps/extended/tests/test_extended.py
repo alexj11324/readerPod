@@ -14,6 +14,7 @@ from apps.extended.models import (
 )
 from apps.extended.service import (
     document_binary_store,
+    document_upload_key,
     format_export_payload,
     resolve_cfi_to_locator,
     resolve_locator_to_cfi,
@@ -28,7 +29,7 @@ def _auth(token: str, **extra: str) -> dict[str, str]:
     return headers
 
 
-def _build_sample_epub(*, encrypted: bool = False) -> bytes:
+def _build_sample_epub(*, encrypted: bool = False, readable: bool = True) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mimetype", "application/epub+zip")
@@ -74,11 +75,13 @@ def _build_sample_epub(*, encrypted: bool = False) -> bytes:
         )
         zf.writestr(
             "OEBPS/ch1.xhtml",
-            "<html><body><h1>Chapter One</h1><p>First principles simplify hard systems.</p></body></html>",
+            ("<html><body><h1>Chapter One</h1><p>First principles simplify hard systems.</p></body></html>"
+             if readable else "<html><body></body></html>"),
         )
         zf.writestr(
             "OEBPS/ch2.xhtml",
-            "<html><body><h1>Chapter Two</h1><p>Deterministic locators bridge CFI and TTS.</p></body></html>",
+            ("<html><body><h1>Chapter Two</h1><p>Deterministic locators bridge CFI and TTS.</p></body></html>"
+             if readable else "<html><body></body></html>"),
         )
     return buf.getvalue()
 
@@ -270,6 +273,46 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
 
 
 @pytest.mark.django_db
+def test_document_completion_rejects_integrity_mismatch_without_readable_item(ext_client, ext_users):
+    original = _build_sample_pdf(has_text=True, encrypted=False)
+    upload = ext_client.post(
+        "/documents/uploads",
+        json={"asset_kind": "pdf", "filename": "fixture.pdf", "file_size_bytes": len(original),
+              "sha256": hashlib.sha256(original).hexdigest()},
+        headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-integrity"}),
+    )
+    assert upload.status_code == 201
+    doc = ExtendedDocument.objects.get(id=upload.json()["document_id"])
+    # Synthetic incorrect transport receipt, not a real users' object.
+    document_binary_store.put_bytes(document_upload_key(doc), original[:-1] + b" ")
+    result = ext_client.post(f"/documents/{doc.id}/complete", headers=_auth("tok-alice"))
+    assert result.status_code == 202
+    assert result.json()["error_code"] == "binary_integrity_mismatch"
+    assert result.json()["article_id"] is None
+    assert document_binary_store.get_bytes(doc.r2_binary_key) is None
+    assert not LibraryItem.objects.filter(user=ext_users["alice"]).exists()
+
+
+@pytest.mark.django_db
+def test_epub_without_readable_content_is_not_saved(ext_client, ext_users):
+    data = _build_sample_epub(readable=False)
+    upload = ext_client.post(
+        "/documents/uploads",
+        json={"asset_kind": "epub", "filename": "empty.epub", "file_size_bytes": len(data),
+              "sha256": hashlib.sha256(data).hexdigest()},
+        headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-empty-epub"}),
+    )
+    assert upload.status_code == 201
+    doc = ExtendedDocument.objects.get(id=upload.json()["document_id"])
+    document_binary_store.put_bytes(document_upload_key(doc), data)
+    result = ext_client.post(f"/documents/{doc.id}/complete", headers=_auth("tok-alice"))
+    assert result.status_code == 202
+    assert result.json()["status"] == "failed"
+    assert result.json()["error_code"] == "epub_no_readable_text"
+    assert not LibraryItem.objects.filter(user=ext_users["alice"]).exists()
+
+
+@pytest.mark.django_db
 def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_users):
     alice = ext_users["alice"]
 
@@ -301,9 +344,10 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
         headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-epub-1"}),
     )
     assert up.status_code == 201
+    assert "/document-uploads/" in up.json()["upload_url"]
     doc_id = up.json()["document_id"]
     doc = ExtendedDocument.objects.get(id=doc_id)
-    document_binary_store.put_bytes(doc.r2_binary_key, epub_bytes)
+    document_binary_store.put_bytes(document_upload_key(doc), epub_bytes)
 
     comp = ext_client.post(f"/documents/{doc_id}/complete", headers=_auth("tok-alice"))
     assert comp.status_code == 202
@@ -326,11 +370,31 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     assert resolve_locator_to_cfi(mappings, first["locator_id"]) == first["cfi"]
     assert content_store.get_json(doc.r2_locator_map_key) is not None
 
-    # Strict Zone C tenant isolation: Bob gets 404 on Alice's document
+    # Strict Zone C tenant isolation: Bob gets 404 on Alice's document metadata & download
     bob_get = ext_client.get(f"/documents/{doc_id}", headers=_auth("tok-bob"))
     assert bob_get.status_code == 404
+    assert ext_client.get(f"/documents/{doc_id}/download", headers=_auth("tok-bob")).status_code == 404
+    assert ext_client.get(f"/documents/{doc_id}/download").status_code == 401
+    alice_dl = ext_client.get(f"/documents/{doc_id}/download", headers=_auth("tok-alice"))
+    assert alice_dl.status_code == 200
+    assert alice_dl.content == epub_bytes
+    assert alice_dl.headers["Content-Type"] == "application/epub+zip"
+    assert "no-store" in alice_dl.headers["Cache-Control"]
 
-    # 3. DRM-encrypted EPUB -> cleanly rejected & binary deleted
+    # Idempotent retry of /complete on an already-ready EPUB succeeds without duplicate article errors
+    comp_retry = ext_client.post(f"/documents/{doc_id}/complete", headers=_auth("tok-alice"))
+    assert comp_retry.status_code == 202
+    assert comp_retry.json()["article_id"] == status_body["article_id"]
+    existing = ext_client.post(
+        "/documents/uploads",
+        json={"asset_kind": "epub", "filename": "clear-thinking.epub",
+              "file_size_bytes": len(epub_bytes), "sha256": epub_sha},
+        headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-existing-epub"}),
+    )
+    assert existing.status_code == 201
+    assert existing.json() == {"document_id": doc_id, "upload_url": None, "expires_at": None}
+
+    # 3. DRM-encrypted EPUB -> cleanly rejected & binary deleted (and retry stays drm_rejected)
     drm_epub = _build_sample_epub(encrypted=True)
     drm_sha = hashlib.sha256(drm_epub).hexdigest()
     up_drm = ext_client.post(
@@ -345,13 +409,18 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
     )
     drm_doc_id = up_drm.json()["document_id"]
     drm_doc = ExtendedDocument.objects.get(id=drm_doc_id)
-    document_binary_store.put_bytes(drm_doc.r2_binary_key, drm_epub)
+    document_binary_store.put_bytes(document_upload_key(drm_doc), drm_epub)
     comp_drm = ext_client.post(f"/documents/{drm_doc_id}/complete", headers=_auth("tok-alice"))
     assert comp_drm.status_code == 202
     assert comp_drm.json()["drm_status"] == "drm_rejected"
     assert comp_drm.json()["status"] == "failed"
     assert comp_drm.json()["error_code"] == "drm_encrypted_rejected"
     assert document_binary_store.get_bytes(drm_doc.r2_binary_key) is None
+    assert ext_client.get(f"/documents/{drm_doc_id}/download", headers=_auth("tok-alice")).status_code == 404
+    comp_drm_retry = ext_client.post(f"/documents/{drm_doc_id}/complete", headers=_auth("tok-alice"))
+    assert comp_drm_retry.status_code == 202
+    assert comp_drm_retry.json()["drm_status"] == "drm_rejected"
+    assert comp_drm_retry.json()["error_code"] == "drm_encrypted_rejected"
 
     # 4. DRM-free text PDF vs scanned PDF vs encrypted PDF
     text_pdf = _build_sample_pdf(has_text=True, encrypted=False)
@@ -366,10 +435,15 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
         headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-pdf-1"}),
     )
     pdf_doc = ExtendedDocument.objects.get(id=up_pdf.json()["document_id"])
-    document_binary_store.put_bytes(pdf_doc.r2_binary_key, text_pdf)
+    document_binary_store.put_bytes(document_upload_key(pdf_doc), text_pdf)
     comp_pdf = ext_client.post(f"/documents/{pdf_doc.id}/complete", headers=_auth("tok-alice"))
     assert comp_pdf.json()["status"] == "ready"
     assert comp_pdf.json()["has_text_layer"] is True
+    pdf_dl = ext_client.get(f"/documents/{pdf_doc.id}/download", headers=_auth("tok-alice"))
+    assert pdf_dl.status_code == 200
+    assert pdf_dl.content == text_pdf
+    assert pdf_dl.headers["Content-Type"] == "application/pdf"
+    assert ext_client.get(f"/documents/{pdf_doc.id}/download", headers=_auth("tok-bob")).status_code == 404
 
     scanned_pdf = _build_sample_pdf(has_text=False, encrypted=False)
     up_scan = ext_client.post(
@@ -383,7 +457,7 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
         headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-pdf-2"}),
     )
     scan_doc = ExtendedDocument.objects.get(id=up_scan.json()["document_id"])
-    document_binary_store.put_bytes(scan_doc.r2_binary_key, scanned_pdf)
+    document_binary_store.put_bytes(document_upload_key(scan_doc), scanned_pdf)
     comp_scan = ext_client.post(f"/documents/{scan_doc.id}/complete", headers=_auth("tok-alice"))
     assert comp_scan.json()["status"] == "fallback_original_only"
     assert comp_scan.json()["has_text_layer"] is False
@@ -400,10 +474,11 @@ def test_epub_and_pdf_ingestion_cfi_bridge_and_drm_rejection(ext_client, ext_use
         headers=_auth("tok-alice", **{"Idempotency-Key": "doc-idem-pdf-3"}),
     )
     enc_doc = ExtendedDocument.objects.get(id=up_enc.json()["document_id"])
-    document_binary_store.put_bytes(enc_doc.r2_binary_key, enc_pdf)
+    document_binary_store.put_bytes(document_upload_key(enc_doc), enc_pdf)
     comp_enc = ext_client.post(f"/documents/{enc_doc.id}/complete", headers=_auth("tok-alice"))
     assert comp_enc.json()["drm_status"] == "drm_rejected"
     assert comp_enc.json()["status"] == "failed"
+    assert ext_client.get(f"/documents/{enc_doc.id}/download", headers=_auth("tok-alice")).status_code == 404
     assert alice.id == enc_doc.user_id
 
 

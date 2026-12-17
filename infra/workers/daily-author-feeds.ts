@@ -4,7 +4,7 @@ import { canonicalizeUrl, isNonEssayDiscoverCandidate } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { isBlocklistedDomain } from "./extract";
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
-import { parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
+import { observeFeed, parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
 import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
@@ -280,7 +280,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
       author_id: feed.author_id, source_id: feed.source_id, feed_url: feed.feed_url, items,
       is_substack: snapshot.substack || undefined,
     });
-    if (resp.status === 409) return finish({ outcome: "inactive" });
+    if (resp.status === 409) return finish({ outcome: namespace ? "catalog_rejected" : "inactive" });
     if (!resp.ok) throw new Error("author_intake_http_" + resp.status);
     const ack = await resp.json<{ accepted: number; skipped: number }>();
     if (![ack?.accepted, ack?.skipped].every(n => Number.isSafeInteger(n) && n >= 0) ||
@@ -329,7 +329,9 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     return { outcome: "http_" + response.status };
   }
   const { text, clipped } = await readFeedEnvelope(response, { maxBytes: 2_000_000 });
-  const doc = parseAuthorFeed(text, feed.feed_url);
+  let rawEntries: number | undefined;
+  const observed = namespace ? observeFeed(text, feed.feed_url, 0, count => { rawEntries = count; }) : null;
+  const doc = namespace ? observed?.metadata : parseAuthorFeed(text, feed.feed_url);
   if (!doc) return { outcome: "invalid_feed" };
   if (!feed.is_substack && substackChannel(doc.generator, feed.feed_url)) {
     await rssOnlyOrigins(env.CONTENT_BUCKET, [feed.source_domain]);
@@ -339,12 +341,14 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   if (!canContinue()) return { outcome: "expired" };
   const { items, future } = arrivals(doc, feed, env);
   // A clipped prefix or a future-dated work must be revisited without a 304.
-  const validators: Validators = clipped || future ? {} : {
+  const incomplete = clipped || !!observed?.preview.next_page_url;
+  const validators: Validators = incomplete || future ? {} : {
     etag: response.headers.get("etag") || "", modified: response.headers.get("last-modified") || "",
   };
-  if (!items.length) return finish({ outcome: clipped ? "partial_feed" : "no_recent_items" }, validators);
+  if (!items.length) return finish({ outcome: incomplete ? "partial_feed" :
+    observed && rawEntries === 0 ? "verified_empty_feed" : "no_recent_items" }, validators);
   const snapshot: Snapshot = { day: job.day, chunks: await stage(env, job, items, namespace), total: items.length,
-    substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped, validators };
+    substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped: incomplete, validators };
   await persist({ pending: snapshot });
   return "continue";
 }
@@ -401,10 +405,10 @@ export async function currentManualAuthorRefs(env: DailyEnv): Promise<string[]> 
 export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
   attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>): Promise<Result | "continue"> {
   if (!canContinue()) return { outcome: "expired" };
-  if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };
+  if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "not_attempted" };
   const { entries } = await currentAuthorDirectory(env);
   const feed = entries.find(row => digestOf(row) === digest);
-  if (!feed || !eligible(feed, env)) return { outcome: "inactive" };
+  if (!feed || !eligible(feed, env)) return { outcome: "not_attempted" };
   const current = await env.CONTENT_BUCKET.get(namespace + "author-checkpoint/" + digest);
   return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue, beforeOrigin);
 }

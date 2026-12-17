@@ -6,8 +6,8 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_als", "fetch_redirect_error"],
   "vars": {
-    "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
-    "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
+    "CLERK_ISSUER": "https://clerk.getreaderpod.app",
+    "CLERK_JWKS_URL": "https://clerk.getreaderpod.app/.well-known/jwks.json",
     "CLOUDFLARE_R2_BUCKET": "readerpod-content",
     "CLOUDFLARE_R2_ENDPOINT": "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com",
     "CF_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
@@ -23,12 +23,14 @@
     "FIRECRAWL_RECOVERY_ALIASES": "default,70,90,Decal,Fenn",
     "DISCOVER_AUTOMATIC_READING": "true",
     "DISCOVER_DAILY_AUTHOR_RSS": "true",
+    "DISCOVER_MANUAL_COLLECTION_ENABLED": "true",
     "FIRECRAWL_DAILY_ENABLED": "true",
     "FIRECRAWL_RECOVERY_DAILY_CAP": "100",
     "FIRECRAWL_RECOVERY_HISTORY_CAP": "20",
     "FIRECRAWL_RECOVERY_30D_CAP": "1500",
     "AUTHOR_QUEUE_FIRECRAWL_ENABLED": "false",
     "PUBLISHER_BRAND_FIRECRAWL_ENABLED": "false",
+    "READERPOD_NEWSLETTER_DOMAIN": "mail.getreaderpod.app",
     "RSSHUB_BASE_URL": ""
   },
   "containers": [

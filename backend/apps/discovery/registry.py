@@ -57,6 +57,102 @@ CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_a
 _BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
 _TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s"})
+_IDENTITY_TRACKING_PARAMS = frozenset(
+    {"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"}
+)
+# Multi-tenant UGC/social/hosting apex hosts whose bare domains belong to platforms,
+# never to an individual human writer (platform boundaries, not editorial publisher lists).
+_SHARED_HOSTING_APEX_HOSTS = frozenset(
+    {
+        "beehiiv.com",
+        "blogspot.com",
+        "bsky.app",
+        "facebook.com",
+        "ghost.io",
+        "github.com",
+        "github.io",
+        "instagram.com",
+        "linkedin.com",
+        "medium.com",
+        "mirror.xyz",
+        "mp.weixin.qq.com",
+        "notion.site",
+        "open.spotify.com",
+        "paragraph.xyz",
+        "podcasts.apple.com",
+        "reddit.com",
+        "substack.com",
+        "threads.net",
+        "tiktok.com",
+        "twitter.com",
+        "wikidata.org",
+        "wikipedia.org",
+        "wordpress.com",
+        "x.com",
+        "youtu.be",
+        "youtube.com",
+        "zhihu.com",
+    }
+)
+_RESERVED_X_HANDLES = frozenset(
+    {
+        "explore",
+        "hashtag",
+        "home",
+        "i",
+        "intent",
+        "login",
+        "messages",
+        "notifications",
+        "privacy",
+        "search",
+        "settings",
+        "share",
+        "signup",
+        "tos",
+        "widgets",
+    }
+)
+_RESERVED_GITHUB_PATHS = frozenset(
+    {
+        "about",
+        "account",
+        "apps",
+        "collections",
+        "contact",
+        "customer-stories",
+        "enterprise",
+        "events",
+        "explore",
+        "features",
+        "issues",
+        "login",
+        "marketplace",
+        "new",
+        "notifications",
+        "orgs",
+        "organizations",
+        "pricing",
+        "pulls",
+        "search",
+        "security",
+        "settings",
+        "signup",
+        "site",
+        "sponsors",
+        "team",
+        "topics",
+        "trending",
+    }
+)
+
+
+def is_shared_hosting_apex_host(domain: str | None) -> bool:
+    """Return True when `domain` is a multi-tenant platform/hosting apex host."""
+    norm = normalize_domain(domain)
+    if not norm:
+        return False
+    return norm in _SHARED_HOSTING_APEX_HOSTS or norm.endswith(".wikipedia.org")
 
 
 def normalize_author_name(name: str) -> str:
@@ -65,11 +161,19 @@ def normalize_author_name(name: str) -> str:
     return _WHITESPACE_RE.sub(" ", normalized)
 
 
+_PLAIN_ASCII_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
 def normalize_domain(domain_or_url: str | None) -> str:
     """Extract and normalize a lowercase host without scheme, port, path, or leading www."""
     raw = (domain_or_url or "").strip()
     if not raw:
         return ""
+    if _PLAIN_ASCII_HOST_RE.fullmatch(raw):
+        host = raw.lower().rstrip(".")
+        if host.startswith("www."):
+            host = host[4:]
+        return host
     candidate = raw if "://" in raw else f"https://{raw}"
     try:
         parsed = urlsplit(candidate)
@@ -81,9 +185,8 @@ def normalize_domain(domain_or_url: str | None) -> str:
     return host
 
 
-def is_valid_publisher_domain(domain: str | None) -> bool:
-    """Validate that a publisher domain normalizes to a syntactically valid public hostname."""
-    norm = normalize_domain(domain)
+def is_valid_normalized_publisher_domain(norm: str) -> bool:
+    """Validate an already-normalized lowercase bare hostname."""
     if not norm or len(norm) > 253 or "." not in norm:
         return False
     labels = norm.split(".")
@@ -92,6 +195,11 @@ def is_valid_publisher_domain(domain: str | None) -> bool:
     if not all(_DOMAIN_LABEL_RE.match(label) for label in labels):
         return False
     return bool(_DOMAIN_TLD_RE.match(labels[-1]))
+
+
+def is_valid_publisher_domain(domain: str | None) -> bool:
+    """Validate that a publisher domain normalizes to a syntactically valid public hostname."""
+    return is_valid_normalized_publisher_domain(normalize_domain(domain))
 
 
 def normalize_brand_color_hex(value: str | None) -> str:
@@ -407,12 +515,16 @@ def is_domain_multi_author(domain: str | None) -> bool:
     """Signal-driven check for whether a domain hosts multiple independent writers.
 
     NEVER relies on hardcoded newspaper/publication lists (AGENTS.md D9):
-      1. PublisherProfile.is_multi_author flag set by editorial/web signals.
-      2. Cardinality signal: >= 2 distinct AuthorProfile or AuthorIdentity authors on this domain.
+      1. Multi-tenant UGC/hosting apex hosts (platform boundaries, e.g. medium.com, substack.com, x.com).
+      2. PublisherProfile.is_multi_author flag set by editorial/web signals.
+      3. Cardinality signal: >= 2 distinct AuthorProfile or AuthorIdentity authors on this domain.
     """
     norm_domain = normalize_domain(domain)
     if not norm_domain:
         return False
+
+    if is_shared_hosting_apex_host(norm_domain):
+        return True
 
     pub = PublisherProfile.objects.filter(domain=norm_domain).only("is_multi_author").first()
     if pub is not None and pub.is_multi_author:
@@ -507,16 +619,204 @@ class AuthorResolutionResult:
     conflicting_author_ids: tuple[UUID, ...] = ()
 
 
-def _find_by_same_as_urls(normalized_same_as: list[str]) -> AuthorProfile | None:
+def _fold_author_name_tokens(name: str) -> list[str]:
+    folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFC", name or "").lower())
+    stripped = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
+    cleaned = re.sub(r"[^\w]+", " ", stripped, flags=re.UNICODE).replace("_", " ").strip()
+    return [tok for tok in cleaned.split() if tok]
+
+
+def _author_names_compatible(name_a: str, name_b: str) -> bool:
+    """True when two human author names are equivalent or compatible variants (parity with Edge)."""
+    norm_a = normalize_author_name(name_a)
+    norm_b = normalize_author_name(name_b)
+    if not norm_a or not norm_b:
+        return True
+    if norm_a == norm_b:
+        return True
+    tokens_a = _fold_author_name_tokens(name_a)
+    tokens_b = _fold_author_name_tokens(name_b)
+    if not tokens_a or not tokens_b:
+        return True
+    if sorted(tokens_a) == sorted(tokens_b):
+        return True
+
+    def _is_multiset_subset(small: list[str], large: list[str]) -> bool:
+        remaining = list(large)
+        for token in small:
+            if token not in remaining:
+                return False
+            remaining.remove(token)
+        return True
+
+    if _is_multiset_subset(tokens_a, tokens_b) or _is_multiset_subset(tokens_b, tokens_a):
+        return True
+    if len(tokens_a) == len(tokens_b) and len(tokens_a) >= 2:
+        rem_b = list(tokens_b)
+        unmatched_a: list[str] = []
+        for token in tokens_a:
+            if token in rem_b:
+                rem_b.remove(token)
+            else:
+                unmatched_a.append(token)
+        if len(unmatched_a) == 1 and len(rem_b) == 1:
+            shorter, longer = sorted((unmatched_a[0], rem_b[0]), key=len)
+            if len(shorter) >= 3 and longer.startswith(shorter):
+                return True
+    compact_a = "".join(tokens_a)
+    compact_b = "".join(tokens_b)
+    return len(compact_a) >= 4 and compact_a == compact_b
+
+
+def _canonical_same_as_match_key(url: str | None) -> str:
+    """Canonical matching key unifying http/https, twitter/x, Wikidata QID case, and tracking params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower().rstrip(".")
+    for prefix in ("www.", "mobile."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+    if host == "twitter.com":
+        host = "x.com"
+    path = parsed.path.rstrip("/")
+    if host == "x.com":
+        path = path.lower()
+    elif host == "wikidata.org":
+        qid_match = re.fullmatch(r"/wiki/(Q[1-9]\d*)", path, re.IGNORECASE)
+        if qid_match:
+            path = f"/wiki/{qid_match.group(1).upper()}"
+    elif host == "bsky.app":
+        bsky_match = re.fullmatch(r"/profile/([A-Za-z0-9._:-]+)", path)
+        if bsky_match:
+            path = f"/profile/{bsky_match.group(1).lower()}"
+    elif host == "github.com":
+        gh_match = re.fullmatch(r"/([A-Za-z0-9][A-Za-z0-9-]{0,38})", path)
+        if gh_match:
+            path = f"/{gh_match.group(1).lower()}"
+    elif re.fullmatch(r"/@[A-Za-z0-9_.-]+", path):
+        path = path.lower()
+    filtered_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_") and k.lower() not in _IDENTITY_TRACKING_PARAMS
+    ]
+    filtered_params.sort(key=lambda pair: (pair[0].lower(), pair[1]))
+    query = urlencode(filtered_params)
+    return urlunsplit(("https", host, path, query, ""))
+
+
+def _wikidata_qid_from_url(url: str) -> str:
+    match_key = _canonical_same_as_match_key(url)
+    if not match_key:
+        return ""
+    parsed = urlsplit(match_key)
+    if parsed.hostname != "wikidata.org":
+        return ""
+    match = re.fullmatch(r"/wiki/(Q[1-9]\d*)", parsed.path)
+    return match.group(1) if match else ""
+
+
+def _substack_user_id_from_url(url: str) -> str:
+    match_key = _canonical_same_as_match_key(url)
+    if not match_key:
+        return ""
+    parsed = urlsplit(match_key)
+    if parsed.hostname != "substack.com":
+        return ""
+    match = re.fullmatch(r"/profile/(\d{1,20})", parsed.path)
+    return match.group(1) if match else ""
+
+
+def _strong_identity_conflict(urls_a: Iterable[str], urls_b: Iterable[str]) -> bool:
+    """True when two identity URL sets carry disjoint immutable person IDs (Wikidata QID or Substack UID)."""
+    qids_a = {qid for u in urls_a if (qid := _wikidata_qid_from_url(u))}
+    qids_b = {qid for u in urls_b if (qid := _wikidata_qid_from_url(u))}
+    if qids_a and qids_b and qids_a.isdisjoint(qids_b):
+        return True
+    uids_a = {uid for u in urls_a if (uid := _substack_user_id_from_url(u))}
+    uids_b = {uid for u in urls_b if (uid := _substack_user_id_from_url(u))}
+    return bool(uids_a and uids_b and uids_a.isdisjoint(uids_b))
+
+
+def _is_strong_same_as_url(url: str, *, excluded_domains: set[str] | None = None) -> bool:
+    """True when `url` is a person-scoped cross-site identity anchor (never a shared platform or publisher root)."""
+    match_key = _canonical_same_as_match_key(url)
+    if not match_key:
+        return False
+    parsed = urlsplit(match_key)
+    host = (parsed.hostname or "").lower()
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if _wikidata_qid_from_url(match_key) or _substack_user_id_from_url(match_key):
+        return True
+    if host.endswith(".wikipedia.org") and len(segments) == 2 and segments[0] == "wiki":
+        title = segments[1]
+        if not re.match(r"^(?:special|category|help|wikipedia|file|template|portal|talk):", title, re.IGNORECASE) and title.lower() != "main_page":
+            return True
+    if host == "x.com" and len(segments) == 1:
+        handle = segments[0].lstrip("@").lower()
+        return bool(re.fullmatch(r"[a-z0-9_]{1,15}", handle)) and handle not in _RESERVED_X_HANDLES
+    if host == "bsky.app" and len(segments) == 2 and segments[0] == "profile":
+        return bool(re.fullmatch(r"[a-z0-9._:-]{3,253}", segments[1].lower()))
+    if host == "github.com" and len(segments) == 1:
+        username = segments[0].lower()
+        return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}", username)) and username not in _RESERVED_GITHUB_PATHS
+    if host == "linkedin.com" and len(segments) == 2 and segments[0].lower() == "in":
+        return bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,100}", segments[1].lower()))
+    if len(segments) == 1 and segments[0].startswith("@") and len(segments[0]) >= 3 and not parsed.query:
+        return True
+    if not segments and not parsed.query:
+        if excluded_domains and host in excluded_domains:
+            return False
+        if is_shared_hosting_apex_host(host):
+            return False
+        return not is_domain_multi_author(host)
+    return False
+
+
+def _strong_same_as_key_set(urls: Iterable[str], *, excluded_domains: set[str] | None = None) -> set[str]:
+    return {
+        key
+        for raw in urls or ()
+        if raw
+        and (key := _canonical_same_as_match_key(raw))
+        and _is_strong_same_as_url(key, excluded_domains=excluded_domains)
+    }
+
+
+def _find_by_same_as_urls(
+    normalized_same_as: list[str],
+    *,
+    author_name: str = "",
+    excluded_domains: set[str] | None = None,
+) -> AuthorProfile | None:
     if not normalized_same_as:
         return None
-    target_set = set(normalized_same_as)
+    target_strong = _strong_same_as_key_set(normalized_same_as, excluded_domains=excluded_domains)
+    if not target_strong:
+        return None
+    matches: list[AuthorProfile] = []
     # Portable across PostgreSQL and SQLite test backends
     for candidate in AuthorProfile.objects.exclude(same_as_urls=[]).order_by("created_at"):
-        existing_set = {normalize_identity_url(u) for u in (candidate.same_as_urls or []) if u}
-        if target_set & existing_set:
-            return candidate
-    return None
+        if author_name and not _author_names_compatible(author_name, candidate.display_name):
+            continue
+        candidate_urls = [u for u in (candidate.same_as_urls or []) if u]
+        if _strong_identity_conflict(normalized_same_as, candidate_urls):
+            continue
+        existing_strong = _strong_same_as_key_set(candidate_urls, excluded_domains=excluded_domains)
+        if target_strong & existing_strong:
+            matches.append(candidate)
+            if len(matches) > 1:
+                # Ambiguous strong-URL hit across multiple live profiles -> fail closed.
+                return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _find_by_author_identity(
@@ -556,45 +856,44 @@ def _find_by_author_identity(
     return None
 
 
-def _identity_overlap_with_winner(candidate: AuthorProfile, winner_same_as: set[str]) -> bool:
+def _identity_overlap_with_winner(
+    candidate: AuthorProfile,
+    winner_same_as_raw: list[str],
+    winner_strong_keys: set[str],
+) -> bool:
     """True when the candidate carries first-party identity URLs the winner claims as its own.
 
-    A bare same-name match is never enough: namesakes must stay separate. Only exact
-    identity-URL evidence counts — same_as intersection, the candidate's profile/personal
-    URL appearing in the winner's same_as, or the candidate's feed base URL (first-party
-    byline evidence) appearing there.
+    A bare same-name match is never enough: namesakes must stay separate. Conflicting strong
+    identifiers (disjoint Wikidata QIDs or Substack UIDs) always veto merging. Only strong
+    person-scoped identity-URL evidence counts — never bare shared-hosting or multi-author roots.
     """
-    candidate_same_as = {
-        normalize_identity_url(u) for u in (candidate.same_as_urls or []) if u
-    }
-    if winner_same_as & candidate_same_as:
+    candidate_same_as_raw = [u for u in (candidate.same_as_urls or []) if u]
+    if _strong_identity_conflict(winner_same_as_raw, candidate_same_as_raw):
+        return False
+    candidate_strong = _strong_same_as_key_set(candidate_same_as_raw)
+    if winner_strong_keys & candidate_strong:
         return True
     candidate_urls: list[str] = []
-    personal = normalize_identity_url(candidate.personal_website)
-    if personal:
+    personal = _canonical_same_as_match_key(candidate.personal_website)
+    if personal and _is_strong_same_as_url(personal):
         candidate_urls.append(personal)
     feed = (candidate.feed_url or "").strip()
     if feed:
-        normalized_feed = normalize_identity_url(feed)
-        if normalized_feed:
+        normalized_feed = _canonical_same_as_match_key(feed)
+        if normalized_feed and _is_strong_same_as_url(normalized_feed):
             candidate_urls.append(normalized_feed)
         base = re.sub(r"/(feed|rss|atom|feed\.xml|rss\.xml|index\.xml)/?$", "", normalized_feed)
-        if base and base != normalized_feed:
-            base_host = normalize_domain(base)
-            # A whole-site feed base is only person-scoped identity evidence when the host
-            # is not a multi-author publication; otherwise two namesakes on that publication
-            # could be merged merely because one claims the site in same_as.
-            if not base_host or not is_domain_multi_author(base_host):
-                candidate_urls.append(base)
-    if any(url in winner_same_as for url in candidate_urls):
+        if base and base != normalized_feed and _is_strong_same_as_url(base):
+            candidate_urls.append(base)
+    if any(url in winner_strong_keys for url in candidate_urls):
         return True
     # Only an empty seed on a single-writer site can be identified by the site
     # itself. A profile path or query on that host says nothing about a namesake.
     domain = normalize_domain(candidate.primary_domain)
-    if not domain or candidate_same_as or personal or feed or candidate.social_handles:
+    if not domain or candidate_same_as_raw or personal or feed or candidate.social_handles:
         return False
     return (
-        bool(winner_same_as & {f"https://{domain}", f"http://{domain}"})
+        f"https://{domain}" in winner_strong_keys
         and not candidate.identities.exists()
         and not is_domain_multi_author(domain)
     )
@@ -613,10 +912,9 @@ def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
     """
     if not winner.pk:
         return []
-    winner_same_as = {
-        normalize_identity_url(u) for u in (winner.same_as_urls or []) if u
-    }
-    if not winner_same_as:
+    winner_same_as_raw = [u for u in (winner.same_as_urls or []) if u]
+    winner_strong_keys = _strong_same_as_key_set(winner_same_as_raw)
+    if not winner_strong_keys:
         return []
     merged_ids: list[UUID] = []
     duplicates = (
@@ -625,7 +923,7 @@ def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
         .order_by("created_at")
     )
     for candidate in duplicates:
-        if not _identity_overlap_with_winner(candidate, winner_same_as):
+        if not _identity_overlap_with_winner(candidate, winner_same_as_raw, winner_strong_keys):
             continue
         for identity in AuthorIdentity.objects.filter(author=candidate):
             clash = (
@@ -703,11 +1001,10 @@ def lookup_author_profile(
     if identity_match is not None:
         return identity_match
 
-    # (c) same_as_urls overlap
-    same_as_match = _find_by_same_as_urls(norm_same_as)
+    # (c) Strong same_as_urls overlap (with name compatibility & conflict checks)
+    same_as_match = _find_by_same_as_urls(norm_same_as, author_name=author_name)
     if same_as_match is not None:
-        if not norm_name or same_as_match.normalized_name == norm_name:
-            return same_as_match
+        return same_as_match
 
     # (d) Exact (normalized_name, primary_domain) or AuthorIdentity(domain, normalized_name)
     if norm_name and norm_domain:
@@ -1319,12 +1616,20 @@ def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
 
 def substack_identity_domains(identities: Iterable[tuple[str, str]]) -> set[str]:
     """Source and native feed hosts can differ for custom publications."""
-    domains = set()
+    domains: set[str] = set()
     for domain, feed in identities:
-        domains.add(normalize_domain(domain))
-        if normalize_domain(feed) and urlsplit(feed).path.rstrip("/") == "/feed":
-            domains.add(normalize_domain(feed))
-    domains.discard("")
+        norm = normalize_domain(domain)
+        if norm:
+            domains.add(norm)
+        if feed and "/feed" in feed:
+            try:
+                parsed = urlsplit(feed)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.path.rstrip("/") == "/feed":
+                feed_domain = normalize_domain(feed)
+                if feed_domain:
+                    domains.add(feed_domain)
     return domains
 
 
@@ -1549,9 +1854,36 @@ def upsert_author_articles(
     return persisted
 
 
+def _candidate_conflicts_with_incoming(
+    *,
+    candidate: AuthorProfile,
+    norm_domain: str,
+    personal_website: str,
+    profile_slug: str,
+    norm_same_as: list[str],
+) -> bool:
+    """True when incoming evidence actively contradicts `candidate` (never merge)."""
+    if _strong_identity_conflict(norm_same_as, candidate.same_as_urls or []):
+        return True
+    incoming_personal = _canonical_same_as_match_key(personal_website)
+    existing_personal = _canonical_same_as_match_key(candidate.personal_website)
+    if incoming_personal and existing_personal and incoming_personal != existing_personal:
+        return True
+    incoming_slug = normalize_profile_slug(profile_slug)
+    if incoming_slug and norm_domain:
+        existing_slugs = set(
+            AuthorIdentity.objects.filter(author=candidate, domain=norm_domain)
+            .exclude(profile_slug="")
+            .values_list("profile_slug", flat=True)
+        )
+        if existing_slugs and incoming_slug not in existing_slugs:
+            return True
+    return False
+
+
 def _multi_author_merge_allowed(
     *,
-    candidate: "AuthorProfile",
+    candidate: AuthorProfile,
     norm_domain: str,
     personal_website: str,
     profile_slug: str,
@@ -1561,19 +1893,25 @@ def _multi_author_merge_allowed(
 
     Same name + same multi-author host is never proof of same person. Merging is
     allowed only with person-level verifiable evidence: a matching stable identity
-    (profile slug on this domain), an overlapping verified cross-platform link —
-    and never when the two sides carry conflicting personal pages.
+    (profile slug on this domain) or an overlapping strong cross-platform link —
+    and never when the two sides carry conflicting personal pages or strong IDs.
     """
-    incoming_personal = normalize_identity_url(personal_website)
-    existing_personal = normalize_identity_url(candidate.personal_website)
-    if incoming_personal and existing_personal and incoming_personal != existing_personal:
+    if _candidate_conflicts_with_incoming(
+        candidate=candidate,
+        norm_domain=norm_domain,
+        personal_website=personal_website,
+        profile_slug=profile_slug,
+        norm_same_as=norm_same_as,
+    ):
         return False
     incoming_slug = normalize_profile_slug(profile_slug)
     if incoming_slug and AuthorIdentity.objects.filter(
         author=candidate, domain=norm_domain, profile_slug=incoming_slug
     ).exists():
         return True
-    return bool(norm_same_as and set(norm_same_as) & set(candidate.same_as_urls or []))
+    incoming_strong = _strong_same_as_key_set(norm_same_as)
+    existing_strong = _strong_same_as_key_set(candidate.same_as_urls or [])
+    return bool(incoming_strong and (incoming_strong & existing_strong))
 
 
 @transaction.atomic
@@ -1610,13 +1948,13 @@ def resolve_or_upsert_author(
     Resolution priority:
       1. ``author_id`` UUID (exact canonical ID)
       2. ``AuthorIdentity`` (domain + profile_url_hash / profile_slug)
-      3. ``same_as_urls`` overlap (cross-domain verified identity link)
-      4. ``(normalized_name, primary_domain)`` match (or AuthorIdentity on domain + normalized_name)
-      5. ``normalized_name`` fallback (only when unambiguous and not conflicting)
+      3. Strong ``same_as_urls`` overlap (cross-domain verified identity link, compatible names)
+      4. ``(normalized_name, primary_domain)`` match (gated by multi-author & conflict checks)
+      5. ``normalized_name`` fallback (only when unambiguous and non-conflicting)
 
-    If two distinct non-empty domains share the same ``normalized_name`` without
-    overlapping ``same_as_urls``, a separate ``AuthorProfile`` is created and
-    ``identity_conflict`` is flagged on both records and in the returned result.
+    If two distinct non-empty domains (or conflicting same-domain profiles) share the same
+    ``normalized_name`` without overlapping strong ``same_as_urls``, a separate ``AuthorProfile``
+    is created and ``identity_conflict`` is flagged on both records and in the returned result.
     """
     clean_display_name = (display_name or "").strip()
     if not clean_display_name:
@@ -1670,6 +2008,39 @@ def resolve_or_upsert_author(
         elif norm_domain:
             _sync_publisher_multi_author_signal(norm_domain)
 
+    def _create_author_profile(*, identity_conflict: bool) -> AuthorProfile:
+        create_kwargs: dict[str, Any] = {
+            "display_name": clean_display_name,
+            "normalized_name": norm_name,
+            "bio": update_kwargs["bio"],
+            "personal_website": update_kwargs["personal_website"],
+            "primary_domain": norm_domain,
+            "same_as_urls": norm_same_as,
+            "social_handles": clean_handles,
+            "avatar_source_url": update_kwargs["avatar_source_url"],
+            "avatar_r2_key": update_kwargs["avatar_r2_key"],
+            "avatar_source": update_kwargs["avatar_source"],
+            "avatar_license": update_kwargs["avatar_license"],
+            "avatar_attribution": update_kwargs["avatar_attribution"],
+            "avatar_cache_allowed": bool(avatar_cache_allowed)
+            if avatar_cache_allowed is not None
+            else False,
+            "feed_url": update_kwargs["feed_url"],
+            "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
+            "enrichment_status": update_kwargs["enrichment_status"] or "pending",
+            "last_enriched_at": last_enriched_at,
+            "article_count": max(0, article_count) if article_count is not None else 0,
+            "fetched_page_urls": init_fetched_urls,
+            "next_archive_urls": init_next_urls,
+            "identity_conflict": identity_conflict,
+            "verified_at": verified_at,
+        }
+        if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
+            create_kwargs["id"] = parsed_author_id
+        created = AuthorProfile.objects.create(**create_kwargs)
+        _maybe_attach_identity(created)
+        return created
+
     # 1. Exact canonical author_id UUID match
     if parsed_author_id is not None:
         by_id = AuthorProfile.objects.filter(id=parsed_author_id).first()
@@ -1700,13 +2071,10 @@ def resolve_or_upsert_author(
             identity_conflict=updated.identity_conflict,
         )
 
-    # 3. Strongest cross-domain signal: overlapping same_as_urls.
-    # Do not treat an incoming claimed alias as proof that it points at another
-    # same-named profile's canonical domain; unverified publisher metadata could
-    # otherwise overwrite that profile. Curated seed migration aliases are handled
-    # only inside the trusted seeder path.
-    same_as_match = _find_by_same_as_urls(norm_same_as)
-    if same_as_match is not None and same_as_match.normalized_name == norm_name:
+    # 3. Strongest cross-domain signal: overlapping strong same_as_urls (compatible names, zero strong conflict).
+    # Do not treat an incoming unilateral alias as proof against a profile with no matching same_as_urls.
+    same_as_match = _find_by_same_as_urls(norm_same_as, author_name=clean_display_name)
+    if same_as_match is not None:
         updated = _apply_author_updates(same_as_match, **update_kwargs)
         _maybe_attach_identity(updated)
         other_ids = tuple(
@@ -1729,18 +2097,26 @@ def resolve_or_upsert_author(
     # 4. Match by primary_domain (+ normalized_name) or existing AuthorIdentity on norm_domain
     if norm_domain:
         multi_author_host = is_domain_multi_author(norm_domain)
-        rejected_same_domain: list[Any] = []
+        rejected_same_domain: list[AuthorProfile] = []
         for candidate in same_name_qs:
             if candidate.primary_domain == norm_domain:
-                if multi_author_host and not _multi_author_merge_allowed(
+                has_conflict = _candidate_conflicts_with_incoming(
                     candidate=candidate,
                     norm_domain=norm_domain,
                     personal_website=personal_website,
                     profile_slug=profile_slug,
                     norm_same_as=norm_same_as,
+                )
+                if has_conflict or (
+                    multi_author_host
+                    and not _multi_author_merge_allowed(
+                        candidate=candidate,
+                        norm_domain=norm_domain,
+                        personal_website=personal_website,
+                        profile_slug=profile_slug,
+                        norm_same_as=norm_same_as,
+                    )
                 ):
-                    # No person-level evidence (or active conflict): do not merge —
-                    # fall through to the conflict-aware creation path below.
                     rejected_same_domain.append(candidate)
                     continue
                 updated = _apply_author_updates(candidate, **update_kwargs)
@@ -1767,8 +2143,18 @@ def resolve_or_upsert_author(
             .first()
         )
         # Exact URL/slug matches were handled in step 2. A domain-only
-        # identity must not bypass the shared-host gate above.
-        if via_domain_identity is not None and not multi_author_host:
+        # identity must not bypass the shared-host or strong-conflict gate above.
+        if (
+            via_domain_identity is not None
+            and not multi_author_host
+            and not _candidate_conflicts_with_incoming(
+                candidate=via_domain_identity.author,
+                norm_domain=norm_domain,
+                personal_website=personal_website,
+                profile_slug=profile_slug,
+                norm_same_as=norm_same_as,
+            )
+        ):
             updated = _apply_author_updates(via_domain_identity.author, **update_kwargs)
             _maybe_attach_identity(updated)
             return AuthorResolutionResult(
@@ -1779,8 +2165,7 @@ def resolve_or_upsert_author(
             )
 
         # Check for identity conflict: same normalized_name on a different non-empty domain,
-        # plus same-domain candidates rejected by the multi-author person-level gate —
-        # a namesake on the same host IS a conflict pair that must stay two people.
+        # plus same-domain candidates rejected by the multi-author or strong-conflict gate.
         conflicting = [
             candidate
             for candidate in same_name_qs
@@ -1792,36 +2177,7 @@ def resolve_or_upsert_author(
         if conflicting:
             conflicting_ids = tuple(c.id for c in conflicting)
             AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
-            create_kwargs: dict[str, Any] = {
-                "display_name": clean_display_name,
-                "normalized_name": norm_name,
-                "bio": update_kwargs["bio"],
-                "personal_website": update_kwargs["personal_website"],
-                "primary_domain": norm_domain,
-                "same_as_urls": norm_same_as,
-                "social_handles": clean_handles,
-                "avatar_source_url": update_kwargs["avatar_source_url"],
-                "avatar_r2_key": update_kwargs["avatar_r2_key"],
-                "avatar_source": update_kwargs["avatar_source"],
-                "avatar_license": update_kwargs["avatar_license"],
-                "avatar_attribution": update_kwargs["avatar_attribution"],
-                "avatar_cache_allowed": bool(avatar_cache_allowed)
-                if avatar_cache_allowed is not None
-                else False,
-                "feed_url": update_kwargs["feed_url"],
-                "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
-                "enrichment_status": update_kwargs["enrichment_status"] or "pending",
-                "last_enriched_at": last_enriched_at,
-                "article_count": max(0, article_count) if article_count is not None else 0,
-                "fetched_page_urls": init_fetched_urls,
-                "next_archive_urls": init_next_urls,
-                "identity_conflict": True,
-                "verified_at": verified_at,
-            }
-            if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
-                create_kwargs["id"] = parsed_author_id
-            created_author = AuthorProfile.objects.create(**create_kwargs)
-            _maybe_attach_identity(created_author)
+            created_author = _create_author_profile(identity_conflict=True)
             return AuthorResolutionResult(
                 author=created_author,
                 created=True,
@@ -1830,35 +2186,65 @@ def resolve_or_upsert_author(
                 conflicting_author_ids=conflicting_ids,
             )
 
-    # 5. Fallback to normalized_name when unambiguous — but never into a candidate the
-    # multi-author person-level gate rejects: that merge is exactly the namesake mistake.
-    name_fallback_blocked = bool(
-        norm_domain
-        and len(same_name_qs) == 1
-        and same_name_qs[0].primary_domain == norm_domain
-        and is_domain_multi_author(norm_domain)
-        and not _multi_author_merge_allowed(
-            candidate=same_name_qs[0],
+    # 5. Fallback to normalized_name when unambiguous — never into a conflicting or gated candidate.
+    if len(same_name_qs) == 1:
+        sole_candidate = same_name_qs[0]
+        has_conflict = _candidate_conflicts_with_incoming(
+            candidate=sole_candidate,
             norm_domain=norm_domain,
             personal_website=personal_website,
             profile_slug=profile_slug,
             norm_same_as=norm_same_as,
         )
-    )
-    if len(same_name_qs) == 1 and not name_fallback_blocked:
-        updated = _apply_author_updates(same_name_qs[0], **update_kwargs)
-        _maybe_attach_identity(updated)
+        name_fallback_blocked = has_conflict or bool(
+            norm_domain
+            and sole_candidate.primary_domain == norm_domain
+            and is_domain_multi_author(norm_domain)
+            and not _multi_author_merge_allowed(
+                candidate=sole_candidate,
+                norm_domain=norm_domain,
+                personal_website=personal_website,
+                profile_slug=profile_slug,
+                norm_same_as=norm_same_as,
+            )
+        )
+        if not name_fallback_blocked:
+            updated = _apply_author_updates(sole_candidate, **update_kwargs)
+            _maybe_attach_identity(updated)
+            return AuthorResolutionResult(
+                author=updated,
+                created=False,
+                matched_by="normalized_name",
+                identity_conflict=updated.identity_conflict,
+            )
+        AuthorProfile.objects.filter(id=sole_candidate.id).update(identity_conflict=True)
+        created_author = _create_author_profile(identity_conflict=True)
         return AuthorResolutionResult(
-            author=updated,
-            created=False,
-            matched_by="normalized_name",
-            identity_conflict=updated.identity_conflict,
+            author=created_author,
+            created=True,
+            matched_by="created_conflict",
+            identity_conflict=True,
+            conflicting_author_ids=(sole_candidate.id,),
         )
 
     if len(same_name_qs) > 1:
         conflicting_ids = tuple(c.id for c in same_name_qs)
         AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
-        blank_domain_match = next((c for c in same_name_qs if not c.primary_domain), None)
+        blank_domain_match = next(
+            (
+                c
+                for c in same_name_qs
+                if not c.primary_domain
+                and not _candidate_conflicts_with_incoming(
+                    candidate=c,
+                    norm_domain=norm_domain,
+                    personal_website=personal_website,
+                    profile_slug=profile_slug,
+                    norm_same_as=norm_same_as,
+                )
+            ),
+            None,
+        )
         if blank_domain_match is not None:
             updated = _apply_author_updates(
                 blank_domain_match, mark_conflict=True, **update_kwargs
@@ -1871,36 +2257,7 @@ def resolve_or_upsert_author(
                 identity_conflict=True,
                 conflicting_author_ids=tuple(c.id for c in same_name_qs if c.id != updated.id),
             )
-        create_kwargs = {
-            "display_name": clean_display_name,
-            "normalized_name": norm_name,
-            "bio": update_kwargs["bio"],
-            "personal_website": update_kwargs["personal_website"],
-            "primary_domain": norm_domain,
-            "same_as_urls": norm_same_as,
-            "social_handles": clean_handles,
-            "avatar_source_url": update_kwargs["avatar_source_url"],
-            "avatar_r2_key": update_kwargs["avatar_r2_key"],
-            "avatar_source": update_kwargs["avatar_source"],
-            "avatar_license": update_kwargs["avatar_license"],
-            "avatar_attribution": update_kwargs["avatar_attribution"],
-            "avatar_cache_allowed": bool(avatar_cache_allowed)
-            if avatar_cache_allowed is not None
-            else False,
-            "feed_url": update_kwargs["feed_url"],
-            "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
-            "enrichment_status": update_kwargs["enrichment_status"] or "pending",
-            "last_enriched_at": last_enriched_at,
-            "article_count": max(0, article_count) if article_count is not None else 0,
-            "fetched_page_urls": init_fetched_urls,
-            "next_archive_urls": init_next_urls,
-            "identity_conflict": True,
-            "verified_at": verified_at,
-        }
-        if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
-            create_kwargs["id"] = parsed_author_id
-        created_author = AuthorProfile.objects.create(**create_kwargs)
-        _maybe_attach_identity(created_author)
+        created_author = _create_author_profile(identity_conflict=True)
         return AuthorResolutionResult(
             author=created_author,
             created=True,
@@ -1910,36 +2267,7 @@ def resolve_or_upsert_author(
         )
 
     # No existing profile found -> create fresh
-    create_kwargs = {
-        "display_name": clean_display_name,
-        "normalized_name": norm_name,
-        "bio": update_kwargs["bio"],
-        "personal_website": update_kwargs["personal_website"],
-        "primary_domain": norm_domain,
-        "same_as_urls": norm_same_as,
-        "social_handles": clean_handles,
-        "avatar_source_url": update_kwargs["avatar_source_url"],
-        "avatar_r2_key": update_kwargs["avatar_r2_key"],
-        "avatar_source": update_kwargs["avatar_source"],
-        "avatar_license": update_kwargs["avatar_license"],
-        "avatar_attribution": update_kwargs["avatar_attribution"],
-        "avatar_cache_allowed": bool(avatar_cache_allowed)
-        if avatar_cache_allowed is not None
-        else False,
-        "feed_url": update_kwargs["feed_url"],
-        "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
-        "enrichment_status": update_kwargs["enrichment_status"] or "pending",
-        "last_enriched_at": last_enriched_at,
-        "article_count": max(0, article_count) if article_count is not None else 0,
-        "fetched_page_urls": init_fetched_urls,
-        "next_archive_urls": init_next_urls,
-        "identity_conflict": False,
-        "verified_at": verified_at,
-    }
-    if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
-        create_kwargs["id"] = parsed_author_id
-    created_author = AuthorProfile.objects.create(**create_kwargs)
-    _maybe_attach_identity(created_author)
+    created_author = _create_author_profile(identity_conflict=False)
     return AuthorResolutionResult(
         author=created_author,
         created=True,
