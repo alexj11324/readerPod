@@ -4,8 +4,10 @@ Normal scheduled RSS/Atom collection does not use preview allocation as an
 inventory or publisher limit. Keep every complete canonical eligible entry
 returned by the bounded transport, and preserve historical entries for the
 same editorial policy. Keep the existing paid review budget as a work pace,
-with fresh and already-waiting work interleaved. Never publish unassessed
-metadata from this path.
+with fair-share fresh work and oldest-first already-waiting backlog (for both
+ordinary RSS/Atom and publication index sources) interleaved across runs so
+neither high-volume feeds nor rotated tails starve peers. Never publish
+unassessed metadata from this path.
 
 A conditional response is usable only for the exact source and committed raw
 catalog coverage. An eligible, explicitly paginated ordinary publisher RSS/Atom
@@ -31,10 +33,15 @@ redirect checks stay in force. Exact already resolved results can be reused
 without another HEAD for the same index observation.
 
 The existing daily reading work namespace keeps one active ordinary-capture
-checkpoint. Known input and a before-dispatch receipt survive uncertain
-acknowledgments. Reuse only a matching completed assessment. An ambiguous paid
-result remains item-scoped pending rather than silently billing that same
-evidence again, including across UTC rollover. Retain private work for a paused
-source without granting authority; do not restore work on a confirmed
-withdrawal. Compact only after the existing raw catalog, source state and
-catalog handoff contain the exact materialization.
+checkpoint. Confirmed review decisions are checkpointed incrementally in
+bounded chunks so a mid-batch interruption, crash, lost acknowledgment, or UTC
+rollover replays already-confirmed decisions without re-billing (even if the
+classifier is later disabled or kill-switched) and resumes from the exact next
+unconfirmed chunk. An interrupted unconfirmed chunk allows bounded automatic
+recovery (capped per checkpoint to prevent retry storms) rather than
+permanently deadlocking articles; any still-unassessed rows remain ordinary
+pending backlog for the next cycle. Retain private work for a paused source
+without granting authority; do not restore work on a confirmed withdrawal.
+Defer brand/author enrichment dispatches until conditional raw catalog and
+source-state writes succeed, and compact the checkpoint only after the raw
+catalog, source state and catalog handoff contain the exact materialization.
