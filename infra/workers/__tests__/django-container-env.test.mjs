@@ -111,6 +111,18 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     assert.equal(container.envVars.DJANGO_SECRET_KEY, "test-django-secret");
   });
 
+  it("DjangoBackendContainer forwards EMAIL_WORKER_SECRET and READERPOD_NEWSLETTER_DOMAIN when configured", () => {
+    const container = new DjangoBackendContainer(
+      {},
+      {
+        EMAIL_WORKER_SECRET: "synthetic-email-secret",
+        READERPOD_NEWSLETTER_DOMAIN: "mail.getreaderpod.app",
+      }
+    );
+    assert.equal(container.envVars.EMAIL_WORKER_SECRET, "synthetic-email-secret");
+    assert.equal(container.envVars.READERPOD_NEWSLETTER_DOMAIN, "mail.getreaderpod.app");
+  });
+
   it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
     const container = new DjangoBackendContainer(
       {},
