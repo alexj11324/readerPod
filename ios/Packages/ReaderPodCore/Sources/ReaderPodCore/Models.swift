@@ -8,6 +8,8 @@ public enum SourceType: String, Codable, CaseIterable, Sendable {
     case wechat
     case youtube
     case podcast
+    case pdf
+    case epub
 }
 
 public enum AccessState: String, Codable, CaseIterable, Sendable {
@@ -30,6 +32,7 @@ public enum SavedVia: String, Codable, CaseIterable, Sendable {
     case shareExtension = "share_extension"
     case authorizedWeb = "authorized_web"
     case rss
+    case fileImport = "file_import"
 }
 
 public enum XSaveMode: String, Codable, CaseIterable, Sendable {
