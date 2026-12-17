@@ -73,9 +73,17 @@ struct ReaderPodApp: App {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
         EditorialBrandMetadataCache.preloadFromDiskAsync()
-        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        let initialStore: ReaderPodAppStore
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
+        if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
+           screenIdx + 1 < launchArguments.count,
+           ["queue_first_save", "queue_saved_articles"].contains(launchArguments[screenIdx + 1]),
+           let database = try? ReaderPodDatabase.inMemory() {
+            initialStore = ReaderPodAppStore(database: database, apiBaseURL: nil, overrideOnboardingCompleted: true)
+        } else {
+            initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        }
         if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
@@ -89,6 +97,8 @@ struct ReaderPodApp: App {
                 initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
             }
         }
+        #else
+        initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #endif
         _store = State(initialValue: initialStore)
     }
@@ -978,7 +988,7 @@ private struct AdaptiveRootView: View {
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
-            if screen == "queue" {
+            if screen == "queue" || screen == "queue_saved_articles" {
                 store.ensureDeterministicAcceptanceQueueItemIfNeeded()
             }
         }
@@ -994,7 +1004,7 @@ private struct AdaptiveRootView: View {
                 onExplorePro: { store.isPresentingProPaywall = true },
                 onImportEntries: { entries in _ = store.importParsedEntries(entries) }
             )
-        case "queue", "discover", "inbox", "search", "profile":
+        case "queue", "queue_first_save", "queue_saved_articles", "discover", "inbox", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
