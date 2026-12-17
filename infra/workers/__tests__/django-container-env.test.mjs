@@ -121,6 +121,9 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
     assert.equal(container.envVars.EMAIL_WORKER_SECRET, "synthetic-email-secret");
     assert.equal(container.envVars.READERPOD_NEWSLETTER_DOMAIN, "mail.getreaderpod.app");
+
+    const wranglerText = fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8");
+    assert.match(wranglerText, /"READERPOD_NEWSLETTER_DOMAIN"\s*:\s*"mail\.getreaderpod\.app"/);
   });
 
   it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
