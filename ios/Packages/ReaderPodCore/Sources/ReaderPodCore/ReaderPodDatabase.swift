@@ -1,6 +1,34 @@
 import Foundation
 import GRDB
 
+/// Stable, disjoint local paths for the existing development and production apps.
+public enum ReaderPodLocalStorage: Equatable, Sendable {
+    case development
+    case production
+
+    public static var current: Self {
+        #if DEBUG
+        .development
+        #else
+        .production
+        #endif
+    }
+
+    public var directoryName: String {
+        self == .development ? "ReaderPod" : "ReaderPod-production"
+    }
+
+    public var databaseFilename: String {
+        self == .development ? "readerpod.sqlite" : "readerpod-production.sqlite"
+    }
+
+    public var readingActivityDefaultsKey: String {
+        self == .development ? "readerpod.readingActivity.lastReadAt.v1" : "readerpod.production.readingActivity.lastReadAt.v1"
+    }
+
+    public var usesHistoricalAnnotationDefaults: Bool { self == .development }
+}
+
 public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
     case appGroupContainerUnavailable(identifier: String)
     case itemNotFound(id: String)
@@ -593,7 +621,7 @@ public final class ReaderPodDatabase: Sendable {
     /// Opens the shared App Group SQLite WAL database for Main App + Share Extension concurrency.
     public static func appGroup(
         identifier: String,
-        filename: String = "readerpod.sqlite",
+        filename: String = ReaderPodLocalStorage.current.databaseFilename,
         containerURLProvider: (String) -> URL? = {
             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
         }

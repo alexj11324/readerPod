@@ -1630,7 +1630,7 @@ public final class LiveTranslationCache {
 
     private static var cacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
+        return base.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
     }
 
     public init() {

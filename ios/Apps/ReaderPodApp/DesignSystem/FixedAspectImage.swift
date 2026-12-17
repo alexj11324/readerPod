@@ -100,7 +100,7 @@ public final class RemoteImageCache: @unchecked Sendable {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let diskDirectory = caches
-            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
             .appendingPathComponent("remote_http_images_v2", isDirectory: true)
 
         memoryCache.countLimit = maxMemoryCount

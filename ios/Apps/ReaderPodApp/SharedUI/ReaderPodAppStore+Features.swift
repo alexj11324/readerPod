@@ -1156,7 +1156,7 @@ public extension ReaderPodAppStore {
             try? fileManager.removeItem(at: discoverCacheURL)
         }
         if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let readerPodCacheDir = cachesBase.appendingPathComponent("ReaderPod", isDirectory: true)
+            let readerPodCacheDir = cachesBase.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
             let translationCacheURL = readerPodCacheDir.appendingPathComponent("translations_v1.json", isDirectory: false)
             try? fileManager.removeItem(at: translationCacheURL)
             if let contents = try? fileManager.contentsOfDirectory(

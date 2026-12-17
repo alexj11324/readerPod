@@ -23,7 +23,7 @@ public final class ReaderPodAppStore {
     private static let readerMarginWidthDefaultsKey = "readerpod.reader.marginWidth"
     private static let previewStyleDefaultsKey = "readerpod.library.previewStyle"
     private static let queueSortDefaultsKey = "readerpod.library.queueSort"
-    private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
+    private static let readingActivityTimestampsDefaultsKey = ReaderPodLocalStorage.current.readingActivityDefaultsKey
     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
     static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
@@ -532,8 +532,8 @@ public final class ReaderPodAppStore {
         }
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let fallbackURL = appSupport
-                .appendingPathComponent("ReaderPod", isDirectory: true)
-                .appendingPathComponent("readerpod.sqlite", isDirectory: false)
+                .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+                .appendingPathComponent(ReaderPodLocalStorage.current.databaseFilename, isDirectory: false)
             if let fallbackDB = try? ReaderPodDatabase.atPath(fallbackURL.path) {
                 return fallbackDB
             }
@@ -4254,7 +4254,7 @@ public final class ReaderPodAppStore {
                 if let data = try database.scopedAnnotations(scope) {
                     annotations = try JSONDecoder().decode([PersistedAnnotationDTO].self, from: data)
                         .map { $0.toModel() }
-                } else if case .account = scope {
+                } else if case .account = scope, ReaderPodLocalStorage.current.usesHistoricalAnnotationDefaults {
                     let owners = try database.legacyAnnotationOwners(scope)
                     let legacy = Self.loadPersistedAnnotations()
                     let proven = legacy.filter { owners[$0.itemID] == $0.articleID }
