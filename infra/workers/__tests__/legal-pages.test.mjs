@@ -55,6 +55,19 @@ test("legal & support routes return HTTP 200 valid HTML documents (including tra
   }
 });
 
+test("public legal and support pages have distinct search descriptions in the HTML head", async () => {
+  const descriptions = [];
+  for (const route of ["/privacy", "/terms", "/support"]) {
+    const { html } = await fetchRouteHtml(route);
+    const head = html.match(/<head>[\s\S]*?<\/head>/)?.[0] ?? "";
+    const descriptionsInHead = [...head.matchAll(/<meta name="description" content="([^"]+)" \/>/g)];
+    assert.equal(descriptionsInHead.length, 1, `${route} must have one nonempty meta description in its HTML head`);
+    descriptions.push(descriptionsInHead[0][1].trim());
+  }
+  assert.ok(descriptions.every(Boolean));
+  assert.equal(new Set(descriptions).size, descriptions.length);
+});
+
 test("all public legal & support routes contain zero legacy Co-Reader or retired integration promises", async () => {
   for (const route of LEGAL_ROUTES) {
     const { html } = await fetchRouteHtml(route);
