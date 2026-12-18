@@ -205,7 +205,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var savedAt: Date
     public var progressLocatorID: String?
     public var progressRatio: Double
-    public var blocks: [ContentBlock]
+    public var blocks: [ContentBlock] { didSet { bodyContext = nil } }
     public var transcriptMetadata: TranscriptMetadata?
     public var transcriptSegments: [TranscriptSegment]
     public var authorID: String? = nil
@@ -213,7 +213,31 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
-    public var contentVersion: Int = 1
+    public var contentVersion: Int = 1 { didSet { if contentVersion != oldValue { bodyContext = nil } } }
+
+    // The signed list identifies the owner even if a content read fails.
+    // Only a successful body read may skip the next content request.
+    struct BodyContext: Equatable, Sendable {
+        let lease: LiveServicesManager.ProductReadLease
+        let preferMarkdown: Bool
+        var isCacheFallback = false
+    }
+    var bodyContext: BodyContext?
+
+    var hasReadableCodeSource: Bool {
+        (accessState == .publicFull || accessState == .authorizedFull) && importStatus == "ready" && bodyCompleteness == .full
+    }
+
+    func copyableCode(
+        _ block: ContentBlock, displayedIn displayed: Self, lease: LiveServicesManager.ProductReadLease
+    ) -> String? {
+        guard hasReadableCodeSource, displayed.hasReadableCodeSource,
+              bodyContext == displayed.bodyContext, bodyContext == nil || bodyContext?.lease == lease,
+              id == displayed.id, articleID == displayed.articleID, contentVersion == displayed.contentVersion,
+              canonicalURL == displayed.canonicalURL, sourceType == displayed.sourceType,
+              savedVia == displayed.savedVia, accessState == displayed.accessState else { return nil }
+        return FencedCodeCopy.matchingText(for: block, in: blocks)
+    }
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -352,7 +376,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
             lhs.savedVia == rhs.savedVia &&
             lhs.bodyCompleteness == rhs.bodyCompleteness &&
-            lhs.contentVersion == rhs.contentVersion
+            lhs.contentVersion == rhs.contentVersion &&
+            lhs.bodyContext == rhs.bodyContext
     }
 
     public func hash(into hasher: inout Hasher) {

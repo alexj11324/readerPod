@@ -76,6 +76,8 @@ struct ReaderContentBlockView: View {
     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
     let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
+    // The Reader caller must authorize the current account, edition and body at tap time.
+    var onCopyCode: (() -> Void)? = nil
     let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
@@ -90,6 +92,7 @@ struct ReaderContentBlockView: View {
     var paragraphStyleContext: ReaderParagraphStyleContext? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var theme: ReaderTheme { appearance.theme }
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
@@ -372,7 +375,28 @@ struct ReaderContentBlockView: View {
 
         case "code":
             VStack(alignment: .leading, spacing: 0) {
-                if let codeLanguage, !codeLanguage.isEmpty {
+                if let onCopyCode {
+                    let layout = dynamicTypeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                        : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.sm))
+                    layout {
+                        if let codeLanguage, !codeLanguage.isEmpty {
+                            Text(codeLanguage)
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        }
+                        Button(action: onCopyCode) {
+                            Label("Copy code", systemImage: "doc.on.doc")
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .accessibilityIdentifier("reader.code.copy")
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                } else if let codeLanguage, !codeLanguage.isEmpty {
                     Text(codeLanguage)
                         .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
@@ -1071,5 +1095,27 @@ struct InlineVideoBlockView: View {
                 }
             }
         }
+    }
+}
+
+extension ArticleReaderView {
+    func copyCodeAction(for block: ContentBlock, item: LibraryItemViewModel) -> (() -> Void)? {
+        #if canImport(UIKit)
+        guard block.blockType == "code", item.hasReadableCodeSource, let lease = presentedRead?.lease else { return nil }
+        // Discover previews can be readable without ever being saved to Library.
+        let saved = item.bodyContext != nil || store.isArticleIDSaved(item.articleID)
+        return {
+            guard presentedRead?.id == item.id, presentedRead?.lease == lease, store.isAuthenticated,
+                  LiveServicesManager.hasProductAdmission(lease),
+                  !saved || store.item(for: item.id) != nil,
+                  item.savedVia != .fileImport || store.canReadPrivateDocument(item),
+                  let text = liveItem.copyableCode(block, displayedIn: item, lease: lease) else { return }
+            UIPasteboard.general.string = text
+            showToast(icon: "doc.on.doc", message: "Code copied")
+            UIAccessibility.post(notification: .announcement, argument: "Code copied")
+        }
+        #else
+        return nil
+        #endif
     }
 }

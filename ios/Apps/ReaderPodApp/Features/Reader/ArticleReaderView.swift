@@ -5,9 +5,8 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter-style native long-form Reader (Figma `03A`–`03E`):
-/// - Top-left circular `<` Liquid Glass Back button
-/// - Top-right Liquid Glass pill (`▶` Listen | `↑` Share | `🔖` Bookmark | `•••` More)
+/// Native long-form Reader (Figma `03A`–`03E`):
+/// - Liquid Glass Back button on the left; Listen, Share, Bookmark and More on the right.
 /// - Sans-serif bold title + clickable author avatar/byline (`AuthorDetailView`) + hero editorial art
 /// - Full extracted English long-form content + Original / Translated / Bilingual modes
 /// - Bottom floating `More like this` pill + `[Trash | Archive]` pill + dark Undo/confirmation toasts
@@ -25,6 +24,7 @@ public struct ArticleReaderView: View {
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
+    @State var presentedRead: (id: String, lease: LiveServicesManager.ProductReadLease)?
     @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
@@ -370,6 +370,7 @@ public struct ArticleReaderView: View {
                                         #endif
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
+                                    onCopyCode: copyCodeAction(for: block, item: currentItem),
                                     onAskFolio: { activeSheet = .folio(selectedBlock: block, selectedQuote: $0, initialPrompt: nil) },
                                     onRemoveHighlight: { if let annotation { removeHighlightWithUndo(annotation) } },
                                     onChangeHighlightColor: { store.updateAnnotationColor(id: $0.id, color: $1) },
@@ -526,6 +527,7 @@ public struct ArticleReaderView: View {
                 await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
             }
             .onAppear {
+                presentedRead = LiveServicesManager.productReadLease.map { (liveItem.id, $0) }
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
                 findController.preferredStartLocatorProvider = {
@@ -558,6 +560,7 @@ public struct ArticleReaderView: View {
                 }
             }
             .onDisappear {
+                presentedRead = nil
                 flushPendingReadingProgress(force: true)
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
@@ -569,6 +572,7 @@ public struct ArticleReaderView: View {
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
             }
+            .onChange(of: liveItem.id) { _, id in presentedRead?.id = id }
             .onChange(of: isShowingAuthorDetail) { wasShowing, isShowing in
                 if wasShowing && !isShowing { refreshAuthorIdentityState() }
             }
@@ -1044,7 +1048,7 @@ public struct ArticleReaderView: View {
         )
     }
 
-    private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
+    func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
         let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
