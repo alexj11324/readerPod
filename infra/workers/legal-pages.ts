@@ -2,21 +2,43 @@
 // (Landing, Privacy Policy, Terms of Service, Support) so App Store Review & Paywall links always load cleanly.
 
 function renderPage(
+  path: "/" | "/privacy" | "/terms" | "/support",
   title: string,
   eyebrow: string,
   heading: string,
   bodyHtml: string,
   description?: string
 ): Response {
+  const origin = "https://getreaderpod.app";
+  const canonical = origin + path;
+  const label = title + " — ReaderPod";
+  const escapeAttr = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
   const descriptionMeta = description
-    ? `\n  <meta name="description" content="${description.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")}" />`
+    ? `
+  <meta name="description" content="${escapeAttr(description)}" />
+  <meta property="og:description" content="${escapeAttr(description)}" />`
     : "";
+  // Keep canonical and shared-link identity stable across tracking queries and trailing slashes.
+  const pageSchema = JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": path === "/support" ? "ContactPage" : "WebPage",
+    url: canonical, name: label, description, inLanguage: "en",
+    isPartOf: { "@type": "WebSite", name: "ReaderPod", url: origin + "/" },
+  }).replaceAll("<", "\\u003c");
   const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${title} — ReaderPod</title>${descriptionMeta}
+  <title>${escapeAttr(label)}</title>${descriptionMeta}
+  <link rel="canonical" href="${canonical}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="${escapeAttr(label)}" />
+  <meta property="og:url" content="${canonical}" />
+  <meta property="og:site_name" content="ReaderPod" />
+  <meta property="og:image" content="${origin}/readerpod-share.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <script type="application/ld+json">${pageSchema}</script>
   <style>
     :root { color-scheme: light dark; }
     body {
@@ -75,6 +97,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
 
   if (normalizedPath === "/" || normalizedPath === "") {
     return renderPage(
+      "/",
       "A personal reading library for iPhone and iPad",
       "iOS & iPadOS",
       "Great reads, picked for you.",
@@ -98,6 +121,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
 
   if (normalizedPath === "/privacy") {
     return renderPage(
+      "/privacy",
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
@@ -137,6 +161,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
 
   if (normalizedPath === "/terms") {
     return renderPage(
+      "/terms",
       "Terms of Service",
       "Legal",
       "Terms of Service",
@@ -169,6 +194,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
 
   if (normalizedPath === "/support") {
     return renderPage(
+      "/support",
       "Support",
       "Help Center",
       "ReaderPod Support",
