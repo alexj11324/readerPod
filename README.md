@@ -1,5 +1,7 @@
 # ReaderPod
 
+[![LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do/)
+
 **ReaderPod** is a Matter-first **personal reading & knowledge library** built for native **iOS and iPadOS** with a **Cloudflare-first Python/Django + PostgreSQL** backend.
 
 - **Product Positioning**: [Issue #1 — ReaderPod Epic](https://github.com/alexj11324/readerPod/issues/1)
