@@ -107,9 +107,10 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>Plans</h2>
        <ul>
          <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech, Discover, Feeds, Following, Folio AI, bilingual translation, highlights &amp; annotations, and transcripts.</li>
-         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in Plus, plus access to Frontier AI voices.</li>
+         <li><strong>ReaderPod Plus:</strong> Unlimited standard text-to-speech, Discover, Feeds, Following, Folio AI, bilingual translation, highlights &amp; annotations, and transcripts.</li>
+         <li><strong>ReaderPod Pro:</strong> Everything in Plus, plus access to Frontier AI voices.</li>
        </ul>
+       <p>See the current price for your App Store region in ReaderPod before subscribing.</p>
        <p class="muted">Eligible new accounts receive a silent 7-day complimentary trial on sign-in — no payment card required, and it stops automatically with no charge.</p>
        <h2>Contact</h2>
        <ul>
@@ -172,11 +173,11 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>2. Folio AI &amp; Bilingual Translation</h2>
        <p><strong>Folio</strong> is ReaderPod&rsquo;s built-in AI reading assistant for article summaries and passage-grounded Q&amp;A. Outputs from Folio and bilingual translation are provided for personal reading comprehension and may occasionally contain inaccuracies; always refer to the original source for authoritative information.</p>
        <h2>3. Subscription Plans &amp; Pricing</h2>
-       <p>ReaderPod offers a Free plan and two optional auto-renewing subscription plans billed through the Apple App Store (USD base pricing; regional pricing displayed at checkout in the App Store governs):</p>
+       <p>ReaderPod offers a Free plan and two optional auto-renewing subscription plans billed through the Apple App Store. Available billing periods and prices for your App Store region are shown before purchase:</p>
        <ul>
          <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech (TTS), Discover, Feeds and newsletter forwarding, Following writers &amp; feeds, <strong>Folio</strong> AI reading assistant, bilingual side-by-side translation, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
-         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in <strong>ReaderPod Plus</strong>, plus access to <strong>Frontier AI voices</strong> for lifelike narration.</li>
+         <li><strong>ReaderPod Plus:</strong> Unlimited standard text-to-speech (TTS), Discover, Feeds and newsletter forwarding, Following writers &amp; feeds, <strong>Folio</strong> AI reading assistant, bilingual side-by-side translation, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
+         <li><strong>ReaderPod Pro:</strong> Everything in <strong>ReaderPod Plus</strong>, plus access to <strong>Frontier AI voices</strong> for lifelike narration.</li>
        </ul>
        <h2>4. Complimentary 7-Day Trial</h2>
        <p>Eligible new accounts receive a silent <strong>7-day complimentary trial</strong> automatically activated on sign-in. No payment card is required, and the trial automatically stops after 7 days with <strong>no automatic charge</strong>. Paid billing starts only if you explicitly subscribe to ReaderPod Plus or ReaderPod Pro via the Apple App Store.</p>
@@ -213,7 +214,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        </ul>
        <h2>How do subscriptions, the trial and offer codes work?</h2>
        <ul>
-         <li><strong>Plans &amp; 7-Day Trial:</strong> New accounts receive a silent 7-day complimentary trial on sign-in that automatically stops with no charge. Subscribe anytime to <strong>ReaderPod Plus</strong> ($9.99/month or $83.99/year) or <strong>ReaderPod Pro</strong> ($19.99/month or $143.99/year, adding Frontier AI voices).</li>
+         <li><strong>Plans &amp; 7-Day Trial:</strong> Eligible new accounts receive a 7-day complimentary trial on sign-in that automatically stops with no charge. See the current prices for your App Store region in ReaderPod before subscribing to <strong>ReaderPod Plus</strong> or <strong>ReaderPod Pro</strong>. Pro adds Frontier AI voices.</li>
          <li><strong>Redeem an Offer Code:</strong> Open <strong>Settings → Subscription → Redeem Offer Code</strong> (or tap <strong>Redeem Code</strong> on the upgrade screen) to redeem an Apple App Store Offer Code and immediately activate your Plus or Pro tier.</li>
          <li><strong>Restore or Manage Subscription:</strong> Tap <strong>Settings → Subscription → Restore Purchases</strong> to re-sync entitlements, or manage and cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong>.</li>
        </ul>

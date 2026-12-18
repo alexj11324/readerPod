@@ -214,7 +214,7 @@ public struct ProPaywallView: View {
 
     private var activePlansForSelectedTier: [LoadedPlan] {
         guard case .loaded(let plansByTier) = offeringState else { return [] }
-        return plansByTier[selectedTier] ?? plansByTier[.pro] ?? plansByTier[.plus] ?? []
+        return plansByTier[selectedTier] ?? []
     }
 
     private var activeLoadedPlan: LoadedPlan? {
@@ -883,18 +883,10 @@ public struct ProPaywallView: View {
             }
 
             let allPackages = current.availablePackages
-            let proAnnual = current.annual
-                ?? allPackages.first(where: { $0.storeProduct.productIdentifier == ReaderPodSubscriptionCatalog.proAnnualProductID })
-            let proMonthly = current.monthly
-                ?? allPackages.first(where: { $0.storeProduct.productIdentifier == ReaderPodSubscriptionCatalog.proMonthlyProductID })
-            let plusAnnual = allPackages.first(where: {
-                $0.identifier == ReaderPodSubscriptionCatalog.plusAnnualPackageID
-                    || $0.storeProduct.productIdentifier == ReaderPodSubscriptionCatalog.plusAnnualProductID
-            })
-            let plusMonthly = allPackages.first(where: {
-                $0.identifier == ReaderPodSubscriptionCatalog.plusMonthlyPackageID
-                    || $0.storeProduct.productIdentifier == ReaderPodSubscriptionCatalog.plusMonthlyProductID
-            })
+            let proAnnual = Self.matchingPackage(ReaderPodSubscriptionCatalog.proAnnualProductID, .annual, in: allPackages)
+            let proMonthly = Self.matchingPackage(ReaderPodSubscriptionCatalog.proMonthlyProductID, .monthly, in: allPackages)
+            let plusAnnual = Self.matchingPackage(ReaderPodSubscriptionCatalog.plusAnnualProductID, .annual, in: allPackages)
+            let plusMonthly = Self.matchingPackage(ReaderPodSubscriptionCatalog.plusMonthlyProductID, .monthly, in: allPackages)
 
             // Fail-closed trial eligibility check: ONLY show introductory/trial copy when StoreKit confirms `.eligible`
             let productIDs = [proAnnual, proMonthly, plusAnnual, plusMonthly].compactMap {
@@ -948,6 +940,20 @@ public struct ProPaywallView: View {
         }
     }
 
+    // RevenueCat package aliases describe the offering, not the product tier or its actual billing interval.
+    static func matchingPackage(_ productID: String, _ option: PlanOption, in packages: [Package]) -> Package? {
+        packages.first { package in
+            let product = package.storeProduct
+            guard product.productIdentifier == productID, let period = product.subscriptionPeriod else { return false }
+            switch option {
+            case .annual:
+                return (period.unit == .year && period.value == 1) || (period.unit == .month && period.value == 12)
+            case .monthly:
+                return period.unit == .month && period.value == 1
+            }
+        }
+    }
+
     private func makeLoadedPlan(
         tier: PaywallTier,
         option: PlanOption,
@@ -988,18 +994,14 @@ public struct ProPaywallView: View {
         }
     }
 
-    private static func formattedMonthlyEquivalent(for product: StoreProduct) -> String? {
-        let annualDecimal = product.price as Decimal
-        guard annualDecimal > 0 else { return nil }
-        let monthlyDecimal = annualDecimal / Decimal(12)
-        if let currencyCode = product.currencyCode, !currencyCode.isEmpty {
-            return monthlyDecimal.formatted(.currency(code: currencyCode))
-        }
-        return monthlyDecimal.formatted(.currency(code: Locale.current.currency?.identifier ?? "USD"))
+    static func formattedMonthlyEquivalent(for product: StoreProduct) -> String? {
+        guard let currency = product.currencyCode, !currency.isEmpty, product.price > 0 else { return nil }
+        return product.localizedPricePerMonth
     }
 
-    private static func formattedSavingsBadge(annual: StoreProduct, monthly: StoreProduct?) -> String? {
-        guard let monthly else { return nil }
+    static func formattedSavingsBadge(annual: StoreProduct, monthly: StoreProduct?) -> String? {
+        guard let monthly, let currency = annual.currencyCode, !currency.isEmpty,
+              currency == monthly.currencyCode else { return nil }
         let annualCost = Double("\(annual.price)") ?? 0
         let yearlyMonthlyCost = (Double("\(monthly.price)") ?? 0) * 12.0
         guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else { return nil }

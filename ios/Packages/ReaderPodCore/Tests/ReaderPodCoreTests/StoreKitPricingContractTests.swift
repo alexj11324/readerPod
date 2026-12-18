@@ -609,6 +609,8 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("package.localizedPriceString"))
         #expect(src.contains("product.price"))
         #expect(src.contains("product.currencyCode"))
+        #expect(src.contains("product.localizedPricePerMonth"))
+        #expect(!src.contains("Locale.current.currency"))
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 

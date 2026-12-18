@@ -65,4 +65,57 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertTrue(LiveServicesManager.matchesStoreEnvironment(.sandbox, isSandbox: true))
         XCTAssertTrue(LiveServicesManager.matchesStoreEnvironment(.xcode, isSandbox: true))
     }
+
+    private func billingProduct(
+        _ sku: String,
+        amount: Decimal = 120,
+        currency: String? = "CAD",
+        period: RevenueCat.SubscriptionPeriod? = .init(value: 1, unit: .year)
+    ) -> StoreProduct {
+        var product = TestStoreProduct(
+            localizedTitle: "Pricing fixture", price: amount, currencyCode: currency ?? "CAD",
+            localizedPriceString: "CA$120", productIdentifier: sku, productType: .autoRenewableSubscription,
+            localizedDescription: "", subscriptionPeriod: period, locale: Locale(identifier: "en_CA")
+        )
+        product.currencyCode = currency
+        return product.toStoreProduct()
+    }
+
+    func testCurrentOfferingMatchesStoreProductAndIntervalInsteadOfPackageLabel() {
+        let catalog = ReaderPodSubscriptionCatalog.self
+        let misleadingAlias = Package(
+            identifier: "$rc_annual", packageType: .annual, storeProduct: billingProduct(catalog.plusAnnualProductID),
+            presentedOfferingContext: .init(offeringIdentifier: "fixture"), webCheckoutUrl: nil
+        )
+        let incorrectPeriod = Package(
+            identifier: "pro_new_placeholder", packageType: .custom,
+            storeProduct: billingProduct(catalog.proAnnualProductID, period: .init(value: 1, unit: .month)),
+            presentedOfferingContext: .init(offeringIdentifier: "fixture"), webCheckoutUrl: nil
+        )
+        let pro = Package(
+            identifier: "storefront_campaign", packageType: .custom,
+            storeProduct: billingProduct(catalog.proAnnualProductID),
+            presentedOfferingContext: .init(offeringIdentifier: "fixture"), webCheckoutUrl: nil
+        )
+        XCTAssertNil(ProPaywallView.matchingPackage(catalog.proAnnualProductID, .annual, in: [misleadingAlias, incorrectPeriod]))
+        XCTAssertEqual(
+            ProPaywallView.matchingPackage(catalog.proAnnualProductID, .annual, in: [misleadingAlias, incorrectPeriod, pro])?.identifier,
+            pro.identifier
+        )
+    }
+
+    func testMonthlyEquivalentAndSavingsDoNotGuessTheStoreCurrency() {
+        let catalog = ReaderPodSubscriptionCatalog.self
+        let annual = billingProduct(catalog.proAnnualProductID)
+        let noCurrency = billingProduct(catalog.proAnnualProductID, currency: nil)
+        let cadMonthly = billingProduct(catalog.proMonthlyProductID, amount: 20, period: .init(value: 1, unit: .month))
+        let usdMonthly = billingProduct(catalog.proMonthlyProductID, amount: 20, currency: "USD")
+
+        XCTAssertNotNil(annual.localizedPricePerMonth)
+        XCTAssertEqual(ProPaywallView.formattedMonthlyEquivalent(for: annual), annual.localizedPricePerMonth)
+        XCTAssertNil(ProPaywallView.formattedMonthlyEquivalent(for: noCurrency))
+        XCTAssertEqual(ProPaywallView.formattedSavingsBadge(annual: annual, monthly: cadMonthly), "Save 50%")
+        XCTAssertNil(ProPaywallView.formattedSavingsBadge(annual: annual, monthly: usdMonthly))
+        XCTAssertNil(ProPaywallView.formattedSavingsBadge(annual: noCurrency, monthly: cadMonthly))
+    }
 }
