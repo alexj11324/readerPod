@@ -24,7 +24,7 @@ public enum DiscoverAdaptiveLayoutPlanner {
     /// Plans a dynamic, aspect-ratio-aware editorial layout for a section's cards:
     /// - Wide / panoramic covers (e.g. X Articles `2.5:1`, `2:1` editorial banners) get full-width wide cards
     ///   so horizontal artwork and embedded text are never sliced off in narrow boxes.
-    /// - Square, standard, and portrait covers pair cleanly into Matter-style 2-column (iPhone) or 3-column (iPad) grids,
+    /// - Square, standard, and portrait covers fit into 2-column (iPhone) or 3-column (iPad) grids,
     ///   adapting tile aspect ratio per row (`0.85` portrait, `1.0` square, `1.28` landscape pair).
     /// - Never emits an orphaned single-column tile: any odd trailing card promotes to a balanced full-width feature.
     public static func planRows(
@@ -112,7 +112,7 @@ public enum DiscoverAdaptiveLayoutPlanner {
     }
 }
 
-// MARK: - Matter-Style Unobstructed Editorial Cards (Image Above Text)
+// MARK: - Editorial cards with artwork above the text
 
 public struct DiscoverEditorialCardView: View {
     public enum PresentationStyle: Sendable {
@@ -124,12 +124,8 @@ public struct DiscoverEditorialCardView: View {
     public let style: PresentationStyle
     public let sectionSlug: String
     public let isSaved: Bool
-    public let showTranslation: Bool
-    public let canToggleTranslation: Bool
-    public let targetLanguage: SupportedLanguage
     public let onOpen: () -> Void
     public let onSave: () -> Void
-    public let onToggleOriginal: () -> Void
     public let onLike: (() -> Void)?
     public let onShowSimilar: () -> Void
     public let onNotInterested: (NotInterestedTarget) -> Void
@@ -143,12 +139,8 @@ public struct DiscoverEditorialCardView: View {
         style: PresentationStyle,
         sectionSlug: String = "top_picks",
         isSaved: Bool,
-        showTranslation: Bool,
-        canToggleTranslation: Bool = true,
-        targetLanguage: SupportedLanguage,
         onOpen: @escaping () -> Void,
         onSave: @escaping () -> Void,
-        onToggleOriginal: @escaping () -> Void,
         onLike: (() -> Void)? = nil,
         onShowSimilar: @escaping () -> Void = {},
         onNotInterested: @escaping (NotInterestedTarget) -> Void,
@@ -158,12 +150,8 @@ public struct DiscoverEditorialCardView: View {
         self.style = style
         self.sectionSlug = sectionSlug
         self.isSaved = isSaved
-        self.showTranslation = showTranslation
-        self.canToggleTranslation = canToggleTranslation
-        self.targetLanguage = targetLanguage
         self.onOpen = onOpen
         self.onSave = onSave
-        self.onToggleOriginal = onToggleOriginal
         self.onLike = onLike
         self.onShowSimilar = onShowSimilar
         self.onNotInterested = onNotInterested
@@ -191,29 +179,12 @@ public struct DiscoverEditorialCardView: View {
         isWideFeature ? DesignTokens.Radius.lg : DesignTokens.Radius.md
     }
 
-    private var hasTranslationAvailable: Bool {
-        card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-    }
-
     private var displayedTitle: String {
-        if showTranslation && hasTranslationAvailable {
-            if targetLanguage == .zhHans, let zh = card.translatedTitle {
-                return zh
-            }
-            return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
-        }
-        return card.title
+        card.title
     }
 
     private var displayedSummary: String {
-        let raw: String
-        if showTranslation && hasTranslationAvailable, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            raw = zh
-        } else {
-            raw = card.summary
-        }
-        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
+        DiscoverView.nonDuplicatedSummary(card.summary, title: displayedTitle)
     }
 
     nonisolated static func compactSourceLabel(for card: DiscoverCardItem) -> String {
@@ -223,16 +194,7 @@ public struct DiscoverEditorialCardView: View {
         let source = publisher ?? card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSource = source.isEmpty ? card.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines) : source
 
-        guard !author.isEmpty else {
-            return resolvedSource.isEmpty ? card.primaryAuthor : resolvedSource
-        }
-        guard !resolvedSource.isEmpty,
-              resolvedSource.caseInsensitiveCompare(author) != .orderedSame,
-              !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: author, domain: card.sourceDomain)
-        else {
-            return author
-        }
-        return "\(resolvedSource) · \(author)"
+        return resolvedSource.isEmpty ? (author.isEmpty ? card.primaryAuthor : author) : resolvedSource
     }
 
     private var compactSourceLabel: String {
@@ -263,7 +225,7 @@ public struct DiscoverEditorialCardView: View {
             return ("sparkle", trimmed, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
-            return ("star.fill", "Top Pick", .purple)
+            return ("star.fill", "Top Story", .purple)
         }
         return nil
     }
@@ -327,41 +289,18 @@ public struct DiscoverEditorialCardView: View {
                 .buttonStyle(.plain)
                 .contextMenu { cardMenuItems }
 
-                // 3. Matter-style Frame-0 author portrait / source favicon + reading time + compact actions row
+                // Publication identity, reading time, and actions
                 HStack(spacing: 4) {
-                    let resolvedCardAvatarURL = card.authorAvatarURL.flatMap(URL.init(string:))
-                        ?? AuthorAvatarCache.url(
-                            authorID: card.primaryAuthorID,
-                            itemID: card.articleID,
-                            authorName: card.primaryAuthor,
-                            domain: card.sourceDomain
-                        )
-                    let isIndividualWriterByline = resolvedCardAvatarURL != nil
-                        || (!card.authors.isEmpty
-                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain))
-                    if isIndividualWriterByline {
-                        AuthorPortraitAvatarView(
-                            authorName: card.primaryAuthor,
-                            domain: card.sourceDomain,
-                            avatarURL: resolvedCardAvatarURL,
-                            authorID: card.primaryAuthorID,
-                            size: 16,
-                            cornerRadius: 8,
-                            isCircular: true
-                        )
-                        .padding(.trailing, 2)
-                    } else {
-                        SourceFaviconView(
-                            domain: card.sourceDomain,
-                            fallbackTitle: compactSourceLabel,
-                            artworkURL: nil,
-                            size: 16,
-                            cornerRadius: 4,
-                            isCircular: false,
-                            preferSiteIconOnly: true
-                        )
-                        .padding(.trailing, 2)
-                    }
+                    SourceFaviconView(
+                        domain: card.sourceDomain,
+                        fallbackTitle: compactSourceLabel,
+                        artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
+                            ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
+                        size: 16,
+                        cornerRadius: 4,
+                        preferSiteIconOnly: false
+                    )
+                    .padding(.trailing, 2)
 
                     Text(compactSourceLabel)
                         .font(.caption)
@@ -407,7 +346,7 @@ public struct DiscoverEditorialCardView: View {
                 }
                 .padding(.top, 2)
 
-                // 4. Restrained semantic editorial pill (Matter-style tinted badge below metadata)
+                // 4. Tinted category badge below the article metadata
                 if let badge = badgeDescriptor {
                     HStack(spacing: 4) {
                         Image(systemName: badge.icon)
@@ -450,15 +389,6 @@ public struct DiscoverEditorialCardView: View {
 
         Button(action: onShowSimilar) {
             Label("Browse Similar Articles", systemImage: "square.stack")
-        }
-
-        if canToggleTranslation && hasTranslationAvailable {
-            Button(action: onToggleOriginal) {
-                Label(
-                    showTranslation ? "Show Original Title" : "Show Translated Title",
-                    systemImage: "globe"
-                )
-            }
         }
 
         Divider()

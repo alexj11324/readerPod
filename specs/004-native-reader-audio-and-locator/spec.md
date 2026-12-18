@@ -8,11 +8,11 @@
 
 **Status**: Reviewed (Aligned with Constitution v1.1.0, ADRs 0001–0005 & Issue #1 P0 Scope)
 
-**Input**: Issue #1 Sections P0.5 (Matter-style native long-form reading experience, highlights/notes/Notebook secondary entrypoint, in-article search, TOC, image zoom, More Like This) and P0.6 (Independent Original TTS & Translated TTS behind pluggable `TTSProvider`, bidirectional `locator_id` text-audio sync, background playback, AirPods/lock-screen `MPNowPlayingInfoCenter`, authorized R2 audio cache, per-article quota & cost telemetry).
+**Input**: Issue #1 Sections P0.5 (native long-form reading experience, highlights/notes/Notebook secondary entrypoint, in-article search, TOC, image zoom, More Like This) and P0.6 (Independent Original TTS & Translated TTS behind pluggable `TTSProvider`, bidirectional `locator_id` text-audio sync, background playback, AirPods/lock-screen `MPNowPlayingInfoCenter`, authorized R2 audio cache, per-article quota & cost telemetry).
 
 ## User Scenarios & Testing *(mandatory)*
 
-### User Story 1 - Matter-Style Native SwiftUI Long-Form Reader & Typography (Priority: P1)
+### User Story 1 - Native SwiftUI Long-Form Reader & Typography (Priority: P1)
 
 As a reader on iPhone or iPad, I want a calm, distraction-free native SwiftUI long-form reading surface with customizable typography (system fonts `SF Pro`, `PingFang`, `New York` plus on-demand downloadable reading fonts), adjustable font size and line spacing, Light/Dark/Sepia/Pure-Black themes, Dynamic Type, VoiceOver, Reduce Motion, reading progress tracking, in-article search, Table of Contents (TOC), image zoom, and a "More Like This" footer so that long-form English and translated articles feel native, effortless, and accessible.
 
@@ -33,7 +33,7 @@ As a reader on iPhone or iPad, I want a calm, distraction-free native SwiftUI lo
 
 As an active reader, I want to select passages in Original, Full Translation, or Bilingual mode to create color-coded highlights, attach notes, and bookmark positions — and browse all my highlights and notes in a dedicated Notebook secondary entrypoint (without adding a 5th primary tab) — so that my insights stay anchored to exact passages across layouts, languages, and offline sessions.
 
-**Why this priority**: Highlights, notes, and bookmarks are essential to Matter-style active reading and must bind to canonical `locator_id` values so they never break when switching typography or language views.
+**Why this priority**: Highlights, notes, and bookmarks are essential to active reading and must bind to canonical `locator_id` values so they never break when switching typography or language views.
 
 **Independent Test**: Select text in an English article, create highlights and notes in both Original and Bilingual views, toggle typography and language modes to verify anchors persist cleanly, turn on Airplane Mode to create/edit/delete annotations locally, reconnect to verify idempotent sync, and open the Notebook secondary entrypoint to filter and jump directly back to the annotated `locator_id` in the article.
 
@@ -50,7 +50,7 @@ As an active reader, I want to select passages in Original, Full Translation, or
 
 As a listener on the go, I want to tap Listen inside any article and independently choose **Original TTS** or **Translated TTS** (for example, listening to an English article directly in Mandarin Chinese `zh-Hans`, or any supported target language), pick a voice and playback speed, manage a playback queue, and resume from my exact last position — powered by on-demand segmented synthesis behind a pluggable `TTSProvider` interface with authorized Cloudflare R2 caching.
 
-**Why this priority**: Independent Original vs. Translated AI audio listening is a flagship ReaderPod differentiator alongside Matter-style reading and cross-language translation.
+**Why this priority**: Readers can listen to the original article or its translation independently of the language they choose to display.
 
 **Independent Test**: Open a real English long-form article; start Original (`en`) TTS and verify first-segment streaming playback and voice/speed controls; switch to Translated (`zh-Hans`) TTS and verify it synthesizes from the article's canonical translated segments without altering the visual reading mode unless requested; replay the same `(article_version, language, voice_id)` and verify an R2 cache hit without re-billing the TTS provider; verify cancellation, failed-segment retry, and playback queue progression.
 
@@ -67,7 +67,7 @@ As a listener on the go, I want to tap Listen inside any article and independent
 
 As a user who alternates between reading and listening (commuting, walking with AirPods, or reading along), I want synchronized text-audio highlighting bound to `locator_id`, seamless background playback when locking the screen or switching apps, and native `MPNowPlayingInfoCenter` + AirPods/lock-screen remote controls so that reading and listening always stay in lockstep.
 
-**Why this priority**: Bidirectional text-audio sync and native Apple audio session integration elevate TTS from a bolt-on gimmick into a true Matter-grade audio reading experience.
+**Why this priority**: Bidirectional sync and native audio controls let readers switch between reading and listening without losing their place.
 
 **Independent Test**: Play a real English long-form article (Original and Translated TTS) on a real iPhone/iPad simulator or device; verify active paragraph/sentence highlighting follows audio timestamps (`locator_id`) and auto-scrolls smoothly (pausing auto-scroll when the user manually scrolls, with a "Jump to Audio" pill); tap any paragraph to seek audio to that `locator_id`; lock the screen and background the app to verify continuous playback, lock-screen metadata/artwork (`MPNowPlayingInfoCenter`), and play/pause/skip-15s/next-track remote commands; simulate a phone call or Bluetooth route change and verify clean pause/resume.
 
@@ -133,3 +133,10 @@ As a user who alternates between reading and listening (commuting, walking with 
 - `003-cross-language-reading` provides segmented full-text translation (`TranslationSegment` mapped by `locator_id`) consumed by Translated TTS when the user listens in a translated language.
 - Specific TTS vendor selection (e.g., Google Chirp 3, OpenAI TTS, ElevenLabs, Azure Speech, or Cloudflare Workers AI TTS) remains an unverified candidate behind `TTSProvider` until benchmarked on naturalness (`en` + `zh-Hans`), word/sentence timestamp support, first-segment latency, and post-credit unit cost in a dedicated ADR/spike.
 - EPUB dynamic pagination, page-curl animations, and AI dual-host podcast generation are explicitly deferred to `007-extended-sources-and-epub`.
+
+## Article identity across iOS surfaces (#577, #578, #579)
+
+- Discover source metadata identifies the publication; a named publication is not paired with author initials. Explicit author bylines and profile portraits remain author identity.
+- The mini-player shows the playing article's Discover cover when available, otherwise its reader artwork, with the existing site mark as the final fallback. Moving between articles does not change the mini-player's identity.
+- The expanded article player offers “Open Article” on iPhone and iPad. It opens the playing article in ReaderPod without changing playback or requiring a saved item. The existing paragraph jump remains a separate action.
+- The author page uses a left-aligned name, site and bio, a trailing portrait and a text-first works list with per-article source, year and reading time. Saving and following remain independent actions.

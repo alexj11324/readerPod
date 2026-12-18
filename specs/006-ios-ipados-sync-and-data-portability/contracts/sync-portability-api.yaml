@@ -196,6 +196,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserEntitlement'
+        '503':
+          description: Subscription verification temporarily unavailable
 
   /entitlements/sync:
     post:
@@ -208,6 +210,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserEntitlement'
+        '503':
+          description: Subscription verification temporarily unavailable
 
   /billing/webhooks/revenuecat:
     post:
@@ -677,7 +681,7 @@ components:
       properties:
         tier:
           type: string
-          enum: [free, pro]
+          enum: [free, plus, pro]
         status:
           type: string
           enum: [active, grace_period, billing_retry, expired, revoked]

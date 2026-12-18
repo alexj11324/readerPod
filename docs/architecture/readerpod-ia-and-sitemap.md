@@ -1,24 +1,20 @@
-# Matter Benchmarking, Information Architecture Sitemap & 4-Class Identity Contract
+# ReaderPod navigation and visual identity rules
 
 - **Date**: 2026-12-09
 - **Related Issues**: `#12` (Author & Publisher Registry, 4-Class Image Separation, Author Isolation), `#48` (Inbox / Following / Add Sources IA Convergence)
 - **Related ADRs**: [`ADR-0012`](../adr/ADR-0012-author-publisher-registry-and-enrichment.md), [`ADR-0015`](../adr/ADR-0015-ios26-native-hig-and-four-layer-anti-regression.md), [`ADR-0020`](../adr/ADR-0020-author-registry-rsshub-firecrawl.md), [`ADR-0038`](../adr/ADR-0038-feed-and-newsletter-ingestion-standardization.md)
-- **Compliance**: `AGENTS.md` §1 (Matter-First, Native iOS/iPadOS), §7 D8 (iOS 26 HIG & Anti-AI-Slop), §7 D9 (Zero Hardcoded Publisher/Author Whitelists)
+- **Compliance**: `AGENTS.md` §1 (personal library, native iOS/iPadOS), §7 D8 (iOS 26 HIG & Anti-AI-Slop), §7 D9 (Zero Hardcoded Publisher/Author Whitelists)
 
 ---
 
-## 1. Verified Matter Benchmark (Primary Official Sources Only)
+## 1. Findings from the ReaderPod review
 
-> **Evidence Discipline**: Every behavioral statement below is sourced strictly from official Matter publications and App Store release history retrieved on 2026-12-09, plus verified on-device observations recorded in Issues `#12` and `#48`. No speculative internal implementation claims are included.
+The December 2026 review identified two problems with managing subscriptions.
 
-### 1.1 Primary Sources Consulted
+- **Adding a source (#48).** Two screens opened different sheets for the same task. Adding an RSS feed from the subscription list required a detour through Following. A single coordinator now owns both entry points.
+- **Identifying a writer (#12).** Some rows displayed the publisher’s icon for every writer at that publication and opened a feed instead of a writer profile. Writer rows need a verified portrait and a canonical author ID. The identity rules below specify the fallback when either is missing.
 
-| Source | URL / Identifier | Verified Facts |
-| --- | --- | --- |
-| **Matter Official — Magic Inbox** | `https://www.getmatter.com/your-new-inbox` | 1. **People, not feeds**: Individual writers are the highest-resolution unit of reader trust (e.g., Matt Levine vs. all of Bloomberg; staff writers at *The Atlantic*, *The New Yorker*, *The New York Times* Opinion; personal blogs like Paul Graham; Substack/Ghost newsletters).<br>2. **Unified 3-Channel Inbox**: Integrates (a) Email newsletters via Gmail OAuth or forwarding rules (differentiating individual newsletter brands sharing a sending address, e.g., Every's *Divinations*, *Napkin Math*, *Almanack*), (b) Public individual writer feeds across publishers & blogs, and (c) RSS feeds.<br>3. **Cross-Site Writer Identity & Same-Name Disambiguation**: Explicitly documents cross-publication writer matching paired with author-level conflict rules to prevent false positives when multiple distinct writers share the same name.<br>4. **Authorized Newsletter Precedence on Overlap**: When a user imports an authorized newsletter (e.g., *Stratechery*) AND follows that writer's public feed (Ben Thompson), Matter deduplicates them and shows the **authorized newsletter** ("the one you own") instead of two copies. |
-| **Matter Official — RSS Support** | `https://www.getmatter.com/updates/matter-rss` | Opinionated RSS support: avoids pushing high-volume publisher firehoses in browse carousels, while letting users paste any RSS/website URL directly into Add Feeds/Sources. |
-| **App Store — Matter: Reading App** | `https://apps.apple.com/us/app/matter-reading-app/id1501592184` (v4.2.5 – v4.2.7, Dec 2026) | - **v4.2.5**: *"A new Following page: your writers, newsletters and feeds as cards, with sort and filters, a search that reaches all of Matter, and quiet sources tucked under Inactive. Writer and newsletter pages have a new Follow button, with a bell to turn on notifications."*<br>- **v4.2.6**: *"Connect Gmail and watch your newsletters arrive in your Inbox as they sync. Add Feeds: browse topic collections like Apple, AI and Economics, and follow writers with a tap."*<br>- **v4.2.7**: *"Search now finds writers and feeds as well as articles, with All, Queue and Sources tabs..."* |
-| **ReaderPod On-Device Audit (2026-12-09)** | Issues `#12` & `#48` | Identified two structural regressions in ReaderPod prior to convergence:<br>1. **IA Fragmentation (#48)**: Inbox `+` menu exposed `Add Newsletters` + `Following & Feeds`, while Following `+` duplicated `Add Newsletters` + `Add Feeds & Writers` with two independent sheet state machines (`InboxActiveSheet` vs. `SubscriptionsActiveSheet`). Adding an RSS feed from Inbox forced a confusing 2-hop (`Inbox → Following → + → Add Feeds & Writers`).<br>2. **Author vs. Publisher Conflation (#12)**: Discover Writers carousel, search rows, and category rows rendered `SourceFaviconView(domain, fallbackTitle: name)` instead of verified personal portraits; `SourceFaviconView.resolvedPersonalPortraitURL` short-circuited to `nil` whenever `bundledBrandAssetName != nil`, causing all *Atlantic* writers to show `A`, all *NYT* writers to show `T`, and Substack writers to show the Substack bookmark logo. Tapping a writer card opened `FeedDetailView` instead of `AuthorDetailView` and used slug-substring/name-only fallbacks. |
+The audit used the name Inbox for the subscriptions tab. The app now calls it Feeds. The wire value remains `inbox`.
 
 ---
 
@@ -32,11 +28,11 @@ ReaderPod Root
 │   ├── Article Card ──(push)──▶ ArticleReaderView / TranscriptReaderView
 │   └── Byline Tap   ──(push)──▶ AuthorDetailView (canonical author_id)
 │
-├── [Tab 2 / Sidebar] Inbox (CONSUME SUBSCRIBED CONTENT ONLY)
+├── [Tab 2 / Sidebar] Feeds (subscribed articles and newsletters)
 │   ├── Article Row  ──(push / split detail)──▶ ArticleReaderView / TranscriptReaderView
 │   ├── Toolbar: Following ──(iPhone: push | iPad: select Sidebar.following)──▶ SubscriptionsView ("Following")
 │   ├── Toolbar: + Add Sources ──(root sheet: SourceAddCoordinator)──▶ AddSourcesView (1-tap!)
-│   ├── Toolbar: ··· More ──▶ Filter Inbox / Select Items / Mark All as Read
+│   ├── Toolbar: ··· More ──▶ Filter Feeds / Select Items / Mark All as Read
 │   └── Toolbar: Profile ──(fullScreenCover)──▶ ProfileSheetView
 │
 ├── [Tab 3 / Sidebar] Queue (Read-it-later Queue & Active Reading)
@@ -138,7 +134,7 @@ RootSheet (.addSources(SourceAddRoute)) ── Hosted ONCE at ReaderPodApp root
 
 ## 5. Privacy Zone B/C vs. Zone A Newsletter Deduplication
 
-Following Matter's *Magic Inbox* rule and ReaderPod's Three-Zone Privacy Constitution:
+ReaderPod applies its three privacy zones when the same article arrives through multiple sources.
 - **Authorized email newsletters** (Gmail OAuth / private forwarding, Zone B/C) and **public RSS/writer posts** (Zone A) are deduplicated **strictly locally within the user's private library** (`InboxNewsletterDeduplicator` in `ReaderPodCore`).
 - Match requires ALL three signals: (1) normalized title equality (min 12 chars, prefixes stripped), (2) compatible sender domain or normalized author/sender name, and (3) publish/received timestamps within `±7 days`.
 - **Precedence**: The authorized newsletter takes precedence over an unread public RSS copy in Inbox (preserving user tags/favorites/notes; never deleting Queue/Archive items with user annotations).

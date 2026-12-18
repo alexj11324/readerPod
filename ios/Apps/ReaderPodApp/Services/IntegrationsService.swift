@@ -14,6 +14,7 @@ public enum IntegrationsError: LocalizedError, Sendable {
     case invalidEndpoint
     case missingCredentials(String)
     case relayUnconfigured(String)
+    case readerPodSignInRequired(String)
     case serverError(statusCode: Int, message: String)
     case invalidResponse
 
@@ -27,6 +28,9 @@ public enum IntegrationsError: LocalizedError, Sendable {
             return detail
         case .relayUnconfigured(let detail):
             return detail
+        case .readerPodSignInRequired(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Sign in to your ReaderPod account to continue." : trimmed
         case .serverError(let statusCode, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -36,6 +40,86 @@ public enum IntegrationsError: LocalizedError, Sendable {
         case .invalidResponse:
             return "Received an unexpected response from the ReaderPod integrations server."
         }
+    }
+}
+
+public enum NewsletterAliasStatus: String, Codable, Sendable, Equatable {
+    case active
+    case rotated
+    case disabled
+}
+
+public struct NewsletterAliasDTO: Decodable, Sendable, Equatable {
+    public let id: String
+    public let address: String
+    public let status: NewsletterAliasStatus
+    public let blockedSenders: [String]
+    public let forwardConfirmations: Bool
+    public let createdAt: String
+
+    public var isActive: Bool {
+        status == .active
+    }
+
+    public var isUsableAuthoritativeAddress: Bool {
+        isActive && IntegrationsService.isAuthoritativeForwardingAddress(address)
+    }
+
+    public init(
+        id: String,
+        address: String,
+        status: NewsletterAliasStatus = .active,
+        blockedSenders: [String] = [],
+        forwardConfirmations: Bool = true,
+        createdAt: String = ""
+    ) {
+        self.id = id
+        self.address = address
+        self.status = status
+        self.blockedSenders = blockedSenders
+        self.forwardConfirmations = forwardConfirmations
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case address
+        case aliasEmail = "alias_email"
+        case status
+        case isActive = "is_active"
+        case blockedSenders = "blocked_senders"
+        case forwardConfirmations = "forward_confirmations"
+        case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawAddress = (try? container.decodeIfPresent(String.self, forKey: .address))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .aliasEmail))
+            ?? ""
+        let trimmedAddress = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedAddress.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .address,
+                in: container,
+                debugDescription: "Newsletter alias response is missing an email address."
+            )
+        }
+        self.id = (try? container.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.address = trimmedAddress
+        if let rawStatus = try? container.decodeIfPresent(String.self, forKey: .status),
+           let parsed = NewsletterAliasStatus(
+               rawValue: rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+           ) {
+            self.status = parsed
+        } else if let activeFlag = try? container.decodeIfPresent(Bool.self, forKey: .isActive) {
+            self.status = activeFlag ? .active : .disabled
+        } else {
+            self.status = .active
+        }
+        self.blockedSenders = (try? container.decodeIfPresent([String].self, forKey: .blockedSenders)) ?? []
+        self.forwardConfirmations = (try? container.decodeIfPresent(Bool.self, forKey: .forwardConfirmations)) ?? true
+        self.createdAt = (try? container.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
     }
 }
 
@@ -1373,8 +1457,14 @@ public actor IntegrationsService {
             body: RequestBody(accessToken: cleanToken, refreshToken: resolvedRefresh)
         )
         request.timeoutInterval = 30
-        let (data, statusCode) = try await execute(request)
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
         guard (200...299).contains(statusCode) else {
+            if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
+                throw IntegrationsError.readerPodSignInRequired(
+                    "Sign in to your ReaderPod account to scan Gmail newsletter senders."
+                )
+            }
             if statusCode == 401 {
                 Self.setGmailSessionExpired(true)
             }
@@ -1446,8 +1536,14 @@ public actor IntegrationsService {
             )
         )
         request.timeoutInterval = 30
-        let (data, statusCode) = try await execute(request)
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
         guard (200...299).contains(statusCode) else {
+            if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
+                throw IntegrationsError.readerPodSignInRequired(
+                    "Sign in to your ReaderPod account to sync Gmail newsletters."
+                )
+            }
             if statusCode == 401 {
                 Self.setGmailSessionExpired(true)
             }
@@ -1467,30 +1563,135 @@ public actor IntegrationsService {
         return decoded.items ?? decoded.newsletters ?? []
     }
 
-    /// Extracts the normalized inbox token from a ReaderPod forwarding address
-    /// (e.g. `reader-a7f2@mail.getreaderpod.app` -> `a7f2`).
+    // MARK: - Server-Provisioned Newsletter Forwarding Alias
+
+    /// Validates and normalizes an authoritative server-provisioned ReaderPod forwarding address
+    /// (`rp-<token>@<domain>`). Rejects legacy unprovisioned local `reader-*` addresses.
+    public static func normalizedAuthoritativeForwardingAddress(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("<"), candidate.hasSuffix(">"), candidate.count > 2 {
+            candidate = String(candidate.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lowered = candidate.lowercased()
+        guard !lowered.isEmpty, lowered.count <= 254 else { return nil }
+        let parts = lowered.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let localRaw = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let domain = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !domain.isEmpty,
+              domain.contains("."),
+              !domain.contains("/"),
+              !domain.contains("\\"),
+              !domain.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        let localPart = localRaw.split(separator: "+", maxSplits: 1).first.map(String.init) ?? localRaw
+        let authoritativeRegex = #/^rp-[a-z0-9][a-z0-9_-]{1,60}$/#
+        guard localPart.wholeMatch(of: authoritativeRegex) != nil else {
+            return nil
+        }
+        return "\(localRaw)@\(domain)"
+    }
+
+    /// Returns `true` only for server-provisioned `rp-*@<domain>` addresses.
+    public static func isAuthoritativeForwardingAddress(_ raw: String?) -> Bool {
+        normalizedAuthoritativeForwardingAddress(raw) != nil
+    }
+
+    /// Fetches (or provisions on first call) the signed-in user's authoritative
+    /// `@mail.getreaderpod.app` forwarding alias (`GET /v1/extended/newsletters/alias`).
+    public func fetchNewsletterAlias() async throws -> NewsletterAliasDTO {
+        let request = try await makeAuthenticatedProductRequest(
+            path: "extended/newsletters/alias",
+            method: "GET",
+            signInMessage: "Sign in to your ReaderPod account to get your personal forwarding email address."
+        )
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
+        if statusCode == 401 {
+            throw IntegrationsError.readerPodSignInRequired(
+                "Sign in to your ReaderPod account to get your personal forwarding email address."
+            )
+        }
+        guard (200...299).contains(statusCode) else {
+            throw IntegrationsError.serverError(
+                statusCode: statusCode,
+                message: parseServerMessage(from: data) ?? "Unable to load your ReaderPod forwarding address."
+            )
+        }
+        let decoded = try JSONDecoder().decode(NewsletterAliasDTO.self, from: data)
+        guard Self.isAuthoritativeForwardingAddress(decoded.address) else {
+            throw IntegrationsError.invalidResponse
+        }
+        return decoded
+    }
+
+    /// Rotates the signed-in user's authoritative `@mail.getreaderpod.app` forwarding alias
+    /// (`POST /v1/extended/newsletters/alias`), returning the newly minted active `rp-*` address.
+    public func rotateNewsletterAlias() async throws -> NewsletterAliasDTO {
+        var request = try await makeAuthenticatedProductRequest(
+            path: "extended/newsletters/alias",
+            method: "POST",
+            signInMessage: "Sign in to your ReaderPod account to rotate your forwarding email address."
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
+        if statusCode == 401 {
+            throw IntegrationsError.readerPodSignInRequired(
+                "Sign in to your ReaderPod account to rotate your forwarding email address."
+            )
+        }
+        guard (200...299).contains(statusCode) else {
+            throw IntegrationsError.serverError(
+                statusCode: statusCode,
+                message: parseServerMessage(from: data) ?? "Unable to rotate your ReaderPod forwarding address."
+            )
+        }
+        let decoded = try JSONDecoder().decode(NewsletterAliasDTO.self, from: data)
+        guard Self.isAuthoritativeForwardingAddress(decoded.address) else {
+            throw IntegrationsError.invalidResponse
+        }
+        return decoded
+    }
+
+    /// Extracts the normalized authoritative inbox token (`rp-*`) from a ReaderPod forwarding address
+    /// (e.g. `rp-a7f2b91c0e@mail.getreaderpod.app` -> `rp-a7f2b91c0e`).
+    /// Rejects legacy unprovisioned `reader-*` addresses by returning `""`.
     public static func extractForwardingToken(from forwardingAddress: String) -> String {
-        let trimmed = forwardingAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let localPart = trimmed.split(separator: "@", maxSplits: 1).first.map(String.init) ?? trimmed
-        if localPart.hasPrefix("reader-") {
-            return String(localPart.dropFirst("reader-".count))
+        var candidate = forwardingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("<"), candidate.hasSuffix(">"), candidate.count > 2 {
+            candidate = String(candidate.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lowered = candidate.lowercased()
+        let localRaw = lowered.split(separator: "@", maxSplits: 1).first.map(String.init) ?? lowered
+        let localPart = localRaw.split(separator: "+", maxSplits: 1).first.map(String.init) ?? localRaw
+        let authoritativeRegex = #/^rp-[a-z0-9][a-z0-9_-]{1,60}$/#
+        guard localPart.wholeMatch(of: authoritativeRegex) != nil else {
+            return ""
         }
         return localPart
     }
 
-    /// Fetches forwarded newsletters received at the user's ReaderPod email address
-    /// (`GET /v1/integrations/forwarding/inbox?token=<token>`).
-    public func fetchForwardedNewsletters(forwardingAddress: String) async throws -> [GmailNewsletterDTO] {
-        let token = Self.extractForwardingToken(from: forwardingAddress)
-        guard !token.isEmpty else {
-            throw IntegrationsError.missingCredentials("Your ReaderPod forwarding address is unavailable.")
+    /// Fetches forwarded newsletters received at the user's authoritative ReaderPod email address
+    /// (`GET /v1/integrations/forwarding/inbox`). When `forwardingAddress` is empty or legacy,
+    /// omits `token` so the server resolves the signed-in owner's active `rp-*` alias directly.
+    public func fetchForwardedNewsletters(forwardingAddress: String = "") async throws -> [GmailNewsletterDTO] {
+        guard let bearerToken = await resolveClerkBearerToken() else {
+            throw IntegrationsError.readerPodSignInRequired(
+                "Sign in to your ReaderPod account to check forwarded newsletters."
+            )
         }
 
+        let token = Self.extractForwardingToken(from: forwardingAddress)
         let baseURL = try endpointURL(path: "integrations/forwarding/inbox")
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw IntegrationsError.invalidEndpoint
         }
-        components.queryItems = [URLQueryItem(name: "token", value: token)]
+        if !token.isEmpty {
+            components.queryItems = [URLQueryItem(name: "token", value: token)]
+        }
         guard let url = components.url else {
             throw IntegrationsError.invalidEndpoint
         }
@@ -1502,11 +1703,15 @@ public actor IntegrationsService {
         if let userID = await MainActor.run(body: { LiveServicesManager.currentUserID }), !userID.isEmpty {
             request.setValue(userID, forHTTPHeaderField: "X-ReaderPod-User-Id")
         }
-        if let bearerToken = await resolveClerkBearerToken() {
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (data, statusCode) = try await execute(request)
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
+        if statusCode == 401 {
+            throw IntegrationsError.readerPodSignInRequired(
+                "Sign in to your ReaderPod account to check forwarded newsletters."
+            )
+        }
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
@@ -1861,13 +2066,22 @@ public actor IntegrationsService {
             let highlights: [ReadwiseHighlightPayload]
         }
 
-        let request = try await makeJSONRequest(
+        var request = try await makeAuthenticatedProductRequest(
             path: "integrations/sync/readwise",
             method: "POST",
-            body: RequestBody(token: cleanToken, highlights: highlights)
+            signInMessage: "Sign in to your ReaderPod account to sync highlights to Readwise."
         )
-        let (data, statusCode) = try await execute(request)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(RequestBody(token: cleanToken, highlights: highlights))
+
+        let (data, http) = try await executeWithResponse(request)
+        let statusCode = http.statusCode
         guard (200...299).contains(statusCode) else {
+            if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
+                throw IntegrationsError.readerPodSignInRequired(
+                    "Sign in to your ReaderPod account to sync highlights to Readwise."
+                )
+            }
             if statusCode == 401 || statusCode == 403 {
                 Self.setReadwiseAuthInvalid(true)
             }
@@ -1974,14 +2188,58 @@ public actor IntegrationsService {
 
     // MARK: - Private HTTP Helpers
 
+    private struct ServerErrorEnvelope: Decodable {
+        let code: String?
+        let errorCode: String?
+        let error: String?
+        let message: String?
+        let detail: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case code
+            case errorCode = "error_code"
+            case error
+            case message
+            case detail
+        }
+
+        var normalizedCode: String? {
+            let raw = (code ?? errorCode)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (raw?.isEmpty == false) ? raw : nil
+        }
+    }
+
     private func endpointURL(path: String) throws -> URL {
-        let base = LiveServicesManager.apiBaseURL
+        let rawBase = LiveServicesManager.apiBaseURL
+        let base = rawBase.path.contains("/v1")
+            ? rawBase
+            : rawBase.appendingPathComponent("v1")
         let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let url = base.appendingPathComponent(cleanPath)
         guard url.scheme == "https" || url.scheme == "http" else {
             throw IntegrationsError.invalidEndpoint
         }
         return url
+    }
+
+    private func makeAuthenticatedProductRequest(
+        path: String,
+        method: String,
+        signInMessage: String
+    ) async throws -> URLRequest {
+        guard let bearerToken = await resolveClerkBearerToken() else {
+            throw IntegrationsError.readerPodSignInRequired(signInMessage)
+        }
+        let url = try endpointURL(path: path)
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let userID = await MainActor.run(body: { LiveServicesManager.currentUserID }), !userID.isEmpty {
+            request.setValue(userID, forHTTPHeaderField: "X-ReaderPod-User-Id")
+        }
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        return request
     }
 
     private func makeRequest(path: String, method: String) async throws -> URLRequest {
@@ -2020,7 +2278,7 @@ public actor IntegrationsService {
         return request
     }
 
-    private func execute(_ request: URLRequest) async throws -> (Data, Int) {
+    private func executeWithResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await httpClient.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw IntegrationsError.invalidResponse
@@ -2028,16 +2286,48 @@ public actor IntegrationsService {
         if !(200...299).contains(http.statusCode) {
             logger.debug("Integrations endpoint \(request.url?.path ?? "", privacy: .public) returned HTTP \(http.statusCode)")
         }
+        return (data, http)
+    }
+
+    private func execute(_ request: URLRequest) async throws -> (Data, Int) {
+        let (data, http) = try await executeWithResponse(request)
         return (data, http.statusCode)
     }
 
-    private func parseServerMessage(from data: Data) -> String? {
-        struct ErrorEnvelope: Decodable {
-            let error: String?
-            let message: String?
-            let detail: String?
+    private func isReaderPodSessionAuthFailure(
+        statusCode: Int,
+        data: Data,
+        response: HTTPURLResponse
+    ) -> Bool {
+        guard statusCode == 401 else { return false }
+        let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data)
+        if let code = envelope?.normalizedCode {
+            if code.hasPrefix("readwise_") || code.hasPrefix("gmail_") {
+                return false
+            }
+            let readerPodAuthCodes: Set<String> = [
+                "sign_in_required",
+                "unauthorized",
+                "token_expired",
+                "invalid_token",
+                "session_expired",
+                "authentication_required"
+            ]
+            if readerPodAuthCodes.contains(code) {
+                return true
+            }
         }
-        if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) {
+        if let challenge = response.value(forHTTPHeaderField: "WWW-Authenticate")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           challenge.hasPrefix("bearer") {
+            return true
+        }
+        return false
+    }
+
+    private func parseServerMessage(from data: Data) -> String? {
+        if let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data) {
             return envelope.message ?? envelope.error ?? envelope.detail
         }
         if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),

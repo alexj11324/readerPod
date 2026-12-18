@@ -78,10 +78,10 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 
 ### Implementation for User Story 3
 - [x] T023 [US3] Implement Django Ninja `GET /v1/library/items`, `PATCH /v1/library/items/{id}`, `DELETE /v1/library/items/{id}`, and `POST /v1/library/items/bulk` in `backend/apps/library/api.py`
-- [x] T024 [P] [US3] Implement native iPhone 4-entrypoint `TabView` (iOS 26 Liquid Glass), Matter-style vertical `Queue` & `Inbox` lists (drag-to-reorder, pin, sort/filter popovers, compact vs. preview styles, bulk select bar + undo, swipe actions), and Spotlight search in `ios/Apps/ReaderPodApp/iPhone/`
+- [x] T024 [P] [US3] Implement native iPhone 4-entrypoint `TabView` (iOS 26 Liquid Glass), vertical `Queue` & `Inbox` lists (drag-to-reorder, pin, sort/filter popovers, compact vs. preview styles, bulk select bar + undo, swipe actions), and Spotlight search in `ios/Apps/ReaderPodApp/iPhone/`
 - [x] T025 [P] [US3] Implement native iPad `NavigationSplitView` multi-column sidebar, Split View ergonomics, and keyboard shortcuts in `ios/Apps/ReaderPodApp/iPad/`
 
-**Checkpoint**: Full Matter-parity Queue/Inbox/Archive + offline FTS5 search working on iPhone & iPad.
+**Checkpoint**: Queue, Inbox, Archive, and offline FTS5 search work on iPhone and iPad.
 
 ---
 
@@ -108,7 +108,7 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 ## Phase 8: Convergence
 
 - [x] T033 Implement Cloudflare Queue consumer and Workflow retry/DLQ wiring for RSS ingestion in `infra/workflows/rss-ingestion.ts` per FR-011 / T028
-- [x] T034 Upgrade `ios/Apps/ReaderPodApp/iPhone/MainTabView.swift` to native iOS 26 `Tab(..., role: .search)` standalone Search entrypoint and align `QueueListView.swift` / `InboxListView.swift` with Figma Matter-style 48px publication thumbnails, `•••` + Profile Liquid Glass header buttons, and distraction-free 2-line rows per Constitution I / FR-012 / T024
+- [x] T034 Upgrade `ios/Apps/ReaderPodApp/iPhone/MainTabView.swift` to native iOS 26 `Tab(..., role: .search)` standalone Search entrypoint and align `QueueListView.swift` / `InboxListView.swift` with Figma 48px publication thumbnails, `•••` + Profile Liquid Glass header buttons, and distraction-free 2-line rows per Constitution I / FR-012 / T024
 - [x] T035 Wire `ReaderPodAppStore` (`ios/Apps/ReaderPodApp/SharedUI/LibraryViewModel.swift`) to live `ReaderPodDatabase` (`GRDB.swift` App Group WAL + FTS5), `ReaderPodAPIClient`, and `OfflineImportSyncEngine` so URL imports, Queue triage, and offline reading persist end-to-end per FR-001 / FR-009 / FR-010
 - [x] T036 Execute real iPhone & iPad simulator acceptance (`verification-plan.md`) including iPad `NavigationSplitView` screenshot, real English long-form article E2E import, and recorded local latency baselines in `specs/ACCEPTANCE_REPORT.md`
 - [ ] T037 Staging cloud verification gate (deferred until staging credentials are provisioned): wire live Clerk/PostHog/RevenueCat production keys + measure live Cloudflare Containers / PlanetScale cold-start & p95 baselines

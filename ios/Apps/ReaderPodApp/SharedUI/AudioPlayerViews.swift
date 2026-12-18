@@ -84,46 +84,44 @@ private struct MiniPlayerRow: View {
     let onOpenVoicePicker: () -> Void
 
     var body: some View {
+        let failure = controller.playbackFailure
         HStack(spacing: isInline ? 6 : DesignTokens.Spacing.sm) {
             Button {
-                if controller.playbackErrorMessage != nil {
+                if failure?.canRetry == true {
                     controller.retryPlayback()
                 } else {
                     onExpand()
                 }
             } label: {
                 HStack(spacing: isInline ? DesignTokens.Spacing.sm : 10) {
-                    SourceFaviconView(
-                        domain: item.sourceDomain,
-                        fallbackTitle: item.title,
-                        size: isInline ? 28 : 34,
+                    PlayingArticleThumbnail(
+                        item: item, size: isInline ? 28 : 34,
                         cornerRadius: isInline ? 6 : DesignTokens.Radius.sm
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: DesignTokens.Spacing.xs) {
-                            if isInline, controller.playbackErrorMessage != nil {
+                            if isInline, failure != nil {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .accessibilityHidden(true)
                             }
-                            Text(item.title)
+                            Text(isInline && failure?.canRetry == false ? failure?.compactMessage ?? item.title : item.title)
                                 .font(DesignTokens.Typography.footnote.weight(.semibold))
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
                                 .lineLimit(1)
                         }
 
                         if !isInline {
-                            if controller.playbackErrorMessage != nil {
+                            if let failure {
                                 HStack(spacing: DesignTokens.Spacing.xs) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.caption2)
-                                    Text("Couldn't play · Tap to retry")
+                                    Text(failure.compactMessage)
                                         .font(.caption2.weight(.medium))
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(.orange)
-                                .accessibilityLabel("Playback error. Tap to retry.")
                             } else {
                                 Text(controller.remainingMinutesLabel)
                                     .font(.caption2.monospacedDigit())
@@ -138,10 +136,9 @@ private struct MiniPlayerRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                controller.playbackErrorMessage != nil
-                    ? "Playback error for \(item.title). Tap to retry."
-                    : "Open audio player for \(item.title)"
+                failure.map { "\(item.title). \($0.message)" } ?? "Open audio player for \(item.title)"
             )
+            .accessibilityHint(failure?.canRetry == true ? "Retries playback." : "Opens the audio player.")
 
             Button {
                 controller.togglePlayPause()
@@ -159,6 +156,7 @@ private struct MiniPlayerRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(failure?.canRetry == false)
             .accessibilityLabel(
                 controller.isBuffering
                     ? "Loading audio"
@@ -230,11 +228,13 @@ public typealias AudioFullPlayerSheetView = FullAudioPlayerSheet
 public struct FullAudioPlayerSheet: View {
     @Bindable var controller: AudioPlayerController
     public let onSelectLocator: ((String) -> Void)?
+    private let onOpenArticle: ((LibraryItemViewModel) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
     @State private var isShowingLiveTranscript: Bool = false
+    @State private var followsTranscript = true
     @State private var isPresentingVoicePicker: Bool = false
     @State private var isChaptersExpanded: Bool = false
 
@@ -324,10 +324,12 @@ public struct FullAudioPlayerSheet: View {
 
     public init(
         controller: AudioPlayerController,
-        onSelectLocator: ((String) -> Void)? = nil
+        onSelectLocator: ((String) -> Void)? = nil,
+        onOpenArticle: ((LibraryItemViewModel) -> Void)? = nil
     ) {
         self.controller = controller
         self.onSelectLocator = onSelectLocator
+        self.onOpenArticle = onOpenArticle
     }
 
     private func publicationName(for domain: String) -> String {
@@ -405,8 +407,8 @@ public struct FullAudioPlayerSheet: View {
                         .padding(.bottom, DesignTokens.Spacing.md)
                     }
 
-                    if let errorMessage = controller.playbackErrorMessage {
-                        AudioPlayerErrorBannerView(message: errorMessage) {
+                    if let failure = controller.playbackFailure {
+                        AudioPlayerErrorBannerView(failure: failure) {
                             controller.retryPlayback()
                         }
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
@@ -423,6 +425,7 @@ public struct FullAudioPlayerSheet: View {
                                     set: { newVal in
                                         scrubbedSeconds = newVal
                                         if !isScrubbing {
+                                            followsTranscript = true
                                             controller.seek(to: newVal)
                                         }
                                     }
@@ -434,6 +437,7 @@ public struct FullAudioPlayerSheet: View {
                                     }
                                     isScrubbing = editing
                                     if !editing {
+                                        followsTranscript = true
                                         controller.seek(to: scrubbedSeconds)
                                     }
                                 }
@@ -527,6 +531,7 @@ public struct FullAudioPlayerSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(controller.playbackFailure?.canRetry == false)
                             .accessibilityLabel(
                                 controller.isBuffering
                                     ? "Loading audio"
@@ -620,7 +625,7 @@ public struct FullAudioPlayerSheet: View {
 
                             Spacer()
 
-                            // 2. Voice Orb Picker (Fish Audio / Xiaomi MiMo / Edge TTS) — hidden for direct podcast streams
+                            // 2. Voice Orb Picker (filtered by live catalog flags) — hidden for direct podcast streams
                             if !controller.isPlayingRemoteStream {
                                 Button {
                                     isPresentingVoicePicker = true
@@ -755,19 +760,29 @@ public struct FullAudioPlayerSheet: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
-            if controller.isOfflinePreviewFallback && !controller.isPlayingRemoteStream {
-                Label("Device Voice", systemImage: "waveform")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(secondaryInk)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.vertical, DesignTokens.Spacing.xs)
-                    .background(primaryInk.opacity(0.12), in: Capsule())
-                    .accessibilityLabel("Using device voice")
-            }
-
-            Spacer(minLength: DesignTokens.Spacing.sm)
-
+            openArticleButton(for: item)
             moreOptionsMenu(for: item)
+        }
+    }
+
+    @ViewBuilder
+    private func openArticleButton(for item: LibraryItemViewModel) -> some View {
+        if let onOpenArticle, !controller.isPlayingRemoteStream {
+            Button {
+                dismiss()
+                onOpenArticle(item)
+            } label: {
+                Image(systemName: "doc.text")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(primaryInk)
+                    .frame(width: 40, height: 40)
+                    .readerPodGlassCircle()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Article")
+            .accessibilityIdentifier("audio.player.openArticle")
         }
     }
 
@@ -822,31 +837,7 @@ public struct FullAudioPlayerSheet: View {
         HStack(spacing: DesignTokens.Spacing.md) {
             collapsePlayerButton
 
-            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                FixedAspectImage(
-                    url: heroURL,
-                    fillsParentFrame: true,
-                    cornerRadius: DesignTokens.Radius.md,
-                    contentMode: .fill,
-                    placeholder: { Color.secondary.opacity(0.12) },
-                    failure: {
-                        SourceFaviconView(
-                            domain: item.sourceDomain,
-                            fallbackTitle: item.title,
-                            size: 44,
-                            cornerRadius: DesignTokens.Radius.md
-                        )
-                    }
-                )
-                .frame(width: 44, height: 44)
-            } else {
-                SourceFaviconView(
-                    domain: item.sourceDomain,
-                    fallbackTitle: item.title,
-                    size: 44,
-                    cornerRadius: DesignTokens.Radius.md
-                )
-            }
+            PlayingArticleThumbnail(item: item, size: 44, cornerRadius: DesignTokens.Radius.md)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -862,6 +853,7 @@ public struct FullAudioPlayerSheet: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
+            openArticleButton(for: item)
             moreOptionsMenu(for: item)
         }
     }
@@ -960,6 +952,7 @@ public struct FullAudioPlayerSheet: View {
                             ForEach(item.transcriptSegments, id: \.locatorID) { segment in
                                 let isCurrent = controller.activeLocatorID == segment.locatorID
                                 Button {
+                                    followsTranscript = true
                                     controller.seekToLocator(segment.locatorID)
                                     onSelectLocator?(segment.locatorID)
                                     if !controller.isPlaying {
@@ -999,17 +992,7 @@ public struct FullAudioPlayerSheet: View {
                         }
                     }
                     .mask(transcriptFadeMask)
-                    .onAppear {
-                        if let activeID = controller.activeLocatorID {
-                            proxy.scrollTo(activeID, anchor: .center)
-                        }
-                    }
-                    .onChange(of: controller.activeLocatorID) { _, newID in
-                        guard let newID else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
+                    .modifier(transcriptFollow(proxy: proxy))
                 }
             }
         } else if controller.spokenBlocks.isEmpty {
@@ -1026,8 +1009,11 @@ public struct FullAudioPlayerSheet: View {
                         Spacer(minLength: 24)
                         ForEach(Array(controller.spokenBlocks.enumerated()), id: \.element.locatorID) { index, block in
                             let isCurrent = controller.activeLocatorID == block.locatorID
-                            let spokenText = controller.textToSpeak(for: block)
+                            let spokenText = isCurrent
+                                ? controller.tickState.spokenText ?? controller.textToSpeak(for: block)
+                                : controller.textToSpeak(for: block)
                             Button {
+                                followsTranscript = true
                                 controller.seekToLocator(block.locatorID)
                                 onSelectLocator?(block.locatorID)
                                 if !controller.isPlaying {
@@ -1039,7 +1025,8 @@ public struct FullAudioPlayerSheet: View {
                                     baseColor: primaryInk.opacity(index < controller.currentBlockIndex ? 0.62 : 0.66),
                                     spokenColor: primaryInk,
                                     upcomingColor: primaryInk.opacity(0.62),
-                                    tickState: isCurrent ? controller.tickState : nil
+                                    tickState: isCurrent ? controller.tickState : nil,
+                                    followsSpokenLine: isCurrent && followsTranscript
                                 )
                                 .font(.system(.title2, design: .serif, weight: .semibold))
                                 .lineSpacing(6)
@@ -1057,18 +1044,45 @@ public struct FullAudioPlayerSheet: View {
                     }
                 }
                 .mask(transcriptFadeMask)
-                .onAppear {
-                    if let activeID = controller.activeLocatorID {
-                        proxy.scrollTo(activeID, anchor: .center)
-                    }
-                }
-                .onChange(of: controller.activeLocatorID) { _, newID in
-                    guard let newID else { return }
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    }
-                }
+                .modifier(transcriptFollow(proxy: proxy))
             }
+        }
+    }
+
+    private func transcriptFollow(proxy: ScrollViewProxy) -> TranscriptFollowModifier {
+        TranscriptFollowModifier(
+            activeLocator: controller.activeLocatorID, followsTranscript: $followsTranscript, proxy: proxy
+        )
+    }
+
+    private struct TranscriptFollowModifier: ViewModifier {
+        let activeLocator: String?
+        @Binding var followsTranscript: Bool
+        let proxy: ScrollViewProxy
+
+        func body(content: Content) -> some View {
+            content
+                .onAppear {
+                    followsTranscript = true
+                    if let activeLocator { proxy.scrollTo(activeLocator, anchor: .top) }
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { followsTranscript = false }
+                }
+                .onChange(of: activeLocator) { _, locator in
+                    guard followsTranscript, let locator else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(locator, anchor: .top) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !followsTranscript, let activeLocator {
+                        Button("Follow playback") {
+                            followsTranscript = true
+                            withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(activeLocator, anchor: .top) }
+                        }
+                        .buttonStyle(.bordered)
+                        .padding(.bottom, DesignTokens.Spacing.sm)
+                    }
+                }
         }
     }
 

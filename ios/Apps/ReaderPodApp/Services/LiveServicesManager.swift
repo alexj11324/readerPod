@@ -16,15 +16,47 @@ private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
     }
 }
 
+/// Nonisolated bridge for PostHog completion callbacks invoked on PostHog's internal background serial queue.
+/// Calling `PostHogSDK.shared.reloadFeatureFlags(_:)` directly inside a `@MainActor` type causes Swift 6 to infer
+/// `@MainActor` isolation on the callback closure and trap with `_dispatch_assert_queue_fail` (`SIGTRAP`).
+private enum PostHogBackgroundCallbackBridge {
+    nonisolated static func reloadFeatureFlags(
+        on queue: DispatchQueue,
+        afterReload: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            PostHogSDK.shared.reloadFeatureFlags {
+                afterReload()
+            }
+        }
+    }
+
+    nonisolated static func identifyAndReloadFeatureFlags(
+        userID: String,
+        on queue: DispatchQueue,
+        afterReload: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            PostHogSDK.shared.identify(userID)
+            PostHogSDK.shared.reloadFeatureFlags {
+                afterReload()
+            }
+        }
+    }
+}
+
 /// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
 @MainActor
 public enum LiveServicesManager {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveServicesManager")
+    private static let purchasesLogger = Logger(subsystem: "app.readerpod.ios", category: "Purchases")
     private static var isConfigured = false
     private static var isClerkConfigured = false
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
+    private static var featureFlagPayloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
     private static var cachedPostHogFeatureFlags: [String: FeatureFlagValue] = [:]
+    private static var cachedPostHogFeatureFlagPayloads: [String: Data] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
@@ -72,7 +104,24 @@ public enum LiveServicesManager {
         }
     }
 
-    public enum ProPurchaseError: LocalizedError {
+    public enum PurchaseConfigurationError: LocalizedError, Equatable, Sendable {
+        case notConfigured
+        case packageUnavailable
+        case subscriptionUnverified
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "Subscriptions are not configured in this build yet."
+            case .packageUnavailable:
+                return "The selected subscription plan is not currently available."
+            case .subscriptionUnverified:
+                return "We couldn’t verify your subscription. Check your status before trying to subscribe again."
+            }
+        }
+    }
+
+    public enum ProPurchaseError: LocalizedError, Equatable, Sendable {
         case notConfigured
         case noOfferingAvailable
         case packageUnavailable
@@ -92,7 +141,6 @@ public enum LiveServicesManager {
     public enum AccountActionError: LocalizedError {
         case notConfigured
         case notSignedIn
-        case signInIncomplete
 
         public var errorDescription: String? {
             switch self {
@@ -100,8 +148,58 @@ public enum LiveServicesManager {
                 return "Authentication is not configured in this build yet."
             case .notSignedIn:
                 return "You must be signed in to manage this account."
-            case .signInIncomplete:
-                return "Sign-in wasn’t completed. Please try again."
+            }
+        }
+    }
+
+    public enum AccountAuthError: LocalizedError, Equatable, Sendable {
+        case incompleteSignIn(status: String, provider: String)
+        case incompleteSignUp(
+            status: String,
+            missingFields: [String],
+            unverifiedFields: [String],
+            provider: String
+        )
+        case sessionNotEstablished(provider: String)
+        case sessionPendingTasks(provider: String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .incompleteSignIn(let status, let provider):
+                switch status {
+                case "needs_identifier":
+                    return "Please enter your email address to continue signing in with \(provider)."
+                case "needs_first_factor":
+                    return "\(provider) sign-in requires an additional verification step before continuing. Please try again."
+                case "needs_second_factor":
+                    return "Two-factor verification is required for this account. Try another sign-in method or update your account security settings."
+                case "needs_new_password":
+                    return "This account requires a password reset before signing in."
+                case "needs_client_trust":
+                    return "Additional device verification is required before signing in on this device. Please try again."
+                default:
+                    return "\(provider) sign-in did not finish. Please try again."
+                }
+            case .incompleteSignUp(let status, let missingFields, let unverifiedFields, let provider):
+                if status == "abandoned" {
+                    return "Your \(provider) sign-up session expired. Please start again."
+                }
+                if !missingFields.isEmpty {
+                    let list = missingFields.joined(separator: ", ")
+                    let fallbackHint = provider == "Email"
+                        ? "Please try another sign-in method."
+                        : "Try signing in with Email instead."
+                    return "Account creation with \(provider) couldn't finish because additional profile information is required (\(list)). \(fallbackHint)"
+                }
+                if !unverifiedFields.isEmpty {
+                    let list = unverifiedFields.joined(separator: ", ")
+                    return "Account creation with \(provider) still needs verification for \(list). Please verify and try again."
+                }
+                return "Account creation with \(provider) could not be completed. Please try again."
+            case .sessionNotEstablished(let provider):
+                return "\(provider) sign-in finished, but we couldn't activate your ReaderPod session. Please try again."
+            case .sessionPendingTasks(let provider):
+                return "\(provider) sign-in requires completing an additional account requirement before your session can become active."
             }
         }
     }
@@ -375,41 +473,60 @@ public enum LiveServicesManager {
 
     private struct PostHogFeatureFlagProvider: FeatureFlagRemoteProvider {
         let cachedValues: [String: FeatureFlagValue]
+        let cachedPayloads: [String: Data]
 
         func rawFlagValue(forKey key: String) -> FeatureFlagValue? {
             cachedValues[key]
         }
+
+        func rawPayloadData(forKey key: String) -> Data? {
+            cachedPayloads[key]
+        }
     }
 
-    /// Refreshes the MainActor feature-flag snapshot on PostHog's serial `.default` queue.
+    /// Refreshes the MainActor feature-flag & payload snapshot on PostHog's serial `.default` queue.
     /// `PostHogSDK.shared.getFeatureFlag` must never be called synchronously from `@MainActor`:
     /// it can wait on PostHog's lower-QoS internal state and trip Thread Performance Checker.
-    private nonisolated static func refreshPostHogFeatureFlagCache() {
+    private nonisolated static func refreshPostHogFeatureFlagCache(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
         postHogDispatchQueue.async {
-            var resolved: [String: FeatureFlagValue] = [:]
+            var resolvedValues: [String: FeatureFlagValue] = [:]
+            var resolvedPayloads: [String: Data] = [:]
             for flag in ReaderPodFeatureFlag.allCases {
                 if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: false)) {
-                    resolved[flag.rawValue] = value
+                    resolvedValues[flag.rawValue] = value
+                }
+                let payload = PostHogSDK.shared.getFeatureFlagResult(flag.rawValue, sendFeatureFlagEvent: false)?.payload
+                if let data = FeatureFlagEvaluator.serializePayloadObject(payload) {
+                    resolvedPayloads[flag.rawValue] = data
                 }
             }
             Task { @MainActor in
-                cachedPostHogFeatureFlags = resolved
+                cachedPostHogFeatureFlags = resolvedValues
+                cachedPostHogFeatureFlagPayloads = resolvedPayloads
+                onLoaded?()
             }
         }
+    }
+
+    private static func makeFeatureFlagEvaluator() -> FeatureFlagEvaluator {
+        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
+            ? PostHogFeatureFlagProvider(
+                cachedValues: cachedPostHogFeatureFlags,
+                cachedPayloads: cachedPostHogFeatureFlagPayloads
+            )
+            : nil
+        return FeatureFlagEvaluator(
+            provider: provider,
+            overrides: featureFlagOverrides,
+            payloadOverrides: featureFlagPayloadOverrides
+        )
     }
 
     /// Evaluates a remote PostHog feature flag / kill-switch with fail-safe local defaults.
     /// Honors local QA overrides first, then the latest asynchronously refreshed PostHog snapshot,
     /// then `flag.defaultValue` while PostHog is unconfigured/offline or its first snapshot is pending.
     public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
-        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
-            ? PostHogFeatureFlagProvider(cachedValues: cachedPostHogFeatureFlags)
-            : nil
-        let evaluator = FeatureFlagEvaluator(
-            provider: provider,
-            overrides: featureFlagOverrides
-        )
-        let enabled = evaluator.isEnabled(flag)
+        let enabled = makeFeatureFlagEvaluator().isEnabled(flag)
         if isPostHogConfigured, cachedPostHogFeatureFlags[flag.rawValue] != nil {
             postHogDispatchQueue.async {
                 // Preserve PostHog's real usage analytics without synchronously touching its
@@ -420,18 +537,58 @@ public enum LiveServicesManager {
         return enabled
     }
 
+    /// Decodes a remote PostHog JSON feature-flag payload into a strongly typed config model.
+    public static func featureFlagPayload<T: Decodable>(_ type: T.Type, for flag: ReaderPodFeatureFlag) -> T? {
+        makeFeatureFlagEvaluator().decodePayload(type, for: flag)
+    }
+
+    /// Remote-controlled App Store native review configuration (PostHog JSON payload with safe local defaults).
+    public static func inAppReviewRemoteConfig() -> InAppReviewRemoteConfig {
+        featureFlagPayload(InAppReviewRemoteConfig.self, for: .inAppReviewPromptEnabled) ?? .default
+    }
+
+    /// Remote-controlled promotional discount popup configuration (PostHog JSON payload with safe local defaults).
+    public static func promoPopupRemoteConfig() -> PromoPopupRemoteConfig {
+        featureFlagPayload(PromoPopupRemoteConfig.self, for: .promoPopupEnabled) ?? .default
+    }
+
+    /// Remote-controlled silent 7-day complimentary trial configuration (PostHog JSON payload with safe local defaults).
+    public static func reverseTrialRemoteConfig() -> ReverseTrialRemoteConfig {
+        featureFlagPayload(ReverseTrialRemoteConfig.self, for: .autoFreeTrialEnabled) ?? .default
+    }
+
+    /// Numeric App Store Connect ID resolved from Info.plist (`APP_STORE_ID`) or PostHog remote config payload.
+    public static var appStoreID: String? {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "APP_STORE_ID") as? String,
+           let clean = InAppReviewRemoteConfig.sanitizedAppStoreID(raw)
+        {
+            return clean
+        }
+        return inAppReviewRemoteConfig().appStoreID
+    }
+
     /// Sets or clears a local in-memory override for QA / debug verification.
     public static func setFeatureFlagOverride(_ flag: ReaderPodFeatureFlag, value: Bool?) {
         featureFlagOverrides[flag] = value
     }
 
+    /// Sets or clears a local in-memory JSON payload override for QA / debug verification.
+    public static func setFeatureFlagPayloadOverride<T: Encodable>(_ flag: ReaderPodFeatureFlag, payload: T?) {
+        if let payload, let data = try? JSONEncoder().encode(payload) {
+            featureFlagPayloadOverrides[flag] = data
+        } else {
+            featureFlagPayloadOverrides.removeValue(forKey: flag)
+        }
+    }
+
     /// Triggers an asynchronous PostHog feature flag refresh when PostHog is configured.
-    public static func reloadFeatureFlags() {
-        guard isPostHogConfigured else { return }
-        postHogDispatchQueue.async {
-            PostHogSDK.shared.reloadFeatureFlags {
-                refreshPostHogFeatureFlagCache()
-            }
+    public static func reloadFeatureFlags(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
+        guard isPostHogConfigured else {
+            onLoaded?()
+            return
+        }
+        PostHogBackgroundCallbackBridge.reloadFeatureFlags(on: postHogDispatchQueue) {
+            refreshPostHogFeatureFlagCache(onLoaded: onLoaded)
         }
     }
 
@@ -495,19 +652,159 @@ public enum LiveServicesManager {
         track("author_feed_load_failed", properties: properties)
     }
 
-    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
+    /// Ensures the backend product account (`POST /v1/users/session/initialize`) has been initialized
+    /// for the active Clerk session lease so brand-new accounts do not hit `401 sign_in_required`
+    /// on their very first authenticated API call.
+    @discardableResult
+    public static func ensureProductSessionInitialized() async -> Bool {
+        configureIfNeeded()
+        guard let lease = productReadLease else {
+            return false
+        }
+        if hasProductAdmission(lease) {
+            return true
+        }
+        do {
+            let token = try await preparedProductToken()
+            return token != nil && hasProductAdmission(lease)
+        } catch {
+            logger.warning("Product session initialization failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private static func resetProductSessionState() {
+        productGeneration &+= 1
+        productSetup?.task.cancel()
+        productSetup = nil
+        preparedProductLease = nil
+    }
+
+    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
+    /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
-            postHogDispatchQueue.async {
-                PostHogSDK.shared.identify(userID)
+            PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(
+                userID: userID,
+                on: postHogDispatchQueue
+            ) {
+                refreshPostHogFeatureFlagCache()
             }
         }
-        if Purchases.isConfigured {
-            _ = try? await Purchases.shared.logIn(userID)
+        await ensureProductSessionInitialized()
+        await syncRevenueCatIdentity(userID: userID)
+    }
+
+    private static func displayLabel(for field: SignUp.Field) -> String {
+        switch field {
+        case .emailAddress: return "email address"
+        case .phoneNumber: return "phone number"
+        case .web3Wallet: return "wallet"
+        case .username: return "username"
+        case .passkey: return "passkey"
+        case .password: return "password"
+        case .authenticatorApp: return "authenticator app"
+        case .ticket: return "invitation ticket"
+        case .backupCode: return "backup code"
+        case .firstName: return "first name"
+        case .lastName: return "last name"
+        case .saml: return "SSO"
+        case .enterpriseSSO: return "enterprise SSO"
+        case .legalAccepted: return "terms acceptance"
+        case .customAction: return "additional verification"
+        case .oauth: return "connected account"
+        case .unknown(let raw): return raw.replacingOccurrences(of: "_", with: " ")
+        }
+    }
+
+    private static func activateAndVerifyAuthenticatedSession(
+        createdSessionId: String?,
+        provider: String
+    ) async throws {
+        if let sessionId = createdSessionId,
+           !sessionId.isEmpty,
+           Clerk.shared.session?.id != sessionId || Clerk.shared.user == nil
+        {
+            try await Clerk.shared.auth.setActive(sessionId: sessionId)
+        }
+        if Clerk.shared.user == nil {
+            _ = try? await Clerk.shared.refreshClient()
+            if Clerk.shared.user == nil {
+                let candidateSessionId: String?
+                if let createdSessionId, !createdSessionId.isEmpty {
+                    candidateSessionId = createdSessionId
+                } else {
+                    candidateSessionId = Clerk.shared.client?.activeSessions.first?.id
+                }
+                if let candidateSessionId, !candidateSessionId.isEmpty {
+                    try await Clerk.shared.auth.setActive(sessionId: candidateSessionId)
+                }
+            }
+        }
+        guard let session = Clerk.shared.session else {
+            logger.error("Auth completion for \(provider, privacy: .public) finished without an active Clerk session.")
+            throw AccountAuthError.sessionNotEstablished(provider: provider)
+        }
+        if session.status == .pending {
+            logger.error("Auth completion for \(provider, privacy: .public) resulted in a pending Clerk session.")
+            throw AccountAuthError.sessionPendingTasks(provider: provider)
+        }
+        guard session.status == .active,
+              Clerk.shared.user != nil,
+              let user = Clerk.shared.user,
+              !user.id.isEmpty,
+              !session.id.isEmpty
+        else {
+            logger.error(
+                "Auth completion for \(provider, privacy: .public) finished without an active user (status=\(session.status.rawValue, privacy: .public))."
+            )
+            throw AccountAuthError.sessionNotEstablished(provider: provider)
+        }
+    }
+
+    private static func completeSignInResult(_ signIn: SignIn, provider: String) async throws {
+        guard signIn.status == .complete else {
+            logger.error("\(provider, privacy: .public) sign-in incomplete with status=\(signIn.status.rawValue, privacy: .public).")
+            throw AccountAuthError.incompleteSignIn(status: signIn.status.rawValue, provider: provider)
+        }
+        try await activateAndVerifyAuthenticatedSession(
+            createdSessionId: signIn.createdSessionId,
+            provider: provider
+        )
+    }
+
+    private static func completeSignUpResult(_ signUp: SignUp, provider: String) async throws {
+        guard signUp.status == .complete else {
+            let missing = signUp.missingFields.map(displayLabel(for:))
+            let unverified = signUp.unverifiedFields.map(displayLabel(for:))
+            let rawMissing = signUp.missingFields.map(\.rawValue).joined(separator: ",")
+            let rawUnverified = signUp.unverifiedFields.map(\.rawValue).joined(separator: ",")
+            logger.error(
+                "\(provider, privacy: .public) sign-up incomplete with status=\(signUp.status.rawValue, privacy: .public), missing=\(rawMissing, privacy: .public), unverified=\(rawUnverified, privacy: .public)."
+            )
+            throw AccountAuthError.incompleteSignUp(
+                status: signUp.status.rawValue,
+                missingFields: missing,
+                unverifiedFields: unverified,
+                provider: provider
+            )
+        }
+        try await activateAndVerifyAuthenticatedSession(
+            createdSessionId: signUp.createdSessionId,
+            provider: provider
+        )
+    }
+
+    private static func completeTransferFlowResult(_ result: TransferFlowResult, provider: String) async throws {
+        switch result {
+        case .signIn(let signIn):
+            try await completeSignInResult(signIn, provider: provider)
+        case .signUp(let signUp):
+            try await completeSignUpResult(signUp, provider: provider)
         }
     }
 
@@ -520,6 +817,7 @@ public enum LiveServicesManager {
             throw AccountActionError.notConfigured
         }
         if reauthenticate && Clerk.shared.user != nil {
+            resetProductSessionState()
             try? await Clerk.shared.auth.signOut()
         }
         do {
@@ -527,6 +825,7 @@ public enum LiveServicesManager {
             return .signIn(signIn)
         } catch {
             if reauthenticate && isAlreadySignedInError(error) {
+                resetProductSessionState()
                 try? await Clerk.shared.auth.signOut()
                 let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
                 return .signIn(signIn)
@@ -551,69 +850,111 @@ public enum LiveServicesManager {
         }
         switch flow {
         case .signIn(let signIn):
-            _ = try await signIn.verifyCode(code)
+            let verifiedSignIn = try await signIn.verifyCode(code)
+            try await completeSignInResult(verifiedSignIn, provider: "Email")
         case .signUp(let signUp):
-            _ = try await signUp.verifyEmailCode(code)
+            let verifiedSignUp = try await signUp.verifyEmailCode(code)
+            try await completeSignUpResult(verifiedSignUp, provider: "Email")
         }
         await syncAuthenticatedIdentity()
     }
 
-    /// Returns false on cancellation. A completed Clerk session is required for success.
+    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
-        try await signInWithProvider(reauthenticate: reauthenticate) {
-            try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-        }
-    }
-
-    public static func signInWithApple(reauthenticate: Bool = false) async throws -> Bool {
-        try await signInWithProvider(reauthenticate: reauthenticate) {
-            try await Clerk.shared.auth.signInWithApple()
-        }
-    }
-
-    private static func signInWithProvider(
-        reauthenticate: Bool,
-        authenticate: @MainActor () async throws -> TransferFlowResult
-    ) async throws -> Bool {
         configureIfNeeded()
-        guard isClerkConfigured else { throw AccountActionError.notConfigured }
-        do {
-            try Task.checkCancellation()
-            let lease: ProductReadLease
-            if !reauthenticate, let existing = productReadLease {
-                lease = existing
-            } else {
-                if reauthenticate, Clerk.shared.session != nil {
-                    try await Clerk.shared.auth.signOut()
-                    try Task.checkCancellation()
-                }
-                let result = try await authenticate()
-                try Task.checkCancellation()
-                let createdSessionID: String?
-                switch result {
-                case .signIn(let signIn):
-                    createdSessionID = signIn.status == .complete ? signIn.createdSessionId : nil
-                case .signUp(let signUp):
-                    createdSessionID = signUp.status == .complete ? signUp.createdSessionId : nil
-                @unknown default:
-                    createdSessionID = nil
-                }
-                guard let active = productReadLease, active.session == createdSessionID else {
-                    throw AccountActionError.signInIncomplete
-                }
-                lease = active
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
+        if reauthenticate {
+            if Clerk.shared.user != nil {
+                resetProductSessionState()
+                try? await Clerk.shared.auth.signOut()
             }
+        } else if Clerk.shared.user != nil, Clerk.shared.session?.status == .active {
             await syncAuthenticatedIdentity()
-            try Task.checkCancellation()
-            guard productReadLease == lease else { throw AccountActionError.signInIncomplete }
+            return true
+        }
+        do {
+            let result = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+            try await completeTransferFlowResult(result, provider: "Google")
+            await syncAuthenticatedIdentity()
             return true
         } catch {
-            if isUserCancelledAuthError(error) { return false }
+            if isUserCancelledAuthError(error) {
+                return false
+            }
+            if isAlreadySignedInError(error) {
+                if reauthenticate {
+                    resetProductSessionState()
+                    try? await Clerk.shared.auth.signOut()
+                    do {
+                        let retryResult = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+                        try await completeTransferFlowResult(retryResult, provider: "Google")
+                        await syncAuthenticatedIdentity()
+                        return true
+                    } catch {
+                        if isUserCancelledAuthError(error) { return false }
+                        throw error
+                    }
+                }
+                try await activateAndVerifyAuthenticatedSession(createdSessionId: nil, provider: "Google")
+                await syncAuthenticatedIdentity()
+                return true
+            }
+            throw error
+        }
+    }
+
+    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
+    public static func signInWithApple(reauthenticate: Bool = false) async throws -> Bool {
+        configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
+        if reauthenticate {
+            if Clerk.shared.user != nil {
+                resetProductSessionState()
+                try? await Clerk.shared.auth.signOut()
+            }
+        } else if Clerk.shared.user != nil, Clerk.shared.session?.status == .active {
+            await syncAuthenticatedIdentity()
+            return true
+        }
+        do {
+            let result = try await Clerk.shared.auth.signInWithApple()
+            try await completeTransferFlowResult(result, provider: "Apple")
+            await syncAuthenticatedIdentity()
+            return true
+        } catch {
+            if isUserCancelledAuthError(error) {
+                return false
+            }
+            if isAlreadySignedInError(error) {
+                if reauthenticate {
+                    resetProductSessionState()
+                    try? await Clerk.shared.auth.signOut()
+                    do {
+                        let retryResult = try await Clerk.shared.auth.signInWithApple()
+                        try await completeTransferFlowResult(retryResult, provider: "Apple")
+                        await syncAuthenticatedIdentity()
+                        return true
+                    } catch {
+                        if isUserCancelledAuthError(error) { return false }
+                        throw error
+                    }
+                }
+                try await activateAndVerifyAuthenticatedSession(createdSessionId: nil, provider: "Apple")
+                await syncAuthenticatedIdentity()
+                return true
+            }
             throw error
         }
     }
 
     private static func isAlreadySignedInError(_ error: Error) -> Bool {
+        if error is AccountAuthError || error is AccountActionError {
+            return false
+        }
         let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
         return combined.contains("already signed in") || combined.contains("session_exists")
     }
@@ -631,38 +972,152 @@ public enum LiveServicesManager {
         return false
     }
 
-    /// Checks RevenueCat Pro entitlement and repairs reinstall anonymous-ID drift via StoreKit 2 `Transaction.currentEntitlements` + `syncPurchases()`.
-    public static func refreshProEntitlementWithReinstallRepair() async -> Bool {
-        configureIfNeeded()
-        guard Purchases.isConfigured else { return false }
-        let knownProductIDs: Set<String> = [
-            "app.readerpod.pro.annual",
-            "app.readerpod.pro.monthly"
-        ]
+    /// Resolves the highest active paid subscription tier (`.free`, `.plus`, `.pro`) from RevenueCat `CustomerInfo`.
+    public static func resolvePaidSubscriptionTier(from info: CustomerInfo) -> SubscriptionTier {
+        let activeKeys = Set(info.entitlements.active.keys)
+        let activeProducts = Set(info.entitlements.active.values.map(\.productIdentifier))
+        return ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: activeKeys,
+            activeProductIDs: activeProducts
+        )
+    }
+
+    typealias SubscriptionVerification = AccountSubscriptionStatus<ProductReadLease>.Verification
+    typealias SubscriptionCheck = AccountSubscriptionStatus<ProductReadLease>.Check
+
+    static func hasSubscriptionIdentity(_ lease: ProductReadLease) -> Bool {
+        !Task.isCancelled && productReadLease == lease && Purchases.isConfigured
+            && Purchases.shared.appUserID == lease.subject
+    }
+
+    private static func subscriptionVerification(
+        from info: CustomerInfo, allowingFree: Bool
+    ) -> SubscriptionVerification? {
+        // Offline SDK entitlements prove a device's StoreKit purchase, not its ReaderPod account mapping.
+        guard info.entitlements.verification != .verifiedOnDevice,
+              info.entitlements.verification != .failed else { return nil }
+        let tier = resolvePaidSubscriptionTier(from: info)
+        if !tier.isPaid {
+            guard allowingFree, info.entitlements.active.isEmpty else { return nil }
+            return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
+        }
+
+        let entitlement = info.entitlements.active.first { entry in
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [entry.key], activeProductIDs: [entry.value.productIdentifier]
+            ) == tier
+        }?.value
+        return SubscriptionVerification(
+            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement?.expirationDate,
+            willRenew: entitlement?.willRenew ?? false, isIntroductoryTrial: entitlement?.periodType == .trial
+        )
+    }
+
+    static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
+        guard hasSubscriptionIdentity(lease), let info = Purchases.shared.cachedCustomerInfo,
+              hasSubscriptionIdentity(lease) else { return nil }
+        return subscriptionVerification(from: info, allowingFree: false)
+    }
+
+    static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
+        guard hasSubscriptionIdentity(lease) else { return .unavailable }
         do {
-            let info = try await Purchases.shared.customerInfo()
-            if !info.entitlements.active.isEmpty {
-                return true
-            }
-            // Reinstall safeguard: if StoreKit 2 already holds a verified active entitlement for our products,
-            // silently sync purchases with RevenueCat without prompting a StoreKit login sheet.
-            var hasVerifiedStoreKitEntitlement = false
-            for await result in Transaction.currentEntitlements {
-                if case .verified(let transaction) = result,
-                   knownProductIDs.contains(transaction.productID),
-                   transaction.revocationDate == nil {
-                    hasVerifiedStoreKitEntitlement = true
-                    break
+            let info = try await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent)
+            guard hasSubscriptionIdentity(lease),
+                  let result = subscriptionVerification(from: info, allowingFree: true) else { return .unavailable }
+            if result.tier.isPaid { return .verified(result) }
+
+            // Do not move a receipt from one ReaderPod account to another just to display a plan.
+            // A known receipt without an RC entitlement is unresolved until the customer restores it.
+            for await verification in Transaction.currentEntitlements {
+                switch verification {
+                case .verified(let transaction)
+                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
+                    && transaction.revocationDate == nil:
+                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                        result, unresolvedStoreKitSubscription: true
+                    )
+                case .unverified(let transaction, _)
+                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
+                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                        result, unresolvedStoreKitSubscription: true
+                    )
+                default:
+                    continue
                 }
             }
-            if hasVerifiedStoreKitEntitlement {
-                let synced = try await Purchases.shared.syncPurchases()
-                return !synced.entitlements.active.isEmpty
-            }
-            return false
+            guard hasSubscriptionIdentity(lease) else { return .unavailable }
+            return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                result, unresolvedStoreKitSubscription: false
+            )
         } catch {
-            return false
+            return .unavailable
         }
+    }
+
+    /// Reads verified, non-revoked StoreKit 2 `Transaction.currentEntitlements` for known ReaderPod subscription
+    /// products and resolves the highest active tier (`.free`, `.plus`, or `.pro`).
+    private static func resolveVerifiedStoreKitSubscriptionTier() async -> SubscriptionTier {
+        var verifiedProductIDs: Set<String> = []
+        for await result in Transaction.currentEntitlements {
+            if case .verified(let transaction) = result,
+               ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
+               transaction.revocationDate == nil
+            {
+                verifiedProductIDs.insert(transaction.productID)
+            }
+        }
+        return ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: [],
+            activeProductIDs: verifiedProductIDs
+        )
+    }
+
+    /// Syncs StoreKit 2 and RevenueCat immediately after Apple's `.offerCodeRedemption` sheet completes,
+    /// resolving the exact active tier (`.free`, `.plus`, or `.pro`) so redeeming either a Plus or Pro
+    /// App Store Offer Code (including upgrading from Plus to Pro) updates entitlements accurately.
+    static func refreshSubscriptionTierAfterOfferCodeRedemption(
+        for lease: ProductReadLease
+    ) async -> SubscriptionTier? {
+        guard hasSubscriptionIdentity(lease) else { return nil }
+        // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2.
+        try? await AppStore.sync()
+        guard hasSubscriptionIdentity(lease) else { return nil }
+        let storeKitTier = await resolveVerifiedStoreKitSubscriptionTier()
+        guard hasSubscriptionIdentity(lease) else { return nil }
+
+        Purchases.shared.invalidateCustomerInfoCache()
+        if storeKitTier.isPaid, let info = try? await Purchases.shared.syncPurchases(),
+           hasSubscriptionIdentity(lease),
+           let verified = subscriptionVerification(from: info, allowingFree: false) {
+            ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
+            return verified.tier
+        }
+        let result = await checkSubscriptionStatus(for: lease)
+        guard hasSubscriptionIdentity(lease) else { return nil }
+        ReaderPodAppStore.current?.applySubscriptionCheck(result, for: lease)
+        return result.verification?.tier
+    }
+
+    /// Returns `true` when StoreKit 2 holds a verified, non-revoked `.code` offer transaction signed or
+    /// purchased around or after `referenceDate` (distinguishes a same-tier Plus/Pro offer-code renewal
+    /// from cancelling the redemption sheet while already subscribed).
+    public static func hasVerifiedOfferCodeTransaction(since referenceDate: Date) async -> Bool {
+        let cutoff = referenceDate.addingTimeInterval(-15)
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let transaction) = result,
+                  ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
+                  transaction.revocationDate == nil
+            else {
+                continue
+            }
+            if transaction.offer?.type == .code,
+               max(transaction.signedDate, transaction.purchaseDate) >= cutoff
+            {
+                return true
+            }
+        }
+        return false
     }
 
     public static func signOut() async {
@@ -848,57 +1303,623 @@ public enum LiveServicesManager {
         await syncAuthenticatedIdentity()
     }
 
-    // MARK: - RevenueCat Pro Entitlements
+    // MARK: - RevenueCat Plus & Pro Entitlements
 
-    public static func observeProEntitlementUpdates(
-        _ onUpdate: @escaping @MainActor (Bool) -> Void
-    ) async {
-        #if canImport(RevenueCat)
-        guard Purchases.isConfigured else { return }
-        for await info in Purchases.shared.customerInfoStream {
-            if Task.isCancelled { break }
-            onUpdate(!info.entitlements.active.isEmpty)
-        }
-        #endif
-    }
-
-    public static func refreshProEntitlement() async -> Bool {
-        guard Purchases.isConfigured else { return false }
+    /// Ensures RevenueCat is identified with the active Clerk user ID before purchasing or restoring,
+    /// preventing anonymous-ID purchases when a user signed in immediately before opening the paywall.
+    public static func syncRevenueCatIdentity(userID: String) async {
+        let trimmed = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard productReadLease?.subject == trimmed, Purchases.isConfigured else { return }
+        guard Purchases.shared.appUserID != trimmed else { return }
         do {
-            let info = try await Purchases.shared.customerInfo()
-            return !info.entitlements.active.isEmpty
+            _ = try await Purchases.shared.logIn(trimmed)
         } catch {
-            return false
+            let nsError = error as NSError
+            purchasesLogger.warning(
+                "RevenueCat identity sync failed before purchase (domain=\(nsError.domain, privacy: .public), code=\(nsError.code))"
+            )
         }
     }
 
-    public static func purchasePro(isAnnual: Bool) async throws -> Bool {
-        guard Purchases.isConfigured else {
-            throw ProPurchaseError.notConfigured
+    /// Canonical single-source-of-truth purchase entrypoint for all paywall and promotional offer surfaces.
+    /// Ensures Clerk -> RevenueCat identity parity before checkout, handles user cancellation and pending
+    /// approvals cleanly, transparently recovers already-purchased subscriptions, and emits structured diagnostics.
+    public static func purchasePackage(
+        _ package: Package,
+        strategy: StoreKitPromoPurchaseStrategy = .packageOnly
+    ) async throws -> PurchaseFlowOutcome {
+        configureIfNeeded()
+        guard Purchases.isConfigured else { throw PurchaseConfigurationError.notConfigured }
+        guard let lease = productReadLease,
+              let store = ReaderPodAppStore.current, store.canCheckOutSubscription else {
+            throw PurchaseConfigurationError.subscriptionUnverified
         }
-        let offerings = try await Purchases.shared.offerings()
-        guard let currentOffering = offerings.current else {
-            throw ProPurchaseError.noOfferingAvailable
+        guard hasSubscriptionIdentity(lease) else { throw PurchaseConfigurationError.subscriptionUnverified }
+        let requestedTier = ReaderPodSubscriptionCatalog.tier(forProductID: package.storeProduct.productIdentifier)
+        if requestedTier.isPaid && requestedTier == store.paidSubscriptionTier {
+            return .activated(requestedTier)
         }
-        let targetPackage: Package? = isAnnual
-            ? (currentOffering.annual ?? currentOffering.availablePackages.first(where: { $0.packageType == .annual }))
-            : (currentOffering.monthly ?? currentOffering.availablePackages.first(where: { $0.packageType == .monthly }))
-        guard let package = targetPackage else {
-            throw ProPurchaseError.packageUnavailable
+
+        let productID = package.storeProduct.productIdentifier
+        do {
+            let result: PurchaseResultData
+            switch strategy {
+            case .winBack(let winBackOffer):
+                let params = PurchaseParams.Builder(package: package)
+                    .with(winBackOffer: winBackOffer)
+                    .build()
+                result = try await Purchases.shared.purchase(params)
+            case .promotional(let promoOffer):
+                result = try await Purchases.shared.purchase(package: package, promotionalOffer: promoOffer)
+            case .packageOnly:
+                result = try await Purchases.shared.purchase(package: package)
+            }
+
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+            if result.userCancelled {
+                return .cancelled
+            }
+
+            if let verified = subscriptionVerification(from: result.customerInfo, allowingFree: false) {
+                store.applySubscriptionCheck(.verified(verified), for: lease)
+                return .activated(verified.tier)
+            }
+
+            // Handle rare TestFlight / StoreKit 2 sync lag before reporting pending approval.
+            if let verified = await checkSubscriptionStatus(for: lease).verification, verified.tier.isPaid {
+                store.applySubscriptionCheck(.verified(verified), for: lease)
+                return .activated(verified.tier)
+            }
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+
+            return .pendingApproval
+        } catch {
+            if !hasSubscriptionIdentity(lease) || isPurchaseCancelledError(error) {
+                return .cancelled
+            }
+            if isPaymentPendingError(error) {
+                return .pendingApproval
+            }
+            if isProductAlreadyPurchasedError(error) {
+                if let verified = await checkSubscriptionStatus(for: lease).verification, verified.tier.isPaid {
+                    store.applySubscriptionCheck(.verified(verified), for: lease)
+                    return .activated(verified.tier)
+                }
+                guard hasSubscriptionIdentity(lease) else { return .cancelled }
+            }
+
+            recordPurchaseFailureDiagnostics(error, productID: productID, isRestore: false)
+            throw error
         }
-        let result = try await Purchases.shared.purchase(package: package)
-        if result.userCancelled {
-            return false
-        }
-        return !result.customerInfo.entitlements.active.isEmpty
     }
 
-    public static func restoreProPurchases() async throws -> Bool {
-        guard Purchases.isConfigured else {
-            throw ProPurchaseError.notConfigured
+    private nonisolated static func errorChain(from error: Error) -> [Error] {
+        var chain: [Error] = []
+        var current: Error? = error
+        var depth = 0
+        while let err = current, depth < 5 {
+            chain.append(err)
+            let nsError = err as NSError
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+            depth += 1
         }
-        let info = try await Purchases.shared.restorePurchases()
-        return !info.entitlements.active.isEmpty
+        return chain
+    }
+
+    private nonisolated static func directRevenueCatErrorCode(from error: Error) -> RevenueCat.ErrorCode? {
+        if let rcError = error as? RevenueCat.ErrorCode {
+            return rcError
+        }
+        let nsError = error as NSError
+        if let bridged = nsError.asErrorCode {
+            return bridged
+        }
+        if nsError.domain == RevenueCat.ErrorCode.errorDomain
+            || nsError.domain == "RCPurchasesErrorCodeDomain"
+            || nsError.domain == "RevenueCat.ErrorCode"
+        {
+            return RevenueCat.ErrorCode(rawValue: nsError.code)
+        }
+        return nil
+    }
+
+    private nonisolated static func revenueCatErrorCode(from error: Error) -> RevenueCat.ErrorCode? {
+        for err in errorChain(from: error) {
+            if let code = directRevenueCatErrorCode(from: err) {
+                return code
+            }
+        }
+        return nil
+    }
+
+    public nonisolated static func isPurchaseCancelledError(_ error: Error) -> Bool {
+        for err in errorChain(from: error) {
+            if err is CancellationError {
+                return true
+            }
+            if let rcCode = directRevenueCatErrorCode(from: err), rcCode == .purchaseCancelledError {
+                return true
+            }
+            if let storeKitError = err as? StoreKitError, case .userCancelled = storeKitError {
+                return true
+            }
+            if let skError = err as? SKError, skError.code == .paymentCancelled {
+                return true
+            }
+            let nsError = err as NSError
+            if nsError.domain == SKErrorDomain, nsError.code == SKError.paymentCancelled.rawValue {
+                return true
+            }
+        }
+        return false
+    }
+
+    public nonisolated static func isPaymentPendingError(_ error: Error) -> Bool {
+        revenueCatErrorCode(from: error) == .paymentPendingError
+    }
+
+    public nonisolated static func isProductAlreadyPurchasedError(_ error: Error) -> Bool {
+        revenueCatErrorCode(from: error) == .productAlreadyPurchasedError
+    }
+
+    /// Maps StoreKit 2, SKError, URLError, and subscription SDK errors into accurate, vendor-free
+    /// alert copy with compact diagnostic codes for real-device support and TestFlight triage.
+    public nonisolated static func classifyPurchaseError(
+        _ error: Error,
+        isRestore: Bool = false
+    ) -> PurchaseErrorPresentation {
+        if isPurchaseCancelledError(error) {
+            return PurchaseErrorPresentation(
+                shouldShowAlert: false,
+                isRetryable: false,
+                title: "",
+                message: "",
+                diagnosticCode: "RC-1"
+            )
+        }
+
+        if let configError = error as? PurchaseConfigurationError {
+            switch configError {
+            case .notConfigured:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscriptions Unavailable",
+                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    diagnosticCode: "CFG-1"
+                )
+            case .subscriptionUnverified:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscription Status Unavailable",
+                    message: configError.localizedDescription,
+                    diagnosticCode: "CFG-4"
+                )
+            case .packageUnavailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Plan Unavailable",
+                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    diagnosticCode: "CFG-3"
+                )
+            }
+        }
+
+        if let proError = error as? ProPurchaseError {
+            switch proError {
+            case .notConfigured:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscriptions Unavailable",
+                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    diagnosticCode: "CFG-1"
+                )
+            case .noOfferingAvailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Store Unavailable",
+                    message: "Subscription plans aren’t available from the App Store right now. Please try again in a moment. (Code: CFG-2)",
+                    diagnosticCode: "CFG-2"
+                )
+            case .packageUnavailable:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Plan Unavailable",
+                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    diagnosticCode: "CFG-3"
+                )
+            }
+        }
+
+        if let rcCode = revenueCatErrorCode(from: error) {
+            let diagnosticCode = "RC-\(rcCode.rawValue)"
+            switch rcCode {
+            case .purchaseCancelledError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: false,
+                    isRetryable: false,
+                    title: "",
+                    message: "",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .paymentPendingError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchase Pending",
+                    message: "Your App Store purchase is awaiting approval or confirmation.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .purchaseNotAllowedError, .insufficientPermissionsError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchases Unavailable",
+                    message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .receiptAlreadyInUseError, .receiptInUseByOtherSubscriberError, .purchaseBelongsToOtherUser:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Already Linked to Another Account",
+                    message: "This App Store subscription is already linked to another ReaderPod account. Sign in to that account or tap Restore Purchases.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .productAlreadyPurchasedError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Already Subscribed",
+                    message: "This App Store subscription is already active on your Apple Account. Tap Restore Purchases to sync it to this device. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .networkError, .offlineConnectionError, .productRequestTimedOut:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Connection Problem",
+                    message: isRestore
+                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .invalidCredentialsError,
+                 .configurationError,
+                 .invalidReceiptError,
+                 .missingReceiptFileError,
+                 .invalidAppleSubscriptionKeyError,
+                 .unexpectedBackendResponseError,
+                 .unknownBackendError,
+                 .signatureVerificationFailed,
+                 .apiEndpointBlockedError,
+                 .customerInfoError,
+                 .systemInfoError,
+                 .invalidAppUserIdError,
+                 .unsupportedError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "App Store Verification Failed",
+                    message: isRestore
+                        ? "App Store purchase verification failed while restoring your subscription. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
+                        : "App Store purchase verification failed. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .storeProblemError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Store Unavailable",
+                    message: isRestore
+                        ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
+                        : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .productNotAvailableForPurchaseError, .purchaseInvalidError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Store Unavailable",
+                    message: "This subscription plan isn’t currently available in your App Store storefront. Please try again later or contact support. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .operationAlreadyInProgressForProductError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Purchase In Progress",
+                    message: "An App Store purchase for this plan is already in progress. Wait a moment and check your subscription status. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            case .ineligibleError, .invalidPromotionalOfferError:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Offer Unavailable",
+                    message: "This App Store offer isn’t currently eligible for your account. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+
+            default:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+                    message: isRestore
+                        ? "Couldn’t verify your App Store purchases right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
+                        : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                    diagnosticCode: diagnosticCode
+                )
+            }
+        }
+
+        for err in errorChain(from: error) {
+            if let storeKitError = err as? StoreKitError {
+                switch storeKitError {
+                case .userCancelled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: false,
+                        isRetryable: false,
+                        title: "",
+                        message: "",
+                        diagnosticCode: "SK2-CANCEL"
+                    )
+                case .networkError(let urlError):
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Connection Problem",
+                        message: isRestore
+                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        diagnosticCode: "URL-\(urlError.errorCode)"
+                    )
+                case .notAvailableInStorefront:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-STOREFRONT)",
+                        diagnosticCode: "SK2-STOREFRONT"
+                    )
+                case .notEntitled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "App Store Verification Failed",
+                        message: "App Store purchase verification couldn’t confirm an active subscription for this account. (Code: SK2-ENTITLEMENT)",
+                        diagnosticCode: "SK2-ENTITLEMENT"
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: isRestore
+                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: SK2-STORE)"
+                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-STORE)",
+                        diagnosticCode: "SK2-STORE"
+                    )
+                }
+            }
+
+            if let purchaseError = err as? Product.PurchaseError {
+                switch purchaseError {
+                case .purchaseNotAllowed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Purchases Unavailable",
+                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        diagnosticCode: "SK2-NOT-ALLOWED"
+                    )
+                case .productUnavailable:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-UNAVAILABLE)",
+                        diagnosticCode: "SK2-UNAVAILABLE"
+                    )
+                case .ineligibleForOffer,
+                     .invalidOfferIdentifier,
+                     .invalidOfferPrice,
+                     .invalidOfferSignature,
+                     .missingOfferParameters:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Offer Unavailable",
+                        message: "This App Store offer couldn’t be verified right now. (Code: SK2-OFFER)",
+                        diagnosticCode: "SK2-OFFER"
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-PURCHASE)",
+                        diagnosticCode: "SK2-PURCHASE"
+                    )
+                }
+            }
+
+            if let skError = err as? SKError {
+                let diagnosticCode = "SK-\(skError.code.rawValue)"
+                switch skError.code {
+                case .paymentCancelled:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: false,
+                        isRetryable: false,
+                        title: "",
+                        message: "",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .clientInvalid, .paymentNotAllowed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Purchases Unavailable",
+                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .storeProductNotAvailable:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: false,
+                        title: "Store Unavailable",
+                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: \(diagnosticCode))",
+                        diagnosticCode: diagnosticCode
+                    )
+                case .cloudServiceNetworkConnectionFailed:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Connection Problem",
+                        message: isRestore
+                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        diagnosticCode: diagnosticCode
+                    )
+                default:
+                    return PurchaseErrorPresentation(
+                        shouldShowAlert: true,
+                        isRetryable: true,
+                        title: "Store Unavailable",
+                        message: isRestore
+                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
+                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                        diagnosticCode: diagnosticCode
+                    )
+                }
+            }
+
+            if let urlError = err as? URLError {
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: true,
+                    title: "Connection Problem",
+                    message: isRestore
+                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
+                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                    diagnosticCode: "URL-\(urlError.errorCode)"
+                )
+            }
+        }
+
+        let nsError = error as NSError
+        let fallbackCode = "ERR-\(nsError.code)"
+        return PurchaseErrorPresentation(
+            shouldShowAlert: true,
+            isRetryable: true,
+            title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+            message: isRestore
+                ? "Couldn’t restore your App Store purchases right now. Please try again or contact support if this continues. (Code: \(fallbackCode))"
+                : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(fallbackCode))",
+            diagnosticCode: fallbackCode
+        )
+    }
+
+    private static func recordPurchaseFailureDiagnostics(
+        _ error: Error,
+        productID: String,
+        isRestore: Bool
+    ) {
+        let nsError = error as NSError
+        let rcCode = revenueCatErrorCode(from: error)
+        let presentation = classifyPurchaseError(error, isRestore: isRestore)
+        let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        let rcCodeValue = rcCode.map { "RC-\($0.rawValue)" } ?? "none"
+        let readableCode = (nsError.userInfo["readable_error_code"] as? String)
+            ?? (nsError.userInfo["rc_code_name"] as? String)
+            ?? "none"
+
+        purchasesLogger.error(
+            """
+            Purchase flow failed (isRestore=\(isRestore, privacy: .public), productID=\(productID, privacy: .public), \
+            diagnosticCode=\(presentation.diagnosticCode, privacy: .public), rcErrorCode=\(rcCodeValue, privacy: .public), \
+            readableCode=\(readableCode, privacy: .public), domain=\(nsError.domain, privacy: .public), \
+            code=\(nsError.code, privacy: .public), underlyingDomain=\(underlying?.domain ?? "none", privacy: .public), \
+            underlyingCode=\(underlying?.code ?? -1, privacy: .public), description=\(nsError.localizedDescription, privacy: .public))
+            """
+        )
+
+        var properties: [String: Any] = [
+            "rc_error_code": rcCodeValue,
+            "error_domain": nsError.domain,
+            "error_code": nsError.code,
+            "diagnostic_code": presentation.diagnosticCode,
+            "product_id": productID,
+            "is_restore": isRestore
+        ]
+        if let underlying {
+            properties["underlying_domain"] = underlying.domain
+            properties["underlying_code"] = underlying.code
+        }
+        track("purchase_failed", properties: properties)
+    }
+
+    static func observeSubscriptionTierUpdates(
+        for lease: ProductReadLease,
+        onPaid: @escaping @MainActor (SubscriptionVerification) -> Void,
+        onPaidEntitlementDisappeared: @escaping @MainActor () async -> Void
+    ) async {
+        guard hasSubscriptionIdentity(lease) else { return }
+        var hadPaid = cachedPaidSubscription(for: lease) != nil
+        for await _ in Purchases.shared.customerInfoStream {
+            guard hasSubscriptionIdentity(lease) else { return }
+            // Ignore replayed events; the SDK cache is keyed to the current RC identity.
+            if let current = cachedPaidSubscription(for: lease) {
+                hadPaid = true
+                onPaid(current)
+            } else if hadPaid {
+                // Recheck only the paid-to-absent edge. Cached absence never confirms Free.
+                hadPaid = false
+                await onPaidEntitlementDisappeared()
+            }
+        }
+    }
+
+    public static func restoreSubscriptionTier() async throws -> SubscriptionTier {
+        configureIfNeeded()
+        guard Purchases.isConfigured else { throw PurchaseConfigurationError.notConfigured }
+        guard let lease = productReadLease else { throw PurchaseConfigurationError.subscriptionUnverified }
+        await syncRevenueCatIdentity(userID: lease.subject)
+        guard hasSubscriptionIdentity(lease) else { throw PurchaseConfigurationError.subscriptionUnverified }
+        do {
+            let info = try await Purchases.shared.restorePurchases()
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+            if let verified = subscriptionVerification(from: info, allowingFree: false) {
+                ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
+                return verified.tier
+            }
+            let result = await checkSubscriptionStatus(for: lease)
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+            ReaderPodAppStore.current?.applySubscriptionCheck(result, for: lease)
+            guard let verified = result.verification else { throw PurchaseConfigurationError.subscriptionUnverified }
+            return verified.tier
+        } catch {
+            if !isPurchaseCancelledError(error) {
+                recordPurchaseFailureDiagnostics(error, productID: "restore", isRestore: true)
+            }
+            throw error
+        }
     }
 
     private static func isUserNotFoundError(_ error: Error) -> Bool {
@@ -914,6 +1935,34 @@ public enum LiveServicesManager {
             "user not found"
         ]
         return notFoundIndicators.contains { combined.contains($0) }
+    }
+}
+
+public enum PurchaseFlowOutcome: Sendable, Equatable {
+    case activated(SubscriptionTier)
+    case pendingApproval
+    case cancelled
+}
+
+public struct PurchaseErrorPresentation: Sendable, Equatable {
+    public let shouldShowAlert: Bool
+    public let isRetryable: Bool
+    public let title: String
+    public let message: String
+    public let diagnosticCode: String
+
+    public init(
+        shouldShowAlert: Bool,
+        isRetryable: Bool,
+        title: String,
+        message: String,
+        diagnosticCode: String
+    ) {
+        self.shouldShowAlert = shouldShowAlert
+        self.isRetryable = isRetryable
+        self.title = title
+        self.message = message
+        self.diagnosticCode = diagnosticCode
     }
 }
 

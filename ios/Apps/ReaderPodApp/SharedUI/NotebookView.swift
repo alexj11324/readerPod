@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter / Figma `03D · Notebook` screen:
+/// Notebook (Figma `03D`):
 /// Preserves `NotebookView(store:usesSplitDetailSelection:onJumpCompleted:)` while rendering
 /// Figma's exact Notebook visual layout:
 /// - Centered `Notebook` title + article title subtitle + top-right circular `...` button
@@ -501,6 +501,9 @@ private struct ArticleNotebookContentView: View {
         .onAppear {
             articleNoteDraft = liveItem?.note ?? ""
         }
+        .task {
+            store.hydrateHighlightsFromGRDB()
+        }
         .onChange(of: item?.id) { _, _ in
             autoSavedItemID = nil
             articleNoteDraft = liveItem?.note ?? ""
@@ -528,7 +531,7 @@ private struct ArticleNotebookContentView: View {
         ) {
             Button("Delete All Highlights", role: .destructive) {
                 for ann in scopedAnnotations {
-                    store.deleteAnnotation(id: ann.id)
+                    store.deleteHighlightPersisted(id: ann.id)
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -543,7 +546,7 @@ private struct ArticleNotebookContentView: View {
             NotebookNoteEditSheet(
                 annotation: ann,
                 onSave: { updatedNote in
-                    store.updateAnnotationNote(id: ann.id, noteBody: updatedNote)
+                    store.updateHighlightNotePersisted(id: ann.id, noteBody: updatedNote)
                 }
             )
         }
@@ -685,7 +688,7 @@ private struct ArticleNotebookContentView: View {
 
                     Button(role: .destructive) {
                         let deleted = ann
-                        store.deleteAnnotation(id: ann.id)
+                        store.deleteHighlightPersisted(id: ann.id)
                         showToast(
                             icon: "trash",
                             message: "Highlight deleted",
@@ -717,7 +720,7 @@ private struct ArticleNotebookContentView: View {
                     if !ann.noteBody.isEmpty {
                         Button(role: .destructive) {
                             let previousNote = ann.noteBody
-                            store.updateAnnotationNote(id: ann.id, noteBody: "")
+                            store.updateHighlightNotePersisted(id: ann.id, noteBody: "")
                             showToast(
                                 icon: "trash",
                                 message: "Note deleted",
@@ -850,11 +853,9 @@ private struct ArticleNotebookContentView: View {
     private func performToastUndo(_ action: NotebookToastState.UndoAction) {
         switch action {
         case .restoreAnnotation(let ann):
-            if !store.annotations.contains(where: { $0.id == ann.id }) {
-                store.annotations.insert(ann, at: 0)
-            }
+            store.restoreHighlightPersisted(ann)
         case .restoreNote(let annotationID, let previousNote):
-            store.updateAnnotationNote(id: annotationID, noteBody: previousNote)
+            store.updateHighlightNotePersisted(id: annotationID, noteBody: previousNote)
         case .restoreArticleNote(let itemID, let previousNote):
             store.updateNote(previousNote, for: itemID)
         }

@@ -35,7 +35,7 @@ Deliver ReaderPod's language-agnostic cross-language reading system (`en` -> `zh
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Language-agnostic BCP-47 architecture (`en` -> `zh-Hans` launch pair); translation controls live strictly inside content detail & Discover card reveal (no extra primary tabs); native SwiftUI reader modes. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Language-agnostic BCP-47 architecture (`en` -> `zh-Hans` launch pair); translation controls live strictly inside content detail & Discover card reveal (no extra primary tabs); native SwiftUI reader modes. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Single shared `ReaderPodCore` translation store/cache + adaptive iPhone/iPad bilingual presentation (including iPad comfortable line-width column); zero cross-platform frameworks. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Every `TranslatedBlock` maps 1:1 to canonical `blk_v1_*` or `trn_v1_*` `locator_id`; exact reading position preserved across mode switches; rich structure preserved; MT disclosure & one-tap original reveal mandatory. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | On-demand only (no unbounded web pre-translation); Zone C private/paywalled translations strictly scoped under `private/<user_id>/translations/...`; zero cross-user cache reads. |

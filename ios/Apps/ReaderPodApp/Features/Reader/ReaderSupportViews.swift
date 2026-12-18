@@ -1022,6 +1022,24 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
 // MARK: - Article Reader Next-Article Navigation
 
 extension ArticleReaderView {
+    func audioPlayerSheet(in proxy: ScrollViewProxy) -> some View {
+        FullAudioPlayerSheet(
+            controller: store.audioPlayer,
+            onSelectLocator: { locatorID in
+                guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
+                jumpAndFlash(locatorID: locatorID, proxy: proxy)
+            },
+            onOpenArticle: openArticleFromPlayer
+        )
+    }
+
+    func openArticleFromPlayer(_ playing: LibraryItemViewModel) {
+        activeSheet = nil
+        guard playing.id != liveItem.id else { return }
+        pushedReaderArticle = store.resolvedLibraryItem(for: playing)
+    }
+
+
     var nextQueueArticle: LibraryItemViewModel? {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
@@ -1034,9 +1052,9 @@ extension ArticleReaderView {
 
     func openNextArticle() {
         if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
+            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
-            pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
+            pushedReaderArticle = store.makePreviewItem(from: firstSimilar)
         } else {
             activeSheet = .similar
         }

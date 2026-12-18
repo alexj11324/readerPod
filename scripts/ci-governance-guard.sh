@@ -10,17 +10,21 @@ set -euo pipefail
 # 5. Zero top-level `on.pull_request.paths` or `paths-ignore` on workflows owning Required Status Checks
 # 6. Exact 1:1 parity of the 4 Ruleset #29108623 Required Status Checks across workflows and .mergify.yml
 # 7. Zero non-main feature branches under production deploy workflow `on.push.branches`
-# 8. Zero deprecated Node 20 GitHub Actions tags (checkout@v4, setup-node@v4, setup-python@v5, cache@v4, upload-artifact@v4)
+# 8. Zero deprecated Node 20 GitHub Actions tags (checkout@v4, setup-node@v4, setup-python@v5, cache@v4, upload-artifact@v4, download-artifact@v4)
 # 9. Modern Mergify Exclusive Mode guard (zero sunset pull_request_rules / delete_head_branch)
 # 10. Zero silent PlanetScale branch/database creation in .github/workflows/** and scripts/**
 #     unless explicitly annotated with `# planetscale-branch-approved:`
 # 11. Closed-PR orphan-run cancellation workflow (`cancel-closed-pr-runs.yml`) integrity & safety guard
+# 12. Single Simulator Build Rule (zero duplicate ReaderPodApp iOS Simulator xcodebuild compilation across PR workflows; downstream tests consume shared `.xctestproducts`)
+# 13. No Monolithic Unsharded UITest Job Rule (`ios-ui-tests` must stay parallelized across >=2 matrix shards with explicit `-only-testing:` slices + fail-closed catch-all)
+# 14. iOS PR Cache & Timeout Ceiling Guard (SPM + LLVM CAS caching enabled on build job; strict PR job timeout ceilings)
+# 15. No Heavy Performance Benchmarks in PR Gate (`ReaderPodPerformanceUITests` never targeted in PR `ios-ci.yml` and kept skipped in `RuntimeAPI.xctestplan`)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${READERPOD_CI_GUARD_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "$REPO_ROOT"
 
-ruby -ryaml -e '
+ruby -ryaml -rjson -e '
   errors = []
 
   workflow_files = Dir.glob(".github/workflows/*.yml").sort
@@ -95,11 +99,17 @@ ruby -ryaml -e '
       unless push_cfg.is_a?(Hash) && push_cfg["branches"] == ["main"]
         errors << "#{path}: production publisher must use exactly on.push.branches: [main]"
       end
+      steps = jobs.dig("publish-backend", "steps") || []
+      current = steps.find { |step| step["id"] == "current" } || {}
+      unless current.dig("env", "GH_TOKEN") == %q(${{ github.token }}) &&
+             current["run"].to_s.match?(%r{^[ \t]*git -c .*credential\.https://github\.com\.helper=!gh auth git-credential.* fetch .*origin refs/heads/main[ \t]*$})
+        errors << "#{path}: the production freshness check must authenticate its private main fetch with the job token"
+      end
     end
 
     # 8. Ban deprecated Node 20 GitHub Actions tags
     raw = File.read(path)
-    deprecated = raw.scan(%r{uses:\s*(actions/(?:checkout|setup-node|upload-artifact|cache)@v4|actions/setup-python@v5)\b}).flatten.uniq
+    deprecated = raw.scan(%r{uses:\s*(actions/(?:checkout|setup-node|upload-artifact|download-artifact|cache(?:/(?:restore|save))?)@v4|actions/setup-python@v5)\b}).flatten.uniq
     unless deprecated.empty?
       errors << "#{path}: deprecated Node 20 action tag(s) detected: #{deprecated.join(", ")}"
     end
@@ -130,12 +140,8 @@ ruby -ryaml -e '
         errors << ".mergify.yml uses retired `delete_head_branch` action; rely on GitHub repo `delete_branch_on_merge: true`"
       end
       mps = mergify_doc["merge_protections_settings"]
-      unless mps.is_a?(Hash) && mps.key?("auto_merge_conditions")
-        errors << ".mergify.yml must define `merge_protections_settings.auto_merge_conditions`"
-      else
-        unless mps["auto_merge_conditions"].to_s.include?("author = devin-ai-integration[bot]")
-          errors << ".mergify.yml `merge_protections_settings.auto_merge_conditions` must include `author = devin-ai-integration[bot]`"
-        end
+      unless mps.is_a?(Hash) && mps["auto_merge_conditions"] == ["base = main"]
+        errors << ".mergify.yml must auto-queue all eligible main PRs without author or label restrictions"
       end
       unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
         errors << ".mergify.yml must define at least one rule in `merge_protections`"
@@ -154,7 +160,7 @@ ruby -ryaml -e '
           end
           default_conds = Array(default_q["queue_conditions"]).map(&:to_s)
           if default_conds.any? { |c| c.strip == "label = ready-to-merge" }
-            errors << ".mergify.yml `default` queue must not gate `queue_conditions` on `label = ready-to-merge` (keep label gating in `auto_merge_conditions` so `@Mergifyio queue` works directly)"
+            errors << ".mergify.yml `default` queue must not gate `queue_conditions` on `label = ready-to-merge`"
           end
         end
       end
@@ -266,13 +272,164 @@ ruby -ryaml -e '
     end
   end
 
+  # 12-15. iOS PR CI Anti-Bloat, Single-Build & Sharding Guard
+  job_run_text = lambda do |job_cfg|
+    Array(job_cfg.is_a?(Hash) ? job_cfg["steps"] : nil).map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+  end
+
+  # Detects jobs running a full Simulator xcodebuild compile (`build`, `build-for-testing`, `test`, `archive`)
+  # while excluding read-only inspection invocations (`-showBuildSettings`, `-help`, `-version`) and `test-without-building`.
+  has_full_sim_compile = lambda do |job_cfg|
+    Array(job_cfg.is_a?(Hash) ? job_cfg["steps"] : nil).any? do |s|
+      next false unless s.is_a?(Hash)
+      raw_cmd = s["run"].to_s
+      next false unless raw_cmd.include?("xcodebuild")
+      joined = raw_cmd.lines.reject { |l| l.lstrip.start_with?("#") }.join.gsub(/\\\r?\n/, " ")
+      joined.split(/(?:\r?\n|&&|\|\||;|\|)/).any? do |cmd|
+        stripped = cmd.strip
+        next false unless stripped.match?(/\A(?:(?:if|!)\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:\/usr\/bin\/)?xcodebuild\b/)
+        next false if stripped.include?("-showBuildSettings") || stripped.include?("-help") || stripped.include?("-version") || stripped.include?("test-without-building")
+        stripped.match?(/(?:\s|^)(?:build-for-testing|build|test|archive)(?:\s|$)/)
+      end
+    end
+  end
+
+  # 12. Single Simulator Build Rule across ALL pull_request workflows (Zero Duplicate Cold Compilation)
+  pr_sim_compile_jobs = []
+  parsed_workflows.each do |wf_path, doc|
+    next unless doc.is_a?(Hash)
+    on_block = doc.key?("on") ? doc["on"] : doc[true]
+    triggers_on_pr = case on_block
+                     when String then on_block == "pull_request"
+                     when Array then on_block.map(&:to_s).include?("pull_request")
+                     when Hash then on_block.key?("pull_request")
+                     else false
+                     end
+    next unless triggers_on_pr
+    (doc["jobs"] || {}).each do |jid, jcfg|
+      next unless jcfg.is_a?(Hash)
+      pr_sim_compile_jobs << "#{wf_path}:#{jid}" if has_full_sim_compile.call(jcfg)
+    end
+  end
+  if pr_sim_compile_jobs.length != 1
+    errors << "Single Simulator Build Rule violated across PR workflows — expected exactly 1 job performing a full iOS Simulator xcodebuild compile, found #{pr_sim_compile_jobs.length} (#{pr_sim_compile_jobs.join(", ")})"
+  end
+
+  ios_ci_path = ".github/workflows/ios-ci.yml"
+  ios_shards_verified = 0
+  if parsed_workflows.key?(ios_ci_path)
+    ios_doc = parsed_workflows[ios_ci_path]
+    ios_jobs = ios_doc["jobs"] || {}
+    ios_compile_jobs = ios_jobs.select { |_, jcfg| has_full_sim_compile.call(jcfg) }.keys
+    build_job_id = ios_compile_jobs.first
+
+    if build_job_id
+      build_job = ios_jobs[build_job_id]
+      build_run = job_run_text.call(build_job)
+      build_uses = Array(build_job["steps"]).map { |s| s.is_a?(Hash) ? s["uses"].to_s : "" }
+
+      unless build_run.include?("build-for-testing") && build_run.include?("-testProductsPath")
+        errors << "#{ios_ci_path}: single build job `#{build_job_id}` must build shared `.xctestproducts` via `xcodebuild build-for-testing -testProductsPath ...`"
+      end
+      unless build_uses.any? { |u| u.start_with?("actions/upload-artifact@") }
+        errors << "#{ios_ci_path}: single build job `#{build_job_id}` must upload the shared `.xctestproducts` artifact"
+      end
+
+      # 14a. Cache Guard on single build job (SPM + Xcode LLVM CAS)
+      unless build_uses.any? { |u| u.start_with?("actions/cache") }
+        errors << "#{ios_ci_path}: build job `#{build_job_id}` must keep SPM/build caching enabled via `actions/cache`"
+      end
+      unless build_run.include?("COMPILATION_CACHE_ENABLE_CACHING=YES") && build_run.include?("COMPILATION_CACHE_CAS_PATH=")
+        errors << "#{ios_ci_path}: build job `#{build_job_id}` must keep Xcode LLVM CAS caching enabled (`COMPILATION_CACHE_ENABLE_CACHING=YES` + `COMPILATION_CACHE_CAS_PATH=...`)"
+      end
+    end
+
+    # 12b & 13. Downstream test job must consume shared .xctestproducts via test-without-building and remain sharded
+    ui_job = ios_jobs["ios-ui-tests"]
+    if ui_job.is_a?(Hash)
+      ui_run = job_run_text.call(ui_job)
+      ui_uses = Array(ui_job["steps"]).map { |s| s.is_a?(Hash) ? s["uses"].to_s : "" }
+      ui_needs = Array(ui_job["needs"]).map(&:to_s)
+
+      if has_full_sim_compile.call(ui_job)
+        errors << "#{ios_ci_path}: job `ios-ui-tests` must NOT recompile the app/SPM graph (must reuse shared `.xctestproducts` via `test-without-building`)"
+      end
+      unless ui_run.include?("test-without-building") && ui_run.include?("-testProductsPath")
+        errors << "#{ios_ci_path}: job `ios-ui-tests` must execute `xcodebuild test-without-building -testProductsPath ...` against the shared build artifact"
+      end
+      unless ui_uses.any? { |u| u.start_with?("actions/download-artifact@") }
+        errors << "#{ios_ci_path}: job `ios-ui-tests` must download the shared `.xctestproducts` artifact via `actions/download-artifact`"
+      end
+      if build_job_id && !ui_needs.include?(build_job_id)
+        errors << "#{ios_ci_path}: job `ios-ui-tests` must depend on `#{build_job_id}` to consume its shared build product"
+      end
+
+      # 13. No Monolithic Unsharded UITest Job Rule
+      matrix_cfg = ui_job.dig("strategy", "matrix")
+      ios_shards_verified = if matrix_cfg.is_a?(Hash)
+                              if matrix_cfg["include"].is_a?(Array)
+                                matrix_cfg["include"].length
+                              else
+                                matrix_cfg.values.select { |v| v.is_a?(Array) }.map(&:length).max.to_i
+                              end
+                            else
+                              0
+                            end
+      if ios_shards_verified < 2
+        errors << "#{ios_ci_path}: No Monolithic Unsharded UITest Job Rule violated — `ios-ui-tests` must parallelize ReaderPodUITests across >= 2 matrix shards (found #{ios_shards_verified})"
+      end
+      unless ui_run.match?(%r{-only-testing:ReaderPodUITests/[A-Za-z0-9_]+})
+        errors << "#{ios_ci_path}: `ios-ui-tests` must define explicit `-only-testing:ReaderPodUITests/<TestClass>` shard slices"
+      end
+      unless ui_run.include?("-skip-testing:ReaderPodAppTests") && ui_run.match?(%r{-skip-testing:ReaderPodUITests/[A-Za-z0-9_]+})
+        errors << "#{ios_ci_path}: `ios-ui-tests` must include a fail-closed catch-all shard (`-skip-testing:ReaderPodAppTests` + `-skip-testing:ReaderPodUITests/<Class>`) so newly added UI test classes cannot be silently skipped"
+      end
+    else
+      errors << "#{ios_ci_path}: missing required `ios-ui-tests` job"
+    end
+
+    # 14b. Tight PR iOS Job Timeout Ceilings (anti-bloat guard)
+    ios_timeout_ceilings = {
+      "changes" => 5,
+      "architecture-guard" => 10,
+      "swift-package-tests" => 15,
+      "ios-app-build" => 25,
+      "ios-ui-tests" => 25,
+      "ios-ci-gate" => 5
+    }
+    ios_timeout_ceilings.each do |jid, max_min|
+      next unless ios_jobs[jid].is_a?(Hash)
+      actual_t = ios_jobs[jid]["timeout-minutes"]
+      if !actual_t.is_a?(Integer) || actual_t > max_min
+        errors << "#{ios_ci_path}: job `#{jid}` timeout-minutes (#{actual_t.inspect}) exceeds PR CI anti-bloat ceiling of #{max_min}m"
+      end
+    end
+
+    # 15. No Heavy Performance Benchmarks in PR Gate
+    ios_raw = File.read(ios_ci_path)
+    if ios_raw.match?(%r{-only-testing:ReaderPodUITests/ReaderPodPerformanceUITests\b})
+      errors << "#{ios_ci_path}: PR gate must NEVER target heavy Simulator `ReaderPodPerformanceUITests` (belongs exclusively in ReleasePerformance.xctestplan)"
+    end
+    runtime_plan_path = "ios/TestPlans/RuntimeAPI.xctestplan"
+    if File.exist?(runtime_plan_path)
+      plan_doc = JSON.parse(File.read(runtime_plan_path))
+      ui_target = Array(plan_doc["testTargets"]).find { |t| t.is_a?(Hash) && t.dig("target", "name") == "ReaderPodUITests" }
+      skipped = Array(ui_target.is_a?(Hash) ? ui_target["skippedTests"] : nil)
+      unless skipped.include?("ReaderPodPerformanceUITests")
+        errors << "#{runtime_plan_path}: ReaderPodUITests must keep `ReaderPodPerformanceUITests` in `skippedTests` so heavy Simulator benchmarks cannot creep into PR blocking shards"
+      end
+    else
+      errors << "Missing #{runtime_plan_path} required to verify PR exclusion of ReaderPodPerformanceUITests"
+    end
+  end
+
   # Required baseline enterprise config files
   %w[.github/dependabot.yml .github/CODEOWNERS .github/workflows/security-ci.yml .github/workflows/cancel-closed-pr-runs.yml].each do |req|
     errors << "Missing required enterprise CI file: #{req}" unless File.exist?(req)
   end
 
   if errors.empty?
-    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, #{scanned_ci_scripts.length} CI/script files scanned for PlanetScale branch-leak guard, 0 violations)."
+    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, single PR iOS Simulator build + LLVM CAS + #{ios_shards_verified}-shard RuntimeAPI UITests + timeout ceilings + zero PR perf benchmarks, #{scanned_ci_scripts.length} CI/script files scanned for PlanetScale branch-leak guard, 0 violations)."
   else
     warn "FAIL: Enterprise CI & Ruleset Governance Guard found #{errors.length} violation(s):"
     errors.each { |e| warn "  - #{e}" }

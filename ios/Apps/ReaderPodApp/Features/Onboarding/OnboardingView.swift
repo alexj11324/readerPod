@@ -1,20 +1,31 @@
-import ReaderPodShaders
+import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Single-screen dark editorial onboarding with native `NavigationStack` transitions:
-/// - Full-screen native Metal Paper Shaders Dithering (`simplex`, exact Default `#000000` + `#00b2ff`, 4x4 Bayer)
-/// - Enrichment Orbit hero (circular ReaderPod App Icon + 8 upright orbiting real brand icons)
-/// - Direct 3 iOS 26+ Liquid Glass sign-in buttons (Apple, Google, Email) with native HIG `.alert` error handling
+/// Pure Apple HIG minimalist onboarding flow (`01 · Welcome` -> `02 · Sign In` ->
+/// `03/04 · Email OTP` branch -> `05 · Choose Your Interests` -> `06 · Save from Any App` ->
+/// `07 · Stay Up to Date`).
+///
+/// Follows Apple first-party iOS 26 conventions:
+/// - Pure `#FFFFFF` Light Mode and pure `#000000` Dark Mode (`Color(uiColor: .systemBackground)`)
+/// - Real `BrandAppIcon` + real 4-color `BrandGoogle` + 100% native Apple SF Symbols
+/// - Dynamic Type typography (`SF Pro`) and full-pill monochrome `52pt` Capsule CTAs
+/// - Zero forced dark mode, zero shader/orbit bloat, zero surveys, zero premature paywall gate
 public struct OnboardingView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     public let onContinue: () -> Void
     public let onExplorePro: () -> Void
     public let onImportFile: ((URL) async throws -> FileImportSummary)?
     public let onDismiss: (() -> Void)?
 
-    @State private var authMode: OnboardingAuthMode = .getStarted
+    private let initialStepOverride: OnboardingFlowStep?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.openURL) private var openURL
     @State private var navPath: [OnboardingFlowStep] = []
+    @State private var didApplyInitialStep: Bool = false
 
     public init(
         onContinue: @escaping () -> Void,
@@ -26,35 +37,48 @@ public struct OnboardingView: View {
         self.onExplorePro = onExplorePro
         self.onImportFile = onImportFile
         self.onDismiss = onDismiss
+        self.initialStepOverride = nil
     }
+
+    init(
+        initialStep: OnboardingFlowStep?,
+        onContinue: @escaping () -> Void,
+        onExplorePro: @escaping () -> Void,
+        onImportFile: ((URL) async throws -> FileImportSummary)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.onContinue = onContinue
+        self.onExplorePro = onExplorePro
+        self.onImportFile = onImportFile
+        self.onDismiss = onDismiss
+        self.initialStepOverride = initialStep
+    }
+
+    private let welcomePillars: [(icon: String, title: String, subtitle: String)] = [
+        (
+            "safari",
+            "Discover Great Reads",
+            "Explore curated essays and long-form picks tailored to what you read."
+        ),
+        (
+            "dot.radiowaves.up.forward",
+            "Follow RSS & Writers",
+            "Subscribe to RSS feeds, newsletters, and authors together in Feeds."
+        ),
+        (
+            "books.vertical",
+            "Your Reading Library",
+            "Save articles, PDFs, posts, and podcasts from any app to read offline, translate, or listen."
+        )
+    ]
 
     public var body: some View {
         NavigationStack(path: $navPath) {
             welcomeScreen
                 .toolbar(.hidden, for: .navigationBar)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if let onDismiss {
-                        HStack {
-                            Spacer()
-                            Button(action: onDismiss) {
-                                Image(systemName: "xmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 44, height: 44)
-                                    .readerPodGlassCircle(interactive: true)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss onboarding")
-                            .accessibilityIdentifier("onboarding.dismiss")
-                        }
-                        .padding(.top, 12)
-                        .padding(.trailing, 16)
-                    }
-                }
                 .navigationDestination(for: OnboardingFlowStep.self) { initialStep in
                     OnboardingPostCarouselFlow(
-                        mode: authMode,
+                        mode: .getStarted,
                         initialStep: initialStep,
                         onDismissToCarousel: {
                             navPath.removeAll()
@@ -66,208 +90,227 @@ public struct OnboardingView: View {
                     .toolbar(.hidden, for: .navigationBar)
                 }
         }
-        .preferredColorScheme(.dark)
-    }
-
-    // MARK: - Single-Screen Welcome (Queue Any Format + Direct 3 Liquid Glass Sign-In Buttons)
-
-    private var welcomeScreen: some View {
-        ZStack(alignment: .bottom) {
-            // Pure OLED black base + full-screen 8x8 Bayer simplex Metal Dithering (#69D2FF, opacity 0.77, scale 1.83, size 1.9)
-            Color.black
-                .ignoresSafeArea()
-
-            PaperDitheringView(
-                colorBack: .black,
-                colorFront: Color(red: 0.412, green: 0.824, blue: 1.0),
-                shape: .simplex,
-                type: .bayer8x8,
-                pixelSize: 1.9,
-                scale: 1.83,
-                speed: reduceMotion ? 0.0 : 0.40
-            )
-            .opacity(0.77)
-            .blendMode(.screen)
-            .ignoresSafeArea()
-            .accessibilityHidden(true)
-
-            GeometryReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        queueAnyFormatHero
-                            .frame(minHeight: 280)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        VStack(spacing: 0) {
-                            Text("Queue any format")
-                                .font(.system(size: 28, weight: .bold))
-                                .foregroundStyle(.white)
-                                .multilineTextAlignment(.center)
-                                .padding(.top, 28)
-
-                            Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
-                                .font(.system(size: 15, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.82))
-                                .multilineTextAlignment(.center)
-                                .lineSpacing(3)
-                                .padding(.top, 10)
-                                .padding(.horizontal, 32)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            OnboardingDirectAuthButtons(
-                                onSuccessOAuth: {
-                                    navPath = [.survey]
-                                },
-                                onSelectEmail: {
-                                    authMode = .getStarted
-                                    navPath = [.email]
-                                }
-                            )
-                            .padding(.horizontal, 20)
-                            .padding(.top, 26)
-                            .padding(.bottom, 22)
-                            .frame(maxWidth: 460)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Color.black.opacity(0.0), location: 0.0),
-                                    .init(color: Color.black.opacity(0.68), location: 0.24),
-                                    .init(color: Color.black.opacity(0.88), location: 0.65),
-                                    .init(color: Color.black.opacity(0.96), location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .ignoresSafeArea(edges: .bottom)
-                            .allowsHitTesting(false)
-                        )
-                    }
-                    .frame(minHeight: proxy.size.height)
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-            }
+        .onAppear {
+            guard !didApplyInitialStep, let initialStepOverride else { return }
+            didApplyInitialStep = true
+            navPath = [initialStepOverride]
         }
     }
 
-    // MARK: - Queue Any Format Enrichment Orbit (Native SwiftUI Port of affectUI EnrichmentOrbit)
+    // MARK: - 01 · Welcome (Apple First-Party 3-Row Feature List)
 
-    private var queueAnyFormatHero: some View {
-        EnrichmentOrbitHeroView(
-            centerAsset: "BrandAppIcon",
-            orbitAssets: [
-                "BrandAtlantic",
-                "BrandSubstack",
-                "BrandX",
-                "BrandPDF",
-                "BrandYouTube",
-                "BrandNYT",
-                "BrandPodcasts",
-                "BrandWordPress"
-            ],
-            reduceMotion: reduceMotion
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityHidden(true)
+    private var welcomeScreen: some View {
+        ZStack {
+            DesignTokens.Colors.systemBackground
+                .ignoresSafeArea()
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let onDismiss {
+                        HStack {
+                            Spacer()
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 44, height: 44)
+                                    .background(onboardingSecondarySurface, in: Circle())
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(
+                                                DesignTokens.Colors.hairlineBorder(
+                                                    for: colorScheme,
+                                                    contrast: colorSchemeContrast
+                                                ),
+                                                lineWidth: DesignTokens.Border.hairline
+                                            )
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss onboarding")
+                            .accessibilityIdentifier("onboarding.dismiss")
+                        }
+                        .padding(.top, DesignTokens.Spacing.sm)
+                        .padding(.trailing, -DesignTokens.Spacing.md)
+                    }
+
+                    OnboardingAppIconBadge(size: 54, cornerRadius: 13)
+                        .padding(.top, onDismiss == nil ? 44 : DesignTokens.Spacing.md)
+                        .accessibilityHidden(true)
+
+                    Text("Welcome to ReaderPod")
+                        .font(DesignTokens.Typography.screenTitle)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, DesignTokens.Spacing.lg)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("onboarding.welcome.title")
+
+                    VStack(alignment: .leading, spacing: 28) {
+                        ForEach(welcomePillars, id: \.title) { pillar in
+                            HStack(alignment: .top, spacing: DesignTokens.Spacing.lg) {
+                                Image(systemName: pillar.icon)
+                                    .font(.title2.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 36, height: 36, alignment: .center)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                                    Text(pillar.title)
+                                        .font(DesignTokens.Typography.cardTitle)
+                                        .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    Text(pillar.subtitle)
+                                        .font(DesignTokens.Typography.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                    .padding(.top, DesignTokens.Spacing.xxxl)
+                    .padding(.bottom, DesignTokens.Spacing.xxl)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.xxxl)
+                .frame(maxWidth: 520, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    HStack(spacing: 0) {
+                        Text("Your reading library and highlights stay private to your account. ")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        if let url = URL(string: "https://getreaderpod.app/privacy") {
+                            openURL(url)
+                        }
+                    } label: {
+                        Text("See how your data is managed…")
+                            .font(DesignTokens.Typography.caption)
+                            .underline()
+                            .foregroundStyle(.primary)
+                            .frame(minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, -10)
+                    .accessibilityIdentifier("onboarding.welcome.privacyLink")
+                }
+                .padding(.horizontal, DesignTokens.Spacing.sm)
+
+                OnboardingPrimaryCapsuleButton(title: "Continue") {
+                    navPath = [.signIn]
+                }
+                .accessibilityIdentifier("onboarding.welcome.continue")
+            }
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
+            .padding(.top, DesignTokens.Spacing.md)
+            .padding(.bottom, DesignTokens.Spacing.md)
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
+            .background(DesignTokens.Colors.systemBackground.ignoresSafeArea(edges: .bottom))
+        }
+    }
+
+    private var onboardingSecondarySurface: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemBackground)
+        #else
+        DesignTokens.Colors.groupedSurface
+        #endif
     }
 }
 
-// MARK: - Native SwiftUI Port of affectUI Enrichment Orbit
+// MARK: - Shared Apple HIG Onboarding Primitives
 
-private struct EnrichmentOrbitHeroView: View {
-    let centerAsset: String
-    let orbitAssets: [String]
-    let reduceMotion: Bool
+struct OnboardingAppIconBadge: View {
+    let size: CGFloat
+    let cornerRadius: CGFloat
 
-    private let innerRadius: CGFloat = 86
-    private let outerRadius: CGFloat = 136
-    private let cometPeriod: Double = 7.0
-    private let orbitPeriod: Double = 22.0
-
-    private var cometGradient: AngularGradient {
-        AngularGradient(
-            gradient: Gradient(stops: [
-                .init(color: Color(red: 1.0, green: 0.42, blue: 0.36).opacity(0.0), location: 0.0),
-                .init(color: Color(red: 1.0, green: 0.72, blue: 0.62).opacity(0.95), location: 0.05),
-                .init(color: Color(red: 0.78, green: 0.66, blue: 0.90).opacity(0.95), location: 0.11),
-                .init(color: Color(red: 0.66, green: 0.71, blue: 1.0).opacity(0.95), location: 0.16),
-                .init(color: Color(red: 0.66, green: 0.71, blue: 1.0).opacity(0.0), location: 0.21),
-                .init(color: .clear, location: 1.0)
-            ]),
-            center: .center
-        )
-    }
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let elapsed = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
-            let outerCometDeg = (elapsed.truncatingRemainder(dividingBy: cometPeriod) / cometPeriod) * 360.0
-            let innerCometDeg = -outerCometDeg
-            let orbitPhase = (elapsed.truncatingRemainder(dividingBy: orbitPeriod) / orbitPeriod) * 2.0 * .pi
-
-            ZStack {
-                Circle()
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1.2)
-                    .frame(width: innerRadius * 2, height: innerRadius * 2)
-
-                Circle()
-                    .stroke(Color.white.opacity(0.22), lineWidth: 1.2)
-                    .frame(width: outerRadius * 2, height: outerRadius * 2)
-
-                Circle()
-                    .trim(from: 0.0, to: 0.21)
-                    .stroke(
-                        cometGradient,
-                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Image("BrandAppIcon")
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(shape)
+            .overlay {
+                if colorScheme == .dark || colorSchemeContrast == .increased {
+                    shape.strokeBorder(
+                        DesignTokens.Colors.hairlineBorder(
+                            for: colorScheme,
+                            contrast: colorSchemeContrast
+                        ),
+                        lineWidth: DesignTokens.Border.hairline
                     )
-                    .frame(width: outerRadius * 2, height: outerRadius * 2)
-                    .rotationEffect(.degrees(outerCometDeg - 90))
-
-                Circle()
-                    .trim(from: 0.0, to: 0.21)
-                    .stroke(
-                        cometGradient,
-                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
-                    )
-                    .frame(width: innerRadius * 2, height: innerRadius * 2)
-                    .rotationEffect(.degrees(innerCometDeg - 90))
-
-                Image(centerAsset)
-                    .resizable()
-                    .scaledToFill()
-                    .scaleEffect(1.08)
-                    .frame(width: 88, height: 88)
-                    .clipShape(Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 1.2)
-                    )
-                    .shadow(color: Color.black.opacity(0.65), radius: 16, x: 0, y: 6)
-
-                ForEach(Array(orbitAssets.enumerated()), id: \.offset) { index, assetName in
-                    let baseAngle = (Double(index) / Double(max(orbitAssets.count, 1))) * 2.0 * .pi - .pi / 2.0
-                    let angle = baseAngle + orbitPhase
-                    let x = cos(angle) * outerRadius
-                    let y = sin(angle) * outerRadius
-
-                    Image(assetName)
-                        .resizable()
-                        .scaledToFill()
-                        .scaleEffect(1.08)
-                        .frame(width: 56, height: 56)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
-                        )
-                        .shadow(color: Color.black.opacity(0.55), radius: 10, x: 0, y: 4)
-                        .offset(x: x, y: y)
                 }
             }
-            .frame(width: (outerRadius + 34) * 2, height: (outerRadius + 34) * 2)
+    }
+}
+
+struct OnboardingPrimaryCapsuleButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var isLoading: Bool = false
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                if isLoading {
+                    ProgressView()
+                        .tint(DesignTokens.Colors.systemBackground)
+                } else {
+                    if let systemImage {
+                        Image(systemName: systemImage)
+                            .font(.body.weight(.semibold))
+                    }
+                    Text(title)
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .foregroundStyle(DesignTokens.Colors.systemBackground)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.vertical, DesignTokens.Spacing.sm)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(Color.primary, in: Capsule())
+            .overlay {
+                if colorSchemeContrast == .increased {
+                    Capsule()
+                        .strokeBorder(
+                            DesignTokens.Colors.systemBackground.opacity(0.35),
+                            lineWidth: DesignTokens.Border.highContrast
+                        )
+                }
+            }
+            .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled ? 0.38 : 1.0)
     }
 }
 
@@ -279,14 +322,40 @@ enum OnboardingAuthMode: Equatable, Sendable {
 }
 
 enum OnboardingFlowStep: Hashable, Equatable, Sendable {
+    case signIn
     case email
     case otp
     case verifying
-    case survey
-    case importLibrary
-    case linkSaving
-    case syncNewsletters
-    case proIntro
+    case pickTopics
+    case saveFromAnyApp
+    case notifications
+}
+
+struct OnboardingTopicOption: Identifiable, Hashable, Sendable {
+    let slug: String
+    let title: String
+    let systemImage: String
+    let defaultSelected: Bool
+
+    var id: String { slug }
+
+    /// Canonical topics aligned with `backend/apps/discovery/supply.py` taxonomies.
+    static let allTopics: [OnboardingTopicOption] = [
+        OnboardingTopicOption(slug: "ai", title: "AI", systemImage: "brain", defaultSelected: true),
+        OnboardingTopicOption(slug: "tech", title: "Technology", systemImage: "cpu", defaultSelected: true),
+        OnboardingTopicOption(slug: "design", title: "Design", systemImage: "paintbrush.pointed", defaultSelected: false),
+        OnboardingTopicOption(slug: "science", title: "Science", systemImage: "atom", defaultSelected: true),
+        OnboardingTopicOption(slug: "business", title: "Business", systemImage: "chart.line.uptrend.xyaxis", defaultSelected: false),
+        OnboardingTopicOption(slug: "classic-longform", title: "Essays", systemImage: "text.quote", defaultSelected: false),
+        OnboardingTopicOption(slug: "software-engineering", title: "Engineering", systemImage: "chevron.left.forwardslash.chevron.right", defaultSelected: false),
+        OnboardingTopicOption(slug: "history", title: "History", systemImage: "building.columns", defaultSelected: false),
+        OnboardingTopicOption(slug: "philosophy", title: "Philosophy", systemImage: "lightbulb", defaultSelected: false),
+        OnboardingTopicOption(slug: "culture", title: "Culture", systemImage: "globe", defaultSelected: false),
+        OnboardingTopicOption(slug: "finance", title: "Finance", systemImage: "banknote", defaultSelected: false),
+        OnboardingTopicOption(slug: "health", title: "Health", systemImage: "heart", defaultSelected: false)
+    ]
+
+    static let defaultSelectedSlugs: Set<String> = Set(allTopics.filter(\.defaultSelected).map(\.slug))
 }
 
 // MARK: - Friendly Error Mapping (P0-9 — Zero Raw Technical Strings)
@@ -304,8 +373,6 @@ enum OnboardingErrorMapper {
                     "Sign-in isn’t configured in this build yet. Please try again later.",
                     false
                 )
-            case .signInIncomplete:
-                return ("Sign-In Incomplete", "Sign-in wasn’t completed. Please try again.", false)
             case .notSignedIn:
                 return (
                     "Sign In Required",
@@ -313,6 +380,13 @@ enum OnboardingErrorMapper {
                     false
                 )
             }
+        }
+        if let authError = error as? LiveServicesManager.AccountAuthError {
+            return (
+                "Sign-In Incomplete",
+                authError.errorDescription ?? "Sign-in wasn’t completed. Please try again.",
+                false
+            )
         }
         if let urlError = error as? URLError {
             switch urlError.code {
@@ -388,7 +462,7 @@ enum OnboardingErrorMapper {
     }
 }
 
-// MARK: - Direct 3-Button Liquid Glass Auth Stack (Apple, Google, Email + HIG Native Alert)
+// MARK: - Apple HIG Monochrome 3-Button Auth Stack (Apple, Google, Email + Native HIG Alert)
 
 struct OnboardingDirectAuthButtons: View {
     private enum OAuthProvider {
@@ -406,6 +480,8 @@ struct OnboardingDirectAuthButtons: View {
     let onSuccessOAuth: () -> Void
     let onSelectEmail: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var loadingProvider: OAuthProvider? = nil
     @State private var failedProvider: OAuthProvider? = nil
     @State private var alertTitle: String = ""
@@ -416,15 +492,125 @@ struct OnboardingDirectAuthButtons: View {
         loadingProvider != nil
     }
 
+    private var secondarySurface: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemBackground)
+        #else
+        DesignTokens.Colors.groupedSurface
+        #endif
+    }
+
     var body: some View {
-        Group {
-            if #available(iOS 26, *) {
-                GlassEffectContainer(spacing: 12) {
-                    buttonStack
+        VStack(spacing: DesignTokens.Spacing.md) {
+            // 1. Continue with Apple (Primary high-contrast monochrome capsule)
+            Button {
+                startOAuth(.apple)
+            } label: {
+                HStack(spacing: 10) {
+                    if loadingProvider == .apple {
+                        ProgressView()
+                            .tint(DesignTokens.Colors.systemBackground)
+                    } else {
+                        Image(systemName: "apple.logo")
+                            .font(.body.weight(.semibold))
+                        Text("Continue with Apple")
+                            .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            } else {
-                buttonStack
+                .foregroundStyle(DesignTokens.Colors.systemBackground)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.sm)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(Color.primary, in: Capsule())
+                .overlay {
+                    if colorSchemeContrast == .increased {
+                        Capsule()
+                            .strokeBorder(
+                                DesignTokens.Colors.systemBackground.opacity(0.35),
+                                lineWidth: DesignTokens.Border.highContrast
+                            )
+                    }
+                }
+                .contentShape(Capsule())
             }
+            .buttonStyle(.plain)
+            .disabled(isLoading)
+            .opacity(isLoading && loadingProvider != .apple ? 0.5 : 1.0)
+            .accessibilityIdentifier("onboarding.auth.apple")
+
+            // 2. Continue with Google (Official 4-color BrandGoogle + secondarySystemBackground capsule)
+            Button {
+                startOAuth(.google)
+            } label: {
+                HStack(spacing: 10) {
+                    if loadingProvider == .google {
+                        ProgressView()
+                            .tint(.primary)
+                    } else {
+                        Image("BrandGoogle")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                        Text("Continue with Google")
+                            .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.sm)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(secondarySurface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            DesignTokens.Colors.hairlineBorder(
+                                for: colorScheme,
+                                contrast: colorSchemeContrast
+                            ),
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoading)
+            .opacity(isLoading && loadingProvider != .google ? 0.5 : 1.0)
+            .accessibilityIdentifier("onboarding.auth.google")
+
+            // 3. Continue with Email (Apple SF Symbol envelope.fill + secondarySystemBackground capsule)
+            Button {
+                onSelectEmail()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "envelope.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Continue with Email")
+                        .font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.sm)
+                .frame(maxWidth: .infinity, minHeight: 52)
+                .background(secondarySurface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            DesignTokens.Colors.hairlineBorder(
+                                for: colorScheme,
+                                contrast: colorSchemeContrast
+                            ),
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoading)
+            .opacity(isLoading ? 0.5 : 1.0)
+            .accessibilityIdentifier("onboarding.auth.email")
         }
         .alert(alertTitle, isPresented: $isShowingAlert) {
             if let retryProvider = failedProvider {
@@ -445,6 +631,7 @@ struct OnboardingDirectAuthButtons: View {
         guard !isLoading else { return }
         Task {
             loadingProvider = provider
+            defer { loadingProvider = nil }
             do {
                 let signedIn: Bool
                 switch provider {
@@ -455,87 +642,13 @@ struct OnboardingDirectAuthButtons: View {
                     onSuccessOAuth()
                 }
             } catch {
+                guard !LiveServicesManager.isUserCancelledAuthError(error) else { return }
                 let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: provider.displayName)
                 failedProvider = provider
                 alertTitle = mapped.title
                 alertMessage = mapped.message
                 isShowingAlert = true
             }
-            loadingProvider = nil
-        }
-    }
-
-    private var buttonStack: some View {
-        VStack(spacing: 12) {
-            // 1. Continue with Apple
-            Button {
-                startOAuth(.apple)
-            } label: {
-                HStack(spacing: 10) {
-                    if loadingProvider == .apple {
-                        ProgressView()
-                            .tint(Color.black)
-                    } else {
-                        Image(systemName: "apple.logo")
-                            .font(.system(size: 17, weight: .semibold))
-                        Text("Continue with Apple")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                }
-                .foregroundStyle(Color.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(Color.white, in: Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            .opacity(isLoading && loadingProvider != .apple ? 0.5 : 1.0)
-
-            // 2. Continue with Google (real 4-color Google G icon + Liquid Glass)
-            Button {
-                startOAuth(.google)
-            } label: {
-                HStack(spacing: 10) {
-                    if loadingProvider == .google {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Image("BrandGoogle")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 20, height: 20)
-                        Text("Continue with Google")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .readerPodGlassCapsule()
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            .opacity(isLoading && loadingProvider != .google ? 0.5 : 1.0)
-
-            // 3. Continue with Email (Apple SF Symbol envelope.fill + Liquid Glass)
-            Button {
-                onSelectEmail()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "envelope.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("Continue with Email")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .readerPodGlassCapsule()
-            }
-            .buttonStyle(.plain)
-            .disabled(isLoading)
-            .opacity(isLoading ? 0.5 : 1.0)
         }
     }
 }

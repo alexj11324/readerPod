@@ -1,0 +1,656 @@
+import Foundation
+import os
+import ReaderPodCore
+import Testing
+
+@Suite("Quota Status Decoding & 402/429 Error Mapping")
+struct QuotaErrorMappingTests {
+    // MARK: - Helpers
+
+    private struct MockHTTPTransport: HTTPTransport {
+        let handler: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            try await handler(request)
+        }
+    }
+
+    private func makeHTTPResponse(
+        url: URL? = nil,
+        statusCode: Int,
+        headers: [String: String] = [:]
+    ) throws -> HTTPURLResponse {
+        let resolvedURL = try url ?? #require(URL(string: "https://api.getreaderpod.app/v1/quota/me"))
+        var allHeaders = ["Content-Type": "application/json"]
+        for (key, value) in headers {
+            allHeaders[key] = value
+        }
+        return try #require(
+            HTTPURLResponse(
+                url: resolvedURL,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: allHeaders
+            )
+        )
+    }
+
+    private func assertCalmUserCopy(_ error: EdgeQuotaError) {
+        let messages = [
+            error.userTitle,
+            error.userMessage,
+            error.localizedDescription
+        ]
+        for text in messages {
+            #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(!text.contains("{"))
+            #expect(!text.contains("}"))
+            #expect(!text.lowercased().contains("<html"))
+            #expect(!text.lowercased().contains("traceback"))
+            #expect(!text.contains("QUOTA_EXCEEDED"))
+            #expect(!text.contains("TIER_REQUIRED"))
+            #expect(!text.contains("RATE_LIMITED"))
+        }
+    }
+
+    // MARK: - GET /v1/quota/me Decoding
+
+    @Test("Decodes public Edge GET /v1/quota/me snake_case payload with ratios and trial timestamps")
+    func decodesPublicEdgeQuotaMePayload() throws {
+        let json = """
+        {
+          "effective_tier": "trial",
+          "paid_tier": "free",
+          "trial_active": true,
+          "trial_started_at": "2026-12-10T05:00:00.000Z",
+          "trial_expires_at": "2026-12-17T05:00:00.000Z",
+          "trial_days_remaining": 4,
+          "frontier_tts_allowed": true,
+          "daily_remaining_ratio": 0.75,
+          "monthly_remaining_ratio": 0.825,
+          "period": "2026-12",
+          "reset_at": "2027-01-01T00:00:00.000Z"
+        }
+        """
+
+        let dto = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(json.utf8))
+        #expect(dto.tier == .trial)
+        #expect(dto.effectiveTier == .trial)
+        #expect(dto.paidTier == .free)
+        #expect(dto.trialActive == true)
+        #expect(dto.trialDaysRemaining == 4)
+        #expect(dto.frontierTTSAllowed == true)
+        #expect(dto.trialStartedAt != nil)
+        #expect(dto.trialExpiresAt != nil)
+        #expect(dto.dailyRemainingRatio == 0.75)
+        #expect(dto.monthlyRemainingRatio == 0.825)
+        #expect(dto.effectiveDailyRemainingRatio == 0.75)
+        #expect(dto.effectiveMonthlyRemainingRatio == 0.825)
+        #expect(dto.period == "2026-12")
+        #expect(dto.resetAtRaw == "2027-01-01T00:00:00.000Z")
+        #expect(dto.resetAt != nil)
+        #expect(dto.isDailyQuotaExhausted == false)
+        #expect(dto.isMonthlyQuotaExhausted == false)
+    }
+
+    @Test("Decodes micro-USD snake_case counters, computes remaining ratios, and round-trips Codable")
+    func decodesMicroUsdSnakeCaseAndRoundTrips() throws {
+        let json = """
+        {
+          "tier": "pro",
+          "paid_tier": "pro",
+          "trial_active": false,
+          "trial_days_remaining": 0,
+          "frontier_tts_allowed": true,
+          "daily_micro_usd_used": 1500000,
+          "daily_micro_usd_limit": 1500000,
+          "monthly_micro_usd_used": 1500000,
+          "monthly_micro_usd_limit": 6000000,
+          "period": "2026-12",
+          "reset_at": "2027-01-01T00:00:00Z"
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(json.utf8))
+        #expect(decoded.tier == .pro)
+        #expect(decoded.paidTier == .pro)
+        #expect(decoded.frontierTTSAllowed == true)
+        #expect(decoded.dailyMicroUsdUsed == 1_500_000)
+        #expect(decoded.dailyMicroUsdLimit == 1_500_000)
+        #expect(decoded.dailyMicroUsdRemaining == 0)
+        #expect(decoded.monthlyMicroUsdUsed == 1_500_000)
+        #expect(decoded.monthlyMicroUsdLimit == 6_000_000)
+        #expect(decoded.monthlyMicroUsdRemaining == 4_500_000)
+        #expect(decoded.effectiveDailyRemainingRatio == 0.0)
+        #expect(decoded.effectiveMonthlyRemainingRatio == 0.75)
+        #expect(decoded.isDailyQuotaExhausted == true)
+        #expect(decoded.isMonthlyQuotaExhausted == false)
+
+        let encoded = try JSONEncoder().encode(decoded)
+        let roundTripped = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: encoded)
+        #expect(roundTripped == decoded)
+    }
+
+    @Test("Decodes Durable Object camelCase QuotaStatusResponse payload cleanly")
+    func decodesDurableObjectCamelCaseStatusPayload() throws {
+        let json = """
+        {
+          "effectiveTier": "plus",
+          "paidTier": "plus",
+          "trialActive": false,
+          "trialStartedAtMs": 1796878800000,
+          "trialExpiresAtMs": 1797483600000,
+          "trialDaysRemaining": 0,
+          "frontierTtsAllowed": false,
+          "dailyUsedMicroUsd": 250000,
+          "dailyCapMicroUsd": 500000,
+          "monthlyUsedMicroUsd": 500000,
+          "monthlyCapMicroUsd": 2500000,
+          "period": "2026-12",
+          "resetAtIso": "2027-01-01T00:00:00.000Z"
+        }
+        """
+
+        let dto = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(json.utf8))
+        #expect(dto.tier == .plus)
+        #expect(dto.paidTier == .plus)
+        #expect(dto.frontierTTSAllowed == false)
+        #expect(dto.trialStartedAt == Date(timeIntervalSince1970: 1_796_878_800))
+        #expect(dto.trialExpiresAt == Date(timeIntervalSince1970: 1_797_483_600))
+        #expect(dto.dailyMicroUsdUsed == 250_000)
+        #expect(dto.dailyMicroUsdLimit == 500_000)
+        #expect(dto.monthlyMicroUsdUsed == 500_000)
+        #expect(dto.monthlyMicroUsdLimit == 2_500_000)
+        #expect(dto.effectiveDailyRemainingRatio == 0.5)
+        #expect(dto.effectiveMonthlyRemainingRatio == 0.8)
+        #expect(dto.resetAt != nil)
+    }
+
+    @Test("Decodes unbound-DO fallback payload and clamps out-of-range numeric values")
+    func decodesMinimalFallbackAndClampsBounds() throws {
+        let fallbackJSON = """
+        {
+          "effective_tier": "free",
+          "paid_tier": "free",
+          "trial_active": false,
+          "trial_started_at": null,
+          "trial_expires_at": null,
+          "trial_days_remaining": -3,
+          "frontier_tts_allowed": false,
+          "daily_remaining_ratio": 1.8,
+          "monthly_remaining_ratio": -0.25
+        }
+        """
+
+        let dto = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(fallbackJSON.utf8))
+        #expect(dto.tier == .free)
+        #expect(dto.trialDaysRemaining == 0)
+        #expect(dto.dailyRemainingRatio == 1.0)
+        #expect(dto.monthlyRemainingRatio == 0.0)
+        #expect(dto.isMonthlyQuotaExhausted == true)
+    }
+
+    @Test("Rejects empty or unrelated JSON payloads instead of fabricating a quota snapshot")
+    func rejectsMalformedOrUnrelatedQuotaStatusPayloads() {
+        let badPayloads = [
+            "{}",
+            #"{"error":"quota_do_error","message":"internal failure"}"#,
+            #"{"effective_tier":"enterprise_invalid","paid_tier":"free"}"#
+        ]
+        for raw in badPayloads {
+            #expect(throws: (any Error).self) {
+                _ = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(raw.utf8))
+            }
+        }
+    }
+
+    // MARK: - HTTP 402 Error Mapping
+
+    @Test("Maps HTTP 402 TIER_REQUIRED to Plus or Pro upgrade prompt cleanly")
+    func maps402TierRequiredPayloads() throws {
+        let plusRequiredJSON = """
+        {
+          "code": "TIER_REQUIRED",
+          "message": "Discover and translation require ReaderPod Plus.",
+          "required_tier": "plus",
+          "current_tier": "free"
+        }
+        """
+        let plusErr = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(plusRequiredJSON.utf8)))
+        #expect(
+            plusErr == .tierRequired(
+                requiredTier: .plus,
+                currentTier: .free,
+                code: "TIER_REQUIRED",
+                serverMessage: "Discover and translation require ReaderPod Plus."
+            )
+        )
+        #expect(plusErr.upgradeTier == .plus)
+        #expect(plusErr.userTitle == "ReaderPod Plus Required")
+        #expect(plusErr.primaryActionTitle == "Upgrade to Plus")
+        #expect(plusErr.userMessage.contains("ReaderPod Plus"))
+        assertCalmUserCopy(plusErr)
+
+        let proRequiredJSON = """
+        {
+          "code": "TIER_REQUIRED",
+          "message": "Frontier voices require ReaderPod Pro.",
+          "required_tier": "pro",
+          "current_tier": "plus"
+        }
+        """
+        let proErr = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(proRequiredJSON.utf8)))
+        #expect(proErr.upgradeTier == .pro)
+        #expect(proErr.userTitle == "ReaderPod Pro Required")
+        #expect(proErr.primaryActionTitle == "Upgrade to Pro")
+        #expect(proErr.userMessage.contains("ReaderPod Pro"))
+        assertCalmUserCopy(proErr)
+    }
+
+    @Test("Maps Edge HTTP 402 FRONTIER_TTS_REQUIRES_PRO to Pro upgrade with calm voice copy")
+    func maps402FrontierTTSRequiresPro() throws {
+        let json = """
+        {
+          "code": "FRONTIER_TTS_REQUIRES_PRO",
+          "tier": "plus",
+          "message": "Access to frontier TTS models requires ReaderPod Pro. Unlimited standard voices remain available.",
+          "retry_after_seconds": null
+        }
+        """
+
+        let error = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(json.utf8)))
+        guard case .tierRequired(let requiredTier, let currentTier, let code, _) = error else {
+            Issue.record("Expected .tierRequired, got \(error)")
+            return
+        }
+        #expect(requiredTier == .pro)
+        #expect(currentTier == .plus)
+        #expect(code == "FRONTIER_TTS_REQUIRES_PRO")
+        #expect(error.primaryActionTitle == "Upgrade to Pro")
+        #expect(error.userMessage.contains("ReaderPod Pro"))
+        #expect(error.userMessage.contains("unlimited standard voices"))
+        assertCalmUserCopy(error)
+    }
+
+    @Test("Maps HTTP 402 QUOTA_EXCEEDED with reset_at timestamp to calm limit-reached message")
+    func maps402QuotaExceededWithResetTimestamp() throws {
+        let json = """
+        {
+          "code": "QUOTA_EXCEEDED",
+          "message": "Monthly allowance reached.",
+          "current_tier": "plus",
+          "required_tier": "pro",
+          "reset_at": "2027-01-01T00:00:00Z"
+        }
+        """
+
+        let error = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(json.utf8)))
+        guard case .quotaExceeded(let currentTier, let upgradeTier, let resetAt, _, let code, _) = error else {
+            Issue.record("Expected .quotaExceeded, got \(error)")
+            return
+        }
+        #expect(currentTier == .plus)
+        #expect(upgradeTier == .pro)
+        #expect(code == "QUOTA_EXCEEDED")
+        let parsedReset = try #require(resetAt)
+        #expect(parsedReset == QuotaISO8601Parser.parse("2027-01-01T00:00:00Z"))
+
+        let message = error.formattedUserMessage(
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0) ?? .gmt
+        )
+        #expect(message.contains("usage limit"))
+        #expect(message.contains("2027"))
+        #expect(error.userTitle == "Usage Limit Reached")
+        #expect(error.primaryActionTitle == "Upgrade to Pro")
+        assertCalmUserCopy(error)
+    }
+
+    @Test("Maps HTTP 429 QUOTA_EXCEEDED from UserQuotaLedgerDO cleanly and omits upgrade CTA for Pro")
+    func maps429QuotaExceededFromLedgerDO() throws {
+        let trialJSON = """
+        {
+          "code": "QUOTA_EXCEEDED",
+          "tier": "trial",
+          "message": "Daily AI/audio allowance reached. Standard voices remain unlimited.",
+          "retry_after_seconds": 7200
+        }
+        """
+        let trialErr = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(trialJSON.utf8)))
+        guard case .quotaExceeded(let currentTier, let recommended, _, let retryAfter, _, _) = trialErr else {
+            Issue.record("Expected .quotaExceeded for 429 QUOTA_EXCEEDED")
+            return
+        }
+        #expect(currentTier == .trial)
+        #expect(recommended == .plus)
+        #expect(retryAfter == 7_200)
+        #expect(trialErr.userMessage.contains("about 2 hours"))
+        assertCalmUserCopy(trialErr)
+
+        let proJSON = """
+        {
+          "code": "QUOTA_EXCEEDED",
+          "current_tier": "pro",
+          "retry_after_seconds": 3600
+        }
+        """
+        let proErr = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(proJSON.utf8)))
+        #expect(proErr.upgradeTier == nil)
+        #expect(proErr.primaryActionTitle == nil)
+        assertCalmUserCopy(proErr)
+    }
+
+    // MARK: - HTTP 429 Rate Limit Mapping
+
+    @Test("Maps HTTP 429 RATE_LIMITED / RATE_LIMIT_EXCEEDED / TTS_RATE_LIMITED with retry-after seconds")
+    func maps429RateLimitedPayloadsAndHeaders() throws {
+        let bodyJSON = """
+        {
+          "code": "RATE_LIMITED",
+          "message": "Too many requests",
+          "retry_after_seconds": 42
+        }
+        """
+        let errFromBody = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(bodyJSON.utf8)))
+        #expect(errFromBody == .rateLimited(retryAfterSeconds: 42, code: "RATE_LIMITED", serverMessage: "Too many requests"))
+        #expect(errFromBody.userTitle == "Too Many Requests")
+        #expect(errFromBody.upgradeTier == nil)
+        #expect(errFromBody.retryAfterSeconds == 42)
+        #expect(errFromBody.userMessage.contains("42 seconds"))
+        assertCalmUserCopy(errFromBody)
+
+        let oneSecondJSON = #"{"code":"RATE_LIMIT_EXCEEDED","retry_after_seconds":1}"#
+        let errOneSec = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(oneSecondJSON.utf8)))
+        #expect(errOneSec.userMessage.contains("1 second"))
+        #expect(!errOneSec.userMessage.contains("1 seconds"))
+        assertCalmUserCopy(errOneSec)
+
+        let headerFallbackResponse = try makeHTTPResponse(
+            statusCode: 429,
+            headers: ["Retry-After": "15"]
+        )
+        let errFromHeader = try #require(
+            EdgeQuotaError.parse(
+                response: headerFallbackResponse,
+                data: Data(#"{"code":"TTS_RATE_LIMITED"}"#.utf8)
+            )
+        )
+        #expect(errFromHeader.retryAfterSeconds == 15)
+        #expect(errFromHeader.errorCode == "TTS_RATE_LIMITED")
+        #expect(errFromHeader.userMessage.contains("15 seconds"))
+        assertCalmUserCopy(errFromHeader)
+    }
+
+    // MARK: - Malformed / Adversarial Payload Safety
+
+    @Test("Never exposes raw JSON, HTML, or tracebacks and never crashes on malformed 402/429 payloads")
+    func handlesMalformedAndAdversarialPayloadsSafely() throws {
+        let adversarialBodies: [Data?] = [
+            nil,
+            Data(),
+            Data("{not-valid-json".utf8),
+            Data("<html><body><h1>Error 1015 Rate Limited</h1></body></html>".utf8),
+            Data(#"{"code":"RATE_LIMITED","message":"{\"internal_sql\":\"SELECT * FROM trial_state\"}"}"#.utf8),
+            Data(#"{"code":"TIER_REQUIRED","message":"Traceback (most recent call last): stack trace"}"#.utf8)
+        ]
+
+        for body in adversarialBodies {
+            let err402 = try #require(EdgeQuotaError.parse(statusCode: 402, data: body))
+            assertCalmUserCopy(err402)
+            #expect(err402.upgradeTier?.isPaid == true)
+
+            let err429 = try #require(EdgeQuotaError.parse(statusCode: 429, data: body, retryAfterHeader: "30"))
+            assertCalmUserCopy(err429)
+            #expect(err429.retryAfterSeconds == 30)
+            #expect(err429.userMessage.contains("30 seconds"))
+        }
+    }
+
+    @Test("Ignores non-quota HTTP status codes", arguments: [200, 204, 400, 401, 403, 404, 410, 500, 502, 503])
+    func ignoresNonQuotaStatusCodes(statusCode: Int) {
+        let parsed = EdgeQuotaError.parse(
+            statusCode: statusCode,
+            data: Data(#"{"code":"QUOTA_EXCEEDED"}"#.utf8),
+            retryAfterHeader: "30"
+        )
+        #expect(parsed == nil)
+    }
+
+    @Test("Maps ResilientHTTPClientError and ReaderPodAPIError cleanly via unified error parser")
+    func mapsWrappedClientErrors() throws {
+        let resilient = ResilientHTTPClientError.httpStatus(
+            statusCode: 402,
+            body: #"{"code":"TIER_REQUIRED","required_tier":"pro","current_tier":"plus"}"#
+        )
+        let fromResilient = try #require(EdgeQuotaError.parse(error: resilient))
+        #expect(fromResilient.upgradeTier == .pro)
+        assertCalmUserCopy(fromResilient)
+
+        let apiErr = ReaderPodAPIError.unexpectedStatusCode(
+            statusCode: 429,
+            body: #"{"code":"RATE_LIMITED","retry_after_seconds":20}"#
+        )
+        let fromAPI = try #require(EdgeQuotaError.parse(error: apiErr))
+        #expect(fromAPI.retryAfterSeconds == 20)
+        assertCalmUserCopy(fromAPI)
+
+        let nonQuota = ResilientHTTPClientError.httpStatus(statusCode: 503, body: #"{"code":"UNAVAILABLE"}"#)
+        #expect(EdgeQuotaError.parse(error: nonQuota) == nil)
+    }
+
+    // MARK: - QuotaResponseParser Endpoint & Response Contract
+
+    @Test("Builds /v1/quota/me endpoint safely and rejects remote cleartext HTTP")
+    func buildsQuotaEndpointFailClosed() throws {
+        let withV1 = try #require(URL(string: "https://api.getreaderpod.app/v1"))
+        #expect(QuotaResponseParser.quotaStatusEndpoint(baseURL: withV1)?.absoluteString == "https://api.getreaderpod.app/v1/quota/me")
+
+        let withoutV1 = try #require(URL(string: "https://api.getreaderpod.app"))
+        #expect(QuotaResponseParser.quotaStatusEndpoint(baseURL: withoutV1)?.absoluteString == "https://api.getreaderpod.app/v1/quota/me")
+
+        let localDev = try #require(URL(string: "http://127.0.0.1:8787/v1"))
+        #expect(QuotaResponseParser.quotaStatusEndpoint(baseURL: localDev)?.absoluteString == "http://127.0.0.1:8787/v1/quota/me")
+
+        let insecureRemote = try #require(URL(string: "http://api.getreaderpod.app/v1"))
+        #expect(QuotaResponseParser.quotaStatusEndpoint(baseURL: insecureRemote) == nil)
+    }
+
+    @Test("QuotaResponseParser parses 200 DTO and maps 401/402/404/429/503 deterministically")
+    func parsesHTTPResponsesDeterministically() throws {
+        let okResponse = try makeHTTPResponse(statusCode: 200)
+        let okData = Data(#"{"effective_tier":"pro","paid_tier":"pro","trial_active":false,"trial_days_remaining":0,"frontier_tts_allowed":true,"daily_micro_usd_used":10000,"daily_micro_usd_limit":1500000,"monthly_micro_usd_used":50000,"monthly_micro_usd_limit":6000000,"reset_at":"2027-01-01T00:00:00Z"}"#.utf8)
+        let dto = try QuotaResponseParser.parseQuotaStatusResponse(data: okData, response: okResponse)
+        #expect(dto.tier == .pro)
+        #expect(dto.dailyMicroUsdUsed == 10_000)
+
+        let resp402 = try makeHTTPResponse(statusCode: 402)
+        let data402 = Data(#"{"code":"TIER_REQUIRED","required_tier":"pro","current_tier":"plus"}"#.utf8)
+        #expect(throws: QuotaStatusFetchError.quota(.tierRequired(requiredTier: .pro, currentTier: .plus, code: "TIER_REQUIRED", serverMessage: nil))) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: data402, response: resp402)
+        }
+
+        let resp429 = try makeHTTPResponse(statusCode: 429, headers: ["Retry-After": "12"])
+        let data429 = Data(#"{"code":"RATE_LIMITED"}"#.utf8)
+        #expect(throws: QuotaStatusFetchError.quota(.rateLimited(retryAfterSeconds: 12, code: "RATE_LIMITED", serverMessage: nil))) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: data429, response: resp429)
+        }
+
+        let resp404 = try makeHTTPResponse(statusCode: 404)
+        #expect(throws: QuotaStatusFetchError.endpointUnavailable) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: Data(), response: resp404)
+        }
+
+        let resp401 = try makeHTTPResponse(statusCode: 401)
+        #expect(throws: QuotaStatusFetchError.unauthorized) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: Data(), response: resp401)
+        }
+
+        let resp503 = try makeHTTPResponse(statusCode: 503)
+        #expect(throws: QuotaStatusFetchError.serviceUnavailable(statusCode: 503)) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: Data(), response: resp503)
+        }
+
+        #expect(throws: QuotaStatusFetchError.decodingFailed) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: Data("not-json".utf8), response: okResponse)
+        }
+    }
+
+    @Test("ResilientHTTPClient quota transport retries transient 503 and surfaces 402/429 without retry delay")
+    func resilientHTTPClientIntegrationForQuotaMe() async throws {
+        let baseURL = try #require(URL(string: "https://api.getreaderpod.app/v1"))
+        let endpoint = try #require(QuotaResponseParser.quotaStatusEndpoint(baseURL: baseURL))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let transport = MockHTTPTransport { request in
+            let current = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test_session_jwt")
+            #expect(request.httpMethod == "GET")
+
+            if current == 1 {
+                let response = try #require(
+                    HTTPURLResponse(
+                        url: endpoint,
+                        statusCode: 503,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )
+                )
+                return (Data(#"{"code":"QUOTA_LEDGER_UNAVAILABLE"}"#.utf8), response)
+            }
+
+            let response = try #require(
+                HTTPURLResponse(
+                    url: endpoint,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )
+            )
+            let body = Data(
+                """
+                {
+                  "effective_tier": "plus",
+                  "paid_tier": "plus",
+                  "trial_active": false,
+                  "trial_days_remaining": 0,
+                  "frontier_tts_allowed": false,
+                  "daily_micro_usd_used": 100000,
+                  "daily_micro_usd_limit": 500000,
+                  "monthly_micro_usd_used": 250000,
+                  "monthly_micro_usd_limit": 2500000,
+                  "period": "2026-12",
+                  "reset_at": "2027-01-01T00:00:00.000Z"
+                }
+                """.utf8
+            )
+            return (body, response)
+        }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 12,
+                maxRetries: 1,
+                baseBackoffSeconds: 0,
+                maxBackoffSeconds: 0,
+                jitterFactor: 0,
+                retryableStatusCodes: [502, 503, 504]
+            ),
+            transport: transport,
+            sleeper: { _ in }
+        )
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.setValue("Bearer test_session_jwt", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await client.data(for: request)
+        let dto = try QuotaResponseParser.parseQuotaStatusResponse(data: data, response: response)
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(dto.tier == .plus)
+        #expect(dto.effectiveDailyRemainingRatio == 0.8)
+        #expect(dto.effectiveMonthlyRemainingRatio == 0.9)
+
+        let rateLimitAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let rateLimitClient = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 12,
+                maxRetries: 1,
+                retryableStatusCodes: [502, 503, 504]
+            ),
+            transport: MockHTTPTransport { _ in
+                rateLimitAttempts.withLock { $0 += 1 }
+                let response = try #require(
+                    HTTPURLResponse(
+                        url: endpoint,
+                        statusCode: 429,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json", "Retry-After": "18"]
+                    )
+                )
+                return (Data(#"{"code":"RATE_LIMITED"}"#.utf8), response)
+            },
+            sleeper: { _ in }
+        )
+
+        let (rlData, rlResp) = try await rateLimitClient.data(for: request)
+        #expect(rateLimitAttempts.withLock { $0 } == 1)
+        #expect(throws: QuotaStatusFetchError.quota(.rateLimited(retryAfterSeconds: 18, code: "RATE_LIMITED", serverMessage: nil))) {
+            _ = try QuotaResponseParser.parseQuotaStatusResponse(data: rlData, response: rlResp)
+        }
+    }
+
+    // MARK: - Concurrent TSan Stress Safety
+
+    @Test("Concurrent quota status decoding and 402/429 error mapping is data-race free under TSan")
+    func concurrentDecodingAndErrorMappingIsRaceFree() async throws {
+        let statusData = Data(
+            """
+            {
+              "effective_tier": "trial",
+              "paid_tier": "free",
+              "trial_active": true,
+              "trial_started_at": "2026-12-10T05:00:00.000Z",
+              "trial_expires_at": "2026-12-17T05:00:00.000Z",
+              "trial_days_remaining": 5,
+              "frontier_tts_allowed": true,
+              "daily_micro_usd_used": 120000,
+              "daily_micro_usd_limit": 600000,
+              "monthly_micro_usd_used": 300000,
+              "monthly_micro_usd_limit": 1500000,
+              "period": "2026-12",
+              "reset_at": "2027-01-01T00:00:00.000Z"
+            }
+            """.utf8
+        )
+        let quota402Data = Data(#"{"code":"QUOTA_EXCEEDED","current_tier":"plus","required_tier":"pro","reset_at":"2027-01-01T00:00:00Z"}"#.utf8)
+        let rate429Data = Data(#"{"code":"RATE_LIMITED","retry_after_seconds":25}"#.utf8)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for iteration in 0..<32 {
+                group.addTask {
+                    let dto = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: statusData)
+                    #expect(dto.tier == .trial)
+                    #expect(dto.effectiveDailyRemainingRatio == 0.8)
+
+                    let err402 = try #require(EdgeQuotaError.parse(statusCode: 402, data: quota402Data))
+                    #expect(err402.upgradeTier == .pro)
+                    #expect(!err402.userMessage.contains("{"))
+
+                    let err429 = try #require(
+                        EdgeQuotaError.parse(
+                            statusCode: 429,
+                            data: rate429Data,
+                            retryAfterHeader: "\(iteration + 1)"
+                        )
+                    )
+                    #expect(err429.retryAfterSeconds == 25)
+                    #expect(err429.userMessage.contains("25 seconds"))
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+}

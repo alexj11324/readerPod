@@ -53,3 +53,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0300` | `#300` | Accepted | [Complete prelaunch release and exact independent acceptance](ADR-0300-complete-prelaunch-release-and-review.md) |
 | `ADR-0301` | `#301` | Accepted | [Hot-updatable operating policy and durable action audit](ADR-0301-runtime-policy-and-durable-action-audit.md) |
 | `ADR-0307` | `#307` | Accepted | [ReaderPod product features require sign-in](ADR-0307-signed-in-product-access.md) |
+| `ADR-0564` | `#564` | Accepted | [Separate deploy from exposure for high-risk changes](ADR-0564-separate-deploy-from-high-risk-exposure.md) |

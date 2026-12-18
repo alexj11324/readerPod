@@ -4,11 +4,11 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Calm, Matter-style vertical reading queue aligned 1:1 with Figma 02A, 02B, and 02C:
+/// Reading queue (Figma 02A, 02B, and 02C):
 /// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
 /// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
-/// Tags half-sheet, Import a library sheet, Desktop/Phone save modals,
-/// and Bulk Select mode with Send to Kindle setup.
+/// Tags half-sheet, Import a library sheet, Phone save modal,
+/// and Bulk Select mode.
 public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -31,9 +31,6 @@ public struct QueueListView: View {
         case editTags(LibraryItemViewModel)
         case importLibrary
         case phoneSetup
-        case desktopSetup
-        case kindleSetup
-        case kindleExport(KindleExportPayload)
 
         var id: String {
             switch self {
@@ -45,23 +42,12 @@ public struct QueueListView: View {
                 return "importLibrary"
             case .phoneSetup:
                 return "phoneSetup"
-            case .desktopSetup:
-                return "desktopSetup"
-            case .kindleSetup:
-                return "kindleSetup"
-            case .kindleExport(let payload):
-                return "kindleExport-\(payload.id.uuidString)"
             }
         }
     }
 
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: QueueActiveSheet? = nil
-    @State private var shouldExitBulkSelectOnSheetDismiss: Bool = false
-    @State private var shouldSendSelectedToKindleAfterSetup: Bool = false
-    @State private var isSendingBulkKindle: Bool = false
-    @State private var kindleExportErrorMessage: String? = nil
-    @State private var statusToastMessage: String? = nil
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
@@ -88,14 +74,6 @@ public struct QueueListView: View {
 
     private var hasActiveChips: Bool {
         store.queueSort != .manual || store.queueFilter.isActive
-    }
-
-    private var approvedKindleSender: String {
-        let configured = store.kindleDeliveryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configured.isEmpty || configured.lowercased().hasPrefix("kindle_delivery_") {
-            return "kindle@getreaderpod.app"
-        }
-        return configured
     }
 
     private func highlightCount(for item: LibraryItemViewModel) -> Int {
@@ -131,8 +109,6 @@ public struct QueueListView: View {
                     )
                 } else if store.isAddingArticleToastVisible {
                     DarkStatusToast(message: "Saving to Queue…")
-                } else if let statusToastMessage {
-                    DarkStatusToast(message: statusToastMessage)
                 }
 
                 if isBulkSelecting {
@@ -141,7 +117,6 @@ public struct QueueListView: View {
                         showMoveToQueue: false,
                         onMoveToQueue: {},
                         onTag: { isShowingBulkTagPrompt = true },
-                        onKindle: { handleBulkSendToKindle() },
                         onArchive: {
                             store.bulkArchive(selectedIDs)
                             exitBulkSelect()
@@ -198,7 +173,7 @@ public struct QueueListView: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
-                    MatterOverflowMenu(
+                    QueueOverflowMenu(
                         store: store,
                         filter: $store.queueFilter,
                         sort: $store.queueSort,
@@ -206,7 +181,6 @@ public struct QueueListView: View {
                         showReadStatusFilters: false,
                         canSelectItems: !items.isEmpty,
                         onOpenFromPhone: { activeSheet = .phoneSetup },
-                        onOpenFromComputer: { activeSheet = .desktopSetup },
                         onOpenTags: { activeSheet = .tags },
                         onOpenImport: { activeSheet = .importLibrary },
                         onOpenArchive: { isShowingArchive = true },
@@ -228,13 +202,7 @@ public struct QueueListView: View {
                 }
             }
         }
-        .sheet(item: $activeSheet, onDismiss: {
-            shouldSendSelectedToKindleAfterSetup = false
-            if shouldExitBulkSelectOnSheetDismiss {
-                shouldExitBulkSelectOnSheetDismiss = false
-                exitBulkSelect()
-            }
-        }) { sheet in
+        .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .tags:
                 QueueTagsSheet(
@@ -268,52 +236,8 @@ public struct QueueListView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-            case .desktopSetup:
-                SaveFromDesktopSheet(
-                    onCompleted: {
-                        activeSheet = nil
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-            case .kindleSetup:
-                KindleSetupSheet(
-                    approvedSender: approvedKindleSender,
-                    kindleEmail: $store.userKindleEmail,
-                    onSaved: {
-                        let shouldAutoSend = shouldSendSelectedToKindleAfterSetup && isBulkSelecting && !selectedIDs.isEmpty
-                        shouldSendSelectedToKindleAfterSetup = false
-                        activeSheet = nil
-                        if shouldAutoSend {
-                            handleBulkSendToKindle()
-                        } else {
-                            showTemporaryToast("Kindle email saved")
-                        }
-                    }
-                )
-                .presentationDetents([.large])
-            case .kindleExport(let payload):
-                KindleExportShareSheet(payload: payload)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
         }
-        .background(
-            Color.clear
-                .alert(
-                    "Kindle Export Failed",
-                    isPresented: Binding(
-                        get: { kindleExportErrorMessage != nil },
-                        set: { if !$0 { kindleExportErrorMessage = nil } }
-                    )
-                ) {
-                    Button("OK", role: .cancel) {
-                        kindleExportErrorMessage = nil
-                    }
-                } message: {
-                    Text(kindleExportErrorMessage ?? "Could not prepare the selected articles for Kindle.")
-                }
-        )
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
                 .textInputAutocapitalization(.never)
@@ -666,206 +590,9 @@ public struct QueueListView: View {
         store.reorderQueueItems(visibleIDs: ids, from: source, to: destination)
     }
 
-    private func handleBulkSendToKindle() {
-        guard !isSendingBulkKindle else { return }
-        let kindleEmail = store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard KindleEmailValidator.isValidKindleEmail(kindleEmail) else {
-            shouldSendSelectedToKindleAfterSetup = true
-            activeSheet = .kindleSetup
-            return
-        }
-        let selectedItems = visibleItems.filter { selectedIDs.contains($0.id) }
-        guard !selectedItems.isEmpty else { return }
-
-        isSendingBulkKindle = true
-        statusToastMessage = selectedItems.count == 1
-            ? "Sending to Kindle…"
-            : "Sending 1 of \(selectedItems.count) to Kindle…"
-
-        Task { @MainActor in
-            defer { isSendingBulkKindle = false }
-            var sentCount = 0
-            var failedItems: [LibraryItemViewModel] = []
-            var lastErrorMessage: String?
-
-            for (index, item) in selectedItems.enumerated() {
-                if selectedItems.count > 1 {
-                    statusToastMessage = "Sending \(index + 1) of \(selectedItems.count) to Kindle…"
-                }
-                let paragraphs = item.blocks.map(\.plainText).filter { !$0.isEmpty }
-                let effectiveParagraphs = paragraphs.isEmpty
-                    ? [item.summary].filter { !$0.isEmpty }
-                    : paragraphs
-                let html = KindleHTMLFormatter.buildHTML(
-                    title: item.title,
-                    author: item.authors.joined(separator: ", "),
-                    url: item.canonicalURL,
-                    paragraphs: effectiveParagraphs
-                )
-                do {
-                    _ = try await IntegrationsService.shared.sendToKindle(
-                        email: kindleEmail,
-                        title: item.title,
-                        author: item.authors.joined(separator: ", "),
-                        url: item.canonicalURL,
-                        htmlContent: html
-                    )
-                    sentCount += 1
-                } catch {
-                    failedItems.append(item)
-                    lastErrorMessage = error.localizedDescription
-                }
-            }
-
-            if failedItems.isEmpty {
-                exitBulkSelect()
-                let confirmation = sentCount == 1
-                    ? "Sent to \(kindleEmail)"
-                    : "Sent \(sentCount) articles to \(kindleEmail)"
-                showTemporaryToast(confirmation)
-            } else if sentCount > 0 {
-                exitBulkSelect()
-                showTemporaryToast("Sent \(sentCount) of \(selectedItems.count) to \(kindleEmail)")
-                let noun = failedItems.count == 1 ? "article" : "articles"
-                kindleExportErrorMessage = "Sent \(sentCount) of \(selectedItems.count) articles to \(kindleEmail). \(failedItems.count) \(noun) couldn’t be delivered right now."
-            } else {
-                statusToastMessage = nil
-                do {
-                    let fileURL = try Self.exportKindleHTML(items: selectedItems, kindleEmail: kindleEmail)
-                    shouldExitBulkSelectOnSheetDismiss = true
-                    activeSheet = .kindleExport(
-                        KindleExportPayload(
-                            fileURL: fileURL,
-                            kindleEmail: kindleEmail,
-                            itemCount: selectedItems.count,
-                            fallbackReason: lastErrorMessage
-                        )
-                    )
-                } catch {
-                    kindleExportErrorMessage = lastErrorMessage ?? error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private static func exportKindleHTML(items: [LibraryItemViewModel], kindleEmail: String) throws -> URL {
-        func escapeHTML(_ raw: String) -> String {
-            raw
-                .replacingOccurrences(of: "&", with: "&amp;")
-                .replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-                .replacingOccurrences(of: "\"", with: "&quot;")
-        }
-
-        let sections = items.map { item -> String in
-            let bodyParagraphs: [String]
-            if !item.blocks.isEmpty {
-                bodyParagraphs = item.blocks.map { "<p>\(escapeHTML($0.plainText))</p>" }
-            } else if !item.summary.isEmpty {
-                bodyParagraphs = ["<p>\(escapeHTML(item.summary))</p>"]
-            } else {
-                bodyParagraphs = []
-            }
-            return """
-            <article>
-              <h1>\(escapeHTML(item.title))</h1>
-              <p><em>\(escapeHTML(item.authorsDisplay))</em> — <a href="\(escapeHTML(item.canonicalURL))">\(escapeHTML(item.canonicalURL))</a></p>
-              \(bodyParagraphs.joined(separator: "\n  "))
-            </article>
-            """
-        }.joined(separator: "\n<hr/>\n")
-
-        let title = items.count == 1 ? items[0].title : "ReaderPod Digest (\(items.count) articles)"
-        let html = """
-        <!doctype html>
-        <html lang="en">
-        <head>
-          <meta charset="utf-8" />
-          <title>\(escapeHTML(title))</title>
-        </head>
-        <body>
-          <p><small>Prepared for Kindle (\(escapeHTML(kindleEmail)))</small></p>
-          \(sections)
-        </body>
-        </html>
-        """
-
-        let filename = "ReaderPod-Kindle-\(Int(Date().timeIntervalSince1970)).html"
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        try html.write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL
-    }
-
-    private func showTemporaryToast(_ message: String) {
-        statusToastMessage = message
-        Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            if statusToastMessage == message {
-                statusToastMessage = nil
-            }
-        }
-    }
-
     private func exitBulkSelect() {
         selectedIDs.removeAll()
         editMode = .inactive
-    }
-}
-
-private struct KindleExportPayload: Identifiable {
-    let id = UUID()
-    let fileURL: URL
-    let kindleEmail: String
-    let itemCount: Int
-    let fallbackReason: String?
-}
-
-private struct KindleExportShareSheet: View {
-    let payload: KindleExportPayload
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    Text(
-                        payload.fallbackReason != nil
-                            ? "Cloud delivery to \(payload.kindleEmail) isn’t available right now. Share this formatted file directly to the Kindle app instead."
-                            : (payload.itemCount == 1
-                                ? "Ready to share this article with \(payload.kindleEmail)."
-                                : "Ready to share your digest with \(payload.kindleEmail).")
-                    )
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    ShareLink(
-                        item: payload.fileURL,
-                        subject: Text("Send to Kindle (\(payload.kindleEmail))")
-                    ) {
-                        Label("Share to Kindle", systemImage: "square.and.arrow.up")
-                            .font(.headline)
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 50)
-                            .background(Color.primary, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 20)
-            }
-            .navigationTitle("Send to Kindle")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
-        }
     }
 }
 

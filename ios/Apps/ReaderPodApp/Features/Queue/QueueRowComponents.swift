@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Matter Surface Palette & Shared Overflow Menu (Figma 30:2320, 30:864, 30:1200)
+// MARK: - Queue palette and overflow menu (Figma 30:2320, 30:864, 30:1200)
 
 public enum ReaderPodPalette {
     /// Soft #F3F3F5 editorial canvas in Light Mode, native system grouped dark background in Dark Mode.
@@ -15,7 +15,7 @@ public enum ReaderPodPalette {
     }
 }
 
-public struct MatterOverflowMenu: View {
+public struct QueueOverflowMenu: View {
     @Bindable var store: ReaderPodAppStore
     @Binding var filter: LibraryFilterCriteria
     @Binding var sort: LibrarySortOption
@@ -23,7 +23,6 @@ public struct MatterOverflowMenu: View {
     public let showReadStatusFilters: Bool
     public let canSelectItems: Bool
     public let onOpenFromPhone: () -> Void
-    public let onOpenFromComputer: () -> Void
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
     public let onOpenArchive: (() -> Void)?
@@ -38,7 +37,6 @@ public struct MatterOverflowMenu: View {
         showReadStatusFilters: Bool = true,
         canSelectItems: Bool = true,
         onOpenFromPhone: @escaping () -> Void = {},
-        onOpenFromComputer: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
         onOpenArchive: (() -> Void)? = nil,
@@ -52,7 +50,6 @@ public struct MatterOverflowMenu: View {
         self.showReadStatusFilters = showReadStatusFilters
         self.canSelectItems = canSelectItems
         self.onOpenFromPhone = onOpenFromPhone
-        self.onOpenFromComputer = onOpenFromComputer
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
         self.onOpenArchive = onOpenArchive
@@ -62,15 +59,17 @@ public struct MatterOverflowMenu: View {
 
     public var body: some View {
         Menu {
-            Section("Add & Import") {
+            Section(LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled) ? "Add & Import" : "Add") {
                 Button {
                     store.isPresentingSaveLinkSheet = true
                 } label: {
                     Label("Save Link", systemImage: "plus")
                 }
 
-                Button(action: onOpenImport) {
-                    Label("Import", systemImage: "square.and.arrow.down")
+                if LiveServicesManager.isFeatureEnabled(.externalAppImportEnabled) {
+                    Button(action: onOpenImport) {
+                        Label("Import", systemImage: "square.and.arrow.down")
+                    }
                 }
             }
 
@@ -98,10 +97,6 @@ public struct MatterOverflowMenu: View {
             Section("Ways to Save") {
                 Button(action: onOpenFromPhone) {
                     Label("From Phone", systemImage: "iphone")
-                }
-
-                Button(action: onOpenFromComputer) {
-                    Label("From Computer", systemImage: "desktopcomputer")
                 }
             }
 
@@ -220,7 +215,7 @@ public struct MatterOverflowMenu: View {
     }
 }
 
-// MARK: - Editorial Publication Monogram & Matter-Style Row (Figma 9:222, 30:1807, 30:1882)
+// MARK: - Publication monogram and article row (Figma 9:222, 30:1807, 30:1882)
 
 public struct PublicationMonogramView: View {
     public let item: LibraryItemViewModel

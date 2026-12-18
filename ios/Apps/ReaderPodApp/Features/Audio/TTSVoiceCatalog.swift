@@ -9,15 +9,15 @@ public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .premium: return "Premium"
-        case .enhanced: return "Enhanced"
+        case .premium: return "Frontier · Pro"
+        case .enhanced: return "Standard"
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .premium: return "Premium"
-        case .enhanced: return "Enhanced"
+        case .premium: return "PRO"
+        case .enhanced: return "Standard"
         }
     }
 }
@@ -91,7 +91,9 @@ public struct TTSVoiceOption: Identifiable, Equatable, Hashable, Sendable {
 
 /// Official voice catalog covering Fish Audio Official, Xiaomi MiMo Official, and Microsoft Edge Neural TTS.
 public enum TTSVoiceCatalog {
-    public static let allVoices: [TTSVoiceOption] = [
+    /// Complete bundled voice definitions (Fish Audio, Xiaomi MiMo, and Edge Neural).
+    /// User-facing APIs filter out `.xiaomiMiMo` whenever `LiveServicesManager.isFeatureEnabled(.mimoVoicesEnabled)` is `false`.
+    private static let bundledVoices: [TTSVoiceOption] = [
         // MARK: - English Official Voices (Fish Audio: 8, Xiaomi MiMo: 4, Edge Neural: 5)
         TTSVoiceOption(
             id: "fish_en_aria",
@@ -666,6 +668,23 @@ public enum TTSVoiceCatalog {
         }
     }
 
+    @MainActor
+    public static var isMiMoVoicesEnabled: Bool {
+        LiveServicesManager.isFeatureEnabled(.mimoVoicesEnabled)
+    }
+
+    @MainActor
+    public static func isVoiceAvailable(_ voice: TTSVoiceOption) -> Bool {
+        voice.provider != .xiaomiMiMo || isMiMoVoicesEnabled
+    }
+
+    /// User-facing bundled voices filtered by live feature flags (excludes `.xiaomiMiMo` when disabled).
+    @MainActor
+    public static var allVoices: [TTSVoiceOption] {
+        isMiMoVoicesEnabled ? bundledVoices : bundledVoices.filter { $0.provider != .xiaomiMiMo }
+    }
+
+    @MainActor
     public static func voices(forLanguageCode langCode: String, provider: TTSProviderKind? = nil) -> [TTSVoiceOption] {
         let normalized = normalizedLanguageCode(langCode)
         let matching = allVoices.filter { $0.languageCodes.contains(normalized) }
@@ -673,24 +692,83 @@ public enum TTSVoiceCatalog {
         return matching.filter { $0.provider == provider }
     }
 
+    @MainActor
     public static func availableProviders(forLanguageCode langCode: String) -> [TTSProviderKind] {
         let normalized = normalizedLanguageCode(langCode)
+        let available = allVoices
         return TTSProviderKind.allCases.filter { provider in
-            allVoices.contains { $0.provider == provider && $0.languageCodes.contains(normalized) }
+            available.contains { $0.provider == provider && $0.languageCodes.contains(normalized) }
         }
     }
 
+    static let explicitVoicePreferencesKey = "readerpod.audio.explicitVoices"
+
+    private static func explicitVoicePreferences(_ data: Data?) -> [String: [String: String]] {
+        guard let data else { return [:] }
+        return (try? JSONDecoder().decode([String: [String: String]].self, from: data)) ?? [:]
+    }
+
+    /// One selection policy for Settings, voice changes and the synthesized article.
+    /// Automatic selection never writes a preference or silently falls back from Frontier.
+    @MainActor
+    static func playbackVoice(
+        forLanguageCode code: String,
+        accountID: String?,
+        frontierAllowed: Bool,
+        prefersFrontierByDefault: Bool,
+        explicitPreferences: Data? = nil,
+        defaults: UserDefaults = .standard
+    ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
+        let language = normalizedLanguageCode(code)
+        let voices = RemoteVoiceCatalog.shared.voices(forLanguageCode: language)
+            .filter { $0.supports(languageCode: language) }
+        let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
+        if let accountID, let selectedID = preferences[accountID]?[language],
+           let voice = voices.first(where: { $0.id == selectedID }),
+           frontierAllowed || voice.provider.tier != .premium {
+            return .success(voice)
+        }
+        if frontierAllowed && prefersFrontierByDefault {
+            if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
+                return .success(firstPro)
+            }
+            return .failure(.unavailable("No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen."))
+        }
+        // Earlier versions used these keys for both hand selections and automatic writes.
+        // Keep compatible Standard behavior outside Pro without treating them as deliberate choices.
+        let legacyAliases = ["Elena": "edge_en_aria", "Marcus": "edge_en_guy", "Sora": "edge_zh_xiaoxiao"]
+        for saved in [defaults.string(forKey: "readerpod.audio.defaultVoice.\(language)"),
+                      defaults.string(forKey: "readerpod.audio.voice")].compactMap({ $0 }) {
+            let key = legacyAliases[saved] ?? saved
+            if let voice = voices.first(where: { ($0.id == key || $0.displayName == key) && $0.provider.tier == .enhanced }) {
+                return .success(voice)
+            }
+        }
+        if let standard = voices.first(where: { $0.provider.tier == .enhanced }) {
+            return .success(standard)
+        }
+        return .failure(.unavailable("No voice is available for \(languageDisplayName(for: language)). Choose another voice or language."))
+    }
+
+    @MainActor
     public static var defaultVoice: TTSVoiceOption {
         defaultVoice(forLanguageCode: "en")
     }
 
-    /// Issue #6: Per-language default voice persisted in UserDefaults (zero-cost Edge Neural default).
+    /// Placeholder for non-playing surfaces that require a voice even before membership is known.
+    @MainActor
     public static func defaultVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
+        defaultStandardVoice(forLanguageCode: langCode)
+    }
+
+    /// Always returns a zero-cost standard (Edge Neural) voice for the requested language — used for
+    /// Plus subscribers and expired trials so audio playback never breaks when frontier voices are gated.
+    @MainActor
+    public static func defaultStandardVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
         let normalized = normalizedLanguageCode(langCode)
-        let key = "readerpod.audio.defaultVoice.\(normalized)"
-        if let saved = UserDefaults.standard.string(forKey: key),
-           let match = allVoices.first(where: { ($0.displayName == saved || $0.id == saved) && $0.languageCodes.contains(normalized) }) {
-            return match
+        let remoteStandard = RemoteVoiceCatalog.shared.voices(forLanguageCode: normalized, provider: .edgeTTS)
+        if let firstRemote = remoteStandard.first {
+            return firstRemote
         }
         let fallbackID: String
         switch normalized {
@@ -701,12 +779,24 @@ public enum TTSVoiceCatalog {
         case "fr": fallbackID = "edge_fr_denise"
         default: fallbackID = "edge_en_aria"
         }
-        return allVoices.first(where: { $0.id == fallbackID }) ?? allVoices[0]
+        let available = allVoices
+        if let exact = available.first(where: { $0.id == fallbackID }) {
+            return exact
+        }
+        return available.first(where: { $0.provider == .edgeTTS && $0.languageCodes.contains(normalized) })
+            ?? available.first(where: { $0.provider == .edgeTTS })
+            ?? available[0]
     }
 
-    public static func setDefaultVoice(_ voice: TTSVoiceOption, forLanguageCode langCode: String) {
-        let normalized = normalizedLanguageCode(langCode)
-        UserDefaults.standard.set(voice.displayName, forKey: "readerpod.audio.defaultVoice.\(normalized)")
+    @MainActor
+    static func setExplicitVoice(
+        _ voice: TTSVoiceOption, forLanguageCode langCode: String, accountID: String, defaults: UserDefaults = .standard
+    ) {
+        let language = normalizedLanguageCode(langCode)
+        guard isVoiceAvailable(voice), voice.supports(languageCode: language) else { return }
+        var preferences = explicitVoicePreferences(defaults.data(forKey: explicitVoicePreferencesKey))
+        preferences[accountID, default: [:]][language] = voice.id
+        if let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: explicitVoicePreferencesKey) }
     }
 
     @MainActor
@@ -714,12 +804,19 @@ public enum TTSVoiceCatalog {
         if let remote = RemoteVoiceCatalog.shared.voice(named: name) {
             return remote
         }
-        return allVoices.first(where: { $0.displayName == name || $0.id == name }) ?? defaultVoice
+        if let local = allVoices.first(where: { $0.displayName == name || $0.id == name }) {
+            return local
+        }
+        if let disabledLang = RemoteVoiceCatalog.shared.disabledVoiceLanguageCode(named: name)
+            ?? bundledVoices.first(where: { $0.displayName == name || $0.id == name })?.languageCodes.first {
+            return defaultVoice(forLanguageCode: disabledLang)
+        }
+        return defaultVoice
     }
 }
 
 /// Live cloud-served TTS voice catalog (`GET /v1/reader-audio/audio/voices?lang=<bcp47>`).
-/// Fetches official voices for ANY language (75+ languages across Edge Neural, Fish Audio, Xiaomi MiMo)
+/// Fetches official voices for ANY language (75+ languages across Edge Neural, Fish Audio, and optional Xiaomi MiMo)
 /// and falls back to `TTSVoiceCatalog.allVoices` only while offline.
 @MainActor
 @Observable
@@ -729,6 +826,7 @@ public final class RemoteVoiceCatalog {
     public private(set) var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
     public private(set) var loadingLanguages: Set<String> = []
     public private(set) var failedLanguages: Set<String> = []
+    private var rawVoicesByLanguage: [String: [TTSVoiceOption]] = [:]
     private var allFetchedByID: [String: TTSVoiceOption] = [:]
     private var allFetchedByName: [String: TTSVoiceOption] = [:]
 
@@ -736,25 +834,40 @@ public final class RemoteVoiceCatalog {
 
     public func voices(forLanguageCode langCode: String, provider: TTSProviderKind? = nil) -> [TTSVoiceOption] {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let rawPool = rawVoicesByLanguage[normalized]
+            ?? voicesByLanguage[normalized]
+            ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let pool = rawPool.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
         guard let provider else { return pool }
         return pool.filter { $0.provider == provider }
     }
 
     public func availableProviders(forLanguageCode langCode: String) -> [TTSProviderKind] {
-        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let pool = voices(forLanguageCode: langCode)
         return TTSProviderKind.allCases.filter { provider in
             pool.contains { $0.provider == provider }
         }
     }
 
     public func voice(named name: String) -> TTSVoiceOption? {
-        allFetchedByID[name] ?? allFetchedByName[name]
+        guard let match = allFetchedByID[name] ?? allFetchedByName[name],
+              TTSVoiceCatalog.isVoiceAvailable(match) else {
+            return nil
+        }
+        return match
+    }
+
+    internal func disabledVoiceLanguageCode(named name: String) -> String? {
+        guard let match = allFetchedByID[name] ?? allFetchedByName[name],
+              !TTSVoiceCatalog.isVoiceAvailable(match) else {
+            return nil
+        }
+        return match.languageCodes.first
     }
 
     public func reload(forLanguageCode langCode: String) async {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
+        rawVoicesByLanguage.removeValue(forKey: normalized)
         voicesByLanguage.removeValue(forKey: normalized)
         failedLanguages.remove(normalized)
         await loadIfNeeded(forLanguageCode: normalized)
@@ -762,7 +875,7 @@ public final class RemoteVoiceCatalog {
 
     public func loadIfNeeded(forLanguageCode langCode: String) async {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        if voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
+        if rawVoicesByLanguage[normalized] != nil || voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
             return
         }
         failedLanguages.remove(normalized)
@@ -788,11 +901,13 @@ public final class RemoteVoiceCatalog {
                 return
             }
             let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
-            let mapped = decoded.voices.compactMap { $0.toOption() }
-            if !mapped.isEmpty {
-                voicesByLanguage[normalized] = mapped
+            let allDecoded = decoded.voices.compactMap { $0.toOption() }
+            let filtered = allDecoded.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
+            if !filtered.isEmpty {
+                rawVoicesByLanguage[normalized] = allDecoded
+                voicesByLanguage[normalized] = filtered
                 failedLanguages.remove(normalized)
-                for v in mapped {
+                for v in allDecoded {
                     allFetchedByID[v.id] = v
                     if allFetchedByName[v.displayName] == nil {
                         allFetchedByName[v.displayName] = v
@@ -877,16 +992,17 @@ public struct VoicePickerSheet: View {
         return allForLang.filter { $0.provider.tier == filter }
     }
 
-    private var previewFailure: (voiceID: String, message: String)? {
-        if case .failed(let voiceID, let message) = controller.previewState {
-            return (voiceID, message)
+    private var previewFailure: (voiceID: String, failure: AudioPlaybackFailure)? {
+        if case .failed(let voiceID, let failure) = controller.previewState {
+            return (voiceID, failure)
         }
         return nil
     }
 
     private var retryablePreviewVoice: TTSVoiceOption? {
-        if let failedID = previewFailure?.voiceID,
-           let match = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil).first(where: { $0.id == failedID })
+        guard let previewFailure, previewFailure.failure.canRetry else { return nil }
+        let failedID = previewFailure.voiceID
+        if let match = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil).first(where: { $0.id == failedID })
             ?? TTSVoiceCatalog.allVoices.first(where: { $0.id == failedID }) {
             return match
         }
@@ -958,14 +1074,23 @@ public struct VoicePickerSheet: View {
                     List {
                         Section {
                             ForEach(filteredVoices) { voice in
-                                let isSelected = controller.selectedVoiceName == voice.displayName
                                 let isLoadingPreview = controller.previewState == .loading(voice.id)
                                 let isPlayingPreview = controller.previewState == .playing(voice.id)
+                                let isFrontierVoice = voice.provider.tier == .premium
+                                let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
+                                let isFrontierLocked = isFrontierVoice && !canUseFrontier
+                                let isSelected = !isFrontierLocked && controller.selectedVoiceName == voice.displayName
 
                                 HStack(spacing: 12) {
                                     Button {
-                                        controller.selectVoice(voice)
-                                        dismiss()
+                                        if isFrontierLocked {
+                                            controller.stopVoicePreview()
+                                            dismiss()
+                                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                        } else {
+                                            controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
+                                            dismiss()
+                                        }
                                     } label: {
                                         HStack(spacing: 14) {
                                             VoiceOrbView(
@@ -977,6 +1102,7 @@ public struct VoicePickerSheet: View {
                                                 seed: voice.orbSeed,
                                                 isAnimating: isSelected && controller.isPlaying
                                             )
+                                            .opacity(isFrontierLocked ? 0.65 : 1.0)
 
                                             VStack(alignment: .leading, spacing: 3) {
                                                 HStack(spacing: 6) {
@@ -984,17 +1110,22 @@ public struct VoicePickerSheet: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
-                                                    let isPremium = voice.provider.tier == .premium
-                                                    Text(voice.provider.badgeLabel)
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(isPremium ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(
-                                                            isPremium ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
-                                                            in: Capsule()
-                                                        )
-                                                        .lineLimit(1)
+                                                    HStack(spacing: 3) {
+                                                        if isFrontierLocked {
+                                                            Image(systemName: "lock.fill")
+                                                                .font(.caption2.weight(.semibold))
+                                                        }
+                                                        Text(voice.provider.badgeLabel)
+                                                            .font(.caption2.weight(.semibold))
+                                                    }
+                                                    .foregroundStyle(isFrontierVoice ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        isFrontierVoice ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
+                                                        in: Capsule()
+                                                    )
+                                                    .lineLimit(1)
                                                 }
 
                                                 Text("\(voice.languageTag) · \(voice.subtitle)")
@@ -1086,7 +1217,7 @@ public struct VoicePickerSheet: View {
                     controller.stopVoicePreview()
                 }
             } message: {
-                Text(previewFailure?.message ?? "")
+                Text(previewFailure?.failure.message ?? "")
             }
         }
         .presentationDetents([.medium, .large])
@@ -1119,7 +1250,7 @@ public struct VoicePickerSheet: View {
 
 /// Playback error banner displayed inside `FullAudioPlayerSheet`.
 struct AudioPlayerErrorBannerView: View {
-    let message: String
+    let failure: AudioPlaybackFailure
     let onRetry: () -> Void
 
     var body: some View {
@@ -1129,26 +1260,28 @@ struct AudioPlayerErrorBannerView: View {
                 .foregroundStyle(.orange)
                 .accessibilityHidden(true)
 
-            Text(message)
+            Text(failure.message)
                 .font(DesignTokens.Typography.caption.weight(.medium))
                 .foregroundStyle(Color.white)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
 
             Spacer(minLength: DesignTokens.Spacing.xs)
 
-            Button(action: onRetry) {
-                Text("Retry")
-                    .font(DesignTokens.Typography.captionSemibold)
-                    .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.vertical, DesignTokens.Spacing.sm)
-                    .background(Color.white.opacity(0.92), in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            if failure.canRetry {
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.vertical, DesignTokens.Spacing.sm)
+                        .background(Color.white.opacity(0.92), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry playback")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Retry playback")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.xs)

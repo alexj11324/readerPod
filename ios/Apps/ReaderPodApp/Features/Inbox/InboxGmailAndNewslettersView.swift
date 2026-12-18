@@ -14,7 +14,7 @@ enum NewsletterSetupTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - Unified Matter [ Gmail | Forwarding ] Newsletter Setup Sheet
+// MARK: - Newsletter setup via Gmail or forwarding
 
 struct SyncNewslettersView: View {
     let store: ReaderPodAppStore?
@@ -41,38 +41,58 @@ struct SyncNewslettersView: View {
     }
 
     var body: some View {
+        let isGmailSyncEnabled = LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
+        let resolvedStore = store ?? ReaderPodAppStore.current
+        let initialAuthoritativeAddress: String? = {
+            guard LiveServicesManager.isSignedIn else { return nil }
+            return IntegrationsService.normalizedAuthoritativeForwardingAddress(explicitForwardingAddress)
+                ?? IntegrationsService.normalizedAuthoritativeForwardingAddress(resolvedStore?.newsletterForwardingAddress)
+        }()
+
         UnifiedNewsletterSetupSheet(
-            store: store ?? ReaderPodAppStore.current,
-            forwardingAddress: explicitForwardingAddress
-                ?? store?.newsletterForwardingAddress
-                ?? ReaderPodAppStore.current?.newsletterForwardingAddress
-                ?? ReaderPodAppStore.loadOrCreateForwardingAddress(),
-            initialTab: initialTab
+            store: resolvedStore,
+            initialForwardingAddress: initialAuthoritativeAddress,
+            initialTab: isGmailSyncEnabled ? initialTab : .forwarding,
+            isGmailSyncEnabled: isGmailSyncEnabled
         )
     }
 }
 
 private struct UnifiedNewsletterSetupSheet: View {
-    let store: ReaderPodAppStore?
-    let forwardingAddress: String
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
-    @Environment(\.colorScheme) private var colorScheme
+    private enum ForwardingAliasState: Equatable {
+        case signedOut
+        case loading
+        case loaded(String)
+        case disabled
+        case failed(String)
+    }
 
     private enum NewsletterAlertAction {
         case none
         case switchToForwarding
         case retryConnectGmail
+        case retryRotateAlias
     }
 
+    let store: ReaderPodAppStore?
+    let isGmailSyncEnabled: Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var activeTab: NewsletterSetupTab
+    @State private var aliasState: ForwardingAliasState
     @State private var oauthCoordinator = GmailOAuthSessionCoordinator()
-    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
-    @State private var accountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
+    @State private var gmailHealth: GmailConnectionHealth = .disconnected
+    @State private var accountEmail: String?
     @State private var isConnecting: Bool = false
     @State private var isPushingManageGmail: Bool = false
+    @State private var isRotatingAlias: Bool = false
+    @State private var isConfirmingRotateAlias: Bool = false
+    @State private var isPresentingSignIn: Bool = false
     @State private var copiedAddress: Bool = false
+    @State private var rotatedNoticeVisible: Bool = false
     @State private var isShowingInstructions: Bool = false
     @State private var alertAction: NewsletterAlertAction = .none
     @State private var alertTitle: String = ""
@@ -80,12 +100,31 @@ private struct UnifiedNewsletterSetupSheet: View {
 
     init(
         store: ReaderPodAppStore?,
-        forwardingAddress: String,
-        initialTab: NewsletterSetupTab
+        initialForwardingAddress: String?,
+        initialTab: NewsletterSetupTab,
+        isGmailSyncEnabled: Bool
     ) {
         self.store = store
-        self.forwardingAddress = forwardingAddress
-        self._activeTab = State(initialValue: initialTab)
+        self.isGmailSyncEnabled = isGmailSyncEnabled
+        self._activeTab = State(initialValue: isGmailSyncEnabled ? initialTab : .forwarding)
+        if !LiveServicesManager.isSignedIn {
+            self._aliasState = State(initialValue: .signedOut)
+        } else if let valid = IntegrationsService.normalizedAuthoritativeForwardingAddress(initialForwardingAddress) {
+            self._aliasState = State(initialValue: .loaded(valid))
+        } else {
+            self._aliasState = State(initialValue: .loading)
+        }
+    }
+
+    private var effectiveTab: NewsletterSetupTab {
+        isGmailSyncEnabled ? activeTab : .forwarding
+    }
+
+    private var currentAuthoritativeAddress: String? {
+        if case .loaded(let address) = aliasState {
+            return address
+        }
+        return nil
     }
 
     private var isShowingAlert: Binding<Bool> {
@@ -115,7 +154,7 @@ private struct UnifiedNewsletterSetupSheet: View {
 
                         // Bottom Elevated Action Half
                         VStack(spacing: DesignTokens.Spacing.xl) {
-                            if activeTab == .gmail {
+                            if effectiveTab == .gmail {
                                 gmailPanelContent
                                     .transition(.opacity)
                             } else {
@@ -136,7 +175,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                         }
                     }
                     .frame(minHeight: proxy.size.height)
-                    .animation(.smooth(duration: 0.24), value: activeTab)
+                    .animation(.smooth(duration: 0.24), value: effectiveTab)
                 }
             }
             .background(DesignTokens.Colors.groupedSurface.ignoresSafeArea())
@@ -153,38 +192,75 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .accessibilityIdentifier("newsletters.setup.closeButton")
                 }
 
-                ToolbarItem(placement: .principal) {
-                    Picker("Newsletter setup mode", selection: $activeTab) {
-                        Text("Gmail").tag(NewsletterSetupTab.gmail)
-                        Text("Forwarding").tag(NewsletterSetupTab.forwarding)
+                if isGmailSyncEnabled {
+                    ToolbarItem(placement: .principal) {
+                        Picker("Newsletter setup mode", selection: $activeTab) {
+                            Text("Gmail").tag(NewsletterSetupTab.gmail)
+                            Text("Forwarding").tag(NewsletterSetupTab.forwarding)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 220)
+                        .accessibilityIdentifier("newsletters.setup.modePicker")
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 220)
-                    .accessibilityIdentifier("newsletters.setup.modePicker")
                 }
             }
             .navigationDestination(isPresented: $isPushingManageGmail) {
-                if let store {
+                if isGmailSyncEnabled, let store {
                     GmailConnectionDetailView(
                         store: store,
-                        forwardingAddress: forwardingAddress
+                        forwardingAddress: currentAuthoritativeAddress ?? ""
                     )
                 }
             }
         }
-        .onAppear {
-            refreshGmailConnectionState()
+        .task {
+            if isGmailSyncEnabled {
+                await refreshGmailConnectionStateAsync()
+            }
+            await loadAuthoritativeAlias(forceReload: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            Task { @MainActor in
+                await loadAuthoritativeAlias(forceReload: true)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
-            refreshGmailConnectionState()
+            guard isGmailSyncEnabled else { return }
+            Task { @MainActor in
+                await refreshGmailConnectionStateAsync()
+            }
         }
         .sheet(isPresented: $isShowingInstructions) {
-            ForwardingInstructionsSheet(
-                forwardingAddress: forwardingAddress,
-                store: store
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            if let address = currentAuthoritativeAddress {
+                ForwardingInstructionsSheet(
+                    forwardingAddress: address,
+                    store: store
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: $isPresentingSignIn) {
+            if let store {
+                SignInSheet(store: store) {
+                    isPresentingSignIn = false
+                    Task { @MainActor in
+                        await loadAuthoritativeAlias(forceReload: true)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Rotate Forwarding Address?",
+            isPresented: $isConfirmingRotateAlias,
+            titleVisibility: .visible
+        ) {
+            Button("Rotate Address", role: .destructive) {
+                rotateAuthoritativeAlias()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("ReaderPod will generate a new @mail.getreaderpod.app address. Emails sent to your previous address will stop arriving, so update any forwarding rules.")
         }
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
@@ -206,6 +282,12 @@ private struct UnifiedNewsletterSetupSheet: View {
                     withAnimation(.smooth(duration: 0.24)) {
                         activeTab = .forwarding
                     }
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .retryRotateAlias:
+                Button("Try Again") {
+                    alertAction = .none
+                    rotateAuthoritativeAlias()
                 }
                 Button("Cancel", role: .cancel) { alertAction = .none }
             case .none:
@@ -231,7 +313,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                 brandMosaicTile(assetName: "BrandNYT", size: 80, cornerRadius: 20)
 
                 ZStack {
-                    if activeTab == .gmail {
+                    if effectiveTab == .gmail {
                         brandMosaicTile(assetName: "BrandGmail", size: 106, cornerRadius: 24)
                             .transition(.opacity.combined(with: .scale(scale: 0.90)))
                     } else {
@@ -240,7 +322,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     }
                 }
                 .frame(width: 106, height: 106)
-                .animation(.spring(duration: 0.34, bounce: 0.16), value: activeTab)
+                .animation(.spring(duration: 0.34, bounce: 0.16), value: effectiveTab)
 
                 brandMosaicTile(assetName: "BrandSubstack", size: 80, cornerRadius: 20)
             }
@@ -275,7 +357,7 @@ private struct UnifiedNewsletterSetupSheet: View {
             .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)
     }
 
-    // MARK: - Gmail Tab Content
+    // MARK: - Gmail Tab Content (Feature-Flag Gated)
 
     private var gmailPanelContent: some View {
         VStack(spacing: DesignTokens.Spacing.xl) {
@@ -299,35 +381,18 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .padding(.horizontal, DesignTokens.Spacing.sm)
             }
 
-            Button {
+            primaryCapsuleButton(
+                title: gmailButtonTitle,
+                identifier: "newsletters.gmail.primaryButton",
+                isBusy: isConnecting
+            ) {
                 switch gmailHealth {
-                case .connected:
-                    if store != nil {
-                        isPushingManageGmail = true
-                    } else {
-                        connectGmail()
-                    }
-                case .sessionExpired, .disconnected:
+                case .connected where store != nil:
+                    isPushingManageGmail = true
+                default:
                     connectGmail()
                 }
-            } label: {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    if isConnecting {
-                        ProgressView()
-                            .tint(DesignTokens.Colors.systemBackground)
-                    }
-                    Text(gmailButtonTitle)
-                        .font(DesignTokens.Typography.cardTitle)
-                }
-                .foregroundStyle(DesignTokens.Colors.systemBackground)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 52)
-                .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .disabled(isConnecting)
-            .accessibilityIdentifier("newsletters.gmail.primaryButton")
         }
     }
 
@@ -335,16 +400,16 @@ private struct UnifiedNewsletterSetupSheet: View {
         switch gmailHealth {
         case .connected:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Connected as \(email). Choose which senders arrive in your Inbox."
+                return "Connected as \(email). Choose which senders arrive in your Feeds."
             }
-            return "Gmail is connected. Choose which senders arrive in your Inbox."
+            return "Gmail is connected. Choose which senders arrive in your Feeds."
         case .sessionExpired:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Reconnect \(email) to continue syncing your newsletters into your Inbox."
+                return "Reconnect \(email) to continue syncing your newsletters into your Feeds."
             }
-            return "Reconnect Gmail to continue syncing your newsletters into your Inbox."
+            return "Reconnect Gmail to continue syncing your newsletters into your Feeds."
         case .disconnected:
-            return "Connect Gmail securely, and new posts arrive in your Inbox."
+            return "Connect Gmail securely, and new posts arrive in your Feeds."
         }
     }
 
@@ -369,7 +434,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
 
-                Text("Set up forwarding rules in about five minutes. New posts arrive in your Inbox.")
+                Text("Set up forwarding rules in about five minutes. New posts arrive in your Feeds.")
                     .font(DesignTokens.Typography.subheadline)
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .multilineTextAlignment(.center)
@@ -377,18 +442,164 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .padding(.horizontal, DesignTokens.Spacing.xs)
             }
 
+            switch aliasState {
+            case .signedOut:
+                forwardingStatusCallout(
+                    title: "Sign in for your ReaderPod email",
+                    systemImage: "envelope.badge",
+                    titleColor: DesignTokens.Colors.textPrimary,
+                    message: "Sign in to receive your personal @mail.getreaderpod.app address so forwarded newsletters route privately to your Feeds.",
+                    buttonTitle: "Sign In to ReaderPod",
+                    buttonIdentifier: "newsletters.forwarding.signInButton",
+                    action: presentSignIn
+                )
+
+            case .loading:
+                loadingForwardingCard
+
+            case .loaded(let address):
+                loadedForwardingSection(address: address)
+
+            case .disabled:
+                forwardingStatusCallout(
+                    title: "Forwarding address is paused",
+                    systemImage: "pause.circle",
+                    titleColor: DesignTokens.Colors.textPrimary,
+                    message: "Generate a new personal @mail.getreaderpod.app address to start receiving forwarded newsletters again.",
+                    buttonTitle: isRotatingAlias ? "Generating Address..." : "Generate New Address",
+                    buttonIdentifier: "newsletters.forwarding.generateButton",
+                    isBusy: isRotatingAlias,
+                    action: rotateAuthoritativeAlias
+                )
+
+            case .failed(let message):
+                forwardingStatusCallout(
+                    title: "Couldn't load forwarding email",
+                    systemImage: "exclamationmark.triangle",
+                    titleColor: DesignTokens.Colors.warning,
+                    message: message,
+                    buttonTitle: "Try Again",
+                    buttonIdentifier: "newsletters.forwarding.retryButton"
+                ) {
+                    Task { @MainActor in
+                        await loadAuthoritativeAlias(forceReload: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func forwardingStatusCallout(
+        title: String,
+        systemImage: String,
+        titleColor: Color,
+        message: String,
+        buttonTitle: String,
+        buttonIdentifier: String,
+        isBusy: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: DesignTokens.Spacing.lg) {
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                Label(title, systemImage: systemImage)
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(titleColor)
+                    .multilineTextAlignment(.center)
+
+                Text(message)
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(DesignTokens.Spacing.lg)
+            .background(
+                DesignTokens.Colors.canvas(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: 1)
+            )
+
+            primaryCapsuleButton(
+                title: buttonTitle,
+                identifier: buttonIdentifier,
+                isBusy: isBusy,
+                action: action
+            )
+        }
+    }
+
+    private func primaryCapsuleButton(
+        title: String,
+        identifier: String,
+        isBusy: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                if isBusy {
+                    ProgressView()
+                        .tint(DesignTokens.Colors.systemBackground)
+                }
+                Text(title)
+                    .font(DesignTokens.Typography.cardTitle)
+            }
+            .foregroundStyle(DesignTokens.Colors.systemBackground)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 52)
+            .background(DesignTokens.Colors.textPrimary, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var loadingForwardingCard: some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            ProgressView()
+            Text("Loading your personal ReaderPod email...")
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.xl)
+        .background(
+            DesignTokens.Colors.canvas(for: colorScheme),
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: 1)
+        )
+        .accessibilityIdentifier("newsletters.forwarding.loadingState")
+    }
+
+    private func loadedForwardingSection(address: String) -> some View {
+        VStack(spacing: DesignTokens.Spacing.lg) {
             // Adaptive Forwarding Email Card with Inline Copy & Share
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(copiedAddress ? "Copied to clipboard" : "Your ReaderPod email:")
+                    Text(forwardingStatusCaption)
                         .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(copiedAddress ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary)
+                        .foregroundStyle(
+                            (copiedAddress || rotatedNoticeVisible)
+                                ? DesignTokens.Colors.success
+                                : DesignTokens.Colors.textSecondary
+                        )
 
-                    Text(forwardingAddress)
+                    Text(address)
                         .font(DesignTokens.Typography.subheadlineMedium)
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("newsletters.forwarding.addressText")
                 }
                 .padding(.leading, DesignTokens.Spacing.lg)
                 .padding(.vertical, DesignTokens.Spacing.md)
@@ -396,7 +607,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
                 Button {
-                    copyForwardingAddress()
+                    copyForwardingAddress(address)
                 } label: {
                     Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
                         .font(DesignTokens.Typography.body.weight(.medium))
@@ -415,7 +626,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .frame(width: 1, height: 28)
                     .accessibilityHidden(true)
 
-                ShareLink(item: forwardingAddress) {
+                ShareLink(item: address) {
                     Image(systemName: "square.and.arrow.up")
                         .font(DesignTokens.Typography.body.weight(.medium))
                         .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.82))
@@ -436,27 +647,155 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: 1)
             )
 
-            Button {
+            primaryCapsuleButton(
+                title: "View Instructions",
+                identifier: "newsletters.forwarding.instructionsButton"
+            ) {
                 isShowingInstructions = true
+            }
+
+            Button {
+                isConfirmingRotateAlias = true
             } label: {
-                Text("View Instructions")
-                    .font(DesignTokens.Typography.cardTitle)
-                    .foregroundStyle(DesignTokens.Colors.systemBackground)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 52)
-                    .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                    .contentShape(Capsule())
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    if isRotatingAlias {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(DesignTokens.Typography.footnote.weight(.semibold))
+                    }
+                    Text(isRotatingAlias ? "Rotating Address..." : "Rotate Forwarding Address")
+                        .font(DesignTokens.Typography.subheadlineMedium)
+                }
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .frame(minHeight: 44)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("newsletters.forwarding.instructionsButton")
+            .disabled(isRotatingAlias)
+            .accessibilityIdentifier("newsletters.forwarding.rotateButton")
         }
+    }
+
+    private var forwardingStatusCaption: String {
+        if copiedAddress {
+            return "Copied to clipboard"
+        }
+        if rotatedNoticeVisible {
+            return "New forwarding address ready"
+        }
+        return "Your ReaderPod email:"
     }
 
     // MARK: - Actions
 
-    private func copyForwardingAddress() {
-        UIPasteboard.general.string = forwardingAddress
+    @MainActor
+    private func loadAuthoritativeAlias(forceReload: Bool) async {
+        guard LiveServicesManager.isSignedIn else {
+            store?.clearCachedServerNewsletterForwardingAddress()
+            aliasState = .signedOut
+            return
+        }
+
+        if !forceReload, let cached = store?.hydrateCachedServerNewsletterForwardingAddress() {
+            aliasState = .loaded(cached)
+        } else if case .loaded = aliasState, !forceReload {
+            // Keep displaying the validated cached address while confirming with the server.
+        } else {
+            aliasState = .loading
+        }
+
+        do {
+            let alias: NewsletterAliasDTO
+            if let store {
+                alias = try await store.loadServerNewsletterAlias()
+            } else {
+                alias = try await IntegrationsService.shared.fetchNewsletterAlias()
+            }
+            if alias.isUsableAuthoritativeAddress {
+                aliasState = .loaded(alias.address)
+            } else if alias.status == .disabled {
+                aliasState = .disabled
+            } else {
+                aliasState = .failed(
+                    "Your ReaderPod forwarding address isn't active right now. Generate a new address or try again."
+                )
+            }
+        } catch IntegrationsError.readerPodSignInRequired {
+            aliasState = .signedOut
+        } catch {
+            if case .loaded = aliasState {
+                return
+            }
+            aliasState = .failed(
+                "We couldn't reach ReaderPod right now. Check your connection and try again."
+            )
+        }
+    }
+
+    private func rotateAuthoritativeAlias() {
+        guard !isRotatingAlias else { return }
+        guard LiveServicesManager.isSignedIn else {
+            aliasState = .signedOut
+            return
+        }
+        isRotatingAlias = true
+        Task { @MainActor in
+            defer { isRotatingAlias = false }
+            do {
+                let rotated: NewsletterAliasDTO
+                if let store {
+                    rotated = try await store.rotateServerNewsletterAlias()
+                } else {
+                    rotated = try await IntegrationsService.shared.rotateNewsletterAlias()
+                }
+                guard rotated.isUsableAuthoritativeAddress else {
+                    alertAction = .retryRotateAlias
+                    alertTitle = "Couldn't Rotate Address"
+                    alertMessage = "ReaderPod returned an inactive forwarding address. Please try again."
+                    return
+                }
+                aliasState = .loaded(rotated.address)
+                copiedAddress = false
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    rotatedNoticeVisible = true
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3.0))
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        rotatedNoticeVisible = false
+                    }
+                }
+            } catch IntegrationsError.readerPodSignInRequired {
+                aliasState = .signedOut
+            } catch {
+                alertAction = .retryRotateAlias
+                alertTitle = "Couldn't Rotate Address"
+                alertMessage = "We couldn't generate a new forwarding address right now. Check your connection and try again."
+            }
+        }
+    }
+
+    private func presentSignIn() {
+        if store != nil {
+            isPresentingSignIn = true
+        } else {
+            dismiss()
+            NotificationCenter.default.post(
+                name: Notification.Name("app.readerpod.presentSignIn"),
+                object: nil
+            )
+        }
+    }
+
+    private func copyForwardingAddress(_ address: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = address
+        #endif
         ClipboardLinkPromptModifier.markInternalCopyHandled()
+        rotatedNoticeVisible = false
         withAnimation(.easeInOut(duration: 0.18)) {
             copiedAddress = true
         }
@@ -468,27 +807,27 @@ private struct UnifiedNewsletterSetupSheet: View {
         }
     }
 
-    private func refreshGmailConnectionState() {
-        let health = IntegrationsService.gmailConnectionHealth
-        gmailHealth = health
-        if health != .disconnected {
-            accountEmail = IntegrationCredentialStore.load(.gmailAccountEmail)
-            if health == .connected,
-               accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-               let token = IntegrationCredentialStore.load(.gmailAccessToken) {
-                Task { @MainActor in
-                    if let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: token) {
-                        IntegrationCredentialStore.save(fetched, for: .gmailAccountEmail)
-                        accountEmail = fetched
-                    }
-                }
+    @MainActor
+    private func refreshGmailConnectionStateAsync() async {
+        guard isGmailSyncEnabled else { return }
+        let snapshot = await IntegrationsService.shared.gmailConnectionSnapshot()
+        gmailHealth = snapshot.health
+        accountEmail = snapshot.email
+        if snapshot.health == .connected,
+           snapshot.email?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           let token = IntegrationCredentialStore.load(.gmailAccessToken) {
+            if let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: token) {
+                IntegrationCredentialStore.save(fetched, for: .gmailAccountEmail)
+                accountEmail = fetched
             }
-        } else {
-            accountEmail = nil
         }
     }
 
     private func connectGmail() {
+        guard isGmailSyncEnabled else {
+            activeTab = .forwarding
+            return
+        }
         isConnecting = true
         Task { @MainActor in
             defer { isConnecting = false }
@@ -553,6 +892,7 @@ private struct ForwardingInstructionsSheet: View {
     @State private var isCheckingForwarded: Bool = false
     @State private var checkStatusMessage: String?
     @State private var checkStatusIsNeutral: Bool = false
+    @State private var checkErrorTitle: String = "Couldn't Check Forwarded Issues"
     @State private var checkErrorMessage: String?
 
     var body: some View {
@@ -570,7 +910,9 @@ private struct ForwardingInstructionsSheet: View {
                         Spacer(minLength: DesignTokens.Spacing.sm)
 
                         Button {
+                            #if canImport(UIKit)
                             UIPasteboard.general.string = forwardingAddress
+                            #endif
                             ClipboardLinkPromptModifier.markInternalCopyHandled()
                             copiedAddress = true
                             Task { @MainActor in
@@ -621,7 +963,7 @@ private struct ForwardingInstructionsSheet: View {
                         .foregroundStyle(checkStatusIsNeutral ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
                     }
                 } footer: {
-                    Text("Pull any newsletters already forwarded to your ReaderPod address directly into your Inbox.")
+                    Text("Pull any newsletters already forwarded to your ReaderPod address directly into your Feeds.")
                 }
 
                 Section("Gmail (Desktop)") {
@@ -654,7 +996,7 @@ private struct ForwardingInstructionsSheet: View {
                 }
             }
             .alert(
-                "Couldn't Check Forwarded Issues",
+                checkErrorTitle,
                 isPresented: Binding(
                     get: { checkErrorMessage != nil },
                     set: { if !$0 { checkErrorMessage = nil } }
@@ -706,18 +1048,25 @@ private struct ForwardingInstructionsSheet: View {
                     if added > 0 {
                         let noun = added == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = false
-                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Inbox."
+                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Feeds."
                     } else {
                         let noun = forwarded.count == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = true
-                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Inbox."
+                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Feeds."
                     }
                 } else {
                     let noun = forwarded.count == 1 ? "issue" : "issues"
                     checkStatusIsNeutral = false
                     checkStatusMessage = "Found \(forwarded.count) forwarded \(noun)."
                 }
+            } catch IntegrationsError.readerPodSignInRequired(let detail) {
+                checkErrorTitle = "Sign In Required"
+                checkErrorMessage = detail
+            } catch IntegrationsError.serverError(let statusCode, _) where statusCode == 403 {
+                checkErrorTitle = "Forwarding Address Inactive"
+                checkErrorMessage = "This forwarding address isn't active for your signed-in account. Return to Forward Newsletters to refresh or rotate your address."
             } catch {
+                checkErrorTitle = "Couldn't Check Forwarded Issues"
                 checkErrorMessage = "We couldn't reach your forwarding inbox right now. Please try again in a moment."
             }
         }
@@ -736,38 +1085,69 @@ struct GmailBrandIcon: View {
     }
 }
 
-// MARK: - Manage Gmail Sync Sheet (Unified with Profile GmailConnectionDetailView)
+// MARK: - Manage Gmail Sync Sheet (Feature-Flag Gated)
 
 struct ManageGmailSyncView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
+    @State private var isShowingForwardingSetup: Bool = false
 
     var body: some View {
-        NavigationStack {
-            GmailConnectionDetailView(
-                store: store,
-                forwardingAddress: store.newsletterForwardingAddress
-            )
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(DesignTokens.Typography.body.weight(.semibold))
+        if isShowingForwardingSetup && !LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled) {
+            ForwardNewslettersView(store: store)
+        } else {
+            NavigationStack {
+                Group {
+                    if LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled) {
+                        GmailConnectionDetailView(
+                            store: store,
+                            forwardingAddress: IntegrationsService.normalizedAuthoritativeForwardingAddress(
+                                store.newsletterForwardingAddress
+                            ) ?? ""
+                        )
+                    } else {
+                        ContentUnavailableView {
+                            Label("Gmail Sync Unavailable", systemImage: "envelope.badge")
+                        } description: {
+                            Text("Forward newsletters directly to your personal @mail.getreaderpod.app address instead.")
+                        } actions: {
+                            Button("Set Up Email Forwarding") {
+                                isShowingForwardingSetup = true
+                            }
+                            .buttonStyle(IntegrationPrimaryButtonStyle())
+                            .accessibilityIdentifier("newsletters.gmail.switchToForwardingButton")
+                        }
                     }
-                    .accessibilityLabel("Close")
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(DesignTokens.Typography.body.weight(.semibold))
+                        }
+                        .accessibilityLabel("Close")
+                    }
                 }
             }
         }
     }
 }
 
-// MARK: - Forward Newsletters Sheet (Unified Matter [ Gmail | Forwarding ] Experience)
+// MARK: - Forward Newsletters Sheet (Authoritative Server Alias + Feature-Flagged Gmail)
 
 struct ForwardNewslettersView: View {
     let forwardingAddress: String
-    var store: ReaderPodAppStore? = nil
+    var store: ReaderPodAppStore?
+
+    init(
+        forwardingAddress: String = "",
+        store: ReaderPodAppStore? = nil
+    ) {
+        self.forwardingAddress = forwardingAddress
+        self.store = store
+    }
 
     var body: some View {
         SyncNewslettersView(

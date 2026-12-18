@@ -50,11 +50,25 @@ export async function handlePloySiteProxy(
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
-  // App Review and the signed app must read the exact same versioned privacy disclosure.
-  // Keep all other marketing site paths on their existing Ploy origin.
-  const isPrivacyPage = incomingUrl.pathname === "/privacy" || incomingUrl.pathname === "/privacy/";
-  if (isPrivacyPage && (request.method === "GET" || request.method === "HEAD")) {
-    const page = handlePublicSiteRoute("/privacy");
+  // App Review and the signed app must read the exact same versioned legal & support
+  // disclosures (/privacy, /terms, /support) without stale marketing-origin drift.
+  // Keep all other marketing site paths (including /) on their existing Ploy origin.
+  const normalizedPath = incomingUrl.pathname.replace(/\/+$/, "");
+  const isVersionedLegalPage =
+    normalizedPath === "/privacy" ||
+    normalizedPath === "/terms" ||
+    normalizedPath === "/support";
+  const publicRead = request.method === "GET" || request.method === "HEAD";
+  if (publicRead && (incomingUrl.origin === PUBLIC_SITE_ORIGIN || incomingUrl.origin === "http://getreaderpod.app")) {
+    const normalizePath = isVersionedLegalPage && incomingUrl.pathname !== normalizedPath;
+    if (incomingUrl.protocol === "http:" || normalizePath) {
+      incomingUrl.protocol = "https:";
+      if (normalizePath) incomingUrl.pathname = normalizedPath;
+      return Response.redirect(incomingUrl.href, 308);
+    }
+  }
+  if (isVersionedLegalPage && publicRead) {
+    const page = handlePublicSiteRoute(normalizedPath);
     if (page) {
       return request.method === "HEAD"
         ? new Response(null, { status: page.status, headers: page.headers })

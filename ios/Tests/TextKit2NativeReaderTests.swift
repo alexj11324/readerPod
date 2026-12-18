@@ -15,6 +15,165 @@ import XCTest
 @MainActor
 final class TextKit2NativeReaderTests: XCTestCase {
 
+    func testNarrationProjectionKeepsTranslatedHighlightOffTheOriginalTrack() {
+        let tick = AudioPlaybackTickState()
+        tick.spokenText = "正在朗读的是译文，不是原文。"
+        tick.spokenTrack = .translation
+        tick.activeSpokenRange = NSRange(location: 0, length: 4)
+        XCTAssertTrue(tick.matches(text: "正在朗读的是译文，不是原文。", track: .translation))
+        XCTAssertFalse(tick.matches(text: "正在朗读的是译文，不是原文。", track: .original))
+        XCTAssertFalse(tick.matches(text: "This is the original paragraph.", track: .original))
+        XCTAssertFalse(tick.matches(text: "后来下载的另一版译文。", track: .translation))
+    }
+
+    func testReaderAndFullCaptionUseAudibleTranslationWhenTheStreamDurationChanges() throws {
+        let original = "Readers increasingly prefer quiet vertical queues over algorithmic feeds."
+        let spokenTranslation = String(repeating: "正在朗读的译文里有几个自然停顿。", count: 4)
+        let block = ContentBlock(locatorID: "caption-runtime-different-translation", position: 0,
+                                 blockType: "paragraph", plainText: original)
+        let newerTranslation = ArticleTranslationHelper.translatedText(for: block, targetLanguage: .zhHans)
+        XCTAssertNotEqual(newerTranslation, original)
+        XCTAssertNotEqual(spokenTranslation, newerTranslation)
+        let progress = SpokenTextProgress(text: spokenTranslation)
+        var item = ReaderNativeAcceptanceSeed.makeSeedItem()
+        item.blocks = [block]
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.activeItem = item
+        XCTAssertEqual(controller.spokenBlocks.map(\.locatorID), [block.locatorID])
+        controller.activeLocatorID = block.locatorID
+        controller.isPlaying = true
+        let tick = controller.tickState
+        tick.spokenTrack = .translation
+        tick.spokenText = spokenTranslation
+
+        func reader(mode: ReaderLanguageMode) -> ReaderContentBlockView {
+            let active = controller.activeLocatorID == block.locatorID
+            return ReaderContentBlockView(
+                block: block, languageMode: mode, targetLanguage: .zhHans, appearance: ReaderAppearanceSettings(),
+                annotation: nil, isAudioPlayingBlock: active, isPlayingAudio: controller.isPlaying, audioTickState: active ? tick : nil,
+                isCenteredAudioPreview: false, followsSpokenLine: true, isCitationFlash: false,
+                onQuickHighlight: { _, _, _ in }, onEditNote: { _, _ in }, onCopyText: {}, onAskFolio: { _ in },
+                onRemoveHighlight: {}, onListenFromHere: {}
+            )
+        }
+        func renderedNativeText<V: View>(for view: V) -> [(text: NSAttributedString, selectable: Bool)] {
+            let host = UIHostingController(rootView: view)
+            let frame = CGRect(x: 0, y: 0, width: 353, height: 900)
+            let window = UIWindow(frame: frame)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            host.view.frame = frame
+            _ = host.sizeThatFits(in: frame.size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            _ = UIGraphicsImageRenderer(size: frame.size).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            // Snapshot the actual native colors while UIKit still owns the views in the window.
+            func texts(in view: UIView) -> [(NSAttributedString, Bool)] {
+                if let text = view as? UITextView, let attributed = text.attributedText {
+                    return [(NSAttributedString(attributedString: attributed), text.isSelectable)]
+                }
+                return view.subviews.flatMap { texts(in: $0) }
+            }
+            return texts(in: host.view)
+        }
+        func renderTracks() throws -> (original: NSAttributedString, reader: NSAttributedString, player: NSAttributedString) {
+            let rendered = renderedNativeText(for: VStack {
+                reader(mode: .bilingual)
+                StableSpokenText(plainText: newerTranslation, baseColor: .primary, spokenColor: .primary,
+                                 upcomingColor: .secondary, tickState: tick, followsSpokenLine: true)
+            })
+            let readerOriginal = try XCTUnwrap(rendered.first { $0.text.string == original }, "Original reader TextKit paragraph")
+            let readerTranslation = try XCTUnwrap(rendered.first { $0.selectable && $0.text.string == spokenTranslation }, "Translation reader TextKit paragraph")
+            let playerCaption = try XCTUnwrap(rendered.first { !$0.selectable && $0.text.string == spokenTranslation }, "Full player TextKit caption")
+            return (readerOriginal.text, readerTranslation.text, playerCaption.text)
+        }
+
+        tick.updateSpokenRange(from: progress, position: 4, duration: 6)
+        let estimated = try renderTracks()
+        let estimatedLength = try XCTUnwrap(tick.activeSpokenRange?.length)
+        tick.updateSpokenRange(from: progress, position: 5, duration: 18, isEstimate: true)
+        XCTAssertEqual(tick.activeSpokenRange?.length, estimatedLength, "An incoming chunk must not rewind the highlighted words")
+        tick.updateSpokenRange(from: progress, position: 5, duration: 18)
+        let corrected = try renderTracks()
+        let correctedLength = try XCTUnwrap(tick.activeSpokenRange?.length)
+        XCTAssertLessThan(correctedLength, estimatedLength, "The decoded duration must correct a highlight that ran ahead")
+        XCTAssertEqual(estimated.original, corrected.original, "The original is not the audible text")
+        let changedOffset = (estimatedLength + correctedLength) / 2
+        for (before, after) in [(estimated.reader, corrected.reader), (estimated.player, corrected.player)] {
+            XCTAssertEqual(after.string, spokenTranslation)
+            let highlighted = try XCTUnwrap(before.attribute(.foregroundColor, at: changedOffset, effectiveRange: nil) as? UIColor)
+            let notYetSpoken = try XCTUnwrap(after.attribute(.foregroundColor, at: changedOffset, effectiveRange: nil) as? UIColor)
+            XCTAssertNotEqual(highlighted, notYetSpoken)
+            let unspokenEnd = after.attribute(.foregroundColor, at: after.length - 1, effectiveRange: nil) as? UIColor
+            XCTAssertEqual(notYetSpoken, try XCTUnwrap(unspokenEnd))
+        }
+
+        tick.spokenTrack = .original
+        tick.spokenText = original
+        tick.updateSpokenRange(from: SpokenTextProgress(text: original), position: 5, duration: 18)
+        let fallback = try XCTUnwrap(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text)
+        XCTAssertEqual(fallback.string, original, "Translation arriving after fallback playback must not replace the audible passage")
+        let fallbackSpoken = fallback.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        let fallbackUpcoming = fallback.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
+        XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
+        controller.pause()
+        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, original)
+        controller.isPlaying = true
+        controller.advanceAfterBlockFinished() // Same callback reached by live and buffered article audio.
+        XCTAssertNil(controller.activeLocatorID)
+        XCTAssertNil(controller.activeSpokenRange)
+        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, newerTranslation)
+    }
+
+    func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
+        final class RecordingScrollView: UIScrollView {
+            var didReveal: ((CGRect) -> Void)?
+            override func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
+                didReveal?(rect)
+            }
+        }
+
+        let visible = CGRect(x: 0, y: 0, width: 240, height: 240)
+        XCTAssertNil(NarrationLineFollow.speechFollowTarget(
+            line: CGRect(x: 10, y: 100, width: 1, height: 24), visible: visible
+        ))
+
+        let scroll = RecordingScrollView(frame: visible)
+        scroll.contentSize = CGSize(width: 240, height: 1_500)
+        let paragraph = UITextView(usingTextLayoutManager: true)
+        paragraph.frame = CGRect(x: 0, y: 0, width: 220, height: 1_500)
+        paragraph.isScrollEnabled = false
+        paragraph.textContainer.lineFragmentPadding = 0
+        paragraph.textContainer.size = CGSize(width: 220, height: CGFloat.greatestFiniteMagnitude)
+        paragraph.font = UIFont.systemFont(ofSize: 22)
+        paragraph.text = String(repeating: "这是同一段很长的正文，播放时需要跟随当前行。", count: 30)
+        scroll.addSubview(paragraph)
+        paragraph.layoutIfNeeded()
+        if let layout = paragraph.textLayoutManager {
+            layout.ensureLayout(for: layout.documentRange)
+        }
+
+        let didReveal = expectation(description: "the native line, not the entire paragraph, is revealed")
+        didReveal.assertForOverFulfill = true
+        scroll.didReveal = { target in
+            XCTAssertGreaterThan(target.midY, visible.maxY)
+            XCTAssertLessThan(target.height, visible.height)
+            didReveal.fulfill()
+        }
+        let range = NSRange(location: 0, length: paragraph.text.utf16.count - 2)
+        let follow = NarrationLineFollow()
+        follow.revealSpeechLine(in: paragraph, range: range)
+        follow.revealSpeechLine(in: paragraph, range: range)
+        wait(for: [didReveal], timeout: 2)
+    }
+
     // MARK: - 1. Native 4-Color Highlight Matrix & Zero Duplicate Underlines
 
     func testPlainHighlightsNeverEmitUnderlineAndUseNativeSchemesForBlueGreenPink() {

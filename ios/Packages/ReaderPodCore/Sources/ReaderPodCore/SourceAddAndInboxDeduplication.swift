@@ -168,7 +168,7 @@ public enum NewsletterDedupDecision: Sendable, Equatable {
     case skipAlreadyPresent(existingID: String)
 }
 
-/// Strictly single-user, Zone B/C private deduplicator implementing Matter's precedence rule:
+/// Deduplicates newsletters within one user's private library (Zones B/C):
 /// when a user receives BOTH an authorized email newsletter (Gmail / Forwarding) AND a public
 /// RSS/writer post for the exact same issue, the authorized newsletter wins locally without
 /// leaking Zone B/C data into Zone A or clobbering user-curated Queue/Archive items.

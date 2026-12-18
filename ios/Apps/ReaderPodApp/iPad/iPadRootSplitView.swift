@@ -4,12 +4,21 @@ import SwiftUI
 /// Native iPadOS multi-column split view with sidebar navigation and keyboard shortcuts (⌘1-4, ⌘N, ⌘F).
 public struct iPadRootSplitView: View {
     @Bindable var store: ReaderPodAppStore
+    @State private var playingArticlePreview: LibraryItemViewModel?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isPresentingSubscriptionStatus: Bool = false
     @State private var shouldPresentProPaywallAfterSubscriptionDismiss: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
+    }
+
+    private var subscriptionButtonTitle: String {
+        if store.paidSubscriptionTier == .pro { return "ReaderPod Pro Active" }
+        if !store.canCheckOutSubscription { return "Subscription Status" }
+        if store.paidSubscriptionTier == .plus { return "Plus · Upgrade to Pro" }
+        if store.isReverseTrialActive { return "Trial · \(store.trialDaysRemaining)d left" }
+        return "Upgrade to Plus or Pro"
     }
 
     public var body: some View {
@@ -70,16 +79,13 @@ public struct iPadRootSplitView: View {
 
                 ToolbarItem(placement: .bottomBar) {
                     Button {
-                        if store.isProEntitled {
+                        if !store.canCheckOutSubscription || store.paidSubscriptionTier == .pro {
                             isPresentingSubscriptionStatus = true
                         } else {
-                            store.isPresentingProPaywall = true
+                            store.openSubscriptionPaywall(preferredTier: .pro)
                         }
                     } label: {
-                        Label(
-                            store.isProEntitled ? "ReaderPod Pro Active" : "Upgrade to Pro",
-                            systemImage: "bubble.left"
-                        )
+                        Label(subscriptionButtonTitle, systemImage: "bubble.left")
                         .labelStyle(.titleAndIcon)
                     }
                     .font(.footnote)
@@ -131,12 +137,10 @@ public struct iPadRootSplitView: View {
             FullAudioPlayerSheet(
                 controller: store.audioPlayer,
                 onSelectLocator: { locatorID in
-                    store.isPresentingRootAudioSheet = false
-                    store.pendingJumpLocatorID = locatorID
-                    if let activeID = store.audioPlayer.activeItem?.id {
-                        store.selectedArticleID = activeID
-                    }
-                }
+                    guard let item = store.audioPlayer.activeItem else { return }
+                    openPlayingArticle(item, locatorID: locatorID)
+                },
+                onOpenArticle: { openPlayingArticle($0) }
             )
         }
         .sheet(isPresented: $isPresentingSubscriptionStatus, onDismiss: {
@@ -158,6 +162,9 @@ public struct iPadRootSplitView: View {
                     }
                 }
             }
+        }
+        .onChange(of: store.selectedArticleID) { _, id in
+            if playingArticlePreview?.id != id { playingArticlePreview = nil }
         }
         .onChange(of: store.selectedSidebarDestination) { _, newValue in
             if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
@@ -210,9 +217,17 @@ public struct iPadRootSplitView: View {
         }
     }
 
+    private func openPlayingArticle(_ item: LibraryItemViewModel, locatorID: String? = nil) {
+        store.isPresentingRootAudioSheet = false
+        store.pendingJumpLocatorID = locatorID
+        playingArticlePreview = store.resolvedLibraryItem(for: item)
+        store.selectedArticleID = playingArticlePreview?.id
+    }
+
     @ViewBuilder
     private var detailColumn: some View {
-        if let selectedItem = store.item(for: store.selectedArticleID) {
+        let selectedPlaybackItem = playingArticlePreview.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
+        if let selectedItem = store.item(for: store.selectedArticleID) ?? selectedPlaybackItem {
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
                     .id(selectedItem.id)

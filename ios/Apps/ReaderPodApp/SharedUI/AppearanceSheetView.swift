@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Reader Appearance Sheet — strictly aligned with Apple iOS 26 HIG (matte surfaces inside modal sheets,
-/// zero Liquid Glass inside content controls) and Matter-level editorial typography craft:
+/// no Liquid Glass inside content controls). Typography and layout options:
 /// - Flat matte `System | Light | Dark` segmented control
 /// - 4-column `Aa` theme swatch card (`White`/`Sepia`/`Dawn`/`Paper` or `Carbon`/`Black`/`Winter`/`Forest`)
 /// - Grouped matte card for Font (pushes 12-font real-typeface picker), Text Size, Line Spacing, and Margins

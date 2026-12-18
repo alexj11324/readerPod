@@ -96,7 +96,7 @@
   - 建议：改为 `Delete`（带确认对话框）或真实实现“仅归档 + Undo”。
 - [ ] **B1.2 `···` 菜单从 15 项瘦身至 ≤ 6 项，高频功能提权**（`ArticleReaderView.swift:741-888`）
   - 现状：`Appearance`（2 步）、`Share`（2 步）、`Find in article`（2 步）全埋在 15 项超长菜单里。
-  - 建议：删除清单 A 重复项后，`···` 仅保留 `Appearance`、`Share`、`Find in article`、`Add tags`、`Open notebook`、`Web view`、`Delete`；或将 `Aa` 提到顶栏（对标 Apple News / Matter 1 步调字号）。
+  - 建议：删除清单 A 重复项后，`···` 仅保留 `Appearance`、`Share`、`Find in article`、`Add tags`、`Open notebook`、`Web view`、`Delete`；或将 `Aa` 提到顶栏，方便一步调整字号。
 - [ ] **B1.3 统一“打开原文”5 套混乱命名**（`ArticleReaderView.swift:239, 753`, `ReaderSupportViews.swift:60, 753, 928`）
   - 现状：同一动作分别叫 `Web view`、`Open Original in Safari`、`Open in Safari`、`Continue on <host>`、`Open in Safari View`。
   - 建议：全 App 统一为 `Open Original`（应用内 SafariView），外跳交由 SafariView 原生按钮。
@@ -126,8 +126,8 @@
 ### 3.3 Queue & Save Link（5 项）
 - [ ] **B3.1 Save Via URL 从 4 步减为 1–2 步**（`QueueListView.swift`, `QueueSheetsView.swift:56-82`）
   - 现状：无顶栏 `+` 按钮，必须 `···` → `Save Via URL` → 手动长按粘贴 → `Save Link`（4 步）。
-  - 建议：顶栏加 `+`（直达保存弹窗）并在 `SaveLinkSheet` 内置原生 `PasteButton` 实现 1 键粘贴保存（对标 Matter / Readwise Reader）。
-- [ ] **B3.2 重构 `MatterOverflowMenu` 结构**（`QueueRowComponents.swift:63-216`）
+  - 建议：顶栏加 `+`（直达保存弹窗）并在 `SaveLinkSheet` 内置原生 `PasteButton` 实现 1 键粘贴保存。
+- [ ] **B3.2 重构 `QueueOverflowMenu` 结构**（`QueueRowComponents.swift:63-216`）
   - 现状：10 项+4 子菜单全塞在一个 `···` 里，且 `Archive`（页面目的地）错放在 `Sort & Filter` 分组下。
   - 建议：剔除死入口后，拆清「视图与排序 / 筛选 / 批量选择 / 前往归档」，顶层控制在 ≤ 6 项。
 - [ ] **B3.3 修复 `KindleSetupSheet` 虚假承诺与 6 步断流**（`QueueSheetsView.swift:642`, `QueueListView.swift:256-259, 624-625`）
@@ -152,7 +152,7 @@
 
 ### 3.5 Discover & Similar Articles（5 项）
 - [ ] **B5.1 点击预览文章不再静默写入 Queue（最高优心智修复）**（`DiscoverView.swift:592-596`, `DiscoverWritersAndFeedDetailView.swift:1129-1132`）
-  - 现状：用户只是想点开看看某篇推荐文章，却被强制塞进 Queue（对标 Apple News / Matter / Substack：点开即预览，想留再点收藏）。
+  - 现状：用户只是想点开看看某篇推荐文章，却被强制塞进 Queue。建议点开时只预览，读者主动收藏后再加入 Queue。
   - 建议：打开为临时预览态，阅读器顶栏已有 1 键 `Save to Queue`（`bookmark`）。
 - [ ] **B5.2 Save 按钮改为双向切换并统一图标**（`DiscoverView.swift:363-375, 756-767`, `DiscoverWritersAndFeedDetailView.swift:904-922`）
   - 现状：已收藏后再次点击只弹 `"Already in your Queue"` 不能取消；且 Discover 用 `bookmark`、菜单用 `checkmark.circle`、Feed 页用 `plus`/`checkmark`。
@@ -214,7 +214,7 @@
 |---|---|---|
 | **Article Reader** | 顶栏 `Listen`（1 键朗读）、`Translate`（1 键双语切换 + 长按切模式/目标语）、条件性 `Save to Queue`（未入队时出现）；底部 `AudioMiniPlayerView`；`Back to current` 回跳当前朗读段落胶囊；划词高亮/记笔记/复制/问 Folio/从此处朗读；`ReaderFindBarView` 文内查找；`AppearanceSheetView` 主题/字号/行距/字体 | 覆盖跨语阅读、听书、标注与查找四大核心高频刚需；`Translate` 主点击 1 键双语 + 长按展开细节是极佳的渐进披露设计 |
 | **Folio AI Sheet** | 顶部 `Close`、摘要自动生成、单条 `Regenerate / Stop`、`Clear Conversation`、引用外部来源链接、底部多行输入框与发送/停止按钮 | 核心 AI 伴读闭环清晰克制，保留即可 |
-| **Queue & Save Link** | 顶栏 `Unread / Read` 分段切换；`ClipboardLinkPromptBanner` 剪贴板 1 键 `PasteButton`；列表左右滑动（已读/置顶/归档/删除）与手势拖拽排序；底部 `UndoToastBar`；批量操作栏（标签/归档/删除） | 剪贴板主动嗅探 1 键保存和左滑归档/右滑已读是 Matter 级高效核心体验 |
+| **Queue & Save Link** | 顶栏 `Unread / Read` 分段切换；`ClipboardLinkPromptBanner` 剪贴板 1 键 `PasteButton`；列表左右滑动（已读/置顶/归档/删除）与手势拖拽排序；底部 `UndoToastBar`；批量操作栏（标签/归档/删除） | 支持一键保存剪贴板链接、左滑归档和右滑标记已读 |
 | **Inbox & Newsletters** | 列表左滑 `Queue` / 右滑 `Archive` & `Delete` 快捷分流；日期分组头的 `Move All to Queue` / `Archive All`；下拉刷新 RSS；`ForwardNewslettersView` 一键复制专属转发邮箱 | 完美契合 Newsletter 收件箱“快速分流”与“整组清空”心智 |
 | **Discover & Similar** | 卡片右上角 `bookmark` 快捷收藏（改为双向切换后）；`Show Original / Translated Title` 双语标题切换；`UndoToastBar` 撤销不感兴趣；`DiscoverWritersView` 分类浏览与 1 键 `Follow` | 降低跨语发现门槛，支持安全反悔 |
 | **Author Detail** | Hero 区 `Follow / Following` + 铃铛通知分体胶囊；下拉刷新作者 Feed；取关撤销 Toast | 视觉焦点清晰、1 步完成关注与新文提醒 |

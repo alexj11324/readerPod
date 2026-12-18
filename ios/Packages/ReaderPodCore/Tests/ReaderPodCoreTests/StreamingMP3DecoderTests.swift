@@ -202,3 +202,14 @@ struct StreamingMP3DecoderTests {
         #expect(abs(posAfterResume - expectedAfterResume) < 0.02)
     }
 }
+
+@Test("Incomplete audio estimates use measured media only for the same voice and language")
+func spokenDurationEstimateKeepsVoiceAndLanguageSeparate() {
+    var estimates = SpokenDurationEstimates()
+    estimates.observe(baseline: 10, decoded: 6, voiceID: "cedar", language: "en")
+    #expect(estimates.estimate(baseline: 20, voiceID: "cedar", language: "en") == 12)
+    #expect(estimates.estimate(baseline: 20, voiceID: "elm", language: "en") == 20)
+    #expect(estimates.estimate(baseline: 20, voiceID: "cedar", language: "zh") == 20)
+    estimates.observe(baseline: 10, decoded: .infinity, voiceID: "cedar", language: "en")
+    #expect(estimates.estimate(baseline: 20, voiceID: "cedar", language: "en") == 12)
+}

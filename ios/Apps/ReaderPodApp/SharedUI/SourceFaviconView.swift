@@ -890,7 +890,7 @@ public struct NewsletterSenderBadgeView: View {
     }
 }
 
-/// Concise, Matter-style relative and editorial date formatter for Queue, Inbox, and Discovery rows.
+/// Formats relative and editorial dates for Queue, Feeds, and Discover rows.
 public enum EditorialDateFormatter {
     public static func calendarDateLabel(for date: Date, now: Date = Date()) -> String {
         let calendar = Calendar.current
