@@ -57,29 +57,42 @@ final class TextKit2NativeReaderTests: XCTestCase {
                 onRemoveHighlight: {}, onListenFromHere: {}
             )
         }
-        func nativeTextViews<V: View>(for view: V) -> [UITextView] {
+        func renderedNativeText<V: View>(for view: V) -> [(text: NSAttributedString, selectable: Bool)] {
             let host = UIHostingController(rootView: view)
-            host.view.frame = CGRect(x: 0, y: 0, width: 353, height: 900)
+            let frame = CGRect(x: 0, y: 0, width: 353, height: 900)
+            let window = UIWindow(frame: frame)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            host.view.frame = frame
+            _ = host.sizeThatFits(in: frame.size)
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
-            func texts(in view: UIView) -> [UITextView] {
-                if let text = view as? UITextView { return [text] }
+            _ = UIGraphicsImageRenderer(size: frame.size).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            // Snapshot the actual native colors while UIKit still owns the views in the window.
+            func texts(in view: UIView) -> [(NSAttributedString, Bool)] {
+                if let text = view as? UITextView, let attributed = text.attributedText {
+                    return [(NSAttributedString(attributedString: attributed), text.isSelectable)]
+                }
                 return view.subviews.flatMap { texts(in: $0) }
             }
             return texts(in: host.view)
         }
         func renderTracks() throws -> (original: NSAttributedString, reader: NSAttributedString, player: NSAttributedString) {
-            let rendered = nativeTextViews(for: VStack {
+            let rendered = renderedNativeText(for: VStack {
                 reader(mode: .bilingual)
                 StableSpokenText(plainText: newerTranslation, baseColor: .primary, spokenColor: .primary,
                                  upcomingColor: .secondary, tickState: tick, followsSpokenLine: true)
             })
-            let readerOriginal = try XCTUnwrap(rendered.first { $0.text == original })
-            let readerTranslation = try XCTUnwrap(rendered.first { $0.isSelectable && $0.text == spokenTranslation })
-            let playerCaption = try XCTUnwrap(rendered.first { !$0.isSelectable && $0.text == spokenTranslation })
-            return (NSAttributedString(attributedString: readerOriginal.attributedText),
-                    NSAttributedString(attributedString: readerTranslation.attributedText),
-                    NSAttributedString(attributedString: playerCaption.attributedText))
+            let readerOriginal = try XCTUnwrap(rendered.first { $0.text.string == original }, "Original reader TextKit paragraph")
+            let readerTranslation = try XCTUnwrap(rendered.first { $0.selectable && $0.text.string == spokenTranslation }, "Translation reader TextKit paragraph")
+            let playerCaption = try XCTUnwrap(rendered.first { !$0.selectable && $0.text.string == spokenTranslation }, "Full player TextKit caption")
+            return (readerOriginal.text, readerTranslation.text, playerCaption.text)
         }
 
         tick.updateSpokenRange(from: progress, position: 4, duration: 6)
@@ -103,18 +116,18 @@ final class TextKit2NativeReaderTests: XCTestCase {
         tick.spokenTrack = .original
         tick.spokenText = original
         tick.updateSpokenRange(from: SpokenTextProgress(text: original), position: 5, duration: 18)
-        let fallback = try XCTUnwrap(nativeTextViews(for: reader(mode: .fullTranslation)).first)
-        XCTAssertEqual(fallback.text, original, "Translation arriving after fallback playback must not replace the audible passage")
-        let fallbackSpoken = fallback.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
-        let fallbackUpcoming = fallback.attributedText.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
+        let fallback = try XCTUnwrap(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text)
+        XCTAssertEqual(fallback.string, original, "Translation arriving after fallback playback must not replace the audible passage")
+        let fallbackSpoken = fallback.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        let fallbackUpcoming = fallback.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
         XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
         controller.pause()
-        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation)).first?.text, original)
+        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, original)
         controller.isPlaying = true
         controller.advanceAfterBlockFinished() // Same callback reached by live and buffered article audio.
         XCTAssertNil(controller.activeLocatorID)
         XCTAssertNil(controller.activeSpokenRange)
-        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation)).first?.text, newerTranslation)
+        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, newerTranslation)
     }
 
     func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
