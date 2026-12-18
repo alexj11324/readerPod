@@ -4737,7 +4737,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         stub,
         userId: productSubject,
       });
-      if (paidTier === null) return quotaMembershipUnavailable(env);
       const statusResp = await stub.fetch("https://quota-do.internal/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4750,10 +4749,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       const snap = (await statusResp.json()) as QuotaStatusResponse;
+      if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
       return Response.json(
         {
           effective_tier: snap.effectiveTier,
-          paid_tier: snap.paidTier,
+          paid_tier: paidTier,
           trial_active: snap.trialActive,
           trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
           trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
@@ -4774,8 +4774,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4784,11 +4782,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4803,8 +4797,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4813,11 +4805,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4835,8 +4823,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4845,11 +4831,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -4867,8 +4849,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4877,11 +4857,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,

@@ -304,6 +304,28 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   const alreadyHasTrial = stores.get("user:" + other).store.trial;
   assert.equal((await send(other, synth, nova)).status, 200);
   assert.equal(stores.get("user:" + other).store.trial, alreadyHasTrial);
+  const trialStatus = await send(other, quota);
+  const aiRoutes = [
+    "/v1/translations/blocks", "/v1/translations/blocks/stream",
+    "/v1/ai/coreader/ask", "/v1/ai/coreader/summary",
+    "/v1/co-reader/co-reader/ask", "/v1/co-reader/co-reader/summary",
+  ];
+  const aiStatuses = [];
+  const priorLookups = providerCalls;
+  for (const path of aiRoutes) {
+    assert.equal((await send(null, path, {})).status, 401);
+    const response = await send(unknown, path, {});
+    aiStatuses.push(response.status);
+    if (response.status === 503) assert.equal((await response.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  }
+  assert.deepEqual([trialStatus.status, ...aiStatuses], [200, ...aiRoutes.map(() => 503)]);
+  assert.equal(providerCalls - priorLookups, aiRoutes.length);
+  const shownTrial = await trialStatus.json();
+  assert.equal(shownTrial.effective_tier, "trial");
+  assert.equal(shownTrial.paid_tier, null);
+  assert.equal(shownTrial.trial_active, true);
+  assert.equal(shownTrial.frontier_tts_allowed, true);
+  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
   const missing = await send(unknown, synth, nova);
   assert.equal(missing.status, 503);
   assert.equal((await missing.json()).code, "MEMBERSHIP_UNAVAILABLE");
