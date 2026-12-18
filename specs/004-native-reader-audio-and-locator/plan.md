@@ -99,3 +99,7 @@ infra/
 ## Complexity Tracking
 
 No Constitution violations requiring exception justification. TTS vendor selection and optional font licensing are explicitly deferred to Phase 0 spike + ADR behind narrow interfaces (`TTSProvider`, `FontDownloadManager`) so core reader, locator, annotation, and audio playback architecture can proceed without vendor lock-in.
+
+### Article identity and the Now Playing return path
+
+Keep source labels, portraits and article artwork separate. Carry the existing Discover cover into the in-memory reader item and use the existing artwork resolver from the player. Reuse native navigation and the existing playback session; do not fetch a second image record, save a preview, change audio, or change a backend contract.

@@ -123,7 +123,7 @@ struct ReaderScrollPerformanceContractTests {
         #expect(phaseChangeBody.contains("scrollMetrics.isScrolling = (newPhase != .idle)"))
         #expect(phaseChangeBody.contains("if newPhase == .idle { flushPendingReadingProgress() }"))
         #expect(disappearBody.contains("flushPendingReadingProgress(force: true)"))
-        #expect(disappearBody.contains("if !isShowingAuthorDetail && pushedSimilarArticle == nil"))
+        #expect(disappearBody.contains("if !isShowingAuthorDetail && pushedReaderArticle == nil"))
         #expect(flushBody.contains("store.updateReadingProgress("))
     }
 

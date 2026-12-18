@@ -96,3 +96,6 @@ description: "Actionable, user-story-sliced implementation tasks for 004-native-
 - [ ] T029 Execute real iPhone & iPad simulator/device verification across 10+ real English long-form articles: verify 4 themes, Dynamic Type (AX5), VoiceOver, Reduce Motion, TOC, search, image zoom, offline annotations/Notebook, Original (`en`) & Translated (`zh-Hans`) TTS, background playback, and lock-screen controls with screenshots/recordings
 - [ ] T030 Measure and record real baselines (first-audio-segment latency p50/p95, per-article TTS cost, R2 cache hit rate, client memory footprint) in feature verification log and verify PostHog telemetry capture
 - [ ] T031 Run `/speckit-analyze` and `/speckit-converge` to confirm zero spec-to-implementation drift before opening feature PR
+
+- [x] Link #577, #578 and #579: apply publication-only source labels, use cover-first mini-player artwork, add native “Open Article”, and use the approved text-first author list.
+- [ ] Verify independently on iPhone and iPad: start article A, open article B, use “Open Article”, and check A opens without changing elapsed playback. Repeat with an unsaved A, a cover and a no-cover item, then inspect the author list at default and accessibility text sizes.

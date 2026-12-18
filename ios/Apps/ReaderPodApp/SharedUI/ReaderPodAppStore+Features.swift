@@ -308,11 +308,13 @@ public extension ReaderPodAppStore {
     }
 
     func resolvedLibraryItem(for item: LibraryItemViewModel) -> LibraryItemViewModel {
-        matchingLibraryItem(
+        guard var resolved = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
             id: item.id
-        ) ?? item
+        ) else { return item }
+        resolved.discoveryCoverURL = item.discoveryCoverURL ?? resolved.discoveryCoverURL
+        return resolved
     }
 
     func makePreviewItem(from card: DiscoverCardItem) -> LibraryItemViewModel {
@@ -325,9 +327,11 @@ public extension ReaderPodAppStore {
                 itemID: card.articleID
             )
         }
+        let coverURL = card.coverImageURL.flatMap(AuthorDirectory.validHTTPURL)
         if var existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
             if existing.authorID == nil { existing.authorID = card.primaryAuthorID }
             if existing.authorAvatarURL == nil { existing.authorAvatarURL = card.authorAvatarURL }
+            existing.discoveryCoverURL = coverURL
             return existing
         }
         let isVerifiedFullCard = card.bodyCompleteness == .full && !card.blocks.isEmpty
@@ -361,7 +365,8 @@ public extension ReaderPodAppStore {
             authorAvatarURL: card.authorAvatarURL,
             savedVia: card.id.hasPrefix("feed-") ? .rss : .manual,
             bodyCompleteness: card.bodyCompleteness,
-            contentVersion: card.contentVersion
+            contentVersion: card.contentVersion,
+            discoveryCoverURL: coverURL
         )
     }
 
@@ -455,7 +460,7 @@ public extension ReaderPodAppStore {
             id: item.id
         ) {
             await ensureExtractedIfPlaceholder(for: existing.id)
-            return self.item(for: existing.id) ?? existing
+            return resolvedLibraryItem(for: item)
         }
 
         let proseCount = item.blocks.filter {

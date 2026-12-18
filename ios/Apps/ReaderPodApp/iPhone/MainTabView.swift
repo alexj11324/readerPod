@@ -13,6 +13,25 @@ public struct MainTabView: View {
         self.store = store
     }
 
+    private func openPlayingArticle(_ item: LibraryItemViewModel, locatorID: String? = nil) {
+        store.isPresentingRootAudioSheet = false
+        store.pendingJumpLocatorID = locatorID
+        let libraryItem = store.item(for: item.id)
+        let resolved = store.resolvedLibraryItem(for: item)
+        if store.selectedPrimaryTab == .search {
+            searchAudioJumpItem = resolved
+        } else if libraryItem == nil {
+            store.selectedPrimaryTab = .discover
+            discoverAudioJumpItem = resolved
+        } else if resolved.state == .inbox {
+            store.selectedPrimaryTab = .inbox
+            inboxAudioJumpItem = resolved
+        } else {
+            store.selectedPrimaryTab = .queue
+            store.selectedArticleID = resolved.id
+        }
+    }
+
     public var body: some View {
         nativeTabContainer
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -43,24 +62,10 @@ public struct MainTabView: View {
                     controller: store.audioPlayer,
                     onSelectLocator: { locatorID in
                         store.isPresentingRootAudioSheet = false
-                        store.pendingJumpLocatorID = locatorID
-                        guard store.activeReaderDepth == 0,
-                              let activeItem = store.audioPlayer.activeItem else {
-                            return
-                        }
-                        let resolved = store.item(for: activeItem.id) ?? activeItem
-                        if resolved.state == .inbox {
-                            store.selectedPrimaryTab = .inbox
-                            inboxAudioJumpItem = resolved
-                        } else if store.selectedPrimaryTab == .discover && store.item(for: resolved.id) == nil {
-                            discoverAudioJumpItem = resolved
-                        } else if store.selectedPrimaryTab == .search {
-                            searchAudioJumpItem = resolved
-                        } else {
-                            store.selectedPrimaryTab = .queue
-                            store.selectedArticleID = resolved.id
-                        }
-                    }
+                        guard let activeItem = store.audioPlayer.activeItem else { return }
+                        openPlayingArticle(activeItem, locatorID: locatorID)
+                    },
+                    onOpenArticle: { openPlayingArticle($0) }
                 )
             }
     }

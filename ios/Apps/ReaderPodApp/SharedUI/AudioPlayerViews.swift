@@ -94,10 +94,8 @@ private struct MiniPlayerRow: View {
                 }
             } label: {
                 HStack(spacing: isInline ? DesignTokens.Spacing.sm : 10) {
-                    SourceFaviconView(
-                        domain: item.sourceDomain,
-                        fallbackTitle: item.title,
-                        size: isInline ? 28 : 34,
+                    PlayingArticleThumbnail(
+                        item: item, size: isInline ? 28 : 34,
                         cornerRadius: isInline ? 6 : DesignTokens.Radius.sm
                     )
                     VStack(alignment: .leading, spacing: 2) {
@@ -230,6 +228,7 @@ public typealias AudioFullPlayerSheetView = FullAudioPlayerSheet
 public struct FullAudioPlayerSheet: View {
     @Bindable var controller: AudioPlayerController
     public let onSelectLocator: ((String) -> Void)?
+    private let onOpenArticle: ((LibraryItemViewModel) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var isScrubbing: Bool = false
@@ -325,10 +324,12 @@ public struct FullAudioPlayerSheet: View {
 
     public init(
         controller: AudioPlayerController,
-        onSelectLocator: ((String) -> Void)? = nil
+        onSelectLocator: ((String) -> Void)? = nil,
+        onOpenArticle: ((LibraryItemViewModel) -> Void)? = nil
     ) {
         self.controller = controller
         self.onSelectLocator = onSelectLocator
+        self.onOpenArticle = onOpenArticle
     }
 
     private func publicationName(for domain: String) -> String {
@@ -759,7 +760,29 @@ public struct FullAudioPlayerSheet: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
+            openArticleButton(for: item)
             moreOptionsMenu(for: item)
+        }
+    }
+
+    @ViewBuilder
+    private func openArticleButton(for item: LibraryItemViewModel) -> some View {
+        if let onOpenArticle, !controller.isPlayingRemoteStream {
+            Button {
+                dismiss()
+                onOpenArticle(item)
+            } label: {
+                Image(systemName: "doc.text")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(primaryInk)
+                    .frame(width: 40, height: 40)
+                    .readerPodGlassCircle()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Article")
+            .accessibilityIdentifier("audio.player.openArticle")
         }
     }
 
@@ -814,31 +837,7 @@ public struct FullAudioPlayerSheet: View {
         HStack(spacing: DesignTokens.Spacing.md) {
             collapsePlayerButton
 
-            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                FixedAspectImage(
-                    url: heroURL,
-                    fillsParentFrame: true,
-                    cornerRadius: DesignTokens.Radius.md,
-                    contentMode: .fill,
-                    placeholder: { Color.secondary.opacity(0.12) },
-                    failure: {
-                        SourceFaviconView(
-                            domain: item.sourceDomain,
-                            fallbackTitle: item.title,
-                            size: 44,
-                            cornerRadius: DesignTokens.Radius.md
-                        )
-                    }
-                )
-                .frame(width: 44, height: 44)
-            } else {
-                SourceFaviconView(
-                    domain: item.sourceDomain,
-                    fallbackTitle: item.title,
-                    size: 44,
-                    cornerRadius: DesignTokens.Radius.md
-                )
-            }
+            PlayingArticleThumbnail(item: item, size: 44, cornerRadius: DesignTokens.Radius.md)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -854,6 +853,7 @@ public struct FullAudioPlayerSheet: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
+            openArticleButton(for: item)
             moreOptionsMenu(for: item)
         }
     }

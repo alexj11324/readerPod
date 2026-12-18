@@ -55,7 +55,6 @@ public struct AuthorDetailView: View {
     @State private var paginationTriggerIDs: Set<String> = []
     @State private var cachedPrimaryDomain: String
     @State private var cachedNormalizedDomain: String
-    @State private var cachedDistinctSourceDomains: [String]
     @State private var cachedHasPodcastWorks: Bool = false
     @State private var cachedHasWrittenWorks: Bool = false
     @State private var cachedTargetXHandle: String?
@@ -101,7 +100,6 @@ public struct AuthorDetailView: View {
 
         self._cachedPrimaryDomain = State(initialValue: initialDomain)
         self._cachedNormalizedDomain = State(initialValue: initialNormDomain)
-        self._cachedDistinctSourceDomains = State(initialValue: initialNormDomain.isEmpty ? [] : [initialNormDomain])
         self._cachedAvatarURL = State(initialValue: initialAvatar)
         self._cachedTargetXHandle = State(initialValue: initialXHandle)
         self._cachedIsMultiAuthorHost = State(initialValue: initialMultiAuthor)
@@ -125,14 +123,6 @@ public struct AuthorDetailView: View {
     }
 
     private var shouldShowContentFilter: Bool { cachedHasPodcastWorks && cachedHasWrittenWorks }
-
-    private var displayedArticleCount: Int {
-        max(compatibleResolvedProfile?.articleCount ?? 0, knownServerArticleCount, displayEssays.count)
-    }
-
-    private var headerSubtitleText: String {
-        AuthorDirectory.headerSubtitle(distinctDomains: cachedDistinctSourceDomains, displayedCount: displayedArticleCount, hasMore: hasMoreArticles)
-    }
 
     private var activeHasMore: Bool {
         selectedFilter == .all ? hasMoreArticles : (filterHasMore[selectedFilter] ?? hasMoreArticles)
@@ -301,35 +291,21 @@ public struct AuthorDetailView: View {
 
         let rows: [AuthorEssayRowModel] = merged.map { essay in
             let rowDomain = AuthorDirectory.normalizedDomain(from: essay.sourceDomain.isEmpty ? essay.canonicalURL : essay.sourceDomain)
-            let rowSource = AuthorDirectory.rowSourceLabel(sourceName: essay.sourceName, sourceDomain: rowDomain, displayAuthorName: displayName)
-            let rowArtworkURL: URL? = {
-                if let cover = essay.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let coverURL = AuthorDirectory.validHTTPURL(cover) { return coverURL }
-                // For podcasts or multi-author publications without a cover thumbnail, show the publication mark (Figma 03C).
-                if essay.isPodcast
-                    || multiAuthor
-                    || AuthorIdentityMatcher.isSharedHostingDomain(rowDomain)
-                    || !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayName, domain: rowDomain) { return nil }
-                if let cachedRowAvatar = AuthorAvatarCache.url(
-                    authorID: essay.primaryAuthorID ?? effectiveID, itemID: essay.articleID,
-                    authorName: essay.primaryAuthor, domain: rowDomain
-                ) { return cachedRowAvatar }
-                return Self.matchesCard(essay, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) ? avatarURL : nil
-            }()
-
+            let rowSource = AuthorDirectory.rowSourceLabel(
+                sourceName: essay.publisherSiteName ?? essay.sourceName,
+                sourceDomain: rowDomain, displayAuthorName: displayName
+            )
             return AuthorEssayRowModel(
-                essay: essay, rowDomain: rowDomain, rowSource: rowSource, artworkURL: rowArtworkURL,
+                essay: essay,
                 metadataLine: AuthorDirectory.essayMetadataLine(for: essay, sourceLabel: rowSource),
                 canonicalURLKey: ReaderPodAppStore.normalizedCanonicalURLKey(essay.canonicalURL)
             )
         }
 
-        let distinctDomains = AuthorDirectory.distinctSourceDomains(primaryDomain: normDomain, profileDomains: profile?.sourceDomains, essays: merged)
         let contentKinds = AuthorDirectory.availableContentKinds(profileKinds: profile?.contentKinds, essays: merged)
 
         cachedPrimaryDomain = domain
         cachedNormalizedDomain = normDomain
-        cachedDistinctSourceDomains = distinctDomains
         cachedHasPodcastWorks = contentKinds.contains("podcast")
         cachedHasWrittenWorks = contentKinds.contains { $0 != "podcast" && $0 != "video" } || merged.contains { !$0.isPodcast }
         cachedTargetXHandle = xHandle
@@ -436,11 +412,8 @@ public struct AuthorDetailView: View {
             ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea()
 
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     authorHeaderView.padding(.top, DesignTokens.Spacing.md)
-                    followPillView
-                        .padding(.top, DesignTokens.Spacing.xs)
-                        .padding(.bottom, shouldShowContentFilter ? DesignTokens.Spacing.xs : 14)
                     if shouldShowContentFilter {
                         contentKindFilterView.padding(.bottom, DesignTokens.Spacing.sm)
                     }
@@ -471,7 +444,6 @@ public struct AuthorDetailView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationTitle(displayAuthorName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $pushedArticle) { ArticleReaderView(item: $0, store: store) }
@@ -509,12 +481,9 @@ public struct AuthorDetailView: View {
             Text("Please email support@getreaderpod.app to report an issue with \(displayAuthorName).")
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { followPillView }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button(role: isFollowing ? .destructive : nil) { toggleFollow() } label: {
-                        Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
-                    }
-                    Divider()
                     Button { reportAuthorIssue() } label: {
                         Label("Report issue", systemImage: "exclamationmark.bubble")
                     }
@@ -531,52 +500,54 @@ public struct AuthorDetailView: View {
     private var authorHeaderView: some View {
         let isOrg = compatibleResolvedProfile?.isPersonalSite == false
             && AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: cachedPrimaryDomain)
-        return VStack(spacing: DesignTokens.Spacing.md) {
-            AuthorPortraitAvatarView(
-                authorName: displayAuthorName, domain: cachedPrimaryDomain, avatarURL: cachedAvatarURL,
-                authorID: effectiveAuthorID, isPersonalSite: !cachedIsMultiAuthorHost, isOrganization: isOrg,
-                size: 82, cornerRadius: DesignTokens.Radius.xl
-            )
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text(displayAuthorName)
+                        .font(.largeTitle.weight(.bold))
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("author.header.name")
+                        .fixedSize(horizontal: false, vertical: true)
 
-            VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(displayAuthorName)
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .multilineTextAlignment(.center)
-
-                if !headerSubtitleText.isEmpty {
-                    Text(headerSubtitleText)
-                        .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .accessibilityLabel(headerSubtitleText.contains(" ") ? headerSubtitleText : "Published on \(headerSubtitleText.replacingOccurrences(of: ".", with: " dot "))")
-                        .accessibilityIdentifier("author.header.subtitle")
-                }
-
-                if let bio = cachedBioText {
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) { isBioExpanded.toggle() }
-                    } label: {
-                        Text(bio)
+                    if !cachedPrimaryDomain.isEmpty {
+                        Text(cachedPrimaryDomain)
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(2)
-                            .lineLimit(isBioExpanded ? nil : 3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: 460)
-                            .padding(.top, DesignTokens.Spacing.xs)
-                            .contentShape(Rectangle())
+                            .accessibilityLabel("Published on \(cachedPrimaryDomain.replacingOccurrences(of: ".", with: " dot "))")
+                            .accessibilityIdentifier("author.header.subtitle")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("author.header.bio")
-                    .accessibilityLabel(bio)
-                    .accessibilityHint(isBioExpanded ? "Double tap to collapse bio" : "Double tap to expand bio")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                AuthorPortraitAvatarView(
+                    authorName: displayAuthorName, domain: cachedPrimaryDomain, avatarURL: cachedAvatarURL,
+                    authorID: effectiveAuthorID, isPersonalSite: !cachedIsMultiAuthorHost, isOrganization: isOrg,
+                    size: 82, cornerRadius: 41, isCircular: true
+                )
+                .accessibilityHidden(true)
             }
-            .padding(.horizontal, DesignTokens.Spacing.xxl)
+
+            if let bio = cachedBioText {
+                Button {
+                    withAnimation(.snappy(duration: 0.22)) { isBioExpanded.toggle() }
+                } label: {
+                    Text(bio)
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .lineSpacing(2)
+                        .lineLimit(isBioExpanded ? nil : 3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, DesignTokens.Spacing.xs)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("author.header.bio")
+                .accessibilityLabel(bio)
+                .accessibilityHint(isBioExpanded ? "Double tap to collapse bio" : "Double tap to expand bio")
+            }
         }
+        .padding(.horizontal, DesignTokens.Spacing.xl)
     }
 
     private var contentKindFilterView: some View {
@@ -616,24 +587,14 @@ public struct AuthorDetailView: View {
     }
 
     private var followPillView: some View {
-        let foreground = isFollowing ? Color.primary : Color(uiColor: .systemBackground)
-
-        return Button { toggleFollow() } label: {
-            Group {
-                if isResolvingFollow {
-                    ProgressView().controlSize(.small).tint(foreground)
-                } else {
-                    Text(isFollowing ? "Following" : "Follow").font(.subheadline.weight(.semibold))
-                }
+        Button { toggleFollow() } label: {
+            if isResolvingFollow {
+                ProgressView().controlSize(.small)
+            } else {
+                Label(isFollowing ? "Following" : "Follow", systemImage: isFollowing ? "checkmark" : "plus")
+                    .font(.subheadline.weight(.semibold))
             }
-            .foregroundStyle(foreground)
-            .padding(.horizontal, DesignTokens.Spacing.xxl)
-            .padding(.vertical, DesignTokens.Spacing.sm)
-            .frame(minWidth: 110, minHeight: 44)
-            .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
         .disabled(isResolvingFollow)
         .accessibilityIdentifier("author.detail.followButton")
     }
@@ -672,7 +633,11 @@ public struct AuthorDetailView: View {
             )
             .padding(.vertical, 16)
         } else {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                Text(selectedFilter == .podcast ? "Podcasts" : "Articles")
+                    .font(.title2.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+
                 if isLoadingFeed || isRefreshingInBackground {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -720,9 +685,10 @@ public struct AuthorDetailView: View {
                             onOpen: { pushedArticle = store.makePreviewItem(from: row.essay) },
                             onToggleSaved: { toggleSaved(row.essay) }
                         )
-                            .onAppear {
-                                if paginationTriggerIDs.contains(row.id) { triggerLoadMoreIfNeeded() }
-                            }
+                        .onAppear {
+                            if paginationTriggerIDs.contains(row.id) { triggerLoadMoreIfNeeded() }
+                        }
+                        if row.id != visibleEssays.last?.id { Divider() }
                     }
 
                     if isLoadingMoreArticles {

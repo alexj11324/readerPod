@@ -214,6 +214,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
     public var contentVersion: Int = 1
+    public var discoveryCoverURL: URL? = nil
 
     static func hasReadableWebBody(_ blocks: [ContentBlock]) -> Bool {
         blocks.contains {
