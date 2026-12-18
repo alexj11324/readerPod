@@ -1148,12 +1148,19 @@ public final class ReaderPodAppStore {
                             }
                         }
                         if remote.sourceType == .web, updated.blocks.isEmpty, existing.articleID == remote.articleID,
-                           existing.accessState != remote.accessState || existing.savedVia != remote.savedVia {
+                           existing.id != remote.id || existing.accessState != remote.accessState
+                            || existing.savedVia != remote.savedVia {
                             // An access change cannot leave an older readable body on disk under the new row.
                             do {
                                 try libraryStore?.database.saveLibraryEdition(updated.toLocalRecord, blocks: [], document: nil)
                             } catch {
-                                failedWebInvalidations.insert(updated.id)
+                                // Keep the installed identity for the next retry. Do not show the
+                                // previous body's text after discovering it is no longer usable.
+                                failedWebInvalidations.insert(existing.id)
+                                var unresolved = existing
+                                unresolved.blocks = []
+                                merged[idx] = unresolved
+                                continue
                             }
                         }
                         merged[idx] = updated
