@@ -24,6 +24,7 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.openURL) private var openURL
     @State private var email: String = ""
@@ -173,7 +174,7 @@ struct OnboardingPostCarouselFlow: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 48)
+                    Spacer(minLength: dynamicTypeSize.isAccessibilitySize ? DesignTokens.Spacing.sm : 48)
 
                     OnboardingAppIconBadge(size: 64, cornerRadius: 15)
                         .accessibilityHidden(true)
@@ -200,33 +201,40 @@ struct OnboardingPostCarouselFlow: View {
                 .padding(.horizontal, DesignTokens.Spacing.xxl)
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
+
+                if dynamicTypeSize.isAccessibilitySize { signInActions }
             }
             .scrollBounceBehavior(.basedOnSize)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: DesignTokens.Spacing.lg) {
-                OnboardingDirectAuthButtons(
-                    onSuccessOAuth: {
-                        step = .pickTopics
-                    },
-                    onSelectEmail: {
-                        step = .email
-                    }
-                )
-
-                Text("By continuing, you agree to the [Terms](https://getreaderpod.app/terms) and [Privacy Policy](https://getreaderpod.app/privacy).")
-                    .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, DesignTokens.Spacing.xxl)
-            .padding(.top, DesignTokens.Spacing.md)
-            .padding(.bottom, DesignTokens.Spacing.md)
-            .frame(maxWidth: 520)
-            .frame(maxWidth: .infinity)
-            .background(DesignTokens.Colors.systemBackground.ignoresSafeArea(edges: .bottom))
+            if !dynamicTypeSize.isAccessibilitySize { signInActions }
         }
+    }
+
+    private var signInActions: some View {
+        VStack(spacing: DesignTokens.Spacing.lg) {
+            OnboardingDirectAuthButtons(
+                onSuccessOAuth: {
+                    step = .pickTopics
+                },
+                onSelectEmail: {
+                    step = .email
+                }
+            )
+
+            Text("By continuing, you agree to the [Terms](https://getreaderpod.app/terms) and [Privacy Policy](https://getreaderpod.app/privacy).")
+                .font(DesignTokens.Typography.footnote)
+                .tint(DesignTokens.Colors.readableLink(for: colorScheme))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.xxl)
+        .padding(.top, DesignTokens.Spacing.md)
+        .padding(.bottom, DesignTokens.Spacing.md)
+        .frame(maxWidth: 520)
+        .frame(maxWidth: .infinity)
+        .background(DesignTokens.Colors.systemBackground.ignoresSafeArea(edges: .bottom))
     }
 
     // MARK: - 03 · Enter Your Email (Branch)
@@ -635,9 +643,13 @@ struct OnboardingPostCarouselFlow: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    shareSheetPreviewStage
-                        .padding(.top, DesignTokens.Spacing.md)
-                        .accessibilityHidden(true)
+                    // The mock sheet is decorative; at large type the full-size instructions
+                    // are more useful than a miniature whose labels no longer fit.
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        shareSheetPreviewStage
+                            .padding(.top, DesignTokens.Spacing.md)
+                            .accessibilityHidden(true)
+                    }
 
                     VStack(spacing: DesignTokens.Spacing.sm) {
                         Text("Save from Any App")
