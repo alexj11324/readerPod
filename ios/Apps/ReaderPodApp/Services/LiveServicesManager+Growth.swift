@@ -66,8 +66,9 @@ public extension LiveServicesManager {
 
             let offerings = try await Purchases.shared.offerings()
             let standardOffering = offerings.current
-            let remoteOffering: Offering? = config.offeringID.flatMap { offerings.offering(identifier: $0) }
-            guard let targetOffering = remoteOffering ?? standardOffering else {
+            guard let targetOffering = promotionalOffering(
+                named: config.offeringID, available: offerings.all, current: standardOffering
+            ) else {
                 return nil
             }
 
@@ -107,17 +108,12 @@ public extension LiveServicesManager {
             }
 
             // 3. Dedicated lower-priced RevenueCat Offering SKU (works for both brand-new & lapsed users)
-            if let remoteOffering,
+            if config.offeringID != nil,
                let standardOffering,
-               remoteOffering.identifier != standardOffering.identifier,
-               let standardReferencePackage = selectMatchingReferencePackage(
-                   in: standardOffering,
-                   matching: targetPackage
-               ),
-               let standardSnapshot = makeProductSnapshot(from: standardReferencePackage),
+               targetOffering.identifier != standardOffering.identifier,
                let presentation = PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                    promoProduct: targetProductSnapshot,
-                   standardReferenceProduct: standardSnapshot,
+                   standardProducts: standardOffering.availablePackages.compactMap { makeProductSnapshot(from: $0) },
                    config: config,
                    now: now
                )
@@ -165,6 +161,13 @@ public extension LiveServicesManager {
 
     // MARK: - Private StoreKit / RevenueCat Offer Resolvers
 
+    internal static func promotionalOffering(
+        named identifier: String?, available: [String: Offering], current: Offering?
+    ) -> Offering? {
+        guard let identifier else { return current }
+        return available[identifier]
+    }
+
     private static func selectTargetPackage(in offering: Offering, preferAnnual: Bool) -> Package? {
         if preferAnnual {
             return offering.annual
@@ -178,21 +181,6 @@ public extension LiveServicesManager {
                 ?? offering.annual
                 ?? offering.availablePackages.first(where: { $0.packageType == .annual })
                 ?? offering.availablePackages.first
-        }
-    }
-
-    private static func selectMatchingReferencePackage(in standardOffering: Offering, matching target: Package) -> Package? {
-        switch target.packageType {
-        case .annual:
-            return standardOffering.annual
-                ?? standardOffering.availablePackages.first(where: { $0.packageType == .annual })
-        case .monthly:
-            return standardOffering.monthly
-                ?? standardOffering.availablePackages.first(where: { $0.packageType == .monthly })
-        default:
-            return standardOffering.availablePackages.first(where: { $0.packageType == target.packageType })
-                ?? standardOffering.annual
-                ?? standardOffering.monthly
         }
     }
 
@@ -330,13 +318,17 @@ public extension LiveServicesManager {
         }
 
         let rawTitle = product.localizedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = rawTitle.isEmpty ? "ReaderPod Pro" : rawTitle
+        guard !rawTitle.isEmpty else { return nil }
         return PromoStoreProductSnapshot(
             productID: product.productIdentifier,
-            displayName: title,
+            displayName: rawTitle,
+            localizedDescription: product.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines),
             localizedPriceString: package.localizedPriceString,
             price: product.price as Decimal,
-            period: billingPeriod
+            period: billingPeriod,
+            currencyCode: product.currencyCode,
+            subscriptionGroupID: product.subscriptionGroupIdentifier,
+            serviceLevel: product.sk2Product?.subscription?.groupLevel
         )
     }
 

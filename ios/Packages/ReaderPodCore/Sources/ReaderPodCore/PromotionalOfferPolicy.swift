@@ -239,22 +239,34 @@ public struct PromoBillingPeriod: Equatable, Sendable {
 /// Platform-agnostic snapshot of a verified StoreKit 2 / RevenueCat subscription product.
 public struct PromoStoreProductSnapshot: Equatable, Sendable {
     public let productID: String
+    public let localizedDescription: String
     public let displayName: String
     public let localizedPriceString: String
     public let price: Decimal
+    public let currencyCode: String?
+    public let subscriptionGroupID: String?
+    public let serviceLevel: Int?
     public let period: PromoBillingPeriod
 
     public init(
         productID: String,
         displayName: String,
+        localizedDescription: String = "",
         localizedPriceString: String,
         price: Decimal,
-        period: PromoBillingPeriod
+        period: PromoBillingPeriod,
+        currencyCode: String? = nil,
+        subscriptionGroupID: String? = nil,
+        serviceLevel: Int? = nil
     ) {
         self.productID = productID
         self.displayName = displayName
+        self.localizedDescription = localizedDescription
         self.localizedPriceString = localizedPriceString
         self.price = price
+        self.currencyCode = currencyCode
+        self.subscriptionGroupID = subscriptionGroupID
+        self.serviceLevel = serviceLevel
         self.period = period
     }
 }
@@ -568,21 +580,19 @@ public enum PromoPopupPolicyEngine: Sendable {
         switch kind {
         case .winBack:
             defaultBadge = "Welcome Back Offer"
-            defaultHeadline = "Welcome back to ReaderPod Pro"
+            defaultHeadline = "Welcome back to \(product.displayName)"
         case .promotional:
             defaultBadge = "Member Offer"
-            defaultHeadline = "Special savings on ReaderPod Pro"
+            defaultHeadline = "Special savings on \(product.displayName)"
         case .discountedOffering:
             defaultBadge = "Special Offer"
-            defaultHeadline = "Unlock ReaderPod Pro for less"
+            defaultHeadline = "Unlock \(product.displayName) for less"
         case .introductory:
             defaultBadge = discount.paymentMode == .freeTrial ? "Free Trial Offer" : "Introductory Offer"
             defaultHeadline = discount.paymentMode == .freeTrial
-                ? "Try ReaderPod Pro free"
-                : "Unlock ReaderPod Pro for less"
+                ? "Try \(product.displayName) free"
+                : "Unlock \(product.displayName) for less"
         }
-
-        let defaultSubheadline = "Natural voices, instant translation, and Folio AI on every article."
 
         switch discount.paymentMode {
         case .freeTrial:
@@ -596,7 +606,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: "Free",
@@ -631,7 +641,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: discount.localizedPriceString,
@@ -668,7 +678,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: discount.localizedPriceString,
@@ -684,16 +694,32 @@ public enum PromoPopupPolicyEngine: Sendable {
         }
     }
 
+    /// Only one like-for-like standard price can substantiate a cross-product savings claim.
+    public static func discountedOfferingReference(
+        for promo: PromoStoreProductSnapshot, in standardProducts: [PromoStoreProductSnapshot]
+    ) -> PromoStoreProductSnapshot? {
+        guard let currency = promo.currencyCode, !currency.isEmpty,
+              let group = promo.subscriptionGroupID, !group.isEmpty,
+              let level = promo.serviceLevel, level > 0 else { return nil }
+        let matches = standardProducts.filter {
+            $0.currencyCode == currency && $0.subscriptionGroupID == group &&
+                $0.serviceLevel == level && $0.period == promo.period
+        }
+        guard let first = matches.first, first.productID != promo.productID,
+              matches.allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
     /// Builds a Guideline 3.1.2(c)-compliant `PromoOfferPresentationModel` for a dedicated discounted
     /// RevenueCat Offering SKU strictly verified against the standard `default` Offering SKU.
     /// Fails closed (`nil`) if the promo SKU is not genuinely cheaper than the standard SKU.
     public static func buildDiscountedOfferingPresentation(
         promoProduct: PromoStoreProductSnapshot,
-        standardReferenceProduct: PromoStoreProductSnapshot,
+        standardProducts: [PromoStoreProductSnapshot],
         config: PromoPopupRemoteConfig,
         now: Date = Date()
     ) -> PromoOfferPresentationModel? {
-        guard promoProduct.productID != standardReferenceProduct.productID else {
+        guard let standardReferenceProduct = discountedOfferingReference(for: promoProduct, in: standardProducts) else {
             return nil
         }
         let activeEndDate: Date? = {
@@ -715,7 +741,6 @@ public enum PromoPopupPolicyEngine: Sendable {
 
         let promoWithSuffix = "\(promoProduct.localizedPriceString)\(promoProduct.period.shortSuffix)"
         let standardWithSuffix = "\(standardReferenceProduct.localizedPriceString)\(standardReferenceProduct.period.shortSuffix)"
-        let samePeriod = promoProduct.period == standardReferenceProduct.period
 
         let disclosure = "Billed at \(promoWithSuffix). Automatically renews at \(promoWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings."
 
@@ -725,17 +750,15 @@ public enum PromoPopupPolicyEngine: Sendable {
             offerIdentifier: config.offeringID,
             productID: promoProduct.productID,
             badgeTitle: config.badgeTitle ?? "Special Offer",
-            headline: config.headline ?? "Unlock ReaderPod Pro for less",
-            subheadline: config.subheadline ?? "Natural voices, instant translation, and Folio AI on every article.",
+            headline: config.headline ?? "Unlock \(promoProduct.displayName) for less",
+            subheadline: config.subheadline ?? promoProduct.localizedDescription,
             planTitle: promoProduct.displayName,
             billingPeriodLabel: promoProduct.period.billingLabel,
             primaryPriceDisplay: promoProduct.localizedPriceString,
             primaryPriceSuffix: promoProduct.period.shortSuffix,
-            struckThroughRegularPrice: samePeriod ? standardWithSuffix : nil,
+            struckThroughRegularPrice: standardWithSuffix,
             savingsBadgeText: "Save \(savingsPercent)%",
-            offerTermSummary: samePeriod
-                ? "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))"
-                : "Special rate \(promoWithSuffix)",
+            offerTermSummary: "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))",
             ctaTitle: "Claim Offer · \(promoWithSuffix)",
             renewalDisclosureText: disclosure,
             campaignEndDate: activeEndDate,
