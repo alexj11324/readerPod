@@ -7,10 +7,12 @@ from uuid import UUID
 
 from django.conf import settings
 from django.http import HttpResponse
+from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.accounts.auth import ClerkBearerAuth, ExistingClerkBearerAuth, _clerk_identity
+from apps.accounts.membership import uses_verified_membership, verified_membership
 from apps.accounts.models import UserProfile
 from apps.sync.models import ErasureRequest, ExportJob
 from apps.sync.service import (
@@ -141,7 +143,7 @@ class SearchResponseSchema(Schema):
 
 
 class UserEntitlementSchema(Schema):
-    tier: Literal["free", "pro"]
+    tier: Literal["free", "plus", "pro"]
     status: Literal["active", "grace_period", "billing_retry", "expired", "revoked"]
     pro_entitlement_active: bool
     product_id: str | None = None
@@ -375,26 +377,40 @@ def search_user_library_endpoint(
     return Status(200, SearchResponseSchema(**res))
 
 
+def _membership_response(request: Any):
+    user = _get_current_user(request)
+    if not uses_verified_membership():
+        existing = get_or_create_entitlement(user)
+        return Status(200, UserEntitlementSchema(**serialize_entitlement(existing, user)))
+    membership = verified_membership(user)
+    if membership is None:
+        return Status(503, ErrorResponseSchema(
+            error_code="membership_unavailable",
+            message="Membership could not be verified. Try again shortly.",
+        ))
+    return Status(200, UserEntitlementSchema(
+        **membership.model_dump(),
+        pro_entitlement_active=membership.is_pro,
+        verified_at=timezone.now(),
+    ))
+
+
 @router.get(
     "/entitlements/me",
-    response={200: UserEntitlementSchema},
+    response={200: UserEntitlementSchema, 503: ErrorResponseSchema},
     operation_id="getMyEntitlement",
 )
 def get_my_entitlement(request: Any):
-    user = _get_current_user(request)
-    entitlement = get_or_create_entitlement(user)
-    return Status(200, UserEntitlementSchema(**serialize_entitlement(entitlement, user)))
+    return _membership_response(request)
 
 
 @router.post(
     "/entitlements/sync",
-    response={200: UserEntitlementSchema},
+    response={200: UserEntitlementSchema, 503: ErrorResponseSchema},
     operation_id="reconcileRevenueCatEntitlement",
 )
 def reconcile_revenuecat_entitlement(request: Any):
-    user = _get_current_user(request)
-    entitlement = get_or_create_entitlement(user)
-    return Status(200, UserEntitlementSchema(**serialize_entitlement(entitlement, user)))
+    return _membership_response(request)
 
 
 @router.post(

@@ -29,6 +29,12 @@ Deliver deterministic, offline-first bidirectional delta sync between iPhone and
 
 **Scale/Scope**: P0 MVP supporting single-user to early-cohort scale (100 -> 10,000 active users) with 30-day tombstone retention window and automatic snapshot fallback for stale cursors.
 
+## ReaderPod #549: verified backend membership
+
+Use the ReaderPod RevenueCat V2 subscriptions read endpoint with its subscription-read permission, the existing verified Clerk subject, and the server-selected purchase environment. The existing logged-in Worker-to-Django boundary carries the per-request verdict. No new job, webhook, database projection write, dependency or workflow. The Worker credential is not forwarded. Without that binding, the existing deployment behavior remains unchanged; that is not a successful cutover. After activation, an unverified status is unavailable rather than Free.
+
+The existing Backend CI runs the [gateway fixture](../../infra/workers/__tests__/django-membership.test.mjs) and the [Django HTTP regression](../../backend/apps/sync/tests/test_verified_membership.py). These cover purchase/offer access, grants, refunds, sandbox isolation, missing customer versus misconfiguration, provider failure, and legacy behavior when not yet provisioned. A live receipt and deployment are separate, authorized acceptance steps.
+
 ## Constitution Check
 
 *GATE: Verified against Constitution v1.1.0.*

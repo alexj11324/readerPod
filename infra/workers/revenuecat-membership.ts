@@ -1,0 +1,111 @@
+export const DJANGO_MEMBERSHIP_HEADER = "X-ReaderPod-Membership";
+// ReaderPod's public RevenueCat project ID. Never select a billing project from a request.
+const READERPOD_REVENUECAT_PROJECT_ID = "proj8db184ba";
+
+export type PurchaseEnvironment = "production" | "sandbox";
+export type MembershipSnapshot = {
+  tier: "free" | "plus" | "pro";
+  status: "active" | "grace_period" | "expired";
+  product_id: string | null;
+  expires_at: string | null;
+  grace_period_expires_at: string | null;
+};
+
+const FREE_MEMBERSHIP: MembershipSnapshot = {
+  tier: "free",
+  status: "expired",
+  product_id: null,
+  expires_at: null,
+  grace_period_expires_at: null,
+};
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/** Null means the authority was unavailable, not that it verified Free. */
+export async function verifiedDjangoMembership(
+  userId: string,
+  secret: string,
+  environment: PurchaseEnvironment,
+): Promise<MembershipSnapshot | null> {
+  // V2 list-subscriptions is read-only. V1 GET subscribers can create an empty customer.
+  // This V2 resource also represents granted promotional entitlements as subscriptions.
+  const url = new URL(`https://api.revenuecat.com/v2/projects/${READERPOD_REVENUECAT_PROJECT_ID}/customers/${encodeURIComponent(userId)}/subscriptions`);
+  url.searchParams.set("environment", environment);
+  url.searchParams.set("limit", "100");
+  const headers = { Authorization: `Bearer ${secret}`, Accept: "application/json" };
+  const signal = AbortSignal.timeout(3500);
+  let best = FREE_MEMBERSHIP;
+  const cursors = new Set<string>();
+
+  try {
+    for (;;) {
+      const response = await fetch(url, { headers, signal, redirect: "error" });
+      if (response.status === 404 && cursors.size === 0) {
+        const error = record(await response.json());
+        // An invalid project or URL must not turn an entire account base into Free.
+        return error?.type === "resource_missing" &&
+          error.message === "Could not find customer ID associated with this project" ? FREE_MEMBERSHIP : null;
+      }
+      if (!response.ok) return null;
+      const page = record(await response.json());
+      if (!Array.isArray(page?.items)) return null;
+
+      for (const item of page.items) {
+        const subscription = record(item);
+        if (!subscription || typeof subscription.gives_access !== "boolean" ||
+            (subscription.environment !== "production" && subscription.environment !== "sandbox")) return null;
+        if (subscription.environment !== environment || !subscription.gives_access) continue;
+        const entitlements = record(subscription.entitlements)?.items;
+        if (!Array.isArray(entitlements)) return null;
+        for (const candidate of entitlements) {
+          const entitlement = record(candidate);
+          const tier = entitlement?.lookup_key;
+          if (tier !== "pro" && (tier !== "plus" || best.tier === "plus")) continue;
+          const products = record(entitlement?.products)?.items;
+          const product = subscription.product_id && Array.isArray(products)
+            ? products.map(record).find(item => item?.id === subscription.product_id)
+            : null;
+          // Keep the existing public App Store identifier, not RevenueCat's internal ID.
+          const productId = typeof product?.store_identifier === "string" ? product.store_identifier : null;
+          best = {
+            tier,
+            status: subscription.status === "in_grace_period" ? "grace_period" : "active",
+            product_id: productId,
+            expires_at: typeof subscription.ends_at === "number" ? new Date(subscription.ends_at).toISOString() : null,
+            // V2 does not return a separately authenticated grace deadline.
+            grace_period_expires_at: null,
+          };
+          if (tier === "pro") return best;
+        }
+      }
+
+      if (!page.next_page) return best;
+      if (typeof page.next_page !== "string") return null;
+      const next = new URL(page.next_page, url);
+      const cursor = next.searchParams.get("starting_after");
+      if (!cursor || cursors.has(cursor)) return null;
+      cursors.add(cursor);
+      // Advance only the provider's opaque cursor, never follow a returned host/path.
+      url.searchParams.set("starting_after", cursor);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function needsDjangoMembership(method: string, path: string): boolean {
+  if (method === "GET") {
+    return path === "/v1/sync/entitlements/me" ||
+      path === "/v1/reader-audio/audio/quota" || path === "/v1/co-reader/co-reader/quota";
+  }
+  return method === "POST" && (
+    path === "/v1/sync/entitlements/sync" || path === "/v1/reader-audio/audio/tracks" ||
+    /^\/v1\/reader-audio\/audio\/tracks\/[^/]+\/segments\/\d+\/retry$/.test(path) ||
+    path === "/v1/extended/audio/ai-podcasts" ||
+    /^\/v1\/co-reader\/co-reader\/threads\/[^/]+\/messages$/.test(path)
+  );
+}

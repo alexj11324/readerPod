@@ -105,6 +105,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 CLERK_JWKS_URL = os.environ.get("CLERK_JWKS_URL", "")
 CLERK_ISSUER = os.environ.get("CLERK_ISSUER", "")
 CLERK_AUDIENCE = os.environ.get("CLERK_AUDIENCE", "")
+# The paired gateway sets this capability from the presence of its read-only binding.
+# The credential is not propagated to Django.
+REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = os.environ.get("REVENUECAT_DJANGO_MEMBERSHIP_ENABLED") == "true"
+
 
 # Cloudflare R2 / AI Gateway / Email Sending (ADR 0002 & 0004)
 CLOUDFLARE_R2_ENDPOINT = os.environ.get("CLOUDFLARE_R2_ENDPOINT", "")

@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker from "../index.ts";
+import { useProductFixture } from "./authenticated-product-fixture.mjs";
+import { DJANGO_MEMBERSHIP_HEADER } from "../revenuecat-membership.ts";
+
+test("Django pay-gated requests use RevenueCat for the admitted owner and purchase environment", async t => {
+  const subject = "membership-fixture-user";
+  const secret = "membership-fixture-worker";
+  const billingKey = "membership-fixture-revenuecat";
+  const project = "proj8db184ba";
+  const env = {
+    INTERNAL_WORKER_SECRET: secret,
+    REVENUECAT_DJANGO_READ_ONLY_API_KEY: billingKey,
+  };
+  const calls = [];
+  const forwarded = [];
+  const auth = useProductFixture(t, {
+    subject,
+    backend: async request => {
+      assert.equal(request.headers.get("X_ReaderPod_Membership"), null);
+      const receipt = request.headers.get(DJANGO_MEMBERSHIP_HEADER);
+      forwarded.push(new URL(request.url).pathname);
+      if (!receipt) return Response.json({ unrelated: true });
+      assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"), subject);
+      assert.equal(request.headers.get("X-Worker-Secret"), secret);
+      return Response.json(JSON.parse(receipt));
+    },
+  });
+  const later = Date.parse("2099-01-01T00:00:00Z");
+  const product = "app.readerpod.pro.annual";
+  function subscription({
+    tier = "pro", environment = "production", givesAccess = true, status = "active",
+    store = "app_store",
+  } = {}) {
+    const productId = store === "promotional" ? null : "prod_" + tier;
+    return {
+      object: "subscription",
+      original_customer_id: "$RCAnonymousID:same-customer-alias",
+      environment, gives_access: givesAccess, status, store,
+      current_period_ends_at: later, ends_at: later, product_id: productId,
+      entitlements: { items: [
+        { lookup_key: tier, products: { items: productId ? [
+          { id: "prod_unrelated", store_identifier: "not-this-product" },
+          { id: productId, store_identifier: "app.readerpod." + tier + ".annual" },
+        ] : [] } },
+      ] },
+    };
+  }
+  const page = (items, nextPage = null) => Response.json({ object: "list", items, next_page: nextPage });
+  let provider = () => page([subscription()]);
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url, init) => {
+    const target = new URL(url);
+    assert.equal(target.origin, "https://api.revenuecat.com");
+    assert.equal(target.pathname, `/v2/projects/${project}/customers/${subject}/subscriptions`);
+    assert.equal(init.method ?? "GET", "GET");
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("Authorization"), "Bearer " + billingKey);
+    assert.equal(headers.get("X-Is-Sandbox"), null);
+    calls.push(target.searchParams.get("environment"));
+    return provider(target);
+  };
+
+  function request(path, { method = "GET", signed = true, bindings = env } = {}) {
+    return worker.fetch(new Request("https://readerpod.invalid" + path, {
+      method,
+      headers: {
+        ...(signed ? auth : {}),
+        [DJANGO_MEMBERSHIP_HEADER]: JSON.stringify({ tier: "pro" }),
+        X_ReaderPod_Membership: JSON.stringify({ tier: "pro" }),
+        "X-Is-Sandbox": "true",
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(method === "POST" ? { body: "{}" } : {}),
+    }), bindings, { waitUntil() {} });
+  }
+
+  const self = "/v1/sync/entitlements/me";
+  assert.equal((await request(self, { signed: false })).status, 401);
+  assert.equal(calls.length, 0);
+  for (const [method, path] of [
+    ["GET", self],
+    ["POST", "/v1/sync/entitlements/sync"],
+    ["GET", "/v1/reader-audio/audio/quota"],
+    ["POST", "/v1/reader-audio/audio/tracks"],
+    ["POST", "/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba/segments/1/retry"],
+    ["GET", "/v1/co-reader/co-reader/quota"],
+    ["POST", "/v1/co-reader/co-reader/threads/f1b0a427-bdfc-4494-84ef-a039d514fdba/messages"],
+    ["POST", "/v1/extended/audio/ai-podcasts"],
+  ]) {
+    const response = await request(path, { method });
+    assert.equal(response.status, 200);
+    const membership = await response.json();
+    assert.equal(membership.tier, "pro");
+    assert.equal(membership.product_id, product);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(calls.at(-1), "production");
+  }
+
+  provider = () => page([subscription({ environment: "sandbox" }), subscription({ tier: "plus" })]);
+  assert.equal((await (await request(self)).json()).tier, "plus");
+  const sandbox = { ...env, REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: "sandbox" };
+  assert.equal((await (await request(self, { bindings: sandbox })).json()).tier, "pro");
+  assert.equal(calls.at(-1), "sandbox");
+
+  // Store offers and accepted billing grace use RevenueCat's actual access verdict.
+  provider = () => page([subscription({ status: "trialing" })]);
+  assert.equal((await (await request(self)).json()).tier, "pro");
+  provider = () => page([subscription({ status: "expired", givesAccess: false }), subscription({ tier: "plus" })]);
+  assert.equal((await (await request(self)).json()).tier, "plus");
+  provider = () => page([subscription({ status: "in_grace_period" })]);
+  assert.equal((await (await request(self)).json()).status, "grace_period");
+  provider = target => target.searchParams.has("starting_after")
+    ? page([subscription({ store: "promotional" })])
+    : page([subscription({ tier: "plus" })], "?starting_after=cursor");
+  const promotional = await (await request(self)).json();
+  assert.equal(promotional.tier, "pro");
+  assert.equal(promotional.product_id, null);
+
+  provider = () => Response.json({
+    object: "error", type: "resource_missing", message: "Could not find customer ID associated with this project",
+  }, { status: 404 });
+  assert.equal((await (await request(self)).json()).tier, "free");
+
+  const count = forwarded.length;
+  for (const error of [
+    () => new Response(null, { status: 429 }),
+    () => new Response(null, { status: 500 }),
+    () => Response.json({ unexpected: {} }),
+    () => new Response(null, { status: 404 }),
+    () => Response.json({ type: "resource_missing", message: "Project not found" }, { status: 404 }),
+    () => Response.json({ type: "authorization_error" }, { status: 403 }),
+    () => { throw new Error("test provider timeout"); },
+  ]) {
+    provider = error;
+    const response = await request(self);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error_code, "membership_unavailable");
+  }
+  assert.equal(forwarded.length, count);
+  provider = () => page([subscription()]);
+  assert.equal((await (await request(self)).json()).tier, "pro");
+  const beforeOrdinaryRead = calls.length;
+  assert.deepEqual(await (await request(self, {
+    bindings: { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined },
+  })).json(), { unrelated: true });
+  const unrelated = await request("/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba");
+  assert.deepEqual(await unrelated.json(), { unrelated: true });
+  assert.equal(calls.length, beforeOrdinaryRead);
+});
