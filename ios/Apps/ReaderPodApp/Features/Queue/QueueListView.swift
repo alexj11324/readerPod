@@ -318,7 +318,15 @@ public struct QueueListView: View {
                 .selectionDisabled(true)
             }
 
-            if items.isEmpty {
+            if store.isLoadingEmptyLibrary {
+                LibraryLoadingRows(label: "Loading Queue") {
+                    LibraryRowView(item: $0, previewStyle: store.previewStyle)
+                }
+                .listRowBackground(surfaceBackground)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
+                .selectionDisabled(true)
+            } else if items.isEmpty {
                 VStack(spacing: 12) {
                     Text(emptyStateTitle)
                         .font(.headline)

@@ -448,3 +448,35 @@ public struct LibraryRowView: View {
     }
 }
 
+
+
+struct LibraryLoadingRows<Row: View>: View {
+    let label: String
+    @ViewBuilder let row: (LibraryItemViewModel) -> Row
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(0..<5, id: \.self) { index in
+                row(Self.placeholder(index))
+            }
+        }
+        .redacted(reason: .placeholder)
+        .disabled(true)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+
+    private static func placeholder(_ index: Int) -> LibraryItemViewModel {
+        LibraryItemViewModel(
+            id: "placeholder-\(index)", articleID: "", sourceType: .web,
+            canonicalURL: "", sourceDomain: "", title: "Article title goes here",
+            authors: ["Writer"], summary: "Article description will appear here.",
+            state: .queue, queueOrder: 0, isPinned: false, isFavorite: false,
+            tags: [], note: "", accessState: .publicFull, fallbackReason: nil,
+            importStatus: "ready", estimatedMinutes: 0, publishedAt: nil, savedAt: .distantPast,
+            progressLocatorID: nil, progressRatio: 0, blocks: [],
+            transcriptMetadata: nil, transcriptSegments: []
+        )
+    }
+}

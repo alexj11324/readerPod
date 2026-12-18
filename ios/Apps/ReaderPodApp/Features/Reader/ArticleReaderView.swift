@@ -214,26 +214,26 @@ public struct ArticleReaderView: View {
     }
 
     var readerBody: some View {
-        ScrollViewReader { proxy in
+        let currentItem = liveItem
+        let blocks = displayBlocks
+        let previewTextBlocks = blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
+        let effectiveBodyCompleteness = resolvedBodyCompleteness(for: currentItem, blocks: blocks)
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: currentItem.accessState, bodyCompleteness: effectiveBodyCompleteness,
+            importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
+            isTranscriptOrMedia: currentItem.isTranscriptItem
+        )
+        let isPaywallHandoff = openAction == .showPaywallHandoff
+        let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
+            && (isExtractingContent || !hasCompletedExtractionCheck)
+        return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
-                let currentItem = liveItem
-                let blocks = displayBlocks
-                let previewTextBlocks = blocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
-                let effectiveBodyCompleteness = resolvedBodyCompleteness(for: currentItem, blocks: blocks)
-                let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-                    accessState: currentItem.accessState, bodyCompleteness: effectiveBodyCompleteness,
-                    importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
-                    isTranscriptOrMedia: currentItem.isTranscriptItem
-                )
-                let isPaywallHandoff = openAction == .showPaywallHandoff
-                let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
-                    && (isExtractingContent || !hasCompletedExtractionCheck)
                 let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
                 let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
                     ? nil
@@ -259,13 +259,15 @@ public struct ArticleReaderView: View {
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
                             if isAwaitingExtraction {
-                                if !currentItem.title.isEmpty {
-                                    Text(currentItem.title)
-                                        .font(store.appearance.fontFamily.titleFont(size: CGFloat(store.appearance.fontSize) + 8))
-                                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                                        .fixedSize(horizontal: false, vertical: true)
+                                VStack(alignment: .leading, spacing: 18) {
+                                    articleHeader(isPaywallHandoff: false, isLoading: true)
+                                    ArticleLoadingSkeletonView(appearance: store.appearance)
                                 }
-                                ArticleLoadingSkeletonView(theme: theme)
+                                .redacted(reason: .placeholder)
+                                .allowsHitTesting(false)
+                                .accessibilityRepresentation {
+                                    Text("Loading article").accessibilityIdentifier("reader.loading")
+                                }
                             } else if isPaywallHandoff {
                                 articleHeader(isPaywallHandoff: true)
                                 ArticleReaderHeroMediaSection(
@@ -516,7 +518,7 @@ public struct ArticleReaderView: View {
                             }
                             .padding(.horizontal, 14)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                        } else {
+                        } else if !isAwaitingExtraction {
                             bottomFloatingPills
                         }
                     }
@@ -527,7 +529,7 @@ public struct ArticleReaderView: View {
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: readerArticleTaskKey) {
                 let taskKey = readerArticleTaskKey
-                guard completedExtractionTaskKey != taskKey else { return }
+                guard !ReaderLoadingFixture.isActive, completedExtractionTaskKey != taskKey else { return }
                 isSummaryExpanded = false
                 heroLoadFailed = false
                 await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
@@ -651,7 +653,7 @@ public struct ArticleReaderView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
             .toolbar {
-                if canRunFullArticleFeatures {
+                if !isAwaitingExtraction && canRunFullArticleFeatures {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             activeSheet = .folio(selectedBlock: nil, selectedQuote: nil, initialPrompt: nil)
@@ -664,12 +666,14 @@ public struct ArticleReaderView: View {
                     if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if canRunProseFeature, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
-                        readerTranslateButton
+                    if !isAwaitingExtraction {
+                        if canRunProseFeature, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
+                            readerTranslateButton
+                        }
+                        if !isBookmarked { readerBookmarkButton }
+                        if canRunFullArticleFeatures { readerPlayButton }
+                        readerMoreMenuButton
                     }
-                    if !isBookmarked { readerBookmarkButton }
-                    if canRunFullArticleFeatures { readerPlayButton }
-                    readerMoreMenuButton
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
@@ -948,7 +952,7 @@ public struct ArticleReaderView: View {
             authorAvatarRefreshToken += 1
         }
     }
-    private func articleHeader(isPaywallHandoff: Bool) -> some View {
+    private func articleHeader(isPaywallHandoff: Bool, isLoading: Bool = false) -> some View {
         ArticleReaderHeaderView(
             item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage,
             detectedArticleLanguage: detectedArticleLanguage, appearance: store.appearance,
@@ -958,6 +962,7 @@ public struct ArticleReaderView: View {
             showReadingTime: !isPaywallHandoff,
             isSummaryExpanded: isSummaryExpanded,
             isTranslating: isActivelyTranslatingThisArticle,
+            isLoading: isLoading,
             onTapAuthor: { isShowingAuthorDetail = true },
             onTapSummary: isPaywallHandoff ? nil : { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
             onToggleTranslate: isPaywallHandoff ? nil : { toggleOrStopTranslation() }

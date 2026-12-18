@@ -443,7 +443,16 @@ public struct LibrarySearchView: View {
             .padding(.top, 8)
             .padding(.bottom, 12)
 
-            if scopedResults.isEmpty {
+            if scopedResults.isEmpty && store.isLoadingEmptyLibrary {
+                ScrollView {
+                    LibraryLoadingRows(label: "Loading Search") {
+                        SearchResultRowView(item: $0, query: "")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            } else if scopedResults.isEmpty {
                 ContentUnavailableView {
                     Label("No Results", systemImage: "magnifyingglass")
                 } description: {

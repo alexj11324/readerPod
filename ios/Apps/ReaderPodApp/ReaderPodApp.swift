@@ -981,6 +981,7 @@ private struct AdaptiveRootView: View {
         }
         return nil
     }()
+    @State private var debugShowsLoadingReader = true
     @State private var debugEmail: String = "e2e+clerk_test@example.com"
     #endif
 
@@ -1259,6 +1260,29 @@ private struct AdaptiveRootView: View {
             }
             .onChange(of: screen) { _, newScreen in
                 applyDebugTabScreen(newScreen)
+            }
+        case "reader_loading":
+            let fixture = ReaderPodAppStore.sampleItems.first.map { sample in
+                var pendingItem = sample
+                pendingItem.title = "1234567890123456789"
+                pendingItem.sourceType = .xArticle
+                pendingItem.canonicalURL = ""
+                pendingItem.accessState = .publicFull
+                pendingItem.importStatus = "queued"
+                pendingItem.bodyCompleteness = .unknown
+                pendingItem.blocks = []
+                pendingItem.transcriptSegments = []
+                return pendingItem
+            }
+            if let fixture {
+                NavigationStack {
+                    Color.clear
+                        .navigationTitle("Library")
+                        .navigationDestination(isPresented: $debugShowsLoadingReader) {
+                            ArticleReaderView(item: fixture, store: store)
+                        }
+                }
+                .id(screen)
             }
         case "reader", "reader_original":
             if let firstItem {

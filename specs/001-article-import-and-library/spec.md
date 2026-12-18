@@ -176,3 +176,10 @@ A successful submission is not proof of a saved article. The existing import rec
 ### Library Search field (#624)
 
 Opening the Library Search screen shows the native search field immediately, without pulling down or entering another mode. Its English placeholder is `Search your library`. This change does not replace the existing results or change Queue badges.
+
+### Loading-state parity (#664)
+
+Initial content loads use inert placeholders in the same layout components as the ready state.
+Keep back/navigation available. Do not display a raw import identifier, enable actions on
+unloaded content, or replace cached content during a background refresh. Empty, offline,
+and failed results must not be mistaken for an active load.

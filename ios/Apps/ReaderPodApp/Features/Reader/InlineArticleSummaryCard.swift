@@ -15,7 +15,6 @@ struct InlineArticleSummaryCard: View {
     let onCollapse: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let articleLanguage: ArticleLanguageCode
     private let languagePreferences: LanguagePreferences
@@ -81,14 +80,15 @@ struct InlineArticleSummaryCard: View {
             }
 
             if isLoading {
-                InlineSummarySkeletonLines(lineCount: 4, reduceMotion: reduceMotion)
-                    .padding(.top, 2)
+                summaryLayout("- First article summary point loading.\n- Second article summary point loading.\n- Third article summary point loading.")
+                    .redacted(reason: .placeholder)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Loading summary")
             } else if let summaryText, !summaryText.isEmpty {
                 let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(summaryText)
-                Markdown(normalized)
-                    .markdownTheme(inlineSummaryTheme)
+                summaryLayout(normalized)
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             } else if let errorMessage {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -136,6 +136,12 @@ struct InlineArticleSummaryCard: View {
             activeTask = nil
             isLoading = false
         }
+    }
+
+    private func summaryLayout(_ text: String) -> some View {
+        Markdown(text)
+            .markdownTheme(inlineSummaryTheme)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Markdown Theme
@@ -256,31 +262,5 @@ struct InlineArticleSummaryCard: View {
 
     static func normalizedSummaryText(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
-/// Subtle Apple-style breathing skeleton placeholder for the inline Summary card.
-private struct InlineSummarySkeletonLines: View {
-    let lineCount: Int
-    let reduceMotion: Bool
-    @State private var isPulsing: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(0..<lineCount, id: \.self) { idx in
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color(uiColor: .tertiarySystemFill))
-                    .frame(maxWidth: idx == lineCount - 1 ? 190 : .infinity, alignment: .leading)
-                    .frame(height: 13)
-            }
-        }
-        .opacity(reduceMotion ? 0.75 : (isPulsing ? 0.45 : 0.95))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: isPulsing)
-        .onAppear {
-            if !reduceMotion {
-                isPulsing = true
-            }
-        }
-        .accessibilityHidden(true)
     }
 }

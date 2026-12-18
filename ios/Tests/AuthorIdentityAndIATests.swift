@@ -6,6 +6,17 @@ import Testing
 @Suite("Author Identity, 4-Class Images & Converged Add Sources IA (#12 & #48)")
 @MainActor
 struct AuthorIdentityAndIATests {
+    @Test("An X import identifier is not an article title, but a genuine numeric headline is kept")
+    func readerDoesNotDisplayXImportIdentifier() throws {
+        var article = try #require(ReaderPodAppStore.sampleItems.first)
+        article.sourceType = .xArticle
+        article.canonicalURL = "https://x.com/i/article/1234567890123456789"
+        article.title = "1234567890123456789"
+        #expect(ArticleReaderHeaderView.displayTitle(for: article) == "X Article")
+        article.title = "1984"
+        #expect(ArticleReaderHeaderView.displayTitle(for: article) == "1984")
+    }
+
     @Test("ArticleEditorialMetadata.rowImageDescriptor enforces strict 4-class separation")
     func fourClassRowImageDescriptorSeparation() throws {
         let coverURL = try #require(URL(string: "https://cdn.example.org/hero.jpg"))
