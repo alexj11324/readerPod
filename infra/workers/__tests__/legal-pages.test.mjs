@@ -100,6 +100,20 @@ test("all public legal & support routes contain zero legacy Co-Reader or retired
   }
 });
 
+test("support questions are visible headings and the three documents identify their real publisher", async () => {
+  for (const path of ["/support", "/terms", "/privacy"]) {
+    const { html } = await fetchRouteHtml(path);
+    const schema = JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1]);
+    assert.equal(schema.publisher.name, "ReaderPod");
+    assert.equal(new URL(schema.publisher.url).host, "getreaderpod.app");
+    if (path === "/support") {
+      assert.match(html, /<h2>How do I save articles and forward newsletters\?<\/h2>/);
+    } else {
+      assert.match(html, /Last updated: <time datetime="\d{4}-\d{2}-\d{2}">[^<]+<\/time>/);
+    }
+  }
+});
+
 test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, and Apple App Store / Offer Code terms", async () => {
   const { html } = await fetchRouteHtml("/terms");
 

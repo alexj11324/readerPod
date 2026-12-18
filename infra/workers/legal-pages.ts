@@ -23,6 +23,7 @@ function renderPage(
     "@context": "https://schema.org",
     "@type": path === "/support" ? "ContactPage" : "WebPage",
     url: canonical, name: label, description, inLanguage: "en",
+    publisher: { "@type": "Organization", name: "ReaderPod", url: origin + "/" },
     isPartOf: { "@type": "WebSite", name: "ReaderPod", url: origin + "/" },
   }).replaceAll("<", "\\u003c");
   const html = `<!doctype html>
@@ -125,7 +126,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
-      `<p class="muted">Last updated: December 17, 2026</p>
+      `<p class="muted">Last updated: <time datetime="2026-12-17">December 17, 2026</time></p>
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Account &amp; Authentication (Clerk)</h2>
        <ul>
@@ -165,7 +166,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Terms of Service",
       "Legal",
       "Terms of Service",
-      `<p class="muted">Last updated: December 17, 2026</p>
+      `<p class="muted">Last updated: <time datetime="2026-12-17">December 17, 2026</time></p>
        <h2>1. Use of ReaderPod</h2>
        <p>ReaderPod is a native iOS &amp; iPadOS personal reading, bilingual translation, <strong>Folio</strong> AI reading assistant, and AI narration tool for articles, newsletters, feeds, and podcasts. You are responsible for ensuring you have the right to save, import, translate, and process any content you bring into ReaderPod, and you agree not to use ReaderPod to bypass publisher paywalls or unlawfully redistribute copyrighted material.</p>
        <h2>2. Folio AI &amp; Bilingual Translation</h2>
@@ -199,26 +200,26 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Help Center",
       "ReaderPod Support",
       `<p>Need help with saving articles, newsletter forwarding, bilingual translation, <strong>Folio</strong> AI, audio narration, or your <strong>ReaderPod Plus</strong> or <strong>ReaderPod Pro</strong> subscription?</p>
-       <h2>1. Contact Support</h2>
+       <h2>How do I contact ReaderPod support?</h2>
        <ul>
          <li>Email Support: <a href="mailto:support@getreaderpod.app">support@getreaderpod.app</a> (or open <strong>Settings → Help &amp; Feedback</strong> in the app)</li>
          <li>Founder Direct: <a href="mailto:founder@getreaderpod.app">founder@getreaderpod.app</a></li>
          <li>Privacy &amp; Legal Requests: <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> · <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a></li>
        </ul>
-       <h2>2. Saving Articles &amp; Newsletter Forwarding (<code>@mail.getreaderpod.app</code>)</h2>
+       <h2>How do I save articles and forward newsletters?</h2>
        <ul>
          <li><strong>iOS &amp; iPadOS Saving:</strong> Save articles, newsletters, RSS feeds, and podcast or YouTube links directly inside ReaderPod or from Safari and other apps using the native <strong>iOS Share Sheet</strong>.</li>
          <li><strong>Personal Forwarding Address:</strong> Sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address. Subscribe with that address or forward newsletters to receive issues privately in the <strong>Feeds</strong> tab.</li>
        </ul>
-       <h2>3. Subscriptions, Trial &amp; Offer Code Redemption</h2>
+       <h2>How do subscriptions, the trial and offer codes work?</h2>
        <ul>
          <li><strong>Plans &amp; 7-Day Trial:</strong> New accounts receive a silent 7-day complimentary trial on sign-in that automatically stops with no charge. Subscribe anytime to <strong>ReaderPod Plus</strong> ($9.99/month or $83.99/year) or <strong>ReaderPod Pro</strong> ($19.99/month or $143.99/year, adding Frontier AI voices).</li>
          <li><strong>Redeem an Offer Code:</strong> Open <strong>Settings → Subscription → Redeem Offer Code</strong> (or tap <strong>Redeem Code</strong> on the upgrade screen) to redeem an Apple App Store Offer Code and immediately activate your Plus or Pro tier.</li>
          <li><strong>Restore or Manage Subscription:</strong> Tap <strong>Settings → Subscription → Restore Purchases</strong> to re-sync entitlements, or manage and cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong>.</li>
        </ul>
-       <h2>4. Data Export &amp; Connections</h2>
+       <h2>How do I export my data or manage connections?</h2>
        <p>You can sync highlights with <strong>Readwise</strong> or access your library via personal <strong>API Access</strong> (REST API) under <strong>Settings → Connections</strong>. To request a portable copy of your saved library, highlights, notes, and followed feeds, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>. When on-device <strong>Export Data</strong> is enabled in <strong>Settings → Account</strong>, exports are generated directly on your device in Markdown or JSON via the iOS Share Sheet.</p>
-       <h2>5. Analytics Opt-Out &amp; Account Deletion</h2>
+       <h2>How do I turn off usage analytics or delete my account?</h2>
        <ul>
          <li><strong>Usage Analytics Opt-Out:</strong> Turn off PostHog product analytics anytime in the app&rsquo;s <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
          <li><strong>Delete Account:</strong> Open <strong>Settings → Account → Delete Account</strong> to permanently delete your ReaderPod account and private library data. Remember to cancel any active Apple App Store subscription separately in iOS <strong>Settings → Apple Account → Subscriptions</strong>. If you cannot access the app or deletion cannot be confirmed in-app, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> from your account email for assistance.</li>
