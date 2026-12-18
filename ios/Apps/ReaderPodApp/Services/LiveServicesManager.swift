@@ -215,9 +215,9 @@ public enum LiveServicesManager {
                 return "Unable to verify your session before deleting your account. Please sign in again."
             case .serverErasureFailed(let code):
                 if let code {
-                    return "Server data erasure failed (HTTP \(code)). Your account was not deleted — please try again."
+                    return "ReaderPod could not confirm that your account was deleted (HTTP \(code))."
                 }
-                return "Couldn't reach ReaderPod servers to erase your data. Your account was not deleted — please try again."
+                return "ReaderPod could not confirm that your account was deleted."
             case .tokenRevocationFailed(let code):
                 if let code {
                     return "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again."
@@ -1154,30 +1154,36 @@ public enum LiveServicesManager {
         let tokens: [PersonalAPITokenSummary]?
     }
 
-    public static func deleteCurrentAccount() async throws {
+    struct ErasureConfirmation: Decodable {
+        struct Receipt: Decodable {
+            let clerk_deleted: Bool
+        }
+
+        let status: String
+        let receipt: Receipt
+
+        static func confirmsDeletion(_ data: Data) -> Bool {
+            guard let response = try? JSONDecoder().decode(Self.self, from: data) else { return false }
+            return response.status == "completed" && response.receipt.clerk_deleted
+        }
+    }
+
+    /// The profile screen signs out and clears local data after this server confirmation.
+    public static func deleteCurrentAccount() async throws -> String {
         configureIfNeeded()
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
-        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT, erase server-side Postgres/R2 data,
-        // and revoke all Edge personal API tokens BEFORE permanently deleting the Clerk user.
+        let accountID = user.id
         let rawToken = try await Clerk.shared.auth.getToken()
         let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !bearerToken.isEmpty else {
+        guard !bearerToken.isEmpty, currentUserID == accountID else {
             throw AccountDeletionError.missingAuthToken
         }
-        try await requestBackendAccountErasure(bearerToken: bearerToken)
+        // The backend erases Clerk. Revoke the user's API tokens while their JWT still works.
         try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
-
-        _ = try await user.delete()
-        if Purchases.isConfigured {
-            _ = try? await Purchases.shared.logOut()
-        }
-        postHogDispatchQueue.async {
-            PostHogSDK.shared.reset()
-        }
-        reliabilityTelemetry.reset()
-        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        try await requestBackendAccountErasure(bearerToken: bearerToken)
+        return accountID
     }
 
     private static func requestBackendAccountErasure(bearerToken: String) async throws {
@@ -1202,11 +1208,14 @@ public enum LiveServicesManager {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
 
-        let (_, response) = try await ResilientHTTPClient.shared.data(for: request)
+        let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AccountDeletionError.serverErasureFailed(statusCode: nil)
         }
         if (200...299).contains(http.statusCode) {
+            guard ErasureConfirmation.confirmsDeletion(data) else {
+                throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
+            }
             return
         }
         logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
