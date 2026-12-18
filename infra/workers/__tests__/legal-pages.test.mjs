@@ -114,7 +114,15 @@ test("support questions are visible headings and the three documents identify th
   }
 });
 
-test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, and Apple App Store / Offer Code terms", async () => {
+test("public subscription descriptions do not quote a fixed storefront price", async () => {
+  for (const path of ["/", "/terms", "/support"]) {
+    const { html } = await fetchRouteHtml(path);
+    assert.doesNotMatch(html, /(?:[$€£¥]|USD\s+)[0-9]+(?:[.,][0-9]+)?/);
+    assert.match(html, /prices? for your App Store region/i);
+  }
+});
+
+test("/terms discloses Folio, ReaderPod Plus & Pro, 7-day silent trial, and Apple App Store / Offer Code terms", async () => {
   const { html } = await fetchRouteHtml("/terms");
 
   assert.match(html, /Terms of Service/);
@@ -123,8 +131,6 @@ test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, 
 
   // ReaderPod Plus tier
   assert.match(html, /ReaderPod Plus/);
-  assert.match(html, /\$9\.99\/month/);
-  assert.match(html, /\$83\.99\/year/);
   assert.match(html, /Unlimited standard text-to-speech/i);
   assert.match(html, /\bDiscover\b/);
   assert.match(html, /\bFeeds\b/);
@@ -133,8 +139,6 @@ test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, 
 
   // ReaderPod Pro tier
   assert.match(html, /ReaderPod Pro/);
-  assert.match(html, /\$19\.99\/month/);
-  assert.match(html, /\$143\.99\/year/);
   assert.match(html, /Frontier AI voices/i);
 
   // Silent 7-day complimentary trial

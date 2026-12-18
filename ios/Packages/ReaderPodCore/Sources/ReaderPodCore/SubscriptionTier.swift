@@ -138,8 +138,7 @@ public struct AccountSubscriptionStatus<Account: Equatable & Sendable>: Sendable
     }
 }
 
-/// Single Source of Truth for App Store Connect Product IDs, RevenueCat Entitlements,
-/// and RevenueCat Package identifiers across ReaderPod Plus and ReaderPod Pro.
+/// Catalog of App Store product IDs and RevenueCat entitlement IDs for Plus and Pro.
 public enum ReaderPodSubscriptionCatalog {
     public static let plusMonthlyProductID = "app.readerpod.plus.monthly"
     public static let plusAnnualProductID = "app.readerpod.plus.annual"
@@ -155,11 +154,6 @@ public enum ReaderPodSubscriptionCatalog {
 
     public static let plusEntitlementID = "plus"
     public static let proEntitlementID = "pro"
-
-    public static let plusAnnualPackageID = "plus_annual"
-    public static let plusMonthlyPackageID = "plus_monthly"
-    public static let proAnnualPackageID = "$rc_annual"
-    public static let proMonthlyPackageID = "$rc_monthly"
 
     /// Resolves the highest active subscription tier from RevenueCat active entitlement keys
     /// and/or verified StoreKit product identifiers.

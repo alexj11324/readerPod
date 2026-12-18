@@ -16,9 +16,9 @@
  *     - `trial` (server-authoritative 7-day silent trial started on first authenticated call; never resets):
  *       unlocks frontier TTS & AI up to `$1.50` (`402 QUOTA_EXCEEDED`) / `$0.60/day` (`429 RATE_LIMITED`)
  *       unified budget; unlimited standard Edge TTS.
- *     - `plus` ($9.99/mo · $83.99/yr): blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
+ *     - `plus`: blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
  *       unlimited standard Edge TTS (`0 microUsd`), `$2.50/mo` (`$0.50/day`) AI budget.
- *     - `pro` ($19.99/mo · $143.99/yr): unlocks frontier TTS + AI unified `$6.00/mo` (`$1.50/day`) budget,
+ *     - `pro`: unlocks frontier TTS + AI unified `$6.00/mo` (`$1.50/day`) budget,
  *       plus unlimited standard Edge TTS (`0 microUsd`).
  * - Two-phase reserve -> reconcile: upstream failures refund 100% of reserved budget immediately,
  *   and abandoned reservations older than 5 minutes auto-expire cleanly.
