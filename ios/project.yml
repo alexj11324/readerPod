@@ -139,6 +139,8 @@ targets:
     info:
       path: Apps/ReaderPodApp/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
         CLERK_PUBLISHABLE_KEY: "$(CLERK_PUBLISHABLE_KEY)"
         REVENUECAT_PUBLIC_API_KEY: "$(REVENUECAT_PUBLIC_API_KEY)"
