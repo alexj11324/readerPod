@@ -1851,6 +1851,25 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
 }
 
 function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: string): void {
+  // A publisher may wrap the first letter separately for drop-cap styling. When that
+  // is a single letter directly followed by the rest of its word, keep them in one
+  // text node before the extractor turns the two inline runs into separate words.
+  for (const cap of Array.from(root.querySelectorAll("p > span.dropcap, p > strong > span.dropcap"))) {
+    const initial = cap.textContent ?? "";
+    const wrapper = cap.parentElement;
+    const start = wrapper?.tagName === "STRONG" && wrapper.childNodes.length === 1 ? wrapper : cap;
+    if (!/^[A-Z]$/.test(initial) || start.parentElement?.tagName !== "P") continue;
+    let first = start.parentElement.firstChild;
+    while (first?.nodeType === 3 && !first.textContent?.trim()) first = first.nextSibling;
+    if (first !== start) continue;
+
+    const next = start.nextSibling;
+    const suffix = next?.nodeType === 1 && (next as Element).tagName === "SPAN" ? next.firstChild : next;
+    if (suffix?.nodeType !== 3 || !/^[a-z]/.test(suffix.textContent ?? "")) continue;
+    suffix.textContent = initial + suffix.textContent;
+    start.remove();
+  }
+
   // 1. Promote lazy image attributes and preferred non-AVIF <picture> sources to `src` before Defuddle/Readability
   const imgs = Array.from(root.querySelectorAll("img"));
   for (const img of imgs) {
