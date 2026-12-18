@@ -326,13 +326,14 @@ struct ReaderContentBlockView: View {
 
     @ViewBuilder
     private var primaryBlockBody: some View {
-        let isFullTranslated = languageMode == .fullTranslation && translatedText != block.plainText
-        let displayText = languageMode == .fullTranslation
-            ? translatedText
-            : block.plainText
-        let primaryTrack: HighlightTrack = isFullTranslated ? .translation : .original
+        // If translation was unavailable at playback start, keep showing the audible original
+        // in the single-track reader until this passage finishes, even if the translation arrives.
+        let audibleOriginal = isAudioPlayingBlock ? audioTickState?.spokenText(on: .original) : nil
+        let displayText = languageMode == .fullTranslation ? (audibleOriginal ?? translatedText) : block.plainText
+        let showsTranslation = languageMode == .fullTranslation && audibleOriginal == nil && displayText != block.plainText
+        let primaryTrack: HighlightTrack = showsTranslation ? .translation : .original
         let primaryViewLanguage = primaryTrack == .translation ? targetLanguage.rawValue : articleDetectedLanguage
-        let effectiveSpans: [RichSpan] = languageMode != .fullTranslation ? (block.richSpans ?? []) : []
+        let effectiveSpans: [RichSpan] = primaryTrack == .original ? (block.richSpans ?? []) : []
 
         switch block.blockType {
         case "heading":

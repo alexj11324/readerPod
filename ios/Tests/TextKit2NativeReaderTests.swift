@@ -32,26 +32,24 @@ final class TextKit2NativeReaderTests: XCTestCase {
         let block = ContentBlock(locatorID: "caption-runtime-different-translation", position: 0,
                                  blockType: "paragraph", plainText: original)
         let newerTranslation = ArticleTranslationHelper.translatedText(for: block, targetLanguage: .zhHans)
+        XCTAssertNotEqual(newerTranslation, original)
         XCTAssertNotEqual(spokenTranslation, newerTranslation)
         let progress = SpokenTextProgress(text: spokenTranslation)
         let tick = AudioPlaybackTickState()
         tick.spokenTrack = .translation
         tick.spokenText = spokenTranslation
 
-        func renderTracks() throws -> (original: NSAttributedString, reader: NSAttributedString, player: NSAttributedString) {
-            let reader = ReaderContentBlockView(
-                block: block, languageMode: .bilingual, targetLanguage: .zhHans, appearance: ReaderAppearanceSettings(),
-                annotation: nil, isAudioPlayingBlock: true, isPlayingAudio: true, audioTickState: tick,
+        func reader(mode: ReaderLanguageMode, active: Bool) -> ReaderContentBlockView {
+            ReaderContentBlockView(
+                block: block, languageMode: mode, targetLanguage: .zhHans, appearance: ReaderAppearanceSettings(),
+                annotation: nil, isAudioPlayingBlock: active, isPlayingAudio: active, audioTickState: active ? tick : nil,
                 isCenteredAudioPreview: false, followsSpokenLine: true, isCitationFlash: false,
                 onQuickHighlight: { _, _, _ in }, onEditNote: { _, _ in }, onCopyText: {}, onAskFolio: { _ in },
                 onRemoveHighlight: {}, onListenFromHere: {}
             )
-            let caption = StableSpokenText(plainText: newerTranslation, baseColor: .primary, spokenColor: .primary,
-                                            upcomingColor: .secondary, tickState: tick, followsSpokenLine: true)
-            let host = UIHostingController(rootView: VStack {
-                reader
-                caption
-            })
+        }
+        func nativeTextViews<V: View>(for view: V) -> [UITextView] {
+            let host = UIHostingController(rootView: view)
             host.view.frame = CGRect(x: 0, y: 0, width: 353, height: 900)
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
@@ -59,7 +57,14 @@ final class TextKit2NativeReaderTests: XCTestCase {
                 if let text = view as? UITextView { return [text] }
                 return view.subviews.flatMap { texts(in: $0) }
             }
-            let rendered = texts(in: host.view)
+            return texts(in: host.view)
+        }
+        func renderTracks() throws -> (original: NSAttributedString, reader: NSAttributedString, player: NSAttributedString) {
+            let rendered = nativeTextViews(for: VStack {
+                reader(mode: .bilingual, active: true)
+                StableSpokenText(plainText: newerTranslation, baseColor: .primary, spokenColor: .primary,
+                                 upcomingColor: .secondary, tickState: tick, followsSpokenLine: true)
+            })
             let readerOriginal = try XCTUnwrap(rendered.first { $0.text == original })
             let readerTranslation = try XCTUnwrap(rendered.first { $0.isSelectable && $0.text == spokenTranslation })
             let playerCaption = try XCTUnwrap(rendered.first { !$0.isSelectable && $0.text == spokenTranslation })
@@ -85,6 +90,16 @@ final class TextKit2NativeReaderTests: XCTestCase {
             let unspokenEnd = after.attribute(.foregroundColor, at: after.length - 1, effectiveRange: nil) as? UIColor
             XCTAssertEqual(notYetSpoken, try XCTUnwrap(unspokenEnd))
         }
+
+        tick.spokenTrack = .original
+        tick.spokenText = original
+        tick.updateSpokenRange(from: SpokenTextProgress(text: original), position: 5, duration: 18)
+        let fallback = try XCTUnwrap(nativeTextViews(for: reader(mode: .fullTranslation, active: true)).first)
+        XCTAssertEqual(fallback.text, original, "Translation arriving after fallback playback must not replace the audible passage")
+        let fallbackSpoken = fallback.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        let fallbackUpcoming = fallback.attributedText.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
+        XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
+        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation, active: false)).first?.text, newerTranslation)
     }
 
     func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
