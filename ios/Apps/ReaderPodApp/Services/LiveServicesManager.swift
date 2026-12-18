@@ -1004,10 +1004,11 @@ public enum LiveServicesManager {
         )
     }
 
-    static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
+    static func cachedSubscriptionAccess(for lease: ProductReadLease) -> SubscriptionVerification? {
         guard hasSubscriptionIdentity(lease), let info = Purchases.shared.cachedCustomerInfo,
-              hasSubscriptionIdentity(lease) else { return nil }
-        return subscriptionVerification(from: info, allowingFree: false)
+              hasSubscriptionIdentity(lease), let result = subscriptionVerification(from: info, allowingFree: true),
+              result.tier.isPaid || result.hasComplimentaryPro() else { return nil }
+        return result
     }
 
     static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
@@ -1868,21 +1869,21 @@ public enum LiveServicesManager {
 
     static func observeSubscriptionTierUpdates(
         for lease: ProductReadLease,
-        onPaid: @escaping @MainActor (SubscriptionVerification) -> Void,
-        onPaidEntitlementDisappeared: @escaping @MainActor () async -> Void
+        onAccess: @escaping @MainActor (SubscriptionVerification) -> Void,
+        onAccessDisappeared: @escaping @MainActor () async -> Void
     ) async {
         guard hasSubscriptionIdentity(lease) else { return }
-        var hadPaid = cachedPaidSubscription(for: lease) != nil
+        var hadAccess = cachedSubscriptionAccess(for: lease) != nil
         for await _ in Purchases.shared.customerInfoStream {
             guard hasSubscriptionIdentity(lease) else { return }
             // Ignore replayed events; the SDK cache is keyed to the current RC identity.
-            if let current = cachedPaidSubscription(for: lease) {
-                hadPaid = true
-                onPaid(current)
-            } else if hadPaid {
-                // Recheck only the paid-to-absent edge. Cached absence never confirms Free.
-                hadPaid = false
-                await onPaidEntitlementDisappeared()
+            if let current = cachedSubscriptionAccess(for: lease) {
+                hadAccess = true
+                onAccess(current)
+            } else if hadAccess {
+                // Recheck only a positive-to-absent edge (including revocation of a gift). Cached absence never confirms Free.
+                hadAccess = false
+                await onAccessDisappeared()
             }
         }
     }

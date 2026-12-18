@@ -80,6 +80,8 @@ export async function authoritativeGrantedAccess(
   env: GrantedTrialEnv, owner: string | undefined, request?: Requester,
 ): Promise<RevenueCatAccess | null> {
   const readKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-  return productionGrantContext(env) && readKey && owner
-    ? readRevenueCatAccess(owner, readKey, "production", request) : null;
+  if (!productionGrantContext(env) || !readKey || !owner) return null;
+  const access = await readRevenueCatAccess(owner, readKey, "production", request);
+  // The signed-in SDK first identifies the Clerk subject. A record not synced yet is not verified Free.
+  return access?.customerExists ? access : null;
 }

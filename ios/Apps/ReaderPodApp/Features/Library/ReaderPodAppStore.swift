@@ -121,7 +121,7 @@ public final class ReaderPodAppStore {
     /// A purchase callback may refresh the display, but the callback tier alone is not account proof.
     public func applyPaidSubscriptionTier(_ tier: SubscriptionTier) {
         guard let account = subscriptionAccount,
-              let verified = LiveServicesManager.cachedPaidSubscription(for: account),
+              let verified = LiveServicesManager.cachedSubscriptionAccess(for: account),
               verified.tier == tier else { return }
         applySubscriptionCheck(.verified(verified), for: account)
     }
@@ -144,7 +144,7 @@ public final class ReaderPodAppStore {
         await LiveServicesManager.syncRevenueCatIdentity(userID: account.subject)
         let result = await LiveServicesManager.checkSubscriptionStatus(for: account)
         guard checkID == subscriptionCheckID else { return }
-        if result == .unavailable, let cached = LiveServicesManager.cachedPaidSubscription(for: account) {
+        if result == .unavailable, let cached = LiveServicesManager.cachedSubscriptionAccess(for: account) {
             // A previously confirmed, still-valid paid tier may remain visible during an outage.
             applySubscriptionCheck(.verified(cached), for: account)
         }

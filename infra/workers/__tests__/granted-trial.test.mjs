@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { claimComplimentaryPro, READERPOD_PRO_GRANT_ENTITLEMENT_ID } from "../revenuecat-granted-trial.ts";
+import { authoritativeGrantedAccess, claimComplimentaryPro, READERPOD_PRO_GRANT_ENTITLEMENT_ID } from "../revenuecat-granted-trial.ts";
 import { readRevenueCatAccess } from "../revenuecat-membership.ts";
 import { UserQuotaLedgerDO } from "../user-quota-do.ts";
 import worker from "../index.ts";
@@ -58,6 +58,9 @@ test("paid and promotional history are independent of ordering, and never import
   async function read(items) {
     return readRevenueCatAccess("owner-fixture","fixture-reader","production",async() => Response.json({items}));
   }
+  assert.equal(await authoritativeGrantedAccess(env,"new-identified-user", async () =>
+    Response.json({type:"resource_missing",message:"Could not find customer ID associated with this project"},{status:404})
+  ),null);
   for (const rows of [[orig,paid],[paid,orig]]) {
     const access = await read(rows);
     assert.equal(access.source, "store"); assert.equal(access.paidTier,"pro");
