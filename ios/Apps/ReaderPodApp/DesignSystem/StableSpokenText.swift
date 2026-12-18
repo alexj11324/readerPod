@@ -23,8 +23,17 @@ public final class AudioPlaybackTickState {
 
     public init() {}
 
+    func spokenText(on track: HighlightTrack) -> String? {
+        spokenTrack == track ? spokenText : nil
+    }
+
     func matches(text: String, track: HighlightTrack) -> Bool {
-        spokenTrack == track && spokenText == text
+        spokenText(on: track) == text
+    }
+
+    func updateSpokenRange(from progress: SpokenTextProgress, position: TimeInterval, duration: TimeInterval) {
+        let range = progress.range(elapsed: position, duration: duration)
+        if activeSpokenRange != range { activeSpokenRange = range }
     }
 }
 

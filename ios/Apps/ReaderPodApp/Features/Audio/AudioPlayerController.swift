@@ -935,7 +935,7 @@ public final class AudioPlayerController: NSObject {
             let offsetInBlock = min(max(targetTime - blockStart, 0), max(streamingPlayer.decodedDuration - 0.05, 0))
             let wasPlaying = isPlaying
             let seekBlockIdx = currentBlockIndex
-            activeSpokenRange = spokenProgress.range(elapsed: offsetInBlock, duration: streamingPlayer.decodedDuration)
+            tickState.updateSpokenRange(from: spokenProgress, position: offsetInBlock, duration: streamingPlayer.decodedDuration)
             streamingPlayer.playData(
                 buffered,
                 rate: playbackRate,
@@ -1855,10 +1855,7 @@ public final class AudioPlayerController: NSObject {
                 let effectiveDuration = self.streamingPlayer.isStreaming || decodedDuration == 0
                     ? max(estimatedDur, decodedDuration, 0.5)
                     : max(decodedDuration, 0.5)
-                if let next = self.spokenProgress.range(elapsed: currentPos, duration: effectiveDuration),
-                   next.length > (self.activeSpokenRange?.length ?? 0) {
-                    self.activeSpokenRange = next
-                }
+                self.tickState.updateSpokenRange(from: self.spokenProgress, position: currentPos, duration: effectiveDuration)
                 let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
                 self.elapsedSeconds = min(self.totalSeconds, blockStart + currentPos)
             }
