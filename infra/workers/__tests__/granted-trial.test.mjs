@@ -107,6 +107,54 @@ test("two accounts have independent fixed seven-day windows; expired history sta
   assert.equal(secondWindow.expiresAtMs,before-DAY);assert.equal(secondWindow.delivered,false);
 });
 
+test("a four-day ambiguous-delivery retry preserves day seven; a store renewal does not confirm a grant", async t => {
+  const {ledger}=sqliteLedger(t,env);
+  const doCall=async (path,body={})=>ledger.fetch(new Request("https://internal.invalid/"+path,{
+    method:"POST",body:JSON.stringify(body),headers:{"Content-Type":"application/json"},
+  }));
+  const window=async ()=>(await doCall("grant/window")).json();
+  const original=await window();
+  const dayZero=original.expiresAtMs-7*DAY, dayFour=dayZero+4*DAY;
+  const bodies=[];
+  let deliveryMarks=0;
+  const params={env,owner:"delayed-customer",access:free,verifyProductionInstall:async()=>true,
+    claimWindow:window,markDelivered:async()=>{deliveryMarks++;await doCall("grant/ack");},
+    request:async(_url,init)=>{
+      bodies.push(JSON.parse(init.body));
+      if (bodies.length===1) throw Error("simulated lost provider response");
+      return new Response(null,{status:201});
+    }};
+  assert.equal(await claimComplimentaryPro({...params,nowMs:dayZero}),"unavailable");
+  assert.equal(deliveryMarks,0);
+  assert.equal(await claimComplimentaryPro({...params,nowMs:dayFour}),"accepted");
+  assert.deepEqual(bodies.map(b=>b.expires_at),[original.expiresAtMs,original.expiresAtMs]);
+  assert.equal(bodies[1].expires_at-dayFour,3*DAY); // never 7 new days from the retry
+  assert.equal(deliveryMarks,1);
+
+  // Only after the delivery ACK, the provider independently reports an actual paid store renewal.
+  // That account may use its purchased Pro, but neither our original deadline nor paid renewal is gift evidence.
+  const read=items=>readRevenueCatAccess("delayed-customer","fixture-reader","production",
+    async()=>Response.json({items}));
+  const actualPaid=await read([row("app_store","pro",dayFour+30*DAY)]);
+  const snapshot=async providerAccess=>(await doCall("status",{
+    providerAccess,paidTier:providerAccess.paidTier,isAuthenticated:true,nowMs:dayFour,
+  })).json();
+  const paying=await snapshot(actualPaid);
+  assert.equal(actualPaid.source,"store");assert.equal(actualPaid.priorProGrant,false);
+  assert.equal(paying.effectiveTier,"pro");assert.equal(paying.trialActive,false);
+  assert.equal(paying.trialExpiresAtMs,null);
+  assert.equal(Date.parse(actualPaid.membership.expires_at),dayFour+30*DAY);
+  assert.equal(await claimComplimentaryPro({...params,access:actualPaid,nowMs:dayFour}),"unchanged");
+  assert.equal(deliveryMarks,1);
+  const actualGrant=await read([row("promotional","pro",original.expiresAtMs)]);
+  const gifted=await snapshot(actualGrant);
+  assert.equal(actualGrant.source,"complimentary");assert.equal(actualGrant.paidTier,"free");
+  assert.equal(gifted.trialActive,true);assert.equal(gifted.trialDaysRemaining,3);
+  assert.equal(gifted.trialExpiresAtMs,original.expiresAtMs);
+  assert.equal(await claimComplimentaryPro({...params,nowMs:dayZero+8*DAY}),"unchanged");
+  assert.equal(bodies.length,2);
+});
+
 test("real gateway + per-owner SQLite: preserve legacy remaining day, money-free grant, revoke, rollback", async t => {
   const uid="trial-fixture";
   const doEnv={...env};
