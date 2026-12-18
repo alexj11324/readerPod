@@ -81,6 +81,8 @@ test("handlePloySiteProxy falls back to built-in home page when Ploy upstream re
   assert.equal(res.status, 200);
   const body = await res.text();
   assert.match(body, /ReaderPod/);
+  assert.match(body, /<title>[^<]*reading library/i);
+  assert.match(body, /\bDiscover\b.*\bFeeds\b.*\bQueue\b.*\bSearch\b/s);
 });
 
 test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclosures directly for GET and HEAD even when origin is healthy", async () => {

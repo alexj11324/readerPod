@@ -60,6 +60,7 @@ test("all public legal & support routes contain zero legacy Co-Reader or retired
     const { html } = await fetchRouteHtml(route);
     assert.doesNotMatch(html, /co[-\s]?reader/i, `${route} must not contain legacy Co-Reader naming`);
     assert.match(html, /\bFolio\b/, `${route} must use canonical Folio naming`);
+    assert.doesNotMatch(html, /\bInbox\b/, `${route} must use the public Feeds label`);
     assert.doesNotMatch(html, /\bNotion\b/i, `${route} must not promise retired Notion integration`);
     assert.doesNotMatch(html, /\bKindle\b/i, `${route} must not promise retired Send to Kindle integration`);
     assert.doesNotMatch(
@@ -84,7 +85,7 @@ test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, 
   assert.match(html, /\$83\.99\/year/);
   assert.match(html, /Unlimited standard text-to-speech/i);
   assert.match(html, /\bDiscover\b/);
-  assert.match(html, /\bInbox\b/);
+  assert.match(html, /\bFeeds\b/);
   assert.match(html, /\bFollowing\b/);
   assert.match(html, /bilingual/i);
 
