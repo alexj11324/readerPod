@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, verifiedDjangoMembership,
-  type MembershipSnapshot, type PurchaseEnvironment,
+  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, revenueCatPurchaseEnvironment,
+  revenueCatV2Enabled, verifiedRevenueCatMembership, type MembershipSnapshot,
 } from "./revenuecat-membership";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
@@ -169,6 +169,7 @@ import {
   enforceEdgeUserQuota,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
+  quotaMembershipUnavailable,
   resolveQuotaStub,
   UserQuotaLedgerDO,
   utf8ByteLength,
@@ -212,10 +213,6 @@ export interface Env
     | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
-  REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
-  REVENUECAT_DJANGO_MEMBERSHIP_ENABLED?: "true" | "false";
-  // Omitted in production; isolated server-owned harnesses may select sandbox.
-  REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
   RELEASE_VERIFY_HOST?: string;
   RELEASE_VERIFY_SECRET?: string;
   RELEASE_VERIFY_PUBLIC_KEY?: string;
@@ -4721,6 +4718,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
       if (!stub) {
+        if (revenueCatV2Enabled(env)) return quotaMembershipUnavailable(env);
         return Response.json(
           {
             effective_tier: productSubject ? "trial" : "free",
@@ -4739,6 +4737,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         stub,
         userId: productSubject,
       });
+      if (paidTier === null) return quotaMembershipUnavailable(env);
       const statusResp = await stub.fetch("https://quota-do.internal/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -5393,13 +5392,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // Only billing-sensitive Django routes need a fresh membership verdict.
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-    if (env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED === "true" &&
+    if (revenueCatV2Enabled(env) &&
         productSubject && needsDjangoMembership(request.method, endpointPath)) {
       const workerSecret = getConfiguredWorkerSecret(env);
-      const membership = workerSecret && revenueCatReadKey ? await verifiedDjangoMembership(
+      const membership = workerSecret && revenueCatReadKey ? await verifiedRevenueCatMembership(
         productSubject,
         revenueCatReadKey,
-        env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production",
+        revenueCatPurchaseEnvironment(env),
       ) : null;
       if (!membership) {
         return Response.json({
