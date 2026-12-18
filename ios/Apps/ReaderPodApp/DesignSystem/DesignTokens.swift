@@ -126,6 +126,10 @@ public enum DesignTokens {
         public static let textSecondary = Color.secondary
         /// Semantic accent.
         public static let accent = Color.accentColor
+        /// Opaque blues for small links on light and dark system backgrounds.
+        public static func readableLink(for colorScheme: ColorScheme) -> Color {
+            colorScheme == .dark ? toastAction : Color(red: 0, green: 0.32, blue: 0.68)
+        }
         /// Destructive action tint.
         public static let destructive = Color.red
         /// Warning / attention / expired session tint.
