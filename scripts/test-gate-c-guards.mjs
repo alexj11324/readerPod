@@ -110,7 +110,7 @@ const VALID_ENTITLEMENTS = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 
 const VALID_DEBUG_XCCONFIG = `READERPOD_ENVIRONMENT = debug
-API_BASE_URL = https:/$()/readerpod-edge-gateway.orvilo-preview.workers.dev/v1
+API_BASE_URL =
 CLERK_PUBLISHABLE_KEY = pk_test_synthetic_debug_only
 DEBUG_INFORMATION_FORMAT = dwarf
 `;

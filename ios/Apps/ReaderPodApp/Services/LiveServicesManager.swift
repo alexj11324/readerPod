@@ -238,18 +238,42 @@ public enum LiveServicesManager {
         return Clerk.shared.user?.primaryEmailAddress?.emailAddress
     }
 
-    public nonisolated static var apiBaseURL: URL {
-        if let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String,
-           !raw.isEmpty,
-           let url = URL(string: raw)
-        {
-            return url
+    // The base is resolved once per build. No URLSession handler exists for the unavailable
+    // scheme and ReaderPodProductRequest accepts only HTTPS, so even legacy nonoptional URL
+    // callers cannot make a network request or sign a product read when configuration is absent.
+    public nonisolated static let apiBaseURL: URL = {
+        #if DEBUG
+        let isDebug = true
+        #else
+        let isDebug = false
+        #endif
+        let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String
+        return productAPIEndpoint(raw, isDebug: isDebug)
+    }()
+
+    nonisolated static func productAPIEndpoint(_ raw: String?, isDebug: Bool) -> URL {
+        if let configured = configuredEndpoint(raw, isDebug: isDebug) { return configured }
+        Logger(subsystem: "app.readerpod.ios", category: "Configuration")
+            .error("Product networking is disabled: configure a valid API_BASE_URL for this build.")
+        return URL(string: "readerpod-unconfigured:/v1") ?? URL(fileURLWithPath: "/dev/null")
+    }
+
+    private nonisolated static func configuredEndpoint(_ raw: String?, isDebug: Bool) -> URL? {
+        guard let raw, !raw.contains("$("),
+              let url = URL(string: raw, encodingInvalidCharacters: false),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil
+        else { return nil }
+        // #649: these are two verified origins of the same production Worker, not a
+        // classification based on whether a hostname happens to contain "preview".
+        if isDebug {
+            let canonicalHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if ["getreaderpod.app", "readerpod-edge-gateway.orvilo-preview.workers.dev"].contains(canonicalHost) {
+                return nil
+            }
         }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "readerpod-edge-gateway.orvilo-preview.workers.dev"
-        components.path = "/v1"
-        return components.url ?? URL(fileURLWithPath: "/")
+        return url
     }
 
     struct ProductReadLease: Equatable, Sendable {
@@ -408,13 +432,12 @@ public enum LiveServicesManager {
             return .mac
             #endif
         }()
-        let environment: String = {
-            #if DEBUG
-            return "debug"
-            #else
-            return apiBaseURL.host?.contains("preview") == true ? "staging" : "release"
-            #endif
-        }()
+        let environment: String = switch Bundle.main.object(forInfoDictionaryKey: "READERPOD_ENVIRONMENT") as? String {
+        case "production": "release"
+        case "staging": "staging"
+        case "debug": "debug"
+        default: "unknown"
+        }
         return ReliabilityTelemetryContext(
             appVersion: appVersion,
             appBuild: appBuild,
