@@ -3,6 +3,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 
 from apps.accounts.models import UserProfile
+from apps.audio.models import Highlight
 from apps.library.api import _serialize_article
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import article_content_repo, content_store
@@ -21,10 +22,20 @@ def test_correction_publishes_only_one_new_public_edition(settings, monkeypatch,
     )
     owner = UserProfile.objects.create(clerk_user_id="correction-test-owner")
     saved = LibraryItem.objects.create(user=owner, article=article, note="Keep my note", progress_ratio=0.4)
-    article_content_repo.write_article_content(article, markdown_body="Original body.")
+    original = article_content_repo.write_article_content(article, markdown_body="Retain this paragraph.\n\nOriginal body.")
+    retained_locator = original["blocks"][0]["locator_id"]
+    saved.progress_locator_id = retained_locator
+    saved.save(update_fields=["progress_locator_id"])
+    highlight = Highlight.objects.create(
+        user=owner, article=article, library_item=saved,
+        start_locator_id=retained_locator, end_locator_id=retained_locator,
+    )
     previous_key = article.r2_markdown_key
     correction = tmp_path / "reviewed.md"
-    correction.write_text("Corrected body.", encoding="utf-8")
+    correction.write_text("Changes only, deleting the anchor.", encoding="utf-8")
+    with pytest.raises(CommandError, match="reading or annotation anchor"):
+        call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
+    correction.write_text("Corrected body.\n\nRetain this paragraph.", encoding="utf-8")
     call_command("publish_article_correction", str(article.id), "1", str(correction))
     article.refresh_from_db()
     assert article.content_version == 1
@@ -45,8 +56,13 @@ def test_correction_publishes_only_one_new_public_edition(settings, monkeypatch,
     assert _serialize_article(article).content_version == 2
     saved.refresh_from_db()
     assert saved.note == "Keep my note" and saved.progress_ratio == 0.4
-    assert content_store.get_text(previous_key).strip() == "Original body."
-    assert content_store.get_text(article.r2_markdown_key).strip() == "Corrected body."
+    assert saved.progress_locator_id == retained_locator
+    highlight.refresh_from_db()
+    assert highlight.start_locator_id == retained_locator
+    assert content_store.get_text(previous_key).strip() == "Retain this paragraph.\n\nOriginal body."
+    assert content_store.get_text(article.r2_markdown_key).strip() == "Corrected body.\n\nRetain this paragraph."
+    installed = article_content_repo.read_article_content(article, prefer_markdown=True)
+    assert installed["blocks"][1]["locator_id"] == retained_locator
     with pytest.raises(CommandError, match="no longer current"):
         call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
     call_command("publish_article_correction", str(article.id), "2", str(correction), "--apply")

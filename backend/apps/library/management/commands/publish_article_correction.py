@@ -1,15 +1,56 @@
 """Publish one reviewed correction without recrawling or renumbering other content."""
 
+from collections import Counter
 from pathlib import Path
 from uuid import UUID
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
+from django.db.models import Q
 
+from apps.audio.models import Highlight
 from apps.extraction.markdown_content import parse_markdown_to_canonical_document
 from apps.library.import_processing import has_readable_text_blocks
-from apps.library.models import CanonicalArticle
+from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import article_content_repo
+
+
+def preserve_anchors(article, previous, reviewed):
+    # Pin unchanged, unambiguous content to its installed locator, not to its old position.
+    def identity(block):
+        return block["block_type"], block["plain_text"], block.get("media_ref")
+
+    before = previous["blocks"]
+    after = reviewed["blocks"]
+    old_by_identity = {identity(block): block["locator_id"] for block in before}
+    old_counts = Counter(map(identity, before))
+    new_counts = Counter(map(identity, after))
+    old_at_locator = {block["locator_id"]: identity(block) for block in before}
+    retained = set()
+    for block, item in zip(after, reviewed["sidecar"]["blocks"], strict=True):
+        key = identity(block)
+        locator = block["locator_id"]
+        if old_at_locator.get(locator) == key:
+            retained.add(locator)
+        elif old_counts.get(key) == new_counts.get(key) == 1:
+            item["locator_id"] = old_by_identity[key]
+            retained.add(item["locator_id"])
+
+    aliases = {
+        old: target for old, target in (previous.get("locator_aliases") or {}).items()
+        if target in retained
+    }
+    reviewed["sidecar"]["locator_aliases"] = aliases
+    removed = set(old_at_locator) - retained
+    removed.update(set(previous.get("locator_aliases") or {}) - set(aliases))
+    if removed and (
+        LibraryItem.objects.filter(article=article, progress_locator_id__in=removed).exists()
+        or Highlight.objects.filter(article=article, deleted_at__isnull=True).filter(
+            Q(start_locator_id__in=removed) | Q(end_locator_id__in=removed)
+        ).exists()
+    ):
+        raise CommandError("Correction would change an existing reading or annotation anchor.")
 
 
 class Command(BaseCommand):
@@ -29,6 +70,8 @@ class Command(BaseCommand):
         document = parse_markdown_to_canonical_document(reviewed)
         if not has_readable_text_blocks(document["blocks"]):
             raise CommandError("The reviewed correction must contain readable content.")
+        if not settings.CONTENT_WRITE_MARKDOWN:
+            raise CommandError("Corrections require versioned Markdown storage and readback.")
         if apply and connection.vendor == "postgresql" and not article_content_repo.store.is_r2_enabled:
             raise CommandError("A PostgreSQL correction must write to the configured R2 store.")
 
@@ -46,13 +89,17 @@ class Command(BaseCommand):
             if article.content_sha256 == document["content_sha256"]:
                 self.stdout.write("No change: the reviewed body is already current.")
                 return
+            previous = article_content_repo.read_article_content(article, prefer_markdown=True)
+            if previous is None:
+                raise CommandError("No previous readable edition to correct.")
+            preserve_anchors(article, previous, document)
             if not apply:
                 self.stdout.write(f"Dry run: article {article.id} v{expected_version} → v{expected_version + 1}")
                 return
 
             article.content_version += 1
             article_content_repo.write_article_content(
-                article, markdown_body=document["markdown_body"], save_article=False
+                article, markdown_body=document["markdown_body"], sidecar=document["sidecar"], save_article=False
             )
             article.save(update_fields=[
                 "content_version", "r2_content_key", "content_json", "content_format",
