@@ -98,6 +98,8 @@ final class TextKit2NativeReaderTests: XCTestCase {
         tick.updateSpokenRange(from: progress, position: 4, duration: 6)
         let estimated = try renderTracks()
         let estimatedLength = try XCTUnwrap(tick.activeSpokenRange?.length)
+        tick.updateSpokenRange(from: progress, position: 5, duration: 18, isEstimate: true)
+        XCTAssertEqual(tick.activeSpokenRange?.length, estimatedLength, "An incoming chunk must not rewind the highlighted words")
         tick.updateSpokenRange(from: progress, position: 5, duration: 18)
         let corrected = try renderTracks()
         let correctedLength = try XCTUnwrap(tick.activeSpokenRange?.length)

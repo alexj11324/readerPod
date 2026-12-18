@@ -11,7 +11,7 @@ import UIKit
 struct OnboardingPostCarouselFlow: View {
     let mode: OnboardingAuthMode
     @State private var step: OnboardingFlowStep
-    let onDismissToCarousel: () -> Void
+    let onDismissToCarousel: (() -> Void)?
     let onComplete: () -> Void
     let onExplorePro: () -> Void
     let onImportFile: ((URL) async throws -> FileImportSummary)?
@@ -24,6 +24,7 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.openURL) private var openURL
     @State private var email: String = ""
@@ -46,7 +47,7 @@ struct OnboardingPostCarouselFlow: View {
     init(
         mode: OnboardingAuthMode,
         initialStep: OnboardingFlowStep,
-        onDismissToCarousel: @escaping () -> Void,
+        onDismissToCarousel: (() -> Void)?,
         onComplete: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
         onImportFile: ((URL) async throws -> FileImportSummary)? = nil
@@ -167,13 +168,11 @@ struct OnboardingPostCarouselFlow: View {
 
     private var signInScreen: some View {
         VStack(spacing: 0) {
-            topNavigationBar {
-                onDismissToCarousel()
-            }
+            topNavigationBar(onBack: onDismissToCarousel)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 48)
+                    Spacer(minLength: dynamicTypeSize.isAccessibilitySize ? DesignTokens.Spacing.sm : 48)
 
                     OnboardingAppIconBadge(size: 64, cornerRadius: 15)
                         .accessibilityHidden(true)
@@ -200,59 +199,38 @@ struct OnboardingPostCarouselFlow: View {
                 .padding(.horizontal, DesignTokens.Spacing.xxl)
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
+
+                if dynamicTypeSize.isAccessibilitySize { signInActions }
             }
             .scrollBounceBehavior(.basedOnSize)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: DesignTokens.Spacing.lg) {
-                OnboardingDirectAuthButtons(
-                    onSuccessOAuth: {
-                        step = .pickTopics
-                    },
-                    onSelectEmail: {
-                        step = .email
-                    }
-                )
-
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("By continuing, you agree to the")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        if let url = URL(string: "https://getreaderpod.app/terms") {
-                            openURL(url)
-                        }
-                    } label: {
-                        Text("Terms")
-                            .font(DesignTokens.Typography.caption)
-                            .underline()
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    Text("and")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        if let url = URL(string: "https://getreaderpod.app/privacy") {
-                            openURL(url)
-                        }
-                    } label: {
-                        Text("Privacy Policy")
-                            .font(DesignTokens.Typography.caption)
-                            .underline()
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, DesignTokens.Spacing.xxl)
-            .padding(.top, DesignTokens.Spacing.md)
-            .padding(.bottom, DesignTokens.Spacing.md)
-            .frame(maxWidth: 520)
-            .frame(maxWidth: .infinity)
-            .background(DesignTokens.Colors.systemBackground.ignoresSafeArea(edges: .bottom))
+            if !dynamicTypeSize.isAccessibilitySize { signInActions }
         }
+    }
+
+    private var signInActions: some View {
+        VStack(spacing: DesignTokens.Spacing.lg) {
+            OnboardingDirectAuthButtons(
+                onSuccessOAuth: authenticationSucceeded,
+                onSelectEmail: {
+                    step = .email
+                }
+            )
+
+            Text("By continuing, you agree to the [Terms](https://getreaderpod.app/terms) and [Privacy Policy](https://getreaderpod.app/privacy).")
+                .font(DesignTokens.Typography.footnote)
+                .tint(DesignTokens.Colors.readableLink(for: colorScheme))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.xxl)
+        .padding(.top, DesignTokens.Spacing.md)
+        .padding(.bottom, DesignTokens.Spacing.md)
+        .frame(maxWidth: 520)
+        .frame(maxWidth: .infinity)
+        .background(DesignTokens.Colors.systemBackground.ignoresSafeArea(edges: .bottom))
     }
 
     // MARK: - 03 · Enter Your Email (Branch)
@@ -288,7 +266,7 @@ struct OnboardingPostCarouselFlow: View {
                         TextField(
                             "",
                             text: $email,
-                            prompt: Text("name@example.com").foregroundStyle(.tertiary)
+                            prompt: Text("name@example.com").foregroundStyle(.secondary)
                         )
                         .textContentType(.emailAddress)
                         .keyboardType(.emailAddress)
@@ -461,7 +439,7 @@ struct OnboardingPostCarouselFlow: View {
                         if resendSeconds > 0 {
                             Text("Resend in \(resendSeconds)s")
                                 .font(DesignTokens.Typography.footnote.weight(.medium).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         } else {
                             Button {
                                 submitEmail()
@@ -541,7 +519,7 @@ struct OnboardingPostCarouselFlow: View {
     private var pickTopicsScreen: some View {
         VStack(spacing: 0) {
             topNavigationBar(
-                onBack: { step = .signIn },
+                onBack: onDismissToCarousel == nil ? nil : { step = .signIn },
                 trailingTitle: "Skip",
                 trailingIdentifier: "onboarding.topics.skip",
                 onTrailing: { completeTopicsSelection(skipped: true) }
@@ -661,9 +639,13 @@ struct OnboardingPostCarouselFlow: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    shareSheetPreviewStage
-                        .padding(.top, DesignTokens.Spacing.md)
-                        .accessibilityHidden(true)
+                    // The mock sheet is decorative; at large type the full-size instructions
+                    // are more useful than a miniature whose labels no longer fit.
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        shareSheetPreviewStage
+                            .padding(.top, DesignTokens.Spacing.md)
+                            .accessibilityHidden(true)
+                    }
 
                     VStack(spacing: DesignTokens.Spacing.sm) {
                         Text("Save from Any App")
@@ -791,9 +773,9 @@ struct OnboardingPostCarouselFlow: View {
                 VStack(spacing: 5) {
                     OnboardingAppIconBadge(size: 48, cornerRadius: 12)
                     Text("ReaderPod")
-                        .font(.caption2.weight(.semibold))
+                        .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 VStack(spacing: 5) {
@@ -816,9 +798,9 @@ struct OnboardingPostCarouselFlow: View {
                                 )
                         )
                     Text("More")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -1039,34 +1021,36 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - Top Navigation Bar
 
     private func topNavigationBar(
-        onBack: @escaping () -> Void,
+        onBack: (() -> Void)?,
         trailingTitle: String? = nil,
         trailingIdentifier: String? = nil,
         onTrailing: (() -> Void)? = nil
     ) -> some View {
         HStack {
-            Button(action: onBack) {
-                Image(systemName: "chevron.left")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(secondarySurface, in: Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                DesignTokens.Colors.hairlineBorder(
-                                    for: colorScheme,
-                                    contrast: colorSchemeContrast
-                                ),
-                                lineWidth: DesignTokens.Border.hairline
-                            )
-                    )
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back")
-            .accessibilityIdentifier("onboarding.nav.back")
+            if let onBack {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(secondarySurface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    DesignTokens.Colors.hairlineBorder(
+                                        for: colorScheme,
+                                        contrast: colorSchemeContrast
+                                    ),
+                                    lineWidth: DesignTokens.Border.hairline
+                                )
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
+                .accessibilityIdentifier("onboarding.nav.back")
 
+            }
             Spacer()
 
             if let trailingTitle, let onTrailing {
@@ -1089,6 +1073,10 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     // MARK: - Actions (Real Clerk Auth, Real Discover Topic Sync, Real UNUserNotificationCenter)
+
+    private func authenticationSucceeded() {
+        if mode == .logIn { onComplete() } else { step = .pickTopics }
+    }
 
     private func submitEmail() {
         guard !isLoading else { return }
@@ -1127,11 +1115,7 @@ struct OnboardingPostCarouselFlow: View {
             step = .verifying
             do {
                 try await LiveServicesManager.verifyEmailCode(code, flow: flow)
-                if mode == .logIn {
-                    onComplete()
-                } else {
-                    step = .pickTopics
-                }
+                authenticationSucceeded()
             } catch {
                 otpCode = ""
                 let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")

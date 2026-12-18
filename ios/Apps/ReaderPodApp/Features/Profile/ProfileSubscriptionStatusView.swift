@@ -16,6 +16,7 @@ struct SubscriptionStatusView: View {
     var onRequestProPaywall: (() -> Void)? = nil
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isLoadingStatus = false
@@ -70,7 +71,7 @@ struct SubscriptionStatusView: View {
             }
             return "Complimentary Pro trial · \(daysLabel). Stops automatically with no charge."
         }
-        if store.subscriptionVerification?.tier == .free {
+        if store.isConfirmedFree {
             return "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
         }
         return store.isSubscriptionStatusUnavailable
@@ -84,10 +85,6 @@ struct SubscriptionStatusView: View {
 
     private var cardPrimaryText: Color {
         isDarkCard ? .white : DesignTokens.Colors.textPrimary
-    }
-
-    private var cardSecondaryText: Color {
-        isDarkCard ? .white.opacity(0.72) : DesignTokens.Colors.textSecondary
     }
 
     private var planCardBackground: some View {
@@ -145,7 +142,7 @@ struct SubscriptionStatusView: View {
                     Button {
                         if let url = URL(string: "https://apps.apple.com/account/subscriptions") { openURL(url) }
                     } label: {
-                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription", subtitle: "App Store", trailingSystemImage: "arrow.up.right")
+                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription in App Store", trailingSystemImage: "arrow.up.right")
                     }
                 }
                 Button { restorePurchases() } label: {
@@ -172,8 +169,10 @@ struct SubscriptionStatusView: View {
                     .disabled(isRedeemingOfferCode || isRestoring)
                     .accessibilityIdentifier("subscription_redeem_offer_code_button")
                 }
-            } footer: {
                 Text("Subscriptions are billed and managed through your Apple Account in App Store settings.")
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(cardPrimaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .listStyle(.insetGrouped)
@@ -212,7 +211,7 @@ struct SubscriptionStatusView: View {
                             )
                             canRetryRestore = false
                             alertTitle = "Offer Code Redeemed"
-                            alertMessage = "Your ReaderPod \(resolvedTier.displayName) subscription is now active."
+                            alertMessage = "Your ReaderPod \(resolvedTier.displayName) access is available on this account."
                             isPresentingAlert = true
                         }
                     }
@@ -245,57 +244,59 @@ struct SubscriptionStatusView: View {
 
     private var planSummaryCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                Image("BrandAppIcon")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
-                            .strokeBorder(
-                                isDarkCard
-                                    ? Color.white.opacity(0.18)
-                                    : DesignTokens.Colors.hairlineBorder(for: colorScheme),
-                                lineWidth: DesignTokens.Border.hairline
-                            )
-                    )
-                    .accessibilityHidden(true)
+            let headerLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.sm))
+                : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.sm))
+            headerLayout {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    Image("BrandAppIcon")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+                                .strokeBorder(
+                                    isDarkCard
+                                        ? Color.white.opacity(0.18)
+                                        : DesignTokens.Colors.hairlineBorder(for: colorScheme),
+                                    lineWidth: DesignTokens.Border.hairline
+                                )
+                        )
+                        .accessibilityHidden(true)
 
-                HStack(spacing: DesignTokens.Spacing.sm) {
                     Text("ReaderPod")
                         .font(DesignTokens.Typography.sectionHeader)
                         .foregroundStyle(cardPrimaryText)
-
+                }
+                HStack(spacing: DesignTokens.Spacing.sm) {
                     if statusBadgeTitle != nil {
                         LiquidMetalProBadge(label: activeBadgeLabel, isAnimated: !reduceMotion)
                             .id(activeBadgeLabel)
                     }
-                }
-
-                Spacer(minLength: DesignTokens.Spacing.sm)
-
-                if isLoadingStatus {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(isDarkCard ? .white : nil)
-                } else if let statusBadgeTitle {
-                    Text(statusBadgeTitle)
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(DesignTokens.Colors.success)
-                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
-                        .background(
-                            DesignTokens.Colors.success.opacity(isDarkCard ? 0.20 : 0.14),
-                            in: Capsule()
-                        )
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: DesignTokens.Spacing.sm) }
+                    if isLoadingStatus {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(isDarkCard ? .white : nil)
+                    } else if let statusBadgeTitle {
+                        Text(statusBadgeTitle)
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(cardPrimaryText)
+                            .padding(.horizontal, DesignTokens.Spacing.sm)
+                            .padding(.vertical, DesignTokens.Spacing.xs)
+                            .background(
+                                DesignTokens.Colors.success.opacity(isDarkCard ? 0.20 : 0.14),
+                                in: Capsule()
+                            )
+                    }
                 }
             }
 
             if let billingSummaryCopy {
                 Text(billingSummaryCopy)
                     .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(cardSecondaryText)
+                    .foregroundStyle(cardPrimaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -350,7 +351,6 @@ struct SubscriptionStatusView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, DesignTokens.Spacing.xs)
-                .accessibilityLabel("Upgrade to Pro")
             }
         }
         .padding(DesignTokens.Spacing.lg)
@@ -384,8 +384,8 @@ struct SubscriptionStatusView: View {
                 canRetryRestore = false
                 if restoredTier.isPaid {
                     store.applyPaidSubscriptionTier(restoredTier)
-                    alertTitle = "Purchases Restored"
-                    alertMessage = "Your ReaderPod \(restoredTier.displayName) subscription is now active."
+                    alertTitle = "Access Restored"
+                    alertMessage = "Your ReaderPod \(restoredTier.displayName) access is available on this account."
                 } else {
                     alertTitle = "No Active Subscription"
                     alertMessage = "We didn't find an active ReaderPod Plus or Pro subscription for this Apple Account."

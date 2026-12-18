@@ -20,6 +20,7 @@ public struct OnboardingView: View {
     public let onDismiss: (() -> Void)?
 
     private let initialStepOverride: OnboardingFlowStep?
+    private let resolveAccountAfterSignIn: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -31,13 +32,15 @@ public struct OnboardingView: View {
         onContinue: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
         onImportFile: ((URL) async throws -> FileImportSummary)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        resolveAccountAfterSignIn: Bool = false
     ) {
         self.onContinue = onContinue
         self.onExplorePro = onExplorePro
         self.onImportFile = onImportFile
         self.onDismiss = onDismiss
         self.initialStepOverride = nil
+        self.resolveAccountAfterSignIn = resolveAccountAfterSignIn
     }
 
     init(
@@ -52,6 +55,7 @@ public struct OnboardingView: View {
         self.onImportFile = onImportFile
         self.onDismiss = onDismiss
         self.initialStepOverride = initialStep
+        self.resolveAccountAfterSignIn = false
     }
 
     private let welcomePillars: [(icon: String, title: String, subtitle: String)] = [
@@ -78,7 +82,7 @@ public struct OnboardingView: View {
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: OnboardingFlowStep.self) { initialStep in
                     OnboardingPostCarouselFlow(
-                        mode: .getStarted,
+                        mode: resolveAccountAfterSignIn ? .logIn : .getStarted,
                         initialStep: initialStep,
                         onDismissToCarousel: {
                             navPath.removeAll()

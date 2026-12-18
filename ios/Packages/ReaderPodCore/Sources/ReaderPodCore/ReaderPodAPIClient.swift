@@ -245,6 +245,7 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         guard request.value(forHTTPHeaderField: "Authorization") != nil else {
             throw ReaderPodAPIError.missingAuthToken
         }
+        request.setValue("account-v1", forHTTPHeaderField: "X-ReaderPod-Onboarding")
         request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false

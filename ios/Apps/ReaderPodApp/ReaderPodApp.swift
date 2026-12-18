@@ -82,7 +82,7 @@ struct ReaderPodApp: App {
         let launchArguments = ProcessInfo.processInfo.arguments
         if launchArguments.contains("--marketing-mode") {
             initialStore.isDebugProOverrideEnabled = true
-            initialStore.hasCompletedOnboarding = true
+            initialStore.markOnboardedForPreview()
             initialStore.isGetStartedDismissed = true
             initialStore.applyPaidSubscriptionTier(.pro)
             initialStore.items = ReaderPodAppStore.sampleItems
@@ -222,9 +222,11 @@ struct ReaderPodApp: App {
                     await store.backfillMissingAutoTagsIfNeeded()
                 }
                 LiveServicesManager.reloadFeatureFlags {
-                    store.syncSilentAutoTrial()
                     scheduleCalmGrowthEvaluation(delayMilliseconds: 1_800)
                 }
+            }
+            .task(id: store.onboardingOwner) {
+                await store.resolveOnboarding(for: store.onboardingOwner)
             }
             .task(id: store.subscriptionAccount) {
                 guard let account = store.subscriptionAccount else { return }
@@ -246,6 +248,9 @@ struct ReaderPodApp: App {
                     if transitionedToOnline && isSceneActive {
                         reconnectFlushTask?.cancel()
                         reconnectFlushTask = Task { @MainActor in
+                            if store.onboardingRoute == .offlineCompleted || store.onboardingRoute == .lookupUnavailable {
+                                await store.resolveOnboarding(for: store.onboardingOwner)
+                            }
                             _ = await store.flushPendingImports()
                         }
                     }
@@ -446,9 +451,6 @@ struct ReaderPodApp: App {
                                     store.isPresentingProPaywall = false
                                     activeSheet = nil
                                     store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
-                                    if !store.hasCompletedOnboarding {
-                                        store.completeOnboarding()
-                                    }
                                 },
                                 onDismiss: {
                                     store.isPresentingProPaywall = false
@@ -1069,17 +1071,31 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private var standardRootView: some View {
-        if !store.hasCompletedOnboarding {
+        switch store.onboardingRoute {
+        case .signedOut:
             OnboardingView(
-                onContinue: {
-                    store.completeOnboarding()
-                },
-                onExplorePro: {
-                    store.isPresentingProPaywall = true
-                },
-                onImportFile: { url in try await store.importSelectedFile(at: url) }
+                onContinue: store.completeSignIn, onExplorePro: {}, resolveAccountAfterSignIn: true
             )
-        } else {
+        case .required:
+            let owner = store.onboardingOwner
+            OnboardingPostCarouselFlow(mode: .getStarted, initialStep: .pickTopics,
+                onDismissToCarousel: nil, onComplete: { store.finishAccountOnboarding(for: owner) }, onExplorePro: {},
+                onImportFile: { url in try await store.importSelectedFile(at: url) })
+                .id(owner?.session)
+        case .checking, .saving:
+            ProgressView("Syncing your account…")
+        case .lookupUnavailable, .saveUnavailable:
+            let owner = store.onboardingOwner
+            ContentUnavailableView {
+                Label("Couldn’t sync your account", systemImage: "wifi.exclamationmark")
+            } actions: {
+                Button("Try Again") {
+                    let completing = store.onboardingRoute == .saveUnavailable
+                    Task { await store.resolveOnboarding(for: owner, completing: completing) }
+                }
+                Button("Sign Out") { Task { await store.signOut() } }
+            }
+        case .completed, .offlineCompleted:
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
@@ -1106,7 +1122,7 @@ private struct AdaptiveRootView: View {
     }
 
     private func applyDebugTabScreen(_ screen: String) {
-        store.hasCompletedOnboarding = true
+        store.markOnboardedForPreview()
         store.activeReaderDepth = 0
         store.isPresentingProfileSheet = false
         let isMarketingRegular = store.isDebugProOverrideEnabled && horizontalSizeClass == .regular
@@ -1201,7 +1217,7 @@ private struct AdaptiveRootView: View {
             Color.clear
                 .onAppear {
                     store.isDebugProOverrideEnabled = true
-                    store.hasCompletedOnboarding = true
+                    store.markOnboardedForPreview()
                     store.isGetStartedDismissed = true
                     store.applyPaidSubscriptionTier(.pro)
                     if store.items.count < 4 {

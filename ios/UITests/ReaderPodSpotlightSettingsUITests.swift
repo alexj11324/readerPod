@@ -29,13 +29,6 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
     }
 
     @MainActor
-    private func waitForSwitchValue(_ element: XCUIElement, expected: String, timeout: TimeInterval = 5) -> Bool {
-        let predicate = NSPredicate(format: "value == %@", expected)
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
-    }
-
-    @MainActor
     private func waitForElementToDisappear(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
         let predicate = NSPredicate(format: "exists == false")
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
@@ -43,16 +36,19 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
     }
 
     @MainActor
-    private func toggleSwitch(_ element: XCUIElement, to desiredOn: Bool) {
+    private func setSwitch(
+        _ element: XCUIElement, to desiredOn: Bool, file: StaticString = #filePath, line: UInt = #line
+    ) {
         let expected = desiredOn ? "1" : "0"
-        if (element.value as? String) == expected {
-            return
-        }
+        guard element.value as? String != expected else { return }
+
+        // A switch tap is reversible: a delayed accessibility update is not a reason to tap again.
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        if !waitForSwitchValue(element, expected: expected, timeout: 3) {
-            element.tap()
-            _ = waitForSwitchValue(element, expected: expected, timeout: 4)
-        }
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: element)
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [expectation], timeout: 7), .completed,
+            "Spotlight switch did not reach the requested value (\(expected)) after one tap", file: file, line: line
+        )
     }
 
     @MainActor
@@ -64,16 +60,14 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
         let enabledSwitch = app.switches["settings.spotlight.enabled"].firstMatch
         XCTAssertTrue(enabledSwitch.waitForExistence(timeout: 8), "Spotlight opt-in toggle must appear in General settings")
 
-        // Ensure deterministic fail-closed baseline (OFF) before asserting opt-in progression.
-        toggleSwitch(enabledSwitch, to: false)
-        XCTAssertEqual(enabledSwitch.value as? String, "0", "Spotlight indexing toggle should be OFF by default")
+        // This integration test begins opted out. CoreSpotlightIndexingPolicyTests covers fresh-install defaults.
+        setSwitch(enabledSwitch, to: false)
 
         let includePrivateSwitch = app.switches["settings.spotlight.includePrivate"].firstMatch
         XCTAssertFalse(includePrivateSwitch.exists, "Private newsletters/files toggle must stay hidden while Spotlight is OFF")
 
         // Opt in -> reveals separate private newsletters/files opt-in toggle (default OFF).
-        toggleSwitch(enabledSwitch, to: true)
-        XCTAssertEqual(enabledSwitch.value as? String, "1")
+        setSwitch(enabledSwitch, to: true)
         XCTAssertTrue(
             includePrivateSwitch.waitForExistence(timeout: 5),
             "Private newsletters/files toggle must appear after opting into Spotlight"
@@ -95,8 +89,7 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
         if !enabledSwitch.isHittable {
             app.swipeDown()
         }
-        toggleSwitch(enabledSwitch, to: false)
-        XCTAssertEqual(enabledSwitch.value as? String, "0")
+        setSwitch(enabledSwitch, to: false)
         XCTAssertTrue(
             waitForElementToDisappear(includePrivateSwitch, timeout: 5),
             "Private newsletters/files toggle should disappear after opting out of Spotlight"

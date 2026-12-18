@@ -11,7 +11,6 @@ import UserNotifications
 public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
     public static weak var current: ReaderPodAppStore?
-    private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
     private static let seedVersionKey = "readerpod.seedVersion"
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
@@ -44,17 +43,25 @@ public final class ReaderPodAppStore {
 
     private var isHydratingPersistedState: Bool = true
 
-    private static let reverseTrialStateDefaultsKey = "readerpod.growth.reverseTrialState.v1"
+    private var complimentaryTrial = AccountComplimentaryTrial<LiveServicesManager.ProductReadLease>()
 
     public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
-    public var hasCompletedOnboarding: Bool {
-        didSet {
-            UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
-        }
+    private var accountOnboarding = AccountOnboarding<LiveServicesManager.ProductReadLease>()
+    var onboardingOwner: LiveServicesManager.ProductReadLease? { accountOnboarding.owner }
+    private var previewOnboarding: Bool?
+    var onboardingRoute: AccountOnboarding<LiveServicesManager.ProductReadLease>.Route {
+        #if DEBUG
+        if let previewOnboarding { return previewOnboarding ? .completed : .required }
+        #endif
+        return accountOnboarding.route(for: LiveServicesManager.productReadLease)
     }
+    public var hasCompletedOnboarding: Bool { onboardingRoute == .completed || onboardingRoute == .offlineCompleted }
+    #if DEBUG
+    func markOnboardedForPreview() { previewOnboarding = true }
+    #endif
     private var subscriptionStatus = AccountSubscriptionStatus<LiveServicesManager.ProductReadLease>()
     @ObservationIgnored private var subscriptionCheckID: UInt64 = 0
 
@@ -71,7 +78,13 @@ public final class ReaderPodAppStore {
     }
 
     var isSubscriptionStatusUnavailable: Bool {
-        subscriptionAccount == LiveServicesManager.productReadLease && subscriptionStatus.isUnavailable
+        guard let account = subscriptionAccount, account == LiveServicesManager.productReadLease else { return false }
+        return subscriptionStatus.isUnavailable || (subscriptionVerification?.tier == .free && complimentaryTrial.isUnavailable)
+    }
+
+    var isConfirmedFree: Bool {
+        subscriptionVerification?.tier == .free
+            && complimentaryTrial.confirmsFree(for: LiveServicesManager.productReadLease, at: Date())
     }
 
     var canCheckOutSubscription: Bool {
@@ -86,12 +99,18 @@ public final class ReaderPodAppStore {
     public var paywallPreferredTier: SubscriptionTier = .pro
     public var isProEntitled: Bool { paidSubscriptionTier.isPaid }
     /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
-    public var trialDaysRemaining: Int = 0
+    public var trialDaysRemaining: Int {
+        guard !paidSubscriptionTier.isPaid else { return 0 }
+        return complimentaryTrial.daysRemaining(for: LiveServicesManager.productReadLease, at: Date())
+    }
     /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
-    public var reverseTrialExpiresAt: Date? = nil
+    public var reverseTrialExpiresAt: Date? {
+        guard !paidSubscriptionTier.isPaid else { return nil }
+        return complimentaryTrial.end(for: LiveServicesManager.productReadLease, at: Date())
+    }
     /// Whether the user's silent 7-day complimentary trial is currently active.
     public var isReverseTrialActive: Bool {
-        !paidSubscriptionTier.isPaid && trialDaysRemaining > 0
+        trialDaysRemaining > 0
     }
     /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
     public var hasPlusAccess: Bool {
@@ -130,9 +149,7 @@ public final class ReaderPodAppStore {
     ) {
         guard !Task.isCancelled, LiveServicesManager.productReadLease == account, subscriptionAccount == account
         else { return }
-        let previousTier = paidSubscriptionTier
         subscriptionStatus.apply(result, for: account)
-        if paidSubscriptionTier != previousTier { syncSilentAutoTrial() }
     }
 
     func refreshSubscriptionStatus(for expectedAccount: LiveServicesManager.ProductReadLease? = nil) async {
@@ -140,6 +157,7 @@ public final class ReaderPodAppStore {
               LiveServicesManager.productReadLease == account else { return }
         subscriptionCheckID &+= 1
         let checkID = subscriptionCheckID
+        async let trialRefresh: Void = refreshComplimentaryTrial(for: account, checkID: checkID)
         await LiveServicesManager.syncRevenueCatIdentity(userID: account.subject)
         let result = await LiveServicesManager.checkSubscriptionStatus(for: account)
         guard checkID == subscriptionCheckID else { return }
@@ -148,6 +166,7 @@ public final class ReaderPodAppStore {
             applySubscriptionCheck(.verified(cached), for: account)
         }
         applySubscriptionCheck(result, for: account)
+        await trialRefresh
     }
 
     public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
@@ -392,8 +411,7 @@ public final class ReaderPodAppStore {
             self.apiClient = nil
             self.syncEngine = nil
         }
-        self.hasCompletedOnboarding = overrideOnboardingCompleted
-            ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
+        self.previewOnboarding = overrideOnboardingCompleted
         self.subscriptions = subscriptions.isEmpty ? Self.loadPersistedSubscriptions() : subscriptions
         self.annotations = Self.loadPersistedAnnotations()
         let persistedLanguagePrefs = Self.loadPersistedLanguagePreferences()
@@ -508,7 +526,9 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         let lease = LiveServicesManager.productReadLease
+        accountOnboarding.select(lease)
         subscriptionStatus.switchAccount(to: lease)
+        complimentaryTrial.switchAccount(to: lease)
         reconcilePrivateDocuments(with: lease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -540,65 +560,13 @@ public final class ReaderPodAppStore {
             currentAccountID: currentAccountID,
             isAuthorized: isAuthorizedForSpotlight
         )
-        syncSilentAutoTrial()
     }
 
-    /// Silently activates a one-time 7-day complimentary Pro trial when a user signs in (Gmail / Apple / Email),
-    /// and silently stops it after expiration with zero billing prompts or charges.
-    public func syncSilentAutoTrial(now: Date = Date()) {
-        var state = Self.loadReverseTrialState()
-        let cachedEmail = UserDefaults.standard.string(forKey: "readerpod.account.email")
-        let accountKey = ReverseTrialPolicyEngine.normalizedAccountKey(
-            userID: LiveServicesManager.currentUserID,
-            email: LiveServicesManager.currentUserEmail ?? cachedEmail
-        )
-        let config = LiveServicesManager.reverseTrialRemoteConfig()
-        let isEnabled = LiveServicesManager.isFeatureEnabled(.autoFreeTrialEnabled)
-
-        let evaluation = ReverseTrialPolicyEngine.reconcile(
-            state: &state,
-            accountKey: accountKey,
-            isAuthenticated: isAuthenticated,
-            isPaidSubscriber: isProEntitled,
-            isFeatureEnabled: isEnabled,
-            config: config,
-            now: now
-        )
-
-        switch evaluation {
-        case .active(let daysRemaining, let expiresAt, let newlyActivated):
-            trialDaysRemaining = daysRemaining
-            reverseTrialExpiresAt = expiresAt
-            if newlyActivated {
-                Self.saveReverseTrialState(state)
-                LiveServicesManager.track(
-                    "reverse_trial_activated",
-                    properties: [
-                        "trial_days": config.trialDays,
-                        "expires_at": expiresAt.formatted(.iso8601),
-                        "source": "auto_sign_in"
-                    ]
-                )
-            }
-        case .paidSubscriptionActive, .notSignedIn, .expired, .disabled:
-            trialDaysRemaining = 0
-            reverseTrialExpiresAt = nil
-        }
-    }
-
-    private static func loadReverseTrialState() -> ReverseTrialStoreState {
-        guard let data = UserDefaults.standard.data(forKey: reverseTrialStateDefaultsKey),
-              let decoded = try? JSONDecoder().decode(ReverseTrialStoreState.self, from: data)
-        else {
-            return ReverseTrialStoreState()
-        }
-        return decoded
-    }
-
-    private static func saveReverseTrialState(_ state: ReverseTrialStoreState) {
-        if let encoded = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(encoded, forKey: reverseTrialStateDefaultsKey)
-        }
+    private func refreshComplimentaryTrial(for account: LiveServicesManager.ProductReadLease, checkID: UInt64) async {
+        guard LiveServicesManager.productReadLease == account, !Task.isCancelled else { return }
+        let snapshot = await LiveServicesManager.fetchQuotaStatus()
+        guard LiveServicesManager.productReadLease == account, subscriptionCheckID == checkID, !Task.isCancelled else { return }
+        complimentaryTrial.apply(snapshot, for: account)
     }
 
     public func completeSignIn() {
@@ -612,13 +580,50 @@ public final class ReaderPodAppStore {
         }
     }
 
-    public func completeOnboarding() {
-        hasCompletedOnboarding = true
-        isPresentingOnboardingReplay = false
-        reconcileAuthenticationState()
-        Task { [weak self] in
-            await self?.refreshFromCloud()
+    func resolveOnboarding(for account: LiveServicesManager.ProductReadLease?, completing: Bool = false) async {
+        guard let account, !Task.isCancelled, account == LiveServicesManager.productReadLease,
+              accountOnboarding.begin(for: account, completing: completing) else { return }
+        let receipt = CloudOnboardingCompletion(service: LiveServicesManager.apiBaseURL.absoluteString,
+                                               subject: account.subject, session: account.session)
+        if !completing && isOfflineMode {
+            accountOnboarding.receive(required: nil, for: account, completing: false, offlineReceipt: receipt.matches())
+            return
         }
+        var request = URLRequest(url: LiveServicesManager.apiBaseURL.appendingPathComponent("users/me/onboarding"))
+        request.httpMethod = completing ? "POST" : "GET"
+        request.timeoutInterval = 12
+        var required: Bool?
+        var offline = false
+        do {
+            struct Status: Decodable { let required: Bool }
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .onboarding, expectedLease: account
+            )
+            if (response as? HTTPURLResponse)?.statusCode == 200 {
+                required = try JSONDecoder().decode(Status.self, from: data).required
+            }
+        } catch let error as URLError where error.code == .notConnectedToInternet {
+            offline = true
+        } catch { /* A rejection or an unavailable server is not offline proof. */ }
+        guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+        if required == false {
+            receipt.save()
+        } else if !offline {
+            receipt.revoke()
+        }
+        accountOnboarding.receive(required: required, for: account, completing: completing,
+                                  offlineReceipt: offline && receipt.matches())
+    }
+
+    public func completeOnboarding() {
+        isPresentingOnboardingReplay = false
+        #if DEBUG
+        if previewOnboarding != nil { markOnboardedForPreview(); return }
+        #endif
+    }
+
+    func finishAccountOnboarding(for account: LiveServicesManager.ProductReadLease?) {
+        Task { [weak self] in await self?.resolveOnboarding(for: account, completing: true) }
     }
 
     public func signOut() async {
@@ -626,13 +631,14 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         subscriptionStatus.switchAccount(to: nil)
+        complimentaryTrial.switchAccount(to: nil)
         dismissUndo()
         cancelPendingMutationSyncTasks()
         await LiveServicesManager.signOut()
         isAuthenticated = false
-        trialDaysRemaining = 0
-        reverseTrialExpiresAt = nil
-        hasCompletedOnboarding = false
+        accountOnboarding.select(nil)
+        CloudOnboardingCompletion.clear()
+        previewOnboarding = nil
         spotlightPreferenceMutationVersion &+= 1
         isSpotlightIndexingEnabled = false
         includePrivateSpotlightContent = false
@@ -728,11 +734,11 @@ public final class ReaderPodAppStore {
         userKindleEmail = ""
         isGetStartedDismissed = false
         hasEnabledSaveFromPhone = false
-        hasCompletedOnboarding = false
+        accountOnboarding.select(nil)
+        CloudOnboardingCompletion.clear()
+        previewOnboarding = nil
         subscriptionStatus.switchAccount(to: nil)
-        trialDaysRemaining = 0
-        reverseTrialExpiresAt = nil
-        UserDefaults.standard.removeObject(forKey: Self.reverseTrialStateDefaultsKey)
+        complimentaryTrial.switchAccount(to: nil)
         UserDefaults.standard.removeObject(forKey: Self.forwardingAliasDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.forwardingAliasOwnerDefaultsKey)
         newsletterForwardingAddress = ""
