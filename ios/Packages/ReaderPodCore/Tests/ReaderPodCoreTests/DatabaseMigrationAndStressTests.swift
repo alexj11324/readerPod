@@ -13,6 +13,40 @@ struct DatabaseMigrationAndStressTests {
         return dir.appendingPathComponent("readerpod.sqlite", isDirectory: false)
     }
 
+    @Test("A corrected body and its version commit together; a failed write leaves the old edition")
+    func libraryEditionCommitsAtomically() throws {
+        let database = try ReaderPodDatabase.inMemory()
+        var item = LocalLibraryRecord(
+            id: "saved", articleID: "article", sourceType: "web",
+            canonicalURL: "https://publisher.example/story", title: "Story", note: "Keep this note",
+            progressRatio: 0.6
+        )
+        let block = ContentBlock(locatorID: "paragraph", position: 0, blockType: "paragraph", plainText: "Corrected.")
+        let previous = ContentBlock(locatorID: "old", position: 0, blockType: "paragraph", plainText: "Original.")
+        try database.saveLibraryEdition(item, blocks: [previous], document: .init(articleID: "article", markdownBody: "Original."))
+        item.contentVersion = 2
+        let corrected = LocalArticleDocumentRecord(articleID: "article", contentVersion: 2, markdownBody: "Corrected.")
+        #expect(throws: DatabaseError.self) {
+            try database.saveLibraryEdition(item, blocks: [block, block], document: corrected)
+        }
+        #expect(try database.fetchItem(id: item.id)?.contentVersion == 1)
+        #expect(try database.fetchContentBlocks(articleID: "article").map(\.plainText) == ["Original."])
+        #expect(try database.fetchArticleDocument(articleID: "article")?.contentVersion == 1)
+        try database.saveLibraryEdition(item, blocks: [block], document: corrected)
+        let saved = try #require(try database.fetchItem(id: item.id))
+        #expect(saved.contentVersion == 2 && saved.note == "Keep this note" && saved.progressRatio == 0.6)
+        #expect(try database.fetchContentBlocks(articleID: "article").map(\.plainText) == ["Corrected."])
+        #expect(try database.fetchArticleDocument(articleID: "article")?.contentVersion == 2)
+
+        item.contentVersion = 3
+        item.accessState = "paywall_preview"
+        try database.saveLibraryEdition(item, blocks: [], document: nil)
+        // The same persistence reads used at startup cannot resurrect either old representation.
+        #expect(try database.fetchItem(id: item.id)?.accessState == "paywall_preview")
+        #expect(try database.fetchContentBlocks(articleID: "article").isEmpty)
+        #expect(try database.fetchArticleDocument(articleID: "article") == nil)
+    }
+
     // MARK: - Forward Schema Migration Integrity (v1 -> v2 -> v4)
 
     @Test("Upgrades populated on-disk v1 SQLite fixture cleanly through v2 and v4 with zero data loss")

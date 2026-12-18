@@ -53,6 +53,45 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertLessThan(afterProgress.progressRatio, 0.95)
     }
 
+    func testWebSyncRetryKeepsInstalledEditionAndDoesNotBorrowAnotherArticle() {
+        let first = LocalLibraryRecord(
+            id: "same-item", articleID: "article", canonicalURL: "https://publisher.example/story", title: "Old",
+            note: "Keep this", contentVersion: 1, bodyCompleteness: BodyCompleteness.full.rawValue
+        )
+        let fresh = LocalLibraryRecord(
+            id: "same-item", articleID: "article", canonicalURL: first.canonicalURL, title: "New",
+            note: "Keep this", contentVersion: 2
+        )
+        let cached = ContentBlock(locatorID: "p", position: 0, blockType: "paragraph", plainText: "Installed body.")
+        let old = LibraryItemViewModel(from: first, blocks: [cached], transcriptSegments: [])
+        var update = LibraryItemViewModel(from: fresh, blocks: [], transcriptSegments: [])
+        update.keepPreviousWebBody(old)
+        XCTAssertEqual(update.contentVersion, 1)
+        XCTAssertEqual(update.blocks, [cached])
+        XCTAssertEqual(update.note, "Keep this")
+        XCTAssertEqual(update.title, "New")
+
+        var other = fresh
+        other.articleID = "other-article"
+        var otherUpdate = LibraryItemViewModel(from: other, blocks: [], transcriptSegments: [])
+        otherUpdate.keepPreviousWebBody(old)
+        XCTAssertTrue(otherUpdate.blocks.isEmpty)
+        XCTAssertEqual(otherUpdate.contentVersion, 2)
+
+        var restricted = fresh
+        restricted.accessState = AccessState.paywallPreview.rawValue
+        var restrictedUpdate = LibraryItemViewModel(from: restricted, blocks: [], transcriptSegments: [])
+        restrictedUpdate.keepPreviousWebBody(old)
+        XCTAssertTrue(restrictedUpdate.blocks.isEmpty)
+        XCTAssertEqual(restrictedUpdate.accessState, .paywallPreview)
+
+        var differentItem = fresh
+        differentItem.id = "other-library-item"
+        var replaced = LibraryItemViewModel(from: differentItem, blocks: [], transcriptSegments: [])
+        replaced.keepPreviousWebBody(old)
+        XCTAssertTrue(replaced.blocks.isEmpty)
+    }
+
     func testHonestFeedErrorMessagesNeverSayOfflineOnHTTPFailures() {
         let http403 = RSSFeedFetcherError.categorized(category: .http403, upstreamStatus: 403, retryAfterSeconds: nil, requestID: "req_12345678")
         let msg403 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http403)
