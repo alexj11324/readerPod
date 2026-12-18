@@ -384,6 +384,8 @@ def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
     item = CatalogItem.objects.get(url_hash=saved[0].url_hash)
     assert saved[0].catalog_item_id == item.id
     assert saved[0].canonical_article_id == item.article_id
+    assert item.reading_time_minutes == 14
+    assert item.article.word_count == 0
     assert item.article.access_state == "metadata_only"
     assert item.rights_state == CatalogItem.RightsState.METADATA_ONLY
     assert item.rights_basis == "author_feed_or_archive_metadata_only"

@@ -447,6 +447,7 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout(monkeypatch):
     ).count() == 4
 
     aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
+    assert aeon_item.article.word_count == 0
     assert aeon_item.title == "How Deep Reading Shapes Attention"
     assert "utm_source" not in aeon_item.canonical_url
     assert aeon_item.summary == "A long-form inquiry into attention and contemplative reading."

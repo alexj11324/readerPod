@@ -656,7 +656,7 @@ export function itemPayload(item: DiscoverCatalogArticle): Record<string, unknow
     detected_language: item.detected_language || "en",
     topics: item.topics || [],
     reading_time_minutes: item.reading_time_minutes || 5,
-    word_count: item.word_count || Math.max(1, (item.reading_time_minutes || 5) * 225),
+    word_count: item.word_count ?? 0,
     published_at: item.published_at || null,
     curation_at: item.curation_at || null,
     discovered_at: item.discovered_at || null,

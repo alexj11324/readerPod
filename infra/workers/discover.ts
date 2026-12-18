@@ -3505,10 +3505,9 @@ function feedArticles(
         : hasFullContentBody && wordsInFeed >= 20
           ? Math.max(1, Math.round(wordsInFeed / 225))
           : source.typicalReadMinutes;
-    const wordCount =
-      wordsInFeed >= 220 || (hasFullContentBody && wordsInFeed >= 20)
-        ? wordsInFeed
-        : readingTimeMinutes * 225;
+    // The source's usual duration and the aggregator's synopsis are not a count of the target article.
+    const wordCount = entry.has_full_content && !source.isLinkAggregator && !usedCuratedUnwrap
+      ? contentText.trim().split(/\s+/).filter(Boolean).length : 0;
 
     const authorName =
       techmemeAuthor ||
@@ -3657,7 +3656,7 @@ export function parseXWorkMindRankingsHtml(
       detected_language: "en",
       topics: [...source.topics],
       reading_time_minutes: source.typicalReadMinutes,
-      word_count: source.typicalReadMinutes * 225,
+      word_count: 0,
       published_at: null,
       discovered_at: nowIso,
       quality_weight: source.qualityWeight,
@@ -3792,7 +3791,7 @@ function buildCuratedLinkItem(
     detected_language: "en",
     topics: [...source.topics],
     reading_time_minutes: source.typicalReadMinutes,
-    word_count: source.typicalReadMinutes * 225,
+    word_count: 0,
     // HN's `time`/`created_at_i` is the submission/observation time, not the linked article's
     // original publication date. Keep it as curation evidence and let #9 metadata completion fill
     // the honest publisher date asynchronously.

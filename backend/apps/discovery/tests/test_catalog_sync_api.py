@@ -133,6 +133,32 @@ def _edge_run_payload(
     return payload
 
 
+def test_catalog_sync_preserves_unknown_and_observed_word_counts(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/word-count"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    del payload["items"][0]["word_count"]
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert response.status_code == 200, response.content
+    article = CanonicalArticle.objects.get(canonical_url=url)
+    assert article.word_count == 0
+    assert CatalogItem.objects.get(article=article).reading_time_minutes == 6
+
+    # A later body observation may fill an unknown count, without making a metadata-only grant full.
+    payload["items"][0]["word_count"] = 1125
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert response.status_code == 200, response.content
+    article.refresh_from_db()
+    assert (article.word_count, article.access_state) == (1125, CanonicalArticle.AccessState.METADATA_ONLY)
+
+    # A subsequent metadata-only delivery can't erase the observed count.
+    del payload["items"][0]["word_count"]
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert response.status_code == 200, response.content
+    article.refresh_from_db()
+    assert article.word_count == 1125
+
+
 def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protection(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/run-ledger-sync"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
