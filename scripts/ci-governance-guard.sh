@@ -99,6 +99,12 @@ ruby -ryaml -rjson -e '
       unless push_cfg.is_a?(Hash) && push_cfg["branches"] == ["main"]
         errors << "#{path}: production publisher must use exactly on.push.branches: [main]"
       end
+      steps = jobs.dig("publish-backend", "steps") || []
+      current = steps.find { |step| step["id"] == "current" } || {}
+      unless current.dig("env", "GH_TOKEN") == %q(${{ github.token }}) &&
+             current["run"].to_s.match?(%r{credential\.https://github\.com\.helper=!gh auth git-credential.*fetch .*refs/heads/main})
+        errors << "#{path}: the production freshness check must authenticate its private main fetch with the job token"
+      end
     end
 
     # 8. Ban deprecated Node 20 GitHub Actions tags
