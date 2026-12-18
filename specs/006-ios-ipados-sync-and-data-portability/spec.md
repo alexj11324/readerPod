@@ -167,3 +167,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 A signed-in reader must recover the latest genuine visits on another device, including unsaved articles. A glance, automatic scroll, manual read flag and unverified old event are not visits. Re-reading moves recency; a retry does not.
 
 Acceptance: order newest observation first, one row per work. No data for another reader or guest. Do not send pending work under a replacement login. Delta replay and fresh snapshot must agree with the authoritative save. If a previous page is no longer valid, require a fresh first page.
+
+### Restore and purchase-environment isolation (#602)
+
+A production install may only present a paid plan or renewal from a RevenueCat-verified entitlement active in its own store environment for the signed-in ReaderPod account. A sandbox entitlement must not become a production purchase. Conversely, TestFlight must retain its own sandbox purchases. The renewal date and period type belong to the selected plan, not a different active entitlement, and are independent of ReaderPod’s complimentary trial.

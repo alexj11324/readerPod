@@ -60,7 +60,7 @@ public extension LiveServicesManager {
 
         do {
             let customerInfo = try await Purchases.shared.customerInfo()
-            guard customerInfo.entitlements.active.isEmpty else {
+            guard subscriptionVerification(from: customerInfo, allowingFree: true)?.tier == .free else {
                 return nil
             }
 
@@ -147,33 +147,6 @@ public extension LiveServicesManager {
             growthLogger.debug("Skipping promotional offer resolution: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-    }
-
-    /// Executes the exact StoreKit 2 / RevenueCat purchase flow for a resolved promotional offer.
-    /// Returns `true` when Pro entitlement is active, `false` if the user cancelled or purchase is pending approval.
-    static func purchaseResolvedPromoOffer(_ offer: ResolvedStoreKitPromoOffer) async throws -> Bool {
-        configureIfNeeded()
-        guard Purchases.isConfigured, let package = offer.package else {
-            throw ProPurchaseError.packageUnavailable
-        }
-
-        let result: PurchaseResultData
-        switch offer.strategy {
-        case .winBack(let winBackOffer):
-            let params = PurchaseParams.Builder(package: package)
-                .with(winBackOffer: winBackOffer)
-                .build()
-            result = try await Purchases.shared.purchase(params)
-        case .promotional(let promoOffer):
-            result = try await Purchases.shared.purchase(package: package, promotionalOffer: promoOffer)
-        case .packageOnly:
-            result = try await Purchases.shared.purchase(package: package)
-        }
-
-        if result.userCancelled {
-            return false
-        }
-        return !result.customerInfo.entitlements.active.isEmpty
     }
 
     /// Fetches the signed-in account's authoritative Edge quota & trial status from `GET /v1/quota/me`.
