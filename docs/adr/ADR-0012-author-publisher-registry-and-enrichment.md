@@ -8,7 +8,7 @@
 
 ## Context
 
-ReaderPod is a Matter-first reading and discovery product where users follow individual writers across personal blogs, Substack/Ghost newsletters, and multi-author publications. Treating all images on a webpage interchangeably causes severe UX and legal defects:
+ReaderPod lets readers follow individual writers across personal blogs, Substack/Ghost newsletters, and multi-author publications. Treating all images on a webpage interchangeably causes severe UX and legal defects:
 - Multi-author publication logos (`nytimes.com`, `theatlantic.com`, etc.) masquerading as human author portraits.
 - Social-card `og:image` banners or favicons leaking into author avatars or fabricated into article headers.
 - Duplicate or noisy inline images (author bios, QR codes, 1×1 tracking pixels) cluttering reader prose.
@@ -16,7 +16,7 @@ ReaderPod is a Matter-first reading and discovery product where users follow ind
 
 ## Constitution & Constraint Check
 
-- **Matter-first & native iOS/iPadOS scope**: Serves structured author/publisher/cover metadata to native SwiftUI clients without cross-platform UI frameworks.
+- **Native iOS/iPadOS scope**: Serves structured author/publisher/cover metadata to native SwiftUI clients without cross-platform UI frameworks.
 - **Cloudflare-first / Zero AWS**: Enrichment runs at the Cloudflare Edge Worker (`readerpod-edge-gateway`), caches cacheable portraits in Cloudflare R2 (`CONTENT_BUCKET`), and persists canonical registry metadata in PostgreSQL (PlanetScale Postgres). Zero AWS services.
 - **Three-zone privacy & copyright isolation**: Only public Zone A author/publisher/article metadata is enriched and cached in R2; Zone B/C private or paywalled assets are never scraped, cached cross-user, or leaked into public discovery.
 
@@ -33,7 +33,7 @@ Every image extracted or resolved in ReaderPod belongs to exactly one of four mu
 | **Cover Image** | Article Hero / Lead Banner | 1. Explicit structural DOM hero (`<header>`, `.hero`, `.cover`, `.featured`) matching `og:image`<br>2. First extracted article `<img>` matching `og:image` / `twitter:image` | **NEVER** fabricate an in-article cover from a hidden social-only `og:image` card; **NEVER** reuse as author avatar | Referenced via canonical article URL; deduplicated against inline images | Article reader hero banner & rich feed card thumbnail |
 | **Inline Images** | Article Body Figures | Cleaned DOM `<img>` / `<figure>` inside Readability/article root (promoting `data-src`/`srcset`) | **NEVER** include Cover Image duplicate, author avatars, QR codes, emojis, SVGs, or `<48px` tracking pixels | Referenced in extracted `blocks[]` (`block_type: "image"`) | In-flow reader prose with `<figcaption>` / `alt` caption |
 
-### 2. Matter-Inspired Profile Builder & Enrichment Pipeline
+### 2. Author Profile Builder & Enrichment Pipeline
 
 ```text
 Discovery ──▶ Entity Resolution ──▶ Asset Resolver ──▶ Persistence & R2 Cache ──▶ CDN / API Reuse

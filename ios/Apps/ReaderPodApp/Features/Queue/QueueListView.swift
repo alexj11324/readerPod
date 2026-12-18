@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Calm, Matter-style vertical reading queue aligned 1:1 with Figma 02A, 02B, and 02C:
+/// Reading queue (Figma 02A, 02B, and 02C):
 /// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
 /// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
 /// Tags half-sheet, Import a library sheet, Phone save modal,
@@ -173,7 +173,7 @@ public struct QueueListView: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
-                    MatterOverflowMenu(
+                    QueueOverflowMenu(
                         store: store,
                         filter: $store.queueFilter,
                         sort: $store.queueSort,

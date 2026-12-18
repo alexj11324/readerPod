@@ -28,7 +28,7 @@ description: "Actionable, user-story-sliced implementation tasks for 004-native-
 
 ---
 
-## Phase 2: User Story 1 — Matter-Style Native SwiftUI Long-Form Reader & Typography (Priority: P1)
+## Phase 2: User Story 1 — Native SwiftUI Long-Form Reader & Typography (Priority: P1)
 
 ### Tests for User Story 1
 - [ ] T006 [P] [US1] Contract tests for `PATCH /v1/library/items/{item_id}/progress` and `GET /v1/articles/{article_id}/related` (honest empty fallback when no real candidates exist) in `backend/apps/library/tests/test_reader_endpoints.py`

@@ -38,7 +38,7 @@ Deliver ReaderPod's grounded AI Co-Reader inside the native iOS & iPadOS reader 
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Co-Reader lives strictly inside content detail (iPhone sheet, iPad side panel); 4 primary tabs preserved; never replaces full-text reading/translation with summaries; SwiftUI-first + Liquid Glass. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Co-Reader lives strictly inside content detail (iPhone sheet, iPad side panel); 4 primary tabs preserved; never replaces full-text reading/translation with summaries; SwiftUI-first + Liquid Glass. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Shared `ReaderPodCore` Co-Reader client, defensive citation validator, and `GRDB.swift` thread cache; dedicated iPhone sheet and iPad side-panel UX. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Citations strictly bound to `blk_v1_*` / `trn_v1_*` `locator_id`; hallucinated citations stripped/flagged before render; in-article evidence clearly distinguished from external retrieval; language-agnostic prompting. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Zone B thread scoping by `user_id`; Zone C private article text never leaked to shared gateway caches, Zone A, or external search queries; RevenueCat quota enforcement with zero data loss on offline/downgrade. |

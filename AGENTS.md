@@ -6,7 +6,7 @@ This file is the primary runtime instruction manual for coding agents working in
 
 ## 1. Product Positioning & Non-Negotiable Boundaries
 
-- **Two-Layer Personal Knowledge Library Positioning, Primary Navigation IA & Canonical Naming**: ReaderPod is a Matter-first **personal reading & knowledge library** ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)) organized into two layers:
+- **Two-Layer Personal Knowledge Library Positioning, Primary Navigation IA & Canonical Naming**: ReaderPod is a **personal reading and knowledge library** ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)) organized into two layers:
   - **Layer 1 — Product Category (Personal Reading & Knowledge Library)** & **Strict 4-Entrypoint Primary Navigation (`Discover · Feeds · Queue · Search`)**: (1) **Discover** — curated global long-form recommendations and editorial discovery; (2) **Feeds** — clean vertical subscription stream for RSS feeds, newsletters, and followed writers with integrated subscription/source management (ONLY Tab 2 changed from `Inbox` -> `Feeds`); (3) **Queue** (anchored in our durable personal reading & knowledge library alongside secondary `Notebook` highlights/notes and `Archive`) — clean vertical reading list where users collect articles, PDFs, X posts/threads, WeChat, YouTube, and podcasts from any app (including iOS Share Sheet and URL import) for offline reading, annotation, and archiving (never duplicating Discover's carousels); and (4) **Search** — native standalone search across Discover, Feeds, Queue, Archive, PDFs, and Notebook. **D6 Backward Compatibility**: Renaming user-facing Tab 2 from `Inbox` to `Feeds` does NOT alter backend/wire API state enum values (`inbox`, `queue`, `archive`) or existing `/v1/*` JSON schemas without a separate versioned contract/ADR.
   - **Layer 2 — Built-in In-Reader Superpowers (Inside Content Detail, NOT the Top-Level Category)**: Cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture: Original / Full Translation / Paragraph-by-Paragraph Bilingual), Original & Translated AI TTS audio, and **Folio** (our grounded AI reading companion — ALWAYS name files, symbols, prompts, and user-facing copy `Folio*` / `Folio`, NEVER legacy `Co-Reader` / `CoReader`). Native DRM-free PDF import/reading is supported in the iOS Library; EPUB remains a P1 supplement (`007`) and MUST NOT block the article-first MVP.
 - **Platform Scope (Decided)**: Native **iOS & iPadOS** in a single shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass). **macOS** is post-MVP; **Android, Windows, Linux, and standalone Web reader clients** are non-goals. NEVER introduce Flutter, React Native, or KMP.
@@ -49,7 +49,7 @@ When product or technical requirements change, **update `spec.md` and acceptance
 .
 ├── .agents/skills/speckit-*     # Official Spec Kit v1.4.8 agent skills (agy integration)
 ├── .specify/
-│   ├── memory/constitution.md   # Binding project constitution (v1.2.0)
+│   ├── memory/constitution.md   # Binding project constitution (v1.2.1)
 │   ├── scripts/bash/            # Spec Kit helper scripts (resolve-template, create-new-feature, etc.)
 │   ├── templates/               # Official spec/plan/tasks/checklist/constitution templates
 │   └── integration.json         # Pinned integration state (agy, v1.4.8)
@@ -63,7 +63,7 @@ When product or technical requirements change, **update `spec.md` and acceptance
 │   ├── pull_request_template.md # PR governance & evidence checklist
 │   └── workflows/sdd-governance-check.yml  # Lightweight SDD & hygiene CI gate
 ├── AGENTS.md                    # This file
-└── README.md                    # Project overview & reproducible Spec Kit setup
+└── README.md                    # Product overview and links to developer documentation
 ```
 
 ## 4. How to Start a New Feature

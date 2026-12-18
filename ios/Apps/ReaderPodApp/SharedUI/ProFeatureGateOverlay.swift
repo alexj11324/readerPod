@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Matter-inspired blurred subscription gate overlay for locked Plus & Pro surfaces (Discover, Inbox, Following).
+/// Blurred subscription overlay for paid features in Discover, Feeds, and Following.
 /// Keeps the underlying surface softly blurred and non-interactive while presenting a restrained,
 /// centered `PLUS & PRO` badge, accurate headline + subtitle, and side-by-side `Upgrade` / `Go to Queue` pills.
 public struct ProFeatureGateOverlay: View {

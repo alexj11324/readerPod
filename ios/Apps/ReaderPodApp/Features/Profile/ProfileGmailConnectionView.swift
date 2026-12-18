@@ -261,7 +261,7 @@ private struct GmailSenderIconView: View {
     }
 }
 
-// MARK: - Manage Gmail Sync View (1:1 Matter Manage Gmail Sync + Opt-In Follow Model)
+// MARK: - Manage Gmail sync and opt in to following senders
 
 struct GmailConnectionDetailView: View {
     @Bindable var store: ReaderPodAppStore
@@ -585,7 +585,7 @@ struct GmailConnectionDetailView: View {
         .accessibilityIdentifier("gmail.unavailableView")
     }
 
-    // MARK: - Connected State (1:1 Matter Manage Gmail Sync)
+    // MARK: - Connected Gmail account
 
     private var connectedManageSyncView: some View {
         ZStack {

@@ -6,7 +6,7 @@
 - **Owners**: Backend & Infrastructure (`backend/`, `infra/`)
 
 ## Context
-ReaderPod adopts Matter's proven native-client + Python/Django + PostgreSQL backend baseline (`#1`), while deploying on **Cloudflare** (leveraging existing Cloudflare credits) and explicitly prohibiting AWS services (EC2, ECS, Lambda, S3, RDS, ElastiCache).
+ReaderPod uses native Apple clients and a Python/Django backend with PostgreSQL (`#1`). The backend runs on **Cloudflare** using existing credits. AWS services (EC2, ECS, Lambda, S3, RDS, ElastiCache) are prohibited.
 
 Cloudflare supports Python Workers for Django, but Cloudflare's own documentation recommends a standard Python runtime (such as Cloudflare Containers) for full Django ORM + PostgreSQL workloads. Using D1/SQLite-backed Durable Objects (`django-cf`) introduces ORM and transaction limitations that conflict with ReaderPod's relational and consistency requirements. Furthermore, Cloudflare Hyperdrive is a PostgreSQL connection proxy, not a managed PostgreSQL database.
 

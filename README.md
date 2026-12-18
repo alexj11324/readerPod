@@ -1,84 +1,42 @@
-# ReaderPod
+<h1 align="center">ReaderPod</h1>
 
-[![LINUX DO](https://img.shields.io/badge/LINUX-DO-FFB003.svg)](https://linux.do/)
+<p align="center">
+  <strong>为 iPhone 和 iPad 打造的开源阅读应用</strong>
+</p>
 
-**ReaderPod** is a Matter-first **personal reading & knowledge library** built for native **iOS and iPadOS** with a **Cloudflare-first Python/Django + PostgreSQL** backend.
+<p align="center">
+  <a href="https://getreaderpod.app/">官网</a> ·
+  <a href="https://getreaderpod.app/#waitlist">上架提醒</a> ·
+  <a href="README.en.md">English</a> ·
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg" alt="LINUX DO" align="middle"></a>
+</p>
 
-- **Product Positioning**: [Issue #1 — ReaderPod Epic](https://github.com/alexj11324/readerPod/issues/1)
-  - **Layer 1 — Personal Reading & Knowledge Library (`Discover · Feeds · Queue · Search`)**:
-    1. **Discover** — Curated global long-form recommendations and editorial discovery.
-    2. **Feeds** — Unified subscription stream for RSS feeds, newsletters, and followed writers (with integrated subscription/source management).
-    3. **Queue & Personal Library** — Durable personal reading & knowledge library anchored by **`Queue`** (collecting articles, PDFs, X posts/threads, WeChat, YouTube, and podcasts from any app including iOS Share Sheet and URL import) alongside `Notebook` (highlights & notes) and `Archive` for offline reading, annotation, and archiving.
-    4. **Search** — Native standalone search across Discover, Feeds, Queue, Archive, PDFs, and Notebook (highlights & notes).
-  - **Layer 2 — Built-in In-Reader Superpowers (Inside Content Detail)**:
-    - Cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture: Original / Full Translation / Paragraph-by-Paragraph Bilingual), Original & Translated AI TTS audio, and **Folio** (our grounded AI reading companion with verifiable citations).
-  - Native Apple experience (SwiftUI default, selective UIKit/WebKit/TextKit, restrained Liquid Glass) across a single shared Swift project for iPhone and iPad. macOS is deferred to a post-MVP spec; Android/Windows/Linux/standalone Web readers are non-goals.
-  - Native DRM-free PDF import and reading is supported in the iOS Library; EPUB e-book support remains a P1 supplement (`007`) and does not block the article-first P0 MVP.
-- **Engineering Governance**: [Issue #2 — Spec Kit SDD & Architecture Governance](https://github.com/alexj11324/readerPod/issues/2)
+ReaderPod 会根据你读过和收藏的内容推荐新文章。把网页、邮件简报和 PDF 存进同一个资料库，没网时也能读。几个月后忘了标题，搜几个还记得的词就能找回原文。
 
----
+<p align="center">
+  <img src="docs/images/discover.webp" width="30%" alt="发现页上的浮世绘、太空摄影和天文报道">
+  <img src="docs/images/reader.webp" width="30%" alt="阅读 BBC Culture 介绍梵高《向日葵》的文章">
+  <img src="docs/images/search.webp" width="30%" alt="搜索 Artemis，找到标题和正文中提到这个词的文章">
+</p>
 
-## Key Governance & Planning Entrypoints
+## 从发现到重读
 
-| Document | Purpose |
-| :--- | :--- |
-| [AGENTS.md](AGENTS.md) | Runtime workflow, agent skill syntax, feature startup, lightweight track & quality gates |
-| [.specify/memory/constitution.md](.specify/memory/constitution.md) | Binding project constitution (`v1.2.0`) |
-| [docs/architecture/governance.md](docs/architecture/governance.md) | Module ownership, decided baseline vs. candidates, contracts, migrations, privacy zones |
-| [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR 0001` Cloudflare/Django/PG topology, `ADR 0002` Spec Kit) |
-| [specs/ROADMAP.md](specs/ROADMAP.md) | Breakdown of Issue #1 into 7 independently verifiable P0/P1 specs (`001`–`007`) |
-| [specs/001-article-import-and-library/](specs/001-article-import-and-library/spec.md) | End-to-end P0 SDD walkthrough (`spec`, `plan`, `research`, `data-model`, `contracts`, `checklist`, `tasks`, `analysis-report`, `verification-plan`) |
+- **找到下一篇想读的文章。** 在 Discover 里，你可以告诉 ReaderPod 哪些内容想多看，哪些不感兴趣。订阅的 RSS 和邮件简报会汇集在 Feeds 里。
+- **按自己的习惯阅读。** 调整字体、行距和页边距，晚上切换到深色模式。遇到外语文章，可以看全文翻译，也可以让译文跟在每段原文下面。
+- **回到读过的那一段。** 划线和笔记都收在笔记本里。即使当时没划线，也能搜全文。比如上图中那篇从月球背面看日食的报道，标题里没有 `Artemis`，用这个词照样能找到。
 
----
+通勤时可以听原文或译文。读到不熟悉的概念，也可以直接在文章里问阅读助手 **Folio**。
 
-## Spec-Driven Development (GitHub Spec Kit)
+## 上架时间与订阅
 
-ReaderPod uses the official **GitHub Spec Kit** (`https://github.com/github/spec-kit`) strictly as an engineering development tool (never as a runtime dependency).
+ReaderPod 尚未在 App Store 上架。[加入候补名单](https://getreaderpod.app/#waitlist)，上架时会收到一封带下载链接的邮件。
 
-- **Pinned Version**: `v1.4.8` (commit `4ffb98d96e958f51492544e31a6edeee2f029cfd`, released `2026-12-04`)
-- **License**: MIT
-- **CLI Dependencies**: Python `>=3.11` (via `uv` / `uvx`), `typer>=0.24.0`, `click>=8.2.1`, `rich`, `readchar`, `pyyaml>=6.0`, `packaging>=23.0`, `pathspec>=0.12.0`, `json5>=0.13.0`, `mcp>=2.2.0,<3.0.0`, `pydantic>=2.13.0,<3.0.0`, `lark>=1.3.1,<2.0.0`.
-- **Official Integration**: `agy` (Antigravity / `.agents/skills/speckit-*`) with `sh` scripts.
+免费版支持保存文章、添加标签、离线阅读和标准语音，翻译与 Folio 有使用额度。个性化推荐和订阅功能从 Plus 开始提供。详见[套餐说明](https://getreaderpod.app/#plans)。
 
-### Reproducible Initialization Command
+## 参与项目
 
-To reproduce the exact Spec Kit initialization on a fresh checkout or verify integration status:
+欢迎在 [GitHub Issues](https://github.com/alexj11324/readerPod/issues) 反馈问题或提出建议。遇到文章排版问题时，请附上公开原文链接和设备型号。
 
-```bash
-# Reproducible initialization (non-interactive)
-uvx --from git+https://github.com/github/spec-kit.git@v1.4.8 \
-  specify init --here --force --non-interactive --integration agy --script sh
+[开发指南](docs/development.md) · [路线图](specs/ROADMAP.md) · [隐私政策](https://getreaderpod.app/privacy) · [截图来源](docs/images/credits.md)
 
-# Verify integration integrity
-uvx --from git+https://github.com/github/spec-kit.git@v1.4.8 \
-  specify integration status
-```
-
-### Upgrading Spec Kit
-
-1. Review release notes at `https://github.com/github/spec-kit/releases`.
-2. On a dedicated chore branch, upgrade with the target version tag:
-   ```bash
-   uvx --from git+https://github.com/github/spec-kit.git@vX.Y.Z \
-     specify integration upgrade agy
-   ```
-3. Confirm `.specify/memory/constitution.md` and `specs/` remain intact and `specify integration status` reports `OK`.
-4. Update the pinned version in `README.md`, `AGENTS.md`, and `docs/adr/0002-spec-kit-sdd-adoption.md`.
-
-### Standard Feature Lifecycle
-
-Inside your coding agent (using native skill syntax, **not** shell commands):
-
-```text
-/speckit-constitution -> /speckit-specify -> /speckit-clarify -> /speckit-plan
-  -> /speckit-checklist -> /speckit-tasks -> /speckit-analyze
-  -> /speckit-implement -> /speckit-converge
-```
-
-For pure documentation edits or isolated small bug fixes that do not change contracts, schemas, or user-facing workflows, see the **Lightweight Track** in [AGENTS.md](AGENTS.md#5-lightweight-track-docs--small-fixes).
-
----
-
-## License
-
-See [LICENSE](LICENSE).
+代码采用 [GNU AGPL v3](LICENSE) 许可。第三方内容的署名见 [NOTICE](NOTICE)。

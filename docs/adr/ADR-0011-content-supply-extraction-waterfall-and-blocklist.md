@@ -9,7 +9,7 @@
 
 ## Context
 
-ReaderPod's Matter-first Discover experience requires a sustainable, legally compliant, low-cost global content supply and recommendation architecture. On 2026-12-09, Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, and `#14` established binding **Discover V2** product and cost constraints that supersede earlier 2026-12-08 assumptions (`pgvector` HNSW, Vertex/Gemini Embeddings, Google Discovery Engine Ranking API, paid web search/scraping defaults, and Discover background AI pre-warming):
+ReaderPod's Discover feed requires a sustainable, legally compliant, low-cost global content supply and recommendation architecture. On 2026-12-09, Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, and `#14` established binding **Discover V2** product and cost constraints that supersede earlier 2026-12-08 assumptions (`pgvector` HNSW, Vertex/Gemini Embeddings, Google Discovery Engine Ranking API, paid web search/scraping defaults, and Discover background AI pre-warming):
 
 1. **Discover is low-cost content discovery & recommendation — NOT a pre-generated content service.**
 2. **24-hour uniform cadence**: Every active public Discover source is collected **once every 24 hours** via a single daily Cron + bounded Queue fan-out (idempotent by `source_id + daily_run_date`; bounded failure retries are not extra collection cycles).
@@ -19,7 +19,7 @@ ReaderPod's Matter-first Discover experience requires a sustainable, legally com
 
 ## Constitution & Constraint Check
 
-- **Matter-first & Native iOS/iPadOS Scope**: Yes. Preserves Section-based Editorial Discover and native Swift/SwiftUI client contracts without cross-platform frameworks.
+- **Native iOS/iPadOS Scope**: Yes. Preserves Section-based Editorial Discover and native Swift/SwiftUI client contracts without cross-platform frameworks.
 - **Cloudflare-First / Zero-AWS Policy**: Yes. Cloudflare Workers + single daily 24h Cron + Queues/Workflows + R2 + on-demand Linux Containers (Django & candidate Firecrawl Local) + PlanetScale PostgreSQL. Zero AWS services.
 - **Three-Zone Privacy & Copyright Isolation**: Yes. Public Zone A catalog metadata remains strictly isolated from Zone B private library records and Zone C authorized captures. No paywall bypass, no credential sharing, no unauthorized commercial scraping.
 

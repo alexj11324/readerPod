@@ -47,7 +47,7 @@ Verify against the [existing Worker quota suite](../../infra/workers/__tests__/u
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Syncs canonical Matter-style `Inbox`/`Queue`/`Archive` + `queue_order` + annotations; Search integrates with the strict 4-entrypoint native Search tab and `CoreSpotlight`; Settings hosts Export & Account Erasure as secondary surfaces. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Syncs canonical `Inbox`/`Queue`/`Archive` + `queue_order` + annotations; Search integrates with the strict 4-entrypoint native Search tab and `CoreSpotlight`; Settings hosts Export & Account Erasure as secondary surfaces. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Single shared `ReaderPodCore` sync engine (`GRDB.swift`) powers both iPhone and iPad with identical conflict resolution and locator semantics; macOS explicitly deferred. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Highlights, notes, reading progress, and listening progress sync via deterministic `locator_id` (`blk_v1_*` / `trn_v1_*`) and language-agnostic BCP-47 fields. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Server-verified RevenueCat StoreKit 2 entitlements with zero data loss; open JSON/Markdown/OPML export; two-step re-authenticated permanent erasure purging Zone B/C PG rows + R2 prefixes (`r2_verified_empty`) + Clerk identity without touching Zone A public catalog. |
