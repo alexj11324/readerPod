@@ -34,7 +34,6 @@ struct FeatureFlagsTests {
         #expect(evaluator.isEnabled(.markdownFirstReader) == true)
         #expect(evaluator.isEnabled(.inAppReviewPromptEnabled) == true)
         #expect(evaluator.isEnabled(.promoPopupEnabled) == false)
-        #expect(evaluator.isEnabled(.autoFreeTrialEnabled) == true)
         #expect(evaluator.isEnabled(.externalAppImportEnabled) == false)
         #expect(evaluator.isEnabled(.offerCodeRedemptionEnabled) == true)
         #expect(ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue == "offer_code_redemption_enabled")
@@ -52,7 +51,6 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.markdownFirstReader.rawValue: .bool(false),
             ReaderPodFeatureFlag.inAppReviewPromptEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.promoPopupEnabled.rawValue: .bool(false),
-            ReaderPodFeatureFlag.autoFreeTrialEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.externalAppImportEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(false),
@@ -75,7 +73,6 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.markdownFirstReader.rawValue: .bool(true),
             ReaderPodFeatureFlag.inAppReviewPromptEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.promoPopupEnabled.rawValue: .bool(true),
-            ReaderPodFeatureFlag.autoFreeTrialEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.externalAppImportEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(true),

@@ -70,7 +70,7 @@ struct SubscriptionStatusView: View {
             }
             return "Complimentary Pro trial · \(daysLabel). Stops automatically with no charge."
         }
-        if store.subscriptionVerification?.tier == .free {
+        if store.isConfirmedFree {
             return "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
         }
         return store.isSubscriptionStatusUnavailable
