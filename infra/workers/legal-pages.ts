@@ -66,14 +66,15 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
 
   if (normalizedPath === "/" || normalizedPath === "") {
     return renderPage(
-      "Calm Global Reading & AI Narration",
+      "A personal reading library for iPhone and iPad",
       "iOS & iPadOS",
-      "Read across languages, listen anywhere.",
-      `<p>ReaderPod is a native iOS &amp; iPadOS reading companion for articles, newsletters, and podcasts — with faithful paragraph-by-paragraph bilingual translation, grounded <strong>Folio</strong> AI reading Q&amp;A, and natural AI narration.</p>
+      "Great reads, picked for you.",
+      `<p>ReaderPod is a personal reading library for iPhone and iPad. Discover recommends stories based on your interests and what you read and save. Follow writers and newsletters in Feeds. Keep articles, PDFs and podcasts in Queue. Use Search to find a passage you remember.</p>
+       <p>Choose your typeface, spacing and page color. Highlight a passage, ask <strong>Folio</strong> a question, listen or read in another language.</p>
        <h2>Plans</h2>
        <ul>
          <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech, Discover, Inbox, Following, Folio AI, bilingual translation, highlights &amp; annotations, and transcripts.</li>
+         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech, Discover, Feeds, Following, Folio AI, bilingual translation, highlights &amp; annotations, and transcripts.</li>
          <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in Plus, plus access to Frontier AI voices.</li>
        </ul>
        <p class="muted">Eligible new accounts receive a silent 7-day complimentary trial on sign-in — no payment card required, and it stops automatically with no charge.</p>
@@ -110,7 +111,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
          <li><strong>Text-to-Speech &amp; Transcription:</strong> When you listen with AI narration or transcribe podcasts, only the article text or audio needed to produce narration or transcripts is processed by our configured speech providers.</li>
        </ul>
        <h2>4. Optional Gmail Read-Only Newsletter Sync</h2>
-       <p>Connecting Gmail is strictly optional and only available when Gmail newsletter sync is enabled. If you explicitly opt in and authorize read-only access (<code>gmail.readonly</code>), ReaderPod scans only for newsletter messages you choose to sync into your private Inbox and never sends, modifies, or deletes email. You can disconnect Gmail anytime in app settings or revoke access in your Google Account security settings. You can also receive newsletters without connecting Gmail by using your personal <code>@mail.getreaderpod.app</code> forwarding address.</p>
+       <p>Connecting Gmail is strictly optional and only available when Gmail newsletter sync is enabled. If you explicitly opt in and authorize read-only access (<code>gmail.readonly</code>), ReaderPod scans only for newsletter messages you choose to sync to Feeds in your private library and never sends, modifies, or deletes email. You can disconnect Gmail anytime in app settings or revoke access in your Google Account security settings. You can also receive newsletters without connecting Gmail by using your personal <code>@mail.getreaderpod.app</code> forwarding address.</p>
        <h2>5. Product Analytics &amp; Crash Diagnostics</h2>
        <ul>
          <li><strong>PostHog Product Analytics (In-App Opt-Out):</strong> We use PostHog to understand feature usage and service reliability, linked to your ReaderPod user ID when signed in (never for third-party advertising or cross-app tracking). You can opt out of usage analytics at any time directly inside the app in <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
@@ -138,7 +139,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <p>ReaderPod offers a Free plan and two optional auto-renewing subscription plans billed through the Apple App Store (USD base pricing; regional pricing displayed at checkout in the App Store governs):</p>
        <ul>
          <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech (TTS), Discover, Inbox and newsletter forwarding, Following writers &amp; feeds, <strong>Folio</strong> AI reading assistant, bilingual side-by-side translation, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
+         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech (TTS), Discover, Feeds and newsletter forwarding, Following writers &amp; feeds, <strong>Folio</strong> AI reading assistant, bilingual side-by-side translation, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
          <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in <strong>ReaderPod Plus</strong>, plus access to <strong>Frontier AI voices</strong> for lifelike narration.</li>
        </ul>
        <h2>4. Complimentary 7-Day Trial</h2>
@@ -170,7 +171,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>2. Saving Articles &amp; Newsletter Forwarding (<code>@mail.getreaderpod.app</code>)</h2>
        <ul>
          <li><strong>iOS &amp; iPadOS Saving:</strong> Save articles, newsletters, RSS feeds, and podcast or YouTube links directly inside ReaderPod or from Safari and other apps using the native <strong>iOS Share Sheet</strong>.</li>
-         <li><strong>Personal Forwarding Address:</strong> Sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address. Subscribe with that address or forward newsletters to receive issues in your private ReaderPod <strong>Inbox</strong>.</li>
+         <li><strong>Personal Forwarding Address:</strong> Sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address. Subscribe with that address or forward newsletters to receive issues privately in the <strong>Feeds</strong> tab.</li>
        </ul>
        <h2>3. Subscriptions, Trial &amp; Offer Code Redemption</h2>
        <ul>
