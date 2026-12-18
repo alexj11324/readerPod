@@ -368,7 +368,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       {id: "b", url: "https://simonwillison.net/second-essay", title: "Second essay", content_text: body},
     ]});
     const articles = parseRssOrAtomFeed(feed, source, "2026-12-08T12:00:00Z");
-    assert.deepEqual(articles.map(article => article.word_count), [0, 232]);
+    assert.deepEqual(articles.map(article => [article.word_count, article.reading_time_minutes]), [[0, 0], [232, 2]]);
   });
 
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {

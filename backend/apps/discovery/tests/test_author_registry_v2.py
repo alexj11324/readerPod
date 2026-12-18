@@ -316,6 +316,7 @@ def test_author_article_unique_constraint_and_catalog_linking():
         acquisition_layer="native_rss",
     )
     assert len(saved) == 1
+    assert saved[0].reading_time_minutes == 0
     assert saved[0].catalog_item_id == catalog_item.id
     assert saved[0].canonical_article_id == catalog_item.article_id
     a1.refresh_from_db()
@@ -385,6 +386,8 @@ def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
     assert saved[0].catalog_item_id == item.id
     assert saved[0].canonical_article_id == item.article_id
     assert item.reading_time_minutes == 14
+    sparse = upsert_author_articles(author, [{"title": item.title, "url": item.canonical_url}])
+    assert sparse[0].reading_time_minutes == 14
     assert item.article.word_count == 0
     assert item.article.access_state == "metadata_only"
     assert item.rights_state == CatalogItem.RightsState.METADATA_ONLY

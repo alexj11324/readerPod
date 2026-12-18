@@ -18,6 +18,7 @@ it("never projects a duration or a default as an observed word count", () => {
   assert.equal(itemPayload({ reading_time_minutes: 5 }).word_count, 0);
   assert.equal(itemPayload({ word_count: 0, reading_time_minutes: 14 }).word_count, 0);
   assert.equal(itemPayload({ word_count: 1125 }).word_count, 1125);
+  assert.equal(itemPayload({}).reading_time_minutes, 0);
 });
 
 function makeMemoryR2Bucket() {

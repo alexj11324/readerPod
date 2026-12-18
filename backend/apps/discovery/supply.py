@@ -58,6 +58,7 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
+from apps.ingestion.service import classify_body_completeness, count_visible_prose_words
 from apps.library.models import CanonicalArticle
 
 USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)"
@@ -527,6 +528,7 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
         link = str(entry.get("link") or "").strip()
         title = _strip_html(str(entry.get("title") or ""))
         raw_desc = str(entry.get("summary") or entry.get("description") or "")
+        raw_link = link
         if source.site_domain == "techmeme.com" or _host_matches_domain(link, "techmeme.com"):
             unwrapped = _unwrap_techmeme_link(link, raw_desc)
             if not unwrapped:
@@ -588,6 +590,8 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
                     break
 
         guid = str(entry.get("id") or entry.get("guid") or "").strip()[:240]
+        has_full_content, _ = classify_body_completeness(raw_content, content_text, desc_text)
+        words = count_visible_prose_words(content_text) if (has_full_content and link == raw_link) else 0
         candidates.append(
             RawCandidateItem(
                 url=link,
@@ -599,6 +603,7 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
                 detected_language=source.language_hint or "en",
                 content_kind=content_kind,
                 external_guid=guid,
+                word_count=words,
                 audio_enclosure_url=audio_url,
                 external_rank=idx,
             )
@@ -906,7 +911,7 @@ def _upsert_v2_candidate(
         for a in candidate.authors
         if a and a.strip()
     ]
-    reading_minutes = max(1, round(candidate.word_count / READING_WPM)) if candidate.word_count >= 150 else 5
+    reading_minutes = (candidate.word_count + READING_WPM - 1) // READING_WPM
 
     with transaction.atomic():
         if existing_by_guid is not None:

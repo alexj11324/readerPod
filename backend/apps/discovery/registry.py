@@ -1409,7 +1409,7 @@ def _bulk_catalog_entries(
     catalog_rows = (
         CatalogItem.objects.select_for_update().order_by("url_hash")
         .only("url_hash", "article_id", "source_id", "authors", "summary", "cover_image_url",
-              "published_at", "audio_enclosure_url", "rights_state")
+              "published_at", "audio_enclosure_url", "rights_state", "reading_time_minutes")
     )
     public_rows = (
         CanonicalArticle.objects.filter(visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
@@ -1502,6 +1502,7 @@ def _bulk_catalog_entries(
             ("summary", entry["summary"][:320]),
             ("cover_image_url", entry["cover_image_url"]),
             ("published_at", entry["published_at"]),
+            ("reading_time_minutes", entry["reading_time_minutes"]),
             ("audio_enclosure_url", entry["audio_url"] if len(entry["audio_url"]) <= 1000 else ""),
         ):
             if value and not getattr(item, field):
@@ -1527,7 +1528,7 @@ def _bulk_catalog_entries(
         ))
     CatalogItem.objects.bulk_update(
         changed_items, ["authors", "source", "summary", "cover_image_url", "published_at",
-                        "audio_enclosure_url", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
+                        "audio_enclosure_url", "reading_time_minutes", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
     )
     CanonicalArticle.objects.bulk_update(
         changed_articles, ["authors", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
@@ -1742,7 +1743,7 @@ def upsert_author_articles(
         )
         published_at = _parse_optional_datetime(raw.get("published_at"))
         raw_rt = raw.get("reading_time_minutes")
-        reading_time_minutes = max(1, int(raw_rt)) if isinstance(raw_rt, int) and raw_rt > 0 else 5
+        reading_time_minutes = raw_rt if type(raw_rt) is int and raw_rt > 0 else 0
         detected_language = str(raw.get("detected_language") or raw.get("language") or "und").strip()[:16] or "und"
         layer = str(raw.get("acquisition_layer") or acquisition_layer or "rsshub").strip()[:32]
 
@@ -1827,9 +1828,11 @@ def upsert_author_articles(
         if key in canonical_by_hash:
             defaults["canonical_article_id"] = canonical_by_hash[key].pk
         prior = existing.get(key)
-        if prior and all(getattr(prior, field) == value for field, value in defaults.items()):
+        # A missing duration is zero on insert, not an update to an existing duration.
+        update_fields = tuple(k for k in defaults if k != "reading_time_minutes" or defaults[k])
+        if prior and all(getattr(prior, field) == defaults[field] for field in update_fields):
             continue
-        groups.setdefault(tuple(defaults), []).append(AuthorArticle(author=author, url_hash=key, **defaults))
+        groups.setdefault(update_fields, []).append(AuthorArticle(author=author, url_hash=key, **defaults))
     for fields, rows in groups.items():
         AuthorArticle.objects.bulk_create(
             rows, batch_size=_BIBLIOGRAPHY_BATCH_SIZE, update_conflicts=not append_only,
