@@ -169,6 +169,11 @@ export const DEFAULT_TRIAL_DAYS = 7 as const;
 export const STALE_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const TIER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
+// A current Worker can call an older Durable Object during rollout. Only send an
+// unverified membership to paths that an older ledger rejects without acting on it.
+export const EXISTING_TRIAL_STATUS_PATH = "/status/existing-trial";
+const EXISTING_TRIAL_RESERVE_PATH = "/reserve/existing-trial";
+
 export const DEFAULT_TIER_QUOTA_POLICIES: Readonly<Record<QuotaSubscriptionTier, TierQuotaPolicy>> = {
   free: {
     tier: "free",
@@ -897,10 +902,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     }
 
     try {
-      if (url.pathname === "/reserve") {
+      if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
         const body = (await request.json()) as QuotaReservationRequest;
+        if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const result = this.core.reserve({
           ...body,
+          paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
           trialDays: body.trialDays ?? resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(result, 200);
@@ -910,14 +917,16 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
         const updated = this.core.reconcile(body);
         return this.jsonResponse({ updated }, 200);
       }
-      if (url.pathname === "/status") {
+      if (url.pathname === "/status" || url.pathname === EXISTING_TRIAL_STATUS_PATH) {
         const body = (await request.json()) as {
           paidTier: PaidSubscriptionTier | null;
           isAuthenticated: boolean;
           nowMs?: number;
         };
+        if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const status = this.core.status({
           ...body,
+          paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
           trialDays: resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(status, 200);
@@ -1209,7 +1218,8 @@ export async function enforceEdgeUserQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const resp = await stub.fetch("https://quota-do.internal/reserve", {
+  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
+  const resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1225,6 +1235,7 @@ export async function enforceEdgeUserQuota(params: {
   });
 
   if (!resp.ok) {
+    if (paidTier === null) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
     const headers: Record<string, string> = { "Cache-Control": "no-store" };
     if (degradedReason) {
       headers[QUOTA_DEGRADED_HEADER] = degradedReason;

@@ -167,6 +167,7 @@ import {
 } from "./cost-budget-guard";
 import {
   enforceEdgeUserQuota,
+  EXISTING_TRIAL_STATUS_PATH,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
   quotaMembershipUnavailable,
@@ -4737,12 +4738,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         stub,
         userId: productSubject,
       });
-      const statusResp = await stub.fetch("https://quota-do.internal/status", {
+      const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
+      const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
       });
       if (!statusResp.ok) {
+        if (paidTier === null) return quotaMembershipUnavailable(env);
         return Response.json(
           { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
           { status: 503, headers: { "Cache-Control": "no-store" } }
