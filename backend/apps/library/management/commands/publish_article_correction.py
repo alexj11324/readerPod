@@ -11,7 +11,10 @@ from django.db.models import Q
 
 from apps.audio.models import Highlight
 from apps.extraction.markdown_content import parse_markdown_to_canonical_document
-from apps.library.import_processing import has_readable_text_blocks, stored_body_matches_article_edition
+from apps.library.import_processing import (
+    has_readable_text_blocks,
+    stored_body_matches_article_edition,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import article_content_repo
 
