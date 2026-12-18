@@ -33,8 +33,6 @@ public final class ReaderPodAppStore {
     private static let languagePreferencesDefaultsKey = "readerpod.persisted.languagePreferences.v1"
     internal nonisolated static let forwardingAliasDefaultsKey = "readerpod.forwarding.inboxAlias"
     internal nonisolated static let forwardingAliasOwnerDefaultsKey = "readerpod.forwarding.inboxAliasOwnerID"
-    private nonisolated static let cloudRefreshMaxPages = 25
-    private nonisolated static let cloudRefreshMaxItems = 500
     private nonisolated static let cloudRefreshMaxEagerContentFetches = 50
     private nonisolated static let maxCloudNoteLength = 4_000
     private nonisolated static let maxCloudLocatorLength = 48
@@ -949,47 +947,45 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    static func collectCloudLibraryItems(
+        fetchPage: (String?) async throws -> LibraryItemListResponseDTO
+    ) async throws -> [LibraryItemDTO] {
+        var items: [LibraryItemDTO] = []
+        var seenIDs = Set<String>()
+        var seenCursors = Set<String>()
+        var nextCursor: String?
+        while true {
+            try Task.checkCancellation()
+            let page: LibraryItemListResponseDTO
+            do {
+                page = try await fetchPage(nextCursor)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError || nextCursor == nil { throw error }
+                break // Keep pages already read for this account when a later request fails.
+            }
+            try Task.checkCancellation()
+            for item in page.items where seenIDs.insert(item.id).inserted {
+                items.append(item)
+            }
+            guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cursor.isEmpty, seenCursors.insert(cursor).inserted else { break }
+            nextCursor = cursor
+        }
+        return items
+    }
+
     public func refreshFromCloud() async {
         guard let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission() else { return }
         reconcilePrivateDocuments(with: fileOwnerLease)
         await fetchDiscoverFromCloud()
         guard let apiClient, LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
         do {
-            var remoteDTOs: [LibraryItemDTO] = []
-            var seenDTOIDs = Set<String>()
-            var seenCursors = Set<String>()
-            var nextCursor: String?
-            var pageCount = 0
-
-            while pageCount < Self.cloudRefreshMaxPages, remoteDTOs.count < Self.cloudRefreshMaxItems {
-                guard !Task.isCancelled else { return }
-                let page: LibraryItemListResponseDTO
-                do {
-                    page = try await apiClient.listLibraryItems(
-                        query: LibraryItemsQuery(cursor: nextCursor)
-                    )
-                    guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
-                } catch {
-                    if pageCount == 0 {
-                        throw error
-                    }
-                    break
-                }
-                pageCount += 1
-                for dto in page.items {
-                    guard remoteDTOs.count < Self.cloudRefreshMaxItems else { break }
-                    if seenDTOIDs.insert(dto.id).inserted {
-                        remoteDTOs.append(dto)
-                    }
-                }
-                guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !cursor.isEmpty,
-                      seenCursors.insert(cursor).inserted else {
-                    break
-                }
-                nextCursor = cursor
+            let remoteDTOs = try await Self.collectCloudLibraryItems { cursor in
+                let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery(cursor: cursor))
+                guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { throw CancellationError() }
+                return page
             }
-
             let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var existingByID: [String: LibraryItemViewModel] = [:]
             var existingByURL: [String: LibraryItemViewModel] = [:]
