@@ -169,9 +169,10 @@ struct SubscriptionStatusView: View {
                     .disabled(isRedeemingOfferCode || isRestoring)
                     .accessibilityIdentifier("subscription_redeem_offer_code_button")
                 }
-            } footer: {
                 Text("Subscriptions are billed and managed through your Apple Account in App Store settings.")
-                    .foregroundStyle(.primary)
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(cardPrimaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .listStyle(.insetGrouped)
