@@ -3,6 +3,20 @@ export const DJANGO_MEMBERSHIP_HEADER = "X-ReaderPod-Membership";
 const READERPOD_REVENUECAT_PROJECT_ID = "proj8db184ba";
 
 export type PurchaseEnvironment = "production" | "sandbox";
+export interface RevenueCatMembershipEnv {
+  REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
+  REVENUECAT_DJANGO_MEMBERSHIP_ENABLED?: "true" | "false";
+  REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
+}
+
+export function revenueCatV2Enabled(env?: RevenueCatMembershipEnv): boolean {
+  return env?.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED === "true";
+}
+
+export function revenueCatPurchaseEnvironment(env: RevenueCatMembershipEnv): PurchaseEnvironment {
+  return env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production";
+}
+
 export type MembershipSnapshot = {
   tier: "free" | "plus" | "pro";
   status: "active" | "grace_period" | "expired";
@@ -26,10 +40,11 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 /** Null means the authority was unavailable, not that it verified Free. */
-export async function verifiedDjangoMembership(
+export async function verifiedRevenueCatMembership(
   userId: string,
   secret: string,
   environment: PurchaseEnvironment,
+  fetcher: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ): Promise<MembershipSnapshot | null> {
   // V2 list-subscriptions is read-only. V1 GET subscribers can create an empty customer.
   // This V2 resource also represents granted promotional entitlements as subscriptions.
@@ -43,7 +58,7 @@ export async function verifiedDjangoMembership(
 
   try {
     for (;;) {
-      const response = await fetch(url, { headers, signal, redirect: "error" });
+      const response = await fetcher(url.toString(), { headers, signal, redirect: "error" });
       if (response.status === 404 && cursors.size === 0) {
         const error = record(await response.json());
         // An invalid project or URL must not turn an entire account base into Free.

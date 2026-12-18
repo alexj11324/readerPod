@@ -23,22 +23,18 @@
  * - Two-phase reserve -> reconcile: upstream failures refund 100% of reserved budget immediately,
  *   and abandoned reservations older than 5 minutes auto-expire cleanly.
  *
- * OPERATOR WARNING — REQUIRED CLOUDFLARE WORKER SECRETS:
- * - `REVENUECAT_SECRET_API_KEY` MUST be provisioned as a Cloudflare Worker secret before enabling
- *   `UserQuotaLedgerDO` enforcement in production:
- *     `npx wrangler secret put REVENUECAT_SECRET_API_KEY --config infra/wrangler.jsonc`
- *   NEVER commit `REVENUECAT_SECRET_API_KEY` to `infra/wrangler.jsonc` or version control.
- * - Fail-closed degraded behavior when `REVENUECAT_SECRET_API_KEY` is absent:
- *     1. `resolveAuthoritativePaidTier` fails closed to `"free"` for all external callers so
- *        unverified callers can NEVER bypass Pro/Plus caps (paid subscribers will not be recognized
- *        until the secret is configured; degraded `"free"` fallbacks are NOT written to the 5-min
- *        tier cache so recovery is instant once the secret is added).
- *     2. Quota responses emit diagnostic header `X-ReaderPod-Quota-Degraded: missing_rc_secret`
- *        so operators and synthetic monitors immediately spot missing secret provisioning.
+ * The configured billing authority supplies the paid tier: the existing V1 credential before
+ * cutover, or ReaderPod's project-scoped read-only V2 credential when explicitly enabled.
+ * Neither credential belongs in version control. After cutover an unavailable V2 verdict
+ * never falls back to V1 or the legacy cache, or starts a new trial.
  */
 
 import { DurableObject } from "cloudflare:workers";
 import { EDGE_SKU_REGISTRY, MICROUSD_PER_USD } from "./cost-budget-guard";
+import {
+  revenueCatPurchaseEnvironment, revenueCatV2Enabled, verifiedRevenueCatMembership,
+  type PurchaseEnvironment, type RevenueCatMembershipEnv,
+} from "./revenuecat-membership";
 
 export type QuotaSubscriptionTier = "free" | "trial" | "plus" | "pro";
 export type PaidSubscriptionTier = "free" | "plus" | "pro";
@@ -49,7 +45,7 @@ export type QuotaCapability =
   | "folio"
   | "stt";
 
-export interface QuotaLedgerEnv {
+export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
   USER_QUOTA_LEDGER?: DurableObjectNamespace<UserQuotaLedgerDO>;
   QUOTA_TRIAL_DAYS?: string;
   QUOTA_TRIAL_MONTHLY_MICROUSD?: string;
@@ -76,7 +72,8 @@ export const QUOTA_DEGRADED_MISSING_RC_SECRET = "missing_rc_secret" as const;
 export type QuotaDegradedReason = typeof QUOTA_DEGRADED_MISSING_RC_SECRET;
 
 export function getQuotaDegradedReason(env?: QuotaLedgerEnv): QuotaDegradedReason | null {
-  return (env?.REVENUECAT_SECRET_API_KEY || "").trim()
+  const secret = revenueCatV2Enabled(env) ? env?.REVENUECAT_DJANGO_READ_ONLY_API_KEY : env?.REVENUECAT_SECRET_API_KEY;
+  return secret?.trim()
     ? null
     : QUOTA_DEGRADED_MISSING_RC_SECRET;
 }
@@ -94,7 +91,7 @@ export interface QuotaReservationRequest {
   readonly estimatedUnits: number;
   readonly estimatedOutputUnits?: number;
   readonly cacheHit?: boolean;
-  readonly paidTier: PaidSubscriptionTier;
+  readonly paidTier: PaidSubscriptionTier | null;
   readonly isAuthenticated: boolean;
   readonly trialDays?: number;
   readonly policyOverrides?: Partial<Record<QuotaSubscriptionTier, Partial<TierQuotaPolicy>>>;
@@ -105,7 +102,8 @@ export type QuotaBlockedErrorCode =
   | "TIER_REQUIRED"
   | "QUOTA_EXCEEDED"
   | "RATE_LIMITED"
-  | "UNKNOWN_SKU";
+  | "UNKNOWN_SKU"
+  | "MEMBERSHIP_UNAVAILABLE";
 
 export interface QuotaBlockedErrorBody {
   readonly code: QuotaBlockedErrorCode;
@@ -147,7 +145,7 @@ export interface QuotaReconcileRequest {
 
 export interface QuotaStatusResponse {
   readonly effectiveTier: QuotaSubscriptionTier;
-  readonly paidTier: PaidSubscriptionTier;
+  readonly paidTier: PaidSubscriptionTier | null;
   readonly trialActive: boolean;
   readonly trialStartedAtMs: number | null;
   readonly trialExpiresAtMs: number | null;
@@ -170,6 +168,11 @@ export const CONSERVATIVE_FRONTIER_TTS_SHADOW_RATE_MICROUSD_PER_1M = 15_000_000 
 export const DEFAULT_TRIAL_DAYS = 7 as const;
 export const STALE_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const TIER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+// A current Worker can call an older Durable Object during rollout. Only send an
+// unverified membership to paths that an older ledger rejects without acting on it.
+export const EXISTING_TRIAL_STATUS_PATH = "/status/existing-trial";
+const EXISTING_TRIAL_RESERVE_PATH = "/reserve/existing-trial";
 
 export const DEFAULT_TIER_QUOTA_POLICIES: Readonly<Record<QuotaSubscriptionTier, TierQuotaPolicy>> = {
   free: {
@@ -354,8 +357,8 @@ export function utcPeriodAndDay(nowMs: number): {
 export interface QuotaLedgerStore {
   getTrialState(): { startedAtMs: number; expiresAtMs: number; trialDays: number } | null;
   insertTrialState(startedAtMs: number, expiresAtMs: number, trialDays: number): void;
-  getCachedPaidTier(nowMs: number): PaidSubscriptionTier | null;
-  setCachedPaidTier(tier: PaidSubscriptionTier, expiresAtMs: number): void;
+  getCachedPaidTier(nowMs: number, environment?: PurchaseEnvironment): PaidSubscriptionTier | null;
+  setCachedPaidTier(tier: PaidSubscriptionTier, expiresAtMs: number, environment?: PurchaseEnvironment): void;
   releaseStaleReservations(cutoffMs: number, nowMs: number): void;
   sumActiveUsage(period: string, day: string): { dailyMicroUsd: number; monthlyMicroUsd: number };
   insertReservation(row: {
@@ -400,7 +403,7 @@ export class UserQuotaLedgerCore {
   }
 
   resolveEffectiveTier(params: {
-    paidTier: PaidSubscriptionTier;
+    paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
     trialDays?: number;
     nowMs: number;
@@ -451,6 +454,9 @@ export class UserQuotaLedgerCore {
       };
     }
 
+    if (params.paidTier === null) {
+      return { effectiveTier: "free", trialStartedAtMs: null, trialExpiresAtMs: null, trialDaysRemaining: 0 };
+    }
     // First authenticated request for this account: silently start one-time 7-day trial.
     const days = Math.min(Math.max(1, params.trialDays ?? DEFAULT_TRIAL_DAYS), 30);
     const expiresAtMs = params.nowMs + days * 86_400_000;
@@ -487,6 +493,20 @@ export class UserQuotaLedgerCore {
     });
     const policy = this.policyFor(tierState.effectiveTier, req.policyOverrides);
     const usage = this.store.sumActiveUsage(period, day);
+
+    if (req.paidTier === null && tierState.effectiveTier !== "trial") {
+      return {
+        allowed: false,
+        status: 503,
+        code: "MEMBERSHIP_UNAVAILABLE",
+        effectiveTier: tierState.effectiveTier,
+        estimatedMicroUsd: 0,
+        dailyUsedMicroUsd: usage.dailyMicroUsd,
+        dailyCapMicroUsd: policy.dailyMicroUsd,
+        monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+        monthlyCapMicroUsd: policy.monthlyMicroUsd,
+      };
+    }
 
     // Tier entitlement gate: Plus & Free cannot call frontier TTS models (Fish Audio / MiMo).
     if (req.capability === "tts_frontier" && !policy.allowFrontierTts) {
@@ -633,7 +653,7 @@ export class UserQuotaLedgerCore {
   }
 
   status(params: {
-    paidTier: PaidSubscriptionTier;
+    paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
     trialDays?: number;
     nowMs?: number;
@@ -734,7 +754,7 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     );
   }
 
-  getCachedPaidTier(nowMs: number): PaidSubscriptionTier | null {
+  getCachedPaidTier(nowMs: number, environment?: PurchaseEnvironment): PaidSubscriptionTier | null {
     const rows = this.sql
       .exec<{ paid_tier: string; expires_at_ms: number }>(
         "SELECT paid_tier, expires_at_ms FROM tier_cache WHERE id = 1"
@@ -742,14 +762,17 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
       .toArray();
     if (!rows.length || Number(rows[0].expires_at_ms) <= nowMs) return null;
     const raw = rows[0].paid_tier;
+    // Preserve the existing one-row SQLite cache. Old and differently scoped values are
+    // cache misses, including if a version without V2 ever reads this row as a rollback.
+    if (environment) return raw === `v2:${environment}:pro` ? "pro" : null;
     if (raw === "pro" || raw === "plus" || raw === "free") return raw;
     return null;
   }
 
-  setCachedPaidTier(tier: PaidSubscriptionTier, expiresAtMs: number): void {
+  setCachedPaidTier(tier: PaidSubscriptionTier, expiresAtMs: number, environment?: PurchaseEnvironment): void {
     this.sql.exec(
       "INSERT OR REPLACE INTO tier_cache (id, paid_tier, expires_at_ms) VALUES (1, ?, ?)",
-      tier,
+      environment ? `v2:${environment}:${tier}` : tier,
       expiresAtMs
     );
   }
@@ -879,10 +902,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     }
 
     try {
-      if (url.pathname === "/reserve") {
+      if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
         const body = (await request.json()) as QuotaReservationRequest;
+        if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const result = this.core.reserve({
           ...body,
+          paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
           trialDays: body.trialDays ?? resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(result, 200);
@@ -892,31 +917,43 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
         const updated = this.core.reconcile(body);
         return this.jsonResponse({ updated }, 200);
       }
-      if (url.pathname === "/status") {
+      if (url.pathname === "/status" || url.pathname === EXISTING_TRIAL_STATUS_PATH) {
         const body = (await request.json()) as {
-          paidTier: PaidSubscriptionTier;
+          paidTier: PaidSubscriptionTier | null;
           isAuthenticated: boolean;
           nowMs?: number;
         };
+        if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const status = this.core.status({
           ...body,
+          paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
           trialDays: resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(status, 200);
       }
-      if (url.pathname === "/tier-cache/get") {
-        const body = (await request.json()) as { nowMs?: number };
-        const tier = this.sqliteStore.getCachedPaidTier(body.nowMs ?? Date.now());
+      const v2Cache = url.pathname.startsWith("/tier-cache-v2/");
+      if (url.pathname === "/tier-cache/get" || url.pathname === "/tier-cache-v2/get") {
+        const body = (await request.json()) as { nowMs?: number; environment?: PurchaseEnvironment };
+        const environment = v2Cache ? body.environment : undefined;
+        if (v2Cache && environment !== "production" && environment !== "sandbox") {
+          return this.jsonResponse({ error: "invalid_purchase_environment" }, 400);
+        }
+        const tier = this.sqliteStore.getCachedPaidTier(body.nowMs ?? Date.now(), environment);
         return this.jsonResponse({ paidTier: tier }, 200);
       }
-      if (url.pathname === "/tier-cache/set") {
+      if (url.pathname === "/tier-cache/set" || url.pathname === "/tier-cache-v2/set") {
         const body = (await request.json()) as {
           paidTier: PaidSubscriptionTier;
           ttlMs?: number;
           nowMs?: number;
+          environment?: PurchaseEnvironment;
         };
+        const environment = v2Cache ? body.environment : undefined;
+        if (v2Cache && ((environment !== "production" && environment !== "sandbox") || body.paidTier !== "pro")) {
+          return this.jsonResponse({ error: "invalid_v2_cache_receipt" }, 400);
+        }
         const nowMs = body.nowMs ?? Date.now();
-        this.sqliteStore.setCachedPaidTier(body.paidTier, nowMs + (body.ttlMs ?? TIER_CACHE_TTL_MS));
+        this.sqliteStore.setCachedPaidTier(body.paidTier, nowMs + (body.ttlMs ?? TIER_CACHE_TTL_MS), environment);
         return this.jsonResponse({ ok: true }, 200);
       }
       return this.jsonResponse({ error: "not_found" }, 404);
@@ -945,8 +982,8 @@ export function resolveQuotaStub(
  * Resolves a user's authoritative paid tier (`free` | `plus` | `pro`) with zero client spoofing:
  * 1. Trusts `X-ReaderPod-Verified-Tier` ONLY when accompanied by a valid internal worker secret.
  * 2. Checks the 5-minute DO SQLite tier cache.
- * 3. Queries RevenueCat REST API v1 when `REVENUECAT_SECRET_API_KEY` is configured, else fails closed to `"free"`
- *    (which grants authenticated users their server-tracked 7-day `trial`, then cleanly falls back to `"free"`).
+ * 3. After V2 cutover, only same-environment V2 Pro receipts may be cached. Unknown never
+ *    starts a trial or falls back to V1. Legacy behavior is unchanged before cutover.
  */
 export async function resolveAuthoritativePaidTier(params: {
   env: QuotaLedgerEnv;
@@ -955,7 +992,7 @@ export async function resolveAuthoritativePaidTier(params: {
   trustedWorkerTierHeader?: string | null;
   revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
   nowMs?: number;
-}): Promise<PaidSubscriptionTier> {
+}): Promise<PaidSubscriptionTier | null> {
   const trusted = (params.trustedWorkerTierHeader || "").trim().toLowerCase();
   if (trusted === "pro" || trusted === "plus" || trusted === "free") {
     return trusted;
@@ -966,20 +1003,46 @@ export async function resolveAuthoritativePaidTier(params: {
   }
 
   const nowMs = params.nowMs ?? Date.now();
+  const useV2 = revenueCatV2Enabled(params.env);
+  const readKey = params.env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
+  if (useV2 && !readKey) return null;
+  const environment = useV2 ? revenueCatPurchaseEnvironment(params.env) : undefined;
   try {
-    const cacheResp = await params.stub.fetch("https://quota-do.internal/tier-cache/get", {
+    // Separate internal protocol names ensure neither version reads or writes the other's
+    // receipts even if a Worker and its running ledger instance upgrade independently.
+    const cachePath = useV2 ? "tier-cache-v2" : "tier-cache";
+    const cacheResp = await params.stub.fetch(`https://quota-do.internal/${cachePath}/get`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nowMs }),
+      body: JSON.stringify({ nowMs, environment }),
     });
     if (cacheResp.ok) {
       const cached = (await cacheResp.json()) as { paidTier?: PaidSubscriptionTier | null };
-      if (cached.paidTier === "pro" || cached.paidTier === "plus" || cached.paidTier === "free") {
+      if (cached.paidTier === "pro" || (!useV2 && (cached.paidTier === "plus" || cached.paidTier === "free"))) {
         return cached.paidTier;
       }
     }
   } catch {
     // Fall through to live lookup
+  }
+
+  if (environment && readKey) {
+    const membership = await verifiedRevenueCatMembership(
+      params.userId, readKey, environment, params.revenueCatFetcher,
+    );
+    if (!membership) return null;
+    // Never cache negative or Plus results: a trial-to-Pro or Plus-to-Pro upgrade can
+    // be seen by the very next request. Do not use an expired or grace-only receipt.
+    const expiresAt = membership.expires_at ? Date.parse(membership.expires_at) : 0;
+    const cacheForMs = Math.min(TIER_CACHE_TTL_MS, expiresAt - nowMs);
+    if (membership.tier === "pro" && membership.status === "active" && cacheForMs > 0) {
+      await params.stub.fetch("https://quota-do.internal/tier-cache-v2/set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: membership.tier, ttlMs: cacheForMs, nowMs, environment }),
+      }).catch(() => undefined);
+    }
+    return membership.tier;
   }
 
   const rcSecret = (params.env.REVENUECAT_SECRET_API_KEY || "").trim();
@@ -1063,12 +1126,13 @@ export interface EdgeQuotaGateBlocked {
  * Builds the canonical structured HTTP 402 / 429 / 403 JSON response consumed by the iOS client.
  * Always includes `code`, `message`, `required_tier`, `current_tier`, `retry_after_seconds` (for 429),
  * and `reset_at` (for quota caps), plus `X-ReaderPod-Quota-Degraded: missing_rc_secret` when
- * `REVENUECAT_SECRET_API_KEY` is absent in env.
+ * the credential for the selected billing authority is absent.
  */
 export function buildQuotaErrorResponse(
   result: QuotaReservationResult,
   env?: QuotaLedgerEnv
 ): Response {
+  if (result.code === "MEMBERSHIP_UNAVAILABLE") return quotaMembershipUnavailable(env);
   const isRateLimited = result.status === 429;
   const retryAfterSeconds = isRateLimited
     ? Math.max(1, Math.ceil(result.retryAfterSeconds ?? 60))
@@ -1106,6 +1170,17 @@ export function buildQuotaErrorResponse(
   return Response.json(body, { status: result.status, headers });
 }
 
+export function quotaMembershipUnavailable(env?: QuotaLedgerEnv): Response {
+  const degradedReason = getQuotaDegradedReason(env);
+  return Response.json({
+    code: "MEMBERSHIP_UNAVAILABLE",
+    message: "Membership could not be verified. Try again shortly.",
+  }, { status: 503, headers: {
+    "Cache-Control": "no-store",
+    ...(degradedReason ? { [QUOTA_DEGRADED_HEADER]: degradedReason } : {}),
+  } });
+}
+
 export async function enforceEdgeUserQuota(params: {
   env: QuotaLedgerEnv;
   userId?: string;
@@ -1129,6 +1204,7 @@ export async function enforceEdgeUserQuota(params: {
     : `anon:${(params.clientIp || "unknown").trim()}`;
   const stub = resolveQuotaStub(params.env, ledgerKey);
   if (!stub) {
+    if (revenueCatV2Enabled(params.env)) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
     // When USER_QUOTA_LEDGER is unbound in legacy hermetic unit tests, fall back to stateless admission.
     return degradedReason ? { allowed: true, degradedReason } : { allowed: true };
   }
@@ -1142,7 +1218,8 @@ export async function enforceEdgeUserQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const resp = await stub.fetch("https://quota-do.internal/reserve", {
+  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
+  const resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1158,6 +1235,7 @@ export async function enforceEdgeUserQuota(params: {
   });
 
   if (!resp.ok) {
+    if (paidTier === null) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
     const headers: Record<string, string> = { "Cache-Control": "no-store" };
     if (degradedReason) {
       headers[QUOTA_DEGRADED_HEADER] = degradedReason;

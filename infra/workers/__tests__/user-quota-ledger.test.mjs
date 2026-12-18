@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -47,12 +48,13 @@ class InMemoryQuotaStore {
       this.trial = { startedAtMs, expiresAtMs, trialDays };
     }
   }
-  getCachedPaidTier(nowMs) {
-    if (!this.cachedTier || this.cachedTier.expiresAtMs <= nowMs) return null;
+  getCachedPaidTier(nowMs, environment) {
+    if (!this.cachedTier || this.cachedTier.expiresAtMs <= nowMs ||
+        this.cachedTier.environment !== environment) return null;
     return this.cachedTier.tier;
   }
-  setCachedPaidTier(tier, expiresAtMs) {
-    this.cachedTier = { tier, expiresAtMs };
+  setCachedPaidTier(tier, expiresAtMs, environment) {
+    this.cachedTier = { tier, expiresAtMs, environment };
   }
   releaseStaleReservations(cutoffMs, nowMs) {
     for (const row of this.reservations.values()) {
@@ -96,7 +98,7 @@ class InMemoryQuotaStore {
   }
 }
 
-function makeMockQuotaNamespace(storeByName = new Map()) {
+function makeMockQuotaNamespace(storeByName = new Map(), { existingTrialProtocol = true, onRequest } = {}) {
   return {
     idFromName(name) {
       return { toString: () => name };
@@ -112,20 +114,22 @@ function makeMockQuotaNamespace(storeByName = new Map()) {
         async fetch(url, init) {
           const path = new URL(String(url)).pathname;
           const body = JSON.parse(String(init?.body || "{}"));
-          if (path === "/reserve") {
-            return Response.json(core.reserve(body), { status: 200 });
+          onRequest?.(path, body);
+          if (path === "/reserve" || (existingTrialProtocol && path === "/reserve/existing-trial")) {
+            return Response.json(core.reserve({ ...body, paidTier: path === "/reserve" ? body.paidTier : null }), { status: 200 });
           }
           if (path === "/reconcile") {
             return Response.json({ updated: core.reconcile(body) }, { status: 200 });
           }
-          if (path === "/status") {
-            return Response.json(core.status(body), { status: 200 });
+          if (path === "/status" || (existingTrialProtocol && path === "/status/existing-trial")) {
+            return Response.json(core.status({ ...body, paidTier: path === "/status" ? body.paidTier : null }), { status: 200 });
           }
-          if (path === "/tier-cache/get") {
-            return Response.json({ paidTier: store.getCachedPaidTier(body.nowMs ?? Date.now()) }, { status: 200 });
+          const v2 = path.startsWith("/tier-cache-v2/");
+          if (path === "/tier-cache/get" || path === "/tier-cache-v2/get") {
+            return Response.json({ paidTier: store.getCachedPaidTier(body.nowMs ?? Date.now(), v2 ? body.environment : undefined) }, { status: 200 });
           }
-          if (path === "/tier-cache/set") {
-            store.setCachedPaidTier(body.paidTier, (body.nowMs ?? Date.now()) + (body.ttlMs ?? 300_000));
+          if (path === "/tier-cache/set" || path === "/tier-cache-v2/set") {
+            store.setCachedPaidTier(body.paidTier, (body.nowMs ?? Date.now()) + (body.ttlMs ?? 300_000), v2 ? body.environment : undefined);
             return Response.json({ ok: true }, { status: 200 });
           }
           return Response.json({ error: "not_found" }, { status: 404 });
@@ -206,6 +210,239 @@ it("keeps the admitted owner for cold Nova synthesis, preview and quota status (
   assert.deepEqual(lookups, Object.values(ids));
   assert.equal(synthCalls, 4, "only entitled, within-allowance calls get to synthesis");
   assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+});
+
+it("uses one read-only V2 membership for Nova, preview and quota after trial upgrades (#547)", async (t) => {
+  const subject = "fixture.nova-v2-owner";
+  const other = "fixture.nova-v2-other";
+  const unknown = "fixture.nova-v2-unknown";
+  const reviewOnly = "fixture.nova-sandbox-review-only";
+  const stores = new Map();
+  const ledger = makeMockQuotaNamespace(stores);
+  const env = {
+    USER_QUOTA_LEDGER: ledger,
+    REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
+    REVENUECAT_DJANGO_READ_ONLY_API_KEY: "v2_fixture_only",
+  };
+  let paid = false;
+  let revoked = false;
+  let busy = false;
+  let providerCalls = 0;
+  let audioCalls = 0;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin, "https://api.revenuecat.com");
+    const purchaseEnv = url.searchParams.get("environment");
+    assert.ok(["production", "sandbox"].includes(purchaseEnv));
+    assert.equal(new Headers(init.headers).get("Authorization"), "Bearer v2_fixture_only");
+    const expected = `/v2/projects/proj8db184ba/customers/${subject}/subscriptions`;
+    const expectedOther = `/v2/projects/proj8db184ba/customers/${other}/subscriptions`;
+    const expectedReviewOnly = `/v2/projects/proj8db184ba/customers/${reviewOnly}/subscriptions`;
+    assert.ok([expected, expectedOther, expectedReviewOnly, `/v2/projects/proj8db184ba/customers/${unknown}/subscriptions`].includes(url.pathname));
+    providerCalls++;
+    if (busy) return new Response(null, { status: 503 });
+    if (url.pathname === expectedReviewOnly) {
+      assert.equal(purchaseEnv, "production");
+      // Even if a sandbox receipt appeared in a production response, it must not
+      // become an App Store production entitlement on the shared gateway.
+      return Response.json({ object: "list", next_page: null, items: [{
+        environment: "sandbox", gives_access: true, status: "active",
+        ends_at: Date.now() + 60_000, entitlements: { items: [{ lookup_key: "pro" }] },
+      }] });
+    }
+    return Response.json({
+      object: "list", next_page: null,
+      items: paid && url.pathname === expected && purchaseEnv === "production" ? [{
+        environment: "production", gives_access: !revoked, status: revoked ? "expired" : "trialing",
+        ends_at: Date.now() + 60_000,
+        entitlements: { items: [{ lookup_key: "pro" }] },
+      }] : [],
+    });
+  });
+  setClerkJwtVerifierForTests(async token => [subject, other, unknown, reviewOnly].includes(token)
+    ? { ok: true, sub: token } : { ok: false });
+  setContainerFetchForTests(async request => {
+    if (new URL(request.url).pathname === "/v1/internal/accounts/product-session") {
+      return existingOwnerReceipt(request, request.headers.get("Authorization"));
+    }
+    assert.equal(new URL(request.url).pathname, "/v1/reader-audio/audio/synthesize");
+    assert.equal((await request.json()).provider, "fish_audio");
+    audioCalls++;
+    return new Response("ID3fixture", { headers: { "Content-Type": "audio/mpeg" } });
+  });
+  t.after(() => { setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); });
+
+  const nova = { provider: "fish_audio", voice_id: "fish_en_nova", language: "en", text: "V2 synthetic Nova narration." };
+  function send(owner, pathname, body, bindings = env) {
+    return worker.fetch(new Request("https://readerpod.invalid" + pathname, {
+      method: body ? "POST" : "GET",
+      headers: owner ? { Authorization: "Bearer " + owner } : {},
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }), bindings, { waitUntil() {} });
+  }
+  const synth = "/v1/tts";
+  const quota = "/v1/quota/me";
+  assert.equal((await send(null, synth, nova)).status, 401);
+  assert.equal((await send(subject, synth, nova)).status, 200);
+  assert.equal((await (await send(subject, quota)).json()).effective_tier, "trial");
+  const priorTrial = { ...stores.get("user:" + subject).store.trial };
+  assert.equal(priorTrial.trialDays, 7);
+  // A previous Free verification must not hide the just-activated Pro StoreKit trial.
+  paid = true;
+  assert.equal((await send(subject, synth, nova)).status, 200);
+  const promoted = await (await send(subject, quota)).json();
+  assert.equal(promoted.effective_tier, "pro");
+  assert.equal(promoted.frontier_tts_allowed, true);
+  assert.deepEqual(stores.get("user:" + subject).store.trial, priorTrial);
+  assert.equal((await send(subject, "/v1/reader-audio/audio/voices/fish_en_nova/preview")).status, 200);
+  assert.equal((await (await send(other, quota)).json()).effective_tier, "trial");
+  assert.equal(audioCalls, 3);
+  const store = stores.get("user:" + subject).store;
+  assert.equal(store.cachedTier.environment, "production");
+  assert.ok(store.cachedTier.expiresAtMs <= Date.now() + 60_000);
+
+  // A scoped cached receipt neither crosses the purchase environment nor survives its deadline.
+  const sandbox = { ...env, REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: "sandbox" };
+  assert.equal((await (await send(subject, quota, undefined, sandbox)).json()).effective_tier, "trial");
+  store.cachedTier.expiresAtMs = Date.now() - 1;
+  store.trial.expiresAtMs = Date.now() - 1;
+  revoked = true;
+  assert.equal((await send(subject, synth, nova)).status, 402);
+  assert.equal((await (await send(subject, quota)).json()).effective_tier, "free");
+
+  // Unknown does not upgrade another owner or silently mint a fresh 7-day trial.
+  // A previously established, unexpired trial keeps its current allowance.
+  busy = true;
+  const alreadyHasTrial = stores.get("user:" + other).store.trial;
+  assert.equal((await send(other, synth, nova)).status, 200);
+  assert.equal(stores.get("user:" + other).store.trial, alreadyHasTrial);
+  const trialStatus = await send(other, quota);
+  const aiRoutes = [
+    "/v1/translations/blocks", "/v1/translations/blocks/stream",
+    "/v1/ai/coreader/ask", "/v1/ai/coreader/summary",
+    "/v1/co-reader/co-reader/ask", "/v1/co-reader/co-reader/summary",
+  ];
+  const aiStatuses = [];
+  const priorLookups = providerCalls;
+  for (const path of aiRoutes) {
+    assert.equal((await send(null, path, {})).status, 401);
+    const response = await send(unknown, path, {});
+    aiStatuses.push(response.status);
+    if (response.status === 503) assert.equal((await response.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  }
+  assert.deepEqual([trialStatus.status, ...aiStatuses], [200, ...aiRoutes.map(() => 503)]);
+  assert.equal(providerCalls - priorLookups, aiRoutes.length);
+  const shownTrial = await trialStatus.json();
+  assert.equal(shownTrial.effective_tier, "trial");
+  assert.equal(shownTrial.paid_tier, null);
+  assert.equal(shownTrial.trial_active, true);
+  assert.equal(shownTrial.frontier_tts_allowed, true);
+  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+  const missing = await send(unknown, synth, nova);
+  assert.equal(missing.status, 503);
+  assert.equal((await missing.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  assert.equal((await send(unknown, quota)).status, 503);
+  assert.equal(stores.get("user:" + unknown).store.trial, null);
+  assert.equal(stores.get("user:" + unknown).store.reservations.size, 0);
+  assert.equal(audioCalls, 4);
+
+  const countBeforeMissingBinding = providerCalls;
+  assert.equal((await send(unknown, synth, nova, { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined })).status, 503);
+  assert.equal(providerCalls, countBeforeMissingBinding);
+
+  // With a previous ledger version, unknown verification must use only the new
+  // existing-trial protocol, whose unsupported routes are harmlessly rejected.
+  const previousStores = new Map();
+  const previousRequests = [];
+  const previousLedger = makeMockQuotaNamespace(previousStores, {
+    existingTrialProtocol: false,
+    onRequest(path, body) {
+      previousRequests.push(path);
+      if (path === "/reserve" || path === "/status") assert.notEqual(body.paidTier, null);
+    },
+  });
+  const rollingEnv = { ...env, USER_QUOTA_LEDGER: previousLedger };
+  for (const response of [await send(unknown, synth, nova, rollingEnv), await send(unknown, quota, undefined, rollingEnv)]) {
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  }
+  assert.deepEqual(previousRequests.filter(path => !path.startsWith("/tier-cache")), [
+    "/reserve/existing-trial", "/status/existing-trial",
+  ]);
+  assert.equal(previousStores.get("user:" + unknown).store.trial, null);
+  assert.equal(previousStores.get("user:" + unknown).store.reservations.size, 0);
+  assert.equal(audioCalls, 4);
+
+  // A sandbox-only review session retains today's server trial on the shared
+  // production gateway, but a sandbox purchase does not grant production Pro.
+  busy = false;
+  for (const cutover of [undefined, "true"]) {
+    const reviewStores = new Map();
+    const bindings = {
+      ...env,
+      USER_QUOTA_LEDGER: makeMockQuotaNamespace(reviewStores),
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: cutover,
+    };
+    const beforeReview = providerCalls;
+    const initial = await (await send(reviewOnly, quota, undefined, bindings)).json();
+    assert.equal(initial.effective_tier, "trial");
+    assert.equal(initial.paid_tier, "free");
+    assert.equal(initial.frontier_tts_allowed, true);
+    assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 200);
+    const reviewStore = reviewStores.get("user:" + reviewOnly).store;
+    assert.equal(reviewStore.trial.trialDays, 7);
+    reviewStore.trial.expiresAtMs = Date.now() - 1;
+    const ended = await (await send(reviewOnly, quota, undefined, bindings)).json();
+    assert.equal(ended.effective_tier, "free");
+    assert.equal(ended.frontier_tts_allowed, false);
+    assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 402);
+    assert.equal(providerCalls - beforeReview, cutover ? 4 : 0);
+  }
+  assert.equal(audioCalls, 6);
+});
+
+it("reuses the real SQLite quota cache without trusting old or cross-environment receipts", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const ctx = {
+    blockConcurrencyWhile: callback => callback(),
+    storage: { sql: { exec(sql, ...args) {
+      if (!args.length && !sql.trimStart().startsWith("SELECT")) return db.exec(sql);
+      const stmt = db.prepare(sql);
+      if (sql.trimStart().startsWith("SELECT")) return { toArray: () => stmt.all(...args) };
+      return { rowsWritten: stmt.run(...args).changes };
+    } } },
+  };
+  const quota = new UserQuotaLedgerDO(ctx, { REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true", REVENUECAT_DJANGO_READ_ONLY_API_KEY: "sql_fixture" });
+  const request = async (path, body) => {
+    const response = await quota.fetch(new Request("https://quota-do.internal/" + path, {
+      method: "POST", body: JSON.stringify(body),
+    }));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const at = { nowMs: 100, ttlMs: 10 };
+  await request("tier-cache/set", { ...at, paidTier: "pro" });
+  assert.equal((await request("tier-cache-v2/get", { ...at, environment: "production" })).paidTier, null);
+  await request("tier-cache-v2/set", { ...at, paidTier: "pro", environment: "production" });
+  assert.equal((await request("tier-cache-v2/get", { ...at, environment: "production" })).paidTier, "pro");
+  assert.equal((await request("tier-cache-v2/get", { ...at, environment: "sandbox" })).paidTier, null);
+  assert.equal((await request("tier-cache/get", at)).paidTier, null);
+  assert.equal((await request("tier-cache-v2/get", { nowMs: 110, environment: "production" })).paidTier, null);
+
+  const statusInput = { nowMs: 100, isAuthenticated: true };
+  const reserveInput = {
+    ...statusInput, skuId: "fish_audio:s3-pro-free", capability: "tts_frontier", estimatedUnits: 900,
+  };
+  assert.equal((await request("status/existing-trial", statusInput)).trialActive, false);
+  assert.equal((await request("reserve/existing-trial", reserveInput)).allowed, false);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM trial_state").get().count, 0);
+  assert.equal((await request("status", { ...statusInput, paidTier: "free" })).trialActive, true);
+  const existingTrial = await request("status/existing-trial", statusInput);
+  assert.equal(existingTrial.trialActive, true);
+  assert.equal(existingTrial.paidTier, null);
+  assert.equal((await request("reserve/existing-trial", reserveInput)).effectiveTier, "trial");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM trial_state").get().count, 1);
 });
 
 describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {

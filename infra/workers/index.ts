@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, verifiedDjangoMembership,
-  type MembershipSnapshot, type PurchaseEnvironment,
+  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, revenueCatPurchaseEnvironment,
+  revenueCatV2Enabled, verifiedRevenueCatMembership, type MembershipSnapshot,
 } from "./revenuecat-membership";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
@@ -167,8 +167,10 @@ import {
 } from "./cost-budget-guard";
 import {
   enforceEdgeUserQuota,
+  EXISTING_TRIAL_STATUS_PATH,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
+  quotaMembershipUnavailable,
   resolveQuotaStub,
   UserQuotaLedgerDO,
   utf8ByteLength,
@@ -212,10 +214,6 @@ export interface Env
     | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
-  REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
-  REVENUECAT_DJANGO_MEMBERSHIP_ENABLED?: "true" | "false";
-  // Omitted in production; isolated server-owned harnesses may select sandbox.
-  REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
   RELEASE_VERIFY_HOST?: string;
   RELEASE_VERIFY_SECRET?: string;
   RELEASE_VERIFY_PUBLIC_KEY?: string;
@@ -4721,6 +4719,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
       if (!stub) {
+        if (revenueCatV2Enabled(env)) return quotaMembershipUnavailable(env);
         return Response.json(
           {
             effective_tier: productSubject ? "trial" : "free",
@@ -4739,22 +4738,25 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         stub,
         userId: productSubject,
       });
-      const statusResp = await stub.fetch("https://quota-do.internal/status", {
+      const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
+      const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
       });
       if (!statusResp.ok) {
+        if (paidTier === null) return quotaMembershipUnavailable(env);
         return Response.json(
           { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
           { status: 503, headers: { "Cache-Control": "no-store" } }
         );
       }
       const snap = (await statusResp.json()) as QuotaStatusResponse;
+      if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
       return Response.json(
         {
           effective_tier: snap.effectiveTier,
-          paid_tier: snap.paidTier,
+          paid_tier: paidTier,
           trial_active: snap.trialActive,
           trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
           trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
@@ -4775,8 +4777,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4785,11 +4785,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4804,8 +4800,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4814,11 +4808,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
@@ -4836,8 +4826,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4846,11 +4834,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -4868,8 +4852,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
       const estInputTokens = Math.max(
@@ -4878,11 +4860,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
-        userId: auth.userId,
-        clientIp: getClientIp(request),
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -5393,13 +5371,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // Only billing-sensitive Django routes need a fresh membership verdict.
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-    if (env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED === "true" &&
+    if (revenueCatV2Enabled(env) &&
         productSubject && needsDjangoMembership(request.method, endpointPath)) {
       const workerSecret = getConfiguredWorkerSecret(env);
-      const membership = workerSecret && revenueCatReadKey ? await verifiedDjangoMembership(
+      const membership = workerSecret && revenueCatReadKey ? await verifiedRevenueCatMembership(
         productSubject,
         revenueCatReadKey,
-        env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production",
+        revenueCatPurchaseEnvironment(env),
       ) : null;
       if (!membership) {
         return Response.json({
