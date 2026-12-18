@@ -36,6 +36,18 @@ test("rewritePloyOriginText rewrites canonical, og:url, and sitemap hosts to get
   );
 });
 
+test("public HTTP reads redirect once to the same HTTPS URL before the origin is fetched", async () => {
+  for (const method of ["GET", "HEAD"]) {
+    for (const path of ["/", "/listen-to-articles?utm_source=guide", "/support/"]) {
+      const response = await handlePloySiteProxy(new Request("http://getreaderpod.app" + path, { method }), undefined, () => {
+        throw new Error("a redirect should not fetch Ploy");
+      });
+      assert.equal(response.status, 308);
+      assert.equal(response.headers.get("location"), "https://getreaderpod.app" + path);
+    }
+  }
+});
+
 test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & Location, and strips ploy.build cookies", async () => {
   let capturedUrl = "";
   let capturedInit = null;

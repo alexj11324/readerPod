@@ -50,6 +50,13 @@ export async function handlePloySiteProxy(
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
+  if (
+    incomingUrl.origin === "http://getreaderpod.app" &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    incomingUrl.protocol = "https:";
+    return Response.redirect(incomingUrl.href, 308);
+  }
   // App Review and the signed app must read the exact same versioned legal & support
   // disclosures (/privacy, /terms, /support) without stale marketing-origin drift.
   // Keep all other marketing site paths (including /) on their existing Ploy origin.
