@@ -1,3 +1,0 @@
-# FR-019 hybrid feed projection
-
-Only the Edge gateway requests `X-ReaderPod-Discover-Projection: personalized` on a forwarded authenticated feed GET. Strip incoming copies. Django honors it only for an independently authenticated user. This response-shaping hint does not authenticate, select a user or grant access; it only omits sections, and never requires introducing a Worker secret on a Bearer forwarding path. Without this combination, serve the ordinary feed or the usual auth error. The internal response keeps `personalization_state`, `dismissed_article_urls`, `generated_at`, and any nonempty `for_you` and `because_you_read` sections. No public response shape or section route changes. Older backends can ignore the hint; older gateways receive the full feed.
