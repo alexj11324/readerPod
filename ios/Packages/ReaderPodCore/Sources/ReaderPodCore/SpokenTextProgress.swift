@@ -38,3 +38,25 @@ public struct SpokenTextProgress: Sendable {
         return NSRange(location: 0, length: lower < ends.count ? ends[lower] : length)
     }
 }
+
+/// Estimates incomplete audio using only previous complete passages of the same voice and language.
+/// Rendered media time, never wall-clock time, owns the exact duration after decoding finishes.
+public struct SpokenDurationEstimates: Sendable {
+    private struct Voice: Hashable, Sendable {
+        let id: String
+        let language: String
+    }
+    private var factors: [Voice: Double] = [:]
+    public init() {}
+
+    public func estimate(baseline: TimeInterval, voiceID: String, language: String) -> TimeInterval {
+        max(0.35, baseline * (factors[Voice(id: voiceID, language: language)] ?? 1))
+    }
+
+    public mutating func observe(baseline: TimeInterval, decoded: TimeInterval, voiceID: String, language: String) {
+        guard baseline.isFinite, baseline >= 1, decoded.isFinite, decoded >= 0.4 else { return }
+        let voice = Voice(id: voiceID, language: language)
+        let observed = min(3, max(0.35, decoded / baseline))
+        factors[voice] = factors[voice].map { 0.7 * $0 + 0.3 * observed } ?? observed
+    }
+}

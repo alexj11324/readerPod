@@ -31,8 +31,12 @@ public final class AudioPlaybackTickState {
         spokenText(on: track) == text
     }
 
-    func updateSpokenRange(from progress: SpokenTextProgress, position: TimeInterval, duration: TimeInterval) {
+    func updateSpokenRange(
+        from progress: SpokenTextProgress, position: TimeInterval, duration: TimeInterval, isEstimate: Bool = false
+    ) {
         let range = progress.range(elapsed: position, duration: duration)
+        // An extra chunk can expand an estimate; only a real media duration or a seek can move the reader back.
+        if isEstimate, let previous = activeSpokenRange, (range?.length ?? 0) < previous.length { return }
         if activeSpokenRange != range { activeSpokenRange = range }
     }
 }
