@@ -701,10 +701,11 @@ public enum TTSVoiceCatalog {
         }
     }
 
-    static let legacyVoicePreferenceKey = "readerpod.audio.voice"
+    static let explicitVoicePreferencesKey = "readerpod.audio.explicitVoices"
 
-    private static func voicePreferenceKey(_ language: String) -> String {
-        "readerpod.audio.defaultVoice.\(language)"
+    private static func explicitVoicePreferences(_ data: Data?) -> [String: [String: String]] {
+        guard let data else { return [:] }
+        return (try? JSONDecoder().decode([String: [String: String]].self, from: data)) ?? [:]
     }
 
     /// One selection policy for Settings, voice changes and the synthesized article.
@@ -712,33 +713,36 @@ public enum TTSVoiceCatalog {
     @MainActor
     static func playbackVoice(
         forLanguageCode code: String,
+        accountID: String?,
         frontierAllowed: Bool,
         prefersFrontierByDefault: Bool,
-        legacyPreference: String? = nil,
+        explicitPreferences: Data? = nil,
         defaults: UserDefaults = .standard
     ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
         let language = normalizedLanguageCode(code)
         let voices = RemoteVoiceCatalog.shared.voices(forLanguageCode: language)
             .filter { $0.supports(languageCode: language) }
-        let savedNames = [
-            defaults.string(forKey: voicePreferenceKey(language)),
-            legacyPreference ?? defaults.string(forKey: legacyVoicePreferenceKey)
-        ].compactMap { $0 }
-        for saved in savedNames {
-            // Earlier versions stored display names, including the previous voice catalog's names.
-            let aliases = ["Elena": "edge_en_aria", "Marcus": "edge_en_guy", "Sora": "edge_zh_xiaoxiao",
-                           "Clara": "fish_yutong", "Yichen": "fish_yutong"]
-            let key = aliases[saved] ?? saved
-            if let voice = voices.first(where: { $0.id == key || $0.displayName == key }) {
-                if frontierAllowed || voice.provider.tier != .premium { return .success(voice) }
-                break
-            }
+        let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
+        if let accountID, let selectedID = preferences[accountID]?[language],
+           let voice = voices.first(where: { $0.id == selectedID }),
+           frontierAllowed || voice.provider.tier != .premium {
+            return .success(voice)
         }
         if frontierAllowed && prefersFrontierByDefault {
             if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
                 return .success(firstPro)
             }
             return .failure(.unavailable("No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen."))
+        }
+        // Earlier versions used these keys for both hand selections and automatic writes.
+        // Keep compatible Standard behavior outside Pro without treating them as deliberate choices.
+        let legacyAliases = ["Elena": "edge_en_aria", "Marcus": "edge_en_guy", "Sora": "edge_zh_xiaoxiao"]
+        for saved in [defaults.string(forKey: "readerpod.audio.defaultVoice.\(language)"),
+                      defaults.string(forKey: "readerpod.audio.voice")].compactMap({ $0 }) {
+            let key = legacyAliases[saved] ?? saved
+            if let voice = voices.first(where: { ($0.id == key || $0.displayName == key) && $0.provider.tier == .enhanced }) {
+                return .success(voice)
+            }
         }
         if let standard = voices.first(where: { $0.provider.tier == .enhanced }) {
             return .success(standard)
@@ -785,11 +789,14 @@ public enum TTSVoiceCatalog {
     }
 
     @MainActor
-    static func setDefaultVoice(_ voice: TTSVoiceOption, forLanguageCode langCode: String, defaults: UserDefaults = .standard) {
+    static func setExplicitVoice(
+        _ voice: TTSVoiceOption, forLanguageCode langCode: String, accountID: String, defaults: UserDefaults = .standard
+    ) {
         let language = normalizedLanguageCode(langCode)
         guard isVoiceAvailable(voice), voice.supports(languageCode: language) else { return }
-        defaults.set(voice.id, forKey: voicePreferenceKey(language))
-        defaults.set(voice.id, forKey: legacyVoicePreferenceKey)
+        var preferences = explicitVoicePreferences(defaults.data(forKey: explicitVoicePreferencesKey))
+        preferences[accountID, default: [:]][language] = voice.id
+        if let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: explicitVoicePreferencesKey) }
     }
 
     @MainActor

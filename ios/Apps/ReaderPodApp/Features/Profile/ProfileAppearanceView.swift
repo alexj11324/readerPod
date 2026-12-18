@@ -11,7 +11,7 @@ struct LanguageAudioSettingsView: View {
 
     @AppStorage(ReaderTranslationPolicy.preferredLayoutDefaultsKey)
     private var preferredLayoutRaw: String = ReaderTranslationPolicy.bilingualStorageValue
-    @AppStorage(TTSVoiceCatalog.legacyVoicePreferenceKey) private var savedVoicePreference = ""
+    @AppStorage(TTSVoiceCatalog.explicitVoicePreferencesKey) private var voicePreferences = Data()
     @AppStorage("readerpod.customize.ttsAutoDetect") private var ttsAutoDetectLanguage: Bool = true
     @State private var selectedPlaybackRate: Double = 1.0
 
@@ -323,9 +323,10 @@ struct LanguageAudioSettingsView: View {
     private var activeVoiceOption: TTSVoiceOption? {
         try? TTSVoiceCatalog.playbackVoice(
             forLanguageCode: effectiveAudioLanguage.rawValue,
+            accountID: LiveServicesManager.productReadLease?.subject,
             frontierAllowed: store.hasFrontierTTSAccess,
             prefersFrontierByDefault: store.paidSubscriptionTier == .pro,
-            legacyPreference: savedVoicePreference
+            explicitPreferences: voicePreferences
         ).get()
     }
 
@@ -350,7 +351,7 @@ private struct VoicePickerSettingsView: View {
     let languageCode: String
     let languageName: String
     let voices: [TTSVoiceOption]
-    @AppStorage(TTSVoiceCatalog.legacyVoicePreferenceKey) private var savedVoicePreference = ""
+    @AppStorage(TTSVoiceCatalog.explicitVoicePreferencesKey) private var voicePreferences = Data()
 
 
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
@@ -369,9 +370,10 @@ private struct VoicePickerSettingsView: View {
     private var preferredVoiceID: String? {
         (try? TTSVoiceCatalog.playbackVoice(
             forLanguageCode: languageCode,
+            accountID: LiveServicesManager.productReadLease?.subject,
             frontierAllowed: store.hasFrontierTTSAccess,
             prefersFrontierByDefault: store.paidSubscriptionTier == .pro,
-            legacyPreference: savedVoicePreference
+            explicitPreferences: voicePreferences
         ).get())?.id
     }
 

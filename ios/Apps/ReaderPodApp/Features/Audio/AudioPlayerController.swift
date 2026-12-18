@@ -614,12 +614,13 @@ public final class AudioPlayerController: NSObject {
     public func selectVoice(_ voice: TTSVoiceOption, forLanguageCode languageCode: String? = nil) {
         let currentLanguage = activeSpokenLanguageCode
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
-        guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
+        guard let accountID = LiveServicesManager.productReadLease?.subject,
+              TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
         if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
             ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
             return
         }
-        TTSVoiceCatalog.setDefaultVoice(voice, forLanguageCode: preferenceLanguage)
+        TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
         guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         stopVoicePreview()
         let shouldResume = isPlaying || wasPlayingBeforePreview
@@ -1923,6 +1924,7 @@ public final class AudioPlayerController: NSObject {
         let store = ReaderPodAppStore.current
         return TTSVoiceCatalog.playbackVoice(
             forLanguageCode: language,
+            accountID: LiveServicesManager.productReadLease?.subject,
             frontierAllowed: store?.hasFrontierTTSAccess == true,
             prefersFrontierByDefault: store?.paidSubscriptionTier == .pro
         )
