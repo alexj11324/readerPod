@@ -91,6 +91,19 @@ public struct TTSVoiceOption: Identifiable, Equatable, Hashable, Sendable {
 
 /// Official voice catalog covering Fish Audio Official, Xiaomi MiMo Official, and Microsoft Edge Neural TTS.
 public enum TTSVoiceCatalog {
+    private static let offlineStandardPlaceholder = TTSVoiceOption(
+        id: "edge_en_aria",
+        displayName: "Ava",
+        provider: .edgeTTS,
+        providerVoiceID: "en-US-AvaNeural",
+        languageCodes: ["en"],
+        languageTag: "American · Female",
+        subtitle: "Natural, expressive narrator for everyday reading",
+        primaryRGB: (0.12, 0.26, 0.62),
+        secondaryRGB: (0.24, 0.64, 0.78),
+        accentRGB: (0.76, 0.92, 0.98)
+    )
+
     /// Complete bundled voice definitions (Fish Audio, Xiaomi MiMo, and Edge Neural).
     /// User-facing APIs filter out `.xiaomiMiMo` whenever `LiveServicesManager.isFeatureEnabled(.mimoVoicesEnabled)` is `false`.
     private static let bundledVoices: [TTSVoiceOption] = [
@@ -243,18 +256,7 @@ public enum TTSVoiceCatalog {
         ),
 
         // Microsoft Edge Neural Official English Voices
-        TTSVoiceOption(
-            id: "edge_en_aria",
-            displayName: "Ava",
-            provider: .edgeTTS,
-            providerVoiceID: "en-US-AvaNeural",
-            languageCodes: ["en"],
-            languageTag: "American · Female",
-            subtitle: "Natural, expressive narrator for everyday reading",
-            primaryRGB: (0.12, 0.26, 0.62),
-            secondaryRGB: (0.24, 0.64, 0.78),
-            accentRGB: (0.76, 0.92, 0.98)
-        ),
+        offlineStandardPlaceholder,
         TTSVoiceOption(
             id: "edge_en_guy",
             displayName: "Guy",
@@ -645,10 +647,12 @@ public enum TTSVoiceCatalog {
 
     public static func normalizedLanguageCode(_ langCode: String) -> String {
         let lower = langCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return "en" }
-        if lower.hasPrefix("zh") { return "zh-Hans" }
-        let base = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? lower
-        return base.isEmpty ? "en" : base
+        let parts = lower.split(whereSeparator: { $0 == "-" || $0 == "_" })
+        guard let base = parts.first else { return "en" }
+        if lower == "cantonese" || base == "yue" || (base == "zh" && parts.dropFirst().first == "yue") {
+            return "yue"
+        }
+        return base == "zh" ? "zh-Hans" : String(base)
     }
 
     public static func languageDisplayName(for langCode: String) -> String {
@@ -717,10 +721,11 @@ public enum TTSVoiceCatalog {
         frontierAllowed: Bool,
         prefersFrontierByDefault: Bool,
         explicitPreferences: Data? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        catalog: RemoteVoiceCatalog = .shared
     ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
         let language = normalizedLanguageCode(code)
-        let voices = RemoteVoiceCatalog.shared.voices(forLanguageCode: language)
+        let voices = catalog.voices(forLanguageCode: language)
             .filter { $0.supports(languageCode: language) }
         let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
         if let accountID, let selectedID = preferences[accountID]?[language],
@@ -744,7 +749,7 @@ public enum TTSVoiceCatalog {
                 return .success(voice)
             }
         }
-        if let standard = voices.first(where: { $0.provider.tier == .enhanced }) {
+        if let standard = catalog.standardVoice(forLanguageCode: language) {
             return .success(standard)
         }
         return .failure(.unavailable("No voice is available for \(languageDisplayName(for: language)). Choose another voice or language."))
@@ -761,31 +766,11 @@ public enum TTSVoiceCatalog {
         defaultStandardVoice(forLanguageCode: langCode)
     }
 
-    /// Always returns a zero-cost standard (Edge Neural) voice for the requested language — used for
-    /// Plus subscribers and expired trials so audio playback never breaks when frontier voices are gated.
+    /// Placeholder for non-playing surfaces; narration uses the same-language catalog policy above.
     @MainActor
     public static func defaultStandardVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
-        let normalized = normalizedLanguageCode(langCode)
-        let remoteStandard = RemoteVoiceCatalog.shared.voices(forLanguageCode: normalized, provider: .edgeTTS)
-        if let firstRemote = remoteStandard.first {
-            return firstRemote
-        }
-        let fallbackID: String
-        switch normalized {
-        case "zh-Hans": fallbackID = "edge_zh_xiaoxiao"
-        case "ja": fallbackID = "edge_ja_nanami"
-        case "ko": fallbackID = "edge_ko_sunhi"
-        case "es": fallbackID = "edge_es_elvira"
-        case "fr": fallbackID = "edge_fr_denise"
-        default: fallbackID = "edge_en_aria"
-        }
-        let available = allVoices
-        if let exact = available.first(where: { $0.id == fallbackID }) {
-            return exact
-        }
-        return available.first(where: { $0.provider == .edgeTTS && $0.languageCodes.contains(normalized) })
-            ?? available.first(where: { $0.provider == .edgeTTS })
-            ?? available[0]
+        RemoteVoiceCatalog.shared.standardVoice(forLanguageCode: langCode)
+            ?? offlineStandardPlaceholder
     }
 
     @MainActor
@@ -816,30 +801,33 @@ public enum TTSVoiceCatalog {
 }
 
 /// Live cloud-served TTS voice catalog (`GET /v1/reader-audio/audio/voices?lang=<bcp47>`).
-/// Fetches official voices for ANY language (75+ languages across Edge Neural, Fish Audio, and optional Xiaomi MiMo)
-/// and falls back to `TTSVoiceCatalog.allVoices` only while offline.
+/// An unavailable Edge response does not replace the accepted Standard voices for that language.
 @MainActor
 @Observable
 public final class RemoteVoiceCatalog {
     public static let shared = RemoteVoiceCatalog()
 
-    public private(set) var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
     public private(set) var loadingLanguages: Set<String> = []
     public private(set) var failedLanguages: Set<String> = []
-    private var rawVoicesByLanguage: [String: [TTSVoiceOption]] = [:]
+    private var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
+    private var defaultStandardIDs: [String: String] = [:]
     private var allFetchedByID: [String: TTSVoiceOption] = [:]
     private var allFetchedByName: [String: TTSVoiceOption] = [:]
 
-    private init() {}
+    init() {}
 
     public func voices(forLanguageCode langCode: String, provider: TTSProviderKind? = nil) -> [TTSVoiceOption] {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        let rawPool = rawVoicesByLanguage[normalized]
-            ?? voicesByLanguage[normalized]
-            ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        let rawPool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
         let pool = rawPool.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
         guard let provider else { return pool }
         return pool.filter { $0.provider == provider }
+    }
+
+    func standardVoice(forLanguageCode languageCode: String) -> TTSVoiceOption? {
+        let language = TTSVoiceCatalog.normalizedLanguageCode(languageCode)
+        let options = voices(forLanguageCode: language, provider: .edgeTTS)
+        return options.first { $0.id == defaultStandardIDs[language] } ?? options.first
     }
 
     public func availableProviders(forLanguageCode langCode: String) -> [TTSProviderKind] {
@@ -866,19 +854,17 @@ public final class RemoteVoiceCatalog {
     }
 
     public func reload(forLanguageCode langCode: String) async {
-        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        rawVoicesByLanguage.removeValue(forKey: normalized)
-        voicesByLanguage.removeValue(forKey: normalized)
-        failedLanguages.remove(normalized)
-        await loadIfNeeded(forLanguageCode: normalized)
+        await load(forLanguageCode: langCode, refresh: true)
     }
 
     public func loadIfNeeded(forLanguageCode langCode: String) async {
+        await load(forLanguageCode: langCode, refresh: false)
+    }
+
+    private func load(forLanguageCode langCode: String, refresh: Bool) async {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
-        if rawVoicesByLanguage[normalized] != nil || voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
-            return
-        }
-        failedLanguages.remove(normalized)
+        guard !loadingLanguages.contains(normalized),
+              refresh || voicesByLanguage[normalized] == nil || failedLanguages.contains(normalized) else { return }
         loadingLanguages.insert(normalized)
         defer { loadingLanguages.remove(normalized) }
 
@@ -900,29 +886,38 @@ public final class RemoteVoiceCatalog {
                 failedLanguages.insert(normalized)
                 return
             }
-            let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
-            let allDecoded = decoded.voices.compactMap { $0.toOption() }
-            let filtered = allDecoded.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
-            if !filtered.isEmpty {
-                rawVoicesByLanguage[normalized] = allDecoded
-                voicesByLanguage[normalized] = filtered
-                failedLanguages.remove(normalized)
-                for v in allDecoded {
-                    allFetchedByID[v.id] = v
-                    if allFetchedByName[v.displayName] == nil {
-                        allFetchedByName[v.displayName] = v
-                    }
-                }
-            } else {
-                failedLanguages.insert(normalized)
-            }
+            try acceptCatalog(data, forLanguageCode: normalized)
         } catch {
-            // Gracefully stay on local offline catalog and record failure for Retry UI
             failedLanguages.insert(normalized)
         }
     }
 
+    func acceptCatalog(_ data: Data, forLanguageCode language: String) throws {
+        let envelope = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
+        guard envelope.language == language else { throw URLError(.badServerResponse) }
+        let incoming = envelope.voices.compactMap { $0.toOption() }
+            .filter { $0.supports(languageCode: language) }
+        if envelope.edge_catalog == "complete" {
+            voicesByLanguage[language] = incoming
+            defaultStandardIDs[language] = envelope.default_voice_id
+            failedLanguages.remove(language)
+        } else {
+            let standard = voices(forLanguageCode: language, provider: .edgeTTS)
+            voicesByLanguage[language] = incoming.filter { $0.provider != .edgeTTS } + standard
+            failedLanguages.insert(language)
+        }
+        for voice in voicesByLanguage[language] ?? [] {
+            allFetchedByID[voice.id] = voice
+            if allFetchedByName[voice.displayName] == nil {
+                allFetchedByName[voice.displayName] = voice
+            }
+        }
+    }
+
     private struct CloudVoicesEnvelope: Decodable {
+        let language: String
+        let default_voice_id: String?
+        let edge_catalog: String?
         let voices: [CloudVoiceDTO]
     }
 
