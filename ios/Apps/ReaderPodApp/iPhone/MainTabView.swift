@@ -216,6 +216,7 @@ struct SignInSheet: View {
 
     @Bindable var store: ReaderPodAppStore
     var reauthenticate: Bool = false
+    var isRoot: Bool = false
     var onSignedIn: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -439,7 +440,9 @@ struct SignInSheet: View {
             .navigationTitle(reauthenticate ? "Verify Account" : "Sign In")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                if !isRoot {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                }
             }
         }
         .presentationDetents([compactDetent, .large], selection: $selectedDetent)
@@ -583,6 +586,6 @@ struct SignInSheet: View {
     private func finishSignIn() {
         store.completeSignIn()
         onSignedIn()
-        dismiss()
+        if !isRoot { dismiss() }
     }
 }

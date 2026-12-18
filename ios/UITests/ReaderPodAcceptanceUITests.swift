@@ -59,6 +59,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
+    @MainActor
+    func testSignedOutWithCompletedOnboardingOnlyShowsSignIn() throws {
+        // Set the actual persisted preference through its normal UserDefaults launch domain.
+        // Do not use --acceptance-screen: it deliberately mounts Debug fixtures.
+        app.launchArguments = ["-readerpod.hasCompletedOnboarding", "YES"]
+        app.launch()
+
+        let emailField = app.textFields["signin.emailField"]
+        XCTAssertTrue(emailField.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["signin.apple"].exists)
+        XCTAssertFalse(app.buttons["Cancel"].exists)
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+
+        let articleURL = try XCTUnwrap(URL(string: "readerpod://article/cached-article"))
+        let saveURL = try XCTUnwrap(URL(string: "readerpod://save?url=https%3A%2F%2Fexample.invalid%2Farticle"))
+        app.open(articleURL)
+        app.open(saveURL)
+        XCTAssertTrue(emailField.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts["Save a link to your Queue"].exists)
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait, .elementDetection])
+        snap("signed_out_authentication_root")
+    }
+
     // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
 
     @MainActor

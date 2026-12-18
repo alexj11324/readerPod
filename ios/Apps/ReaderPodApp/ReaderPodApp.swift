@@ -149,26 +149,61 @@ struct ReaderPodApp: App {
         }
     }
 
+    private var mountsProductUI: Bool {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        // Existing visual fixtures are explicit launch modes and not available in Release.
+        if arguments.contains("--acceptance-screen") || arguments.contains("--marketing-mode") {
+            return true
+        }
+        #endif
+        return store.isAuthenticated && LiveServicesManager.productReadLease != nil
+    }
+
     var body: some Scene {
         WindowGroup {
-            rootModalHostView
+            Group {
+                if mountsProductUI {
+                    rootModalHostView
+                } else {
+                    SignInSheet(store: store, isRoot: true)
+                        .disabled(store.isSigningOut)
+                }
+            }
+            .preferredColorScheme(preferredAppColorScheme)
+            .onChange(of: LiveServicesManager.productReadLease, initial: true) { _, _ in
+                store.reconcileAuthenticationState()
+            }
+            .onChange(of: mountsProductUI) { _, isMounted in
+                guard !isMounted else { return }
+                dismissTransientOverlaysForNavigation()
+                store.audioPlayer.stop()
+                store.selectedArticleID = nil
+                store.bannerMessage = nil
+                updateIdleTimer()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    store.reconcileAuthenticationState()
+                }
+            }
         }
         .commands {
-            ReaderPodCommands(store: store)
+            if mountsProductUI {
+                ReaderPodCommands(store: store)
+            }
         }
     }
 
     @ViewBuilder
     private var rootLifecycleView: some View {
         AdaptiveRootView(store: store)
-            .preferredColorScheme(preferredAppColorScheme)
             .onAppear {
                 #if DEBUG && targetEnvironment(simulator)
                 AddSourcesSnapshotWitness.startRootHeartbeat()
                 #endif
                 updateIdleTimer()
                 isSceneActive = (scenePhase == .active)
-                store.reconcileAuthenticationState()
                 store.ingestSharedPendingImports()
                 syncModalsFromStore()
             }
@@ -187,7 +222,6 @@ struct ReaderPodApp: App {
                 isSceneActive = (newPhase == .active)
                 if newPhase == .active {
                     updateIdleTimer()
-                    store.reconcileAuthenticationState()
                     store.ingestSharedPendingImports()
                     LiveServicesManager.reloadFeatureFlags {
                         scheduleCalmGrowthEvaluation(delayMilliseconds: 1_500)
@@ -915,7 +949,7 @@ struct ReaderPodApp: App {
 
     private func updateIdleTimer() {
         #if canImport(UIKit)
-        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && store.activeReaderDepth > 0
+        UIApplication.shared.isIdleTimerDisabled = mountsProductUI && keepScreenAwake && store.activeReaderDepth > 0
         #endif
     }
 
@@ -1066,6 +1100,7 @@ private struct AdaptiveRootView: View {
     private var standardRootView: some View {
         if !store.hasCompletedOnboarding {
             OnboardingView(
+                initialStep: LiveServicesManager.productReadLease == nil ? nil : .pickTopics,
                 onContinue: {
                     store.completeOnboarding()
                 },

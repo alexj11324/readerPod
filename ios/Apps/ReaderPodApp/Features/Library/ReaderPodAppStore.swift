@@ -46,7 +46,8 @@ public final class ReaderPodAppStore {
 
     private static let reverseTrialStateDefaultsKey = "readerpod.growth.reverseTrialState.v1"
 
-    public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
+    public var isAuthenticated: Bool = false
+    private(set) var isSigningOut: Bool = false
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
@@ -465,10 +466,11 @@ public final class ReaderPodAppStore {
 
     public func reconcileAuthenticationState() {
         LiveServicesManager.configureIfNeeded()
-        let signedIn = LiveServicesManager.isSignedIn
+        let lease = isSigningOut ? nil : LiveServicesManager.productReadLease
+        let signedIn = lease != nil
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
-        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        reconcilePrivateDocuments(with: lease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -581,13 +583,16 @@ public final class ReaderPodAppStore {
     }
 
     public func signOut() async {
+        guard !isSigningOut else { return }
         let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
+        isSigningOut = true
+        defer { isSigningOut = false }
+        isAuthenticated = false
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
         cancelPendingMutationSyncTasks()
         await LiveServicesManager.signOut()
-        isAuthenticated = false
         paidSubscriptionTier = .free
         isProEntitled = false
         trialDaysRemaining = 0
