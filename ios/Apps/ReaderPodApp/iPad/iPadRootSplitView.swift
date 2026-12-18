@@ -4,6 +4,7 @@ import SwiftUI
 /// Native iPadOS multi-column split view with sidebar navigation and keyboard shortcuts (⌘1-4, ⌘N, ⌘F).
 public struct iPadRootSplitView: View {
     @Bindable var store: ReaderPodAppStore
+    @State private var playingArticlePreview: LibraryItemViewModel?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isPresentingSubscriptionStatus: Bool = false
     @State private var shouldPresentProPaywallAfterSubscriptionDismiss: Bool = false
@@ -162,6 +163,9 @@ public struct iPadRootSplitView: View {
                 }
             }
         }
+        .onChange(of: store.selectedArticleID) { _, id in
+            if playingArticlePreview?.id != id { playingArticlePreview = nil }
+        }
         .onChange(of: store.selectedSidebarDestination) { _, newValue in
             if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
                 store.selectedPrimaryTab = destination
@@ -216,14 +220,14 @@ public struct iPadRootSplitView: View {
     private func openPlayingArticle(_ item: LibraryItemViewModel, locatorID: String? = nil) {
         store.isPresentingRootAudioSheet = false
         store.pendingJumpLocatorID = locatorID
-        store.selectedArticleID = item.id
+        playingArticlePreview = store.resolvedLibraryItem(for: item)
+        store.selectedArticleID = playingArticlePreview?.id
     }
 
     @ViewBuilder
     private var detailColumn: some View {
-        let playingItem = store.audioPlayer.activeItem
-        let selectedPlaybackItem = playingItem.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
-        if let selectedItem = selectedPlaybackItem.map({ store.resolvedLibraryItem(for: $0) }) ?? store.item(for: store.selectedArticleID) {
+        let selectedPlaybackItem = playingArticlePreview.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
+        if let selectedItem = store.item(for: store.selectedArticleID) ?? selectedPlaybackItem {
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
                     .id(selectedItem.id)
