@@ -68,6 +68,21 @@ test("public legal and support pages have distinct search descriptions in the HT
   assert.equal(new Set(descriptions).size, descriptions.length);
 });
 
+test("public helper pages and their slash aliases identify the same canonical document", async () => {
+  for (const route of ["/terms", "/privacy", "/support"]) {
+    const canonical = "https://getreaderpod.app" + route;
+    for (const path of [route, route + "/"]) {
+      const { html } = await fetchRouteHtml(path);
+      assert.deepEqual([...html.matchAll(/<link rel="canonical" href="([^"]+)"/g)].map(m => m[1]), [canonical]);
+      assert.ok(html.includes(`<meta property="og:url" content="${canonical}"`));
+      const schema = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/s)[1]);
+      assert.equal(schema.url, canonical);
+      assert.equal(schema["@type"], route === "/support" ? "ContactPage" : "WebPage");
+      assert.ok(schema.description && schema.name);
+    }
+  }
+});
+
 test("all public legal & support routes contain zero legacy Co-Reader or retired integration promises", async () => {
   for (const route of LEGAL_ROUTES) {
     const { html } = await fetchRouteHtml(route);
