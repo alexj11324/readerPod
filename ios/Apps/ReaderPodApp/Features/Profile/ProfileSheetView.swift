@@ -63,11 +63,22 @@ public struct ProfileSheetView: View {
         return max(todayReadMinutes, Int(total.rounded()))
     }
 
+    private var subscriptionSubtitle: String {
+        if let verified = store.subscriptionVerification, verified.tier.isPaid {
+            return verified.tier.displayName
+        }
+        if store.isReverseTrialActive {
+            return "Trial · \(store.trialDaysRemaining)d left"
+        }
+        if store.subscriptionVerification?.tier == .free { return "Free" }
+        return store.isSubscriptionStatusUnavailable ? "Status unavailable" : "Checking subscription…"
+    }
+
     public var body: some View {
         NavigationStack {
             List {
                 // Compact editorial Plus / Pro banner (hidden when Pro is active)
-                if store.paidSubscriptionTier != .pro {
+                if store.canCheckOutSubscription && store.paidSubscriptionTier != .pro {
                     Section {
                         proMembershipCard
                             .listRowInsets(EdgeInsets())
@@ -100,9 +111,7 @@ public struct ProfileSheetView: View {
                         ProfileSettingsRow(
                             icon: "creditcard",
                             title: "Subscription",
-                            subtitle: store.paidSubscriptionTier.isPaid
-                                ? store.paidSubscriptionTier.displayName
-                                : (store.isReverseTrialActive ? "Trial · \(store.trialDaysRemaining)d left" : "Free")
+                            subtitle: subscriptionSubtitle
                         )
                     }
                 }

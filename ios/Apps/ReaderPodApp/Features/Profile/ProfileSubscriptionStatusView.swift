@@ -1,6 +1,5 @@
 import ReaderPodCore
 import ReaderPodShaders
-import RevenueCat
 import StoreKit
 import SwiftUI
 
@@ -19,13 +18,10 @@ struct SubscriptionStatusView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var planLabel: String = ""
-    @State private var isTrialPeriod: Bool = false
-    @State private var renewalDetail: String? = nil
-    @State private var isLoadingStatus: Bool = true
-    @State private var didFailStatusVerification: Bool = false
+    @State private var isLoadingStatus = false
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
+    @State private var offerCodeAccount: LiveServicesManager.ProductReadLease?
     @State private var isRedeemingOfferCode: Bool = false
     @State private var offerCodeSheetOpenedAt: Date = Date()
     @State private var alertTitle: String = ""
@@ -42,7 +38,7 @@ struct SubscriptionStatusView: View {
 
     private var statusBadgeTitle: String? {
         if store.paidSubscriptionTier.isPaid {
-            return isTrialPeriod ? "Trial" : "Active"
+            return store.subscriptionVerification?.isIntroductoryTrial == true ? "Trial" : "Active"
         }
         if store.isReverseTrialActive {
             return "7-Day Trial"
@@ -55,8 +51,10 @@ struct SubscriptionStatusView: View {
     }
 
     private var billingSummaryCopy: String? {
-        if let renewalDetail {
-            return renewalDetail
+        if let verification = store.subscriptionVerification, verification.tier.isPaid,
+           let expiresAt = verification.expiresAt {
+            let date = expiresAt.formatted(date: .abbreviated, time: .omitted)
+            return verification.willRenew ? "Renews \(date)" : "Ends \(date)"
         }
         if store.paidSubscriptionTier == .pro {
             return "All Plus features and frontier TTS models are unlocked on your account."
@@ -72,7 +70,12 @@ struct SubscriptionStatusView: View {
             }
             return "Complimentary Pro trial · \(daysLabel). Stops automatically with no charge."
         }
-        return "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
+        if store.subscriptionVerification?.tier == .free {
+            return "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
+        }
+        return store.isSubscriptionStatusUnavailable
+            ? "We couldn’t verify your subscription. Try again or restore an existing purchase."
+            : "Checking your subscription…"
     }
 
     private var isDarkCard: Bool {
@@ -130,9 +133,8 @@ struct SubscriptionStatusView: View {
             }
 
             Section {
-                if didFailStatusVerification {
+                if store.isSubscriptionStatusUnavailable {
                     Button {
-                        isLoadingStatus = true
                         Task { await refreshEntitlementDetails() }
                     } label: {
                         SettingsActionRow(icon: "exclamationmark.triangle", title: "Couldn't verify subscription status · Retry", isLoading: isLoadingStatus)
@@ -152,6 +154,8 @@ struct SubscriptionStatusView: View {
                 .disabled(isRestoring || isRedeemingOfferCode)
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     Button {
+                        guard let account = LiveServicesManager.productReadLease else { return }
+                        offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
                             "offer_code_sheet_opened",
@@ -177,17 +181,18 @@ struct SubscriptionStatusView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await refreshEntitlementDetails() }
         .refreshable { await refreshEntitlementDetails() }
-        .onChange(of: store.paidSubscriptionTier) { _, _ in Task { await refreshEntitlementDetails() } }
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
+                guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }
+                offerCodeAccount = nil
                 switch result {
                 case .success:
                     isRedeemingOfferCode = true
                     defer { isRedeemingOfferCode = false }
 
                     let previousTier = store.paidSubscriptionTier
-                    let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()
-                    if resolvedTier.isPaid {
+                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
+                       resolvedTier.isPaid {
                         store.applyPaidSubscriptionTier(resolvedTier)
                         let didActivateOrUpgrade = resolvedTier > previousTier
                         let didRedeemSameTierCode: Bool
@@ -196,8 +201,8 @@ struct SubscriptionStatusView: View {
                         } else {
                             didRedeemSameTierCode = await LiveServicesManager.hasVerifiedOfferCodeTransaction(since: offerCodeSheetOpenedAt)
                         }
-                        await refreshEntitlementDetails()
-                        if didActivateOrUpgrade || didRedeemSameTierCode {
+                        if LiveServicesManager.productReadLease == account,
+                           didActivateOrUpgrade || didRedeemSameTierCode {
                             LiveServicesManager.track(
                                 "offer_code_redeemed",
                                 properties: [
@@ -210,8 +215,6 @@ struct SubscriptionStatusView: View {
                             alertMessage = "Your ReaderPod \(resolvedTier.displayName) subscription is now active."
                             isPresentingAlert = true
                         }
-                    } else {
-                        await refreshEntitlementDetails()
                     }
                 case .failure(let error):
                     LiveServicesManager.track(
@@ -264,8 +267,10 @@ struct SubscriptionStatusView: View {
                         .font(DesignTokens.Typography.sectionHeader)
                         .foregroundStyle(cardPrimaryText)
 
-                    LiquidMetalProBadge(label: activeBadgeLabel, isAnimated: !reduceMotion)
-                        .id(activeBadgeLabel)
+                    if statusBadgeTitle != nil {
+                        LiquidMetalProBadge(label: activeBadgeLabel, isAnimated: !reduceMotion)
+                            .id(activeBadgeLabel)
+                    }
                 }
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
@@ -320,7 +325,7 @@ struct SubscriptionStatusView: View {
                 }
             }
 
-            if store.paidSubscriptionTier != .pro {
+            if store.canCheckOutSubscription && store.paidSubscriptionTier != .pro {
                 Button {
                     openProPaywall()
                 } label: {
@@ -363,40 +368,10 @@ struct SubscriptionStatusView: View {
 
     @MainActor
     private func refreshEntitlementDetails() async {
+        guard !isLoadingStatus else { return }
+        isLoadingStatus = true
         defer { isLoadingStatus = false }
-        didFailStatusVerification = false
-        LiveServicesManager.configureIfNeeded()
-        guard Purchases.isConfigured else {
-            planLabel = store.paidSubscriptionTier.isPaid ? "ReaderPod \(store.paidSubscriptionTier.displayName)" : "Free"
-            isTrialPeriod = false
-            renewalDetail = nil
-            return
-        }
-        do {
-            let info = try await Purchases.shared.customerInfo()
-            let resolvedTier = LiveServicesManager.resolvePaidSubscriptionTier(from: info)
-            if resolvedTier.isPaid, let activeEntitlement = info.entitlements.active.values.first {
-                store.applyPaidSubscriptionTier(resolvedTier)
-                isTrialPeriod = activeEntitlement.periodType == .trial
-                planLabel = "ReaderPod \(resolvedTier.displayName)"
-                if let expDate = activeEntitlement.expirationDate {
-                    let formatted = expDate.formatted(date: .abbreviated, time: .omitted)
-                    renewalDetail = activeEntitlement.willRenew ? "Renews \(formatted)" : "Ends \(formatted)"
-                } else {
-                    renewalDetail = nil
-                }
-            } else {
-                store.applyPaidSubscriptionTier(.free)
-                isTrialPeriod = false
-                planLabel = "Free"
-                renewalDetail = nil
-            }
-        } catch {
-            didFailStatusVerification = true
-            planLabel = store.paidSubscriptionTier.isPaid ? "ReaderPod \(store.paidSubscriptionTier.displayName)" : "Free"
-            isTrialPeriod = false
-            renewalDetail = nil
-        }
+        await store.refreshSubscriptionStatus()
     }
 
     private func restorePurchases() {
@@ -409,7 +384,6 @@ struct SubscriptionStatusView: View {
                 canRetryRestore = false
                 if restoredTier.isPaid {
                     store.applyPaidSubscriptionTier(restoredTier)
-                    await refreshEntitlementDetails()
                     alertTitle = "Purchases Restored"
                     alertMessage = "Your ReaderPod \(restoredTier.displayName) subscription is now active."
                 } else {
@@ -418,9 +392,11 @@ struct SubscriptionStatusView: View {
                 }
                 isPresentingAlert = true
             } catch {
-                canRetryRestore = true
-                alertTitle = "Restore Failed"
-                alertMessage = "Couldn’t restore your purchases. Check your connection and try again."
+                let presentation = LiveServicesManager.classifyPurchaseError(error, isRestore: true)
+                guard presentation.shouldShowAlert else { return }
+                canRetryRestore = presentation.isRetryable
+                alertTitle = presentation.title
+                alertMessage = presentation.message
                 isPresentingAlert = true
             }
         }

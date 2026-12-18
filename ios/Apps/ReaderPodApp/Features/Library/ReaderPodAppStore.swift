@@ -55,19 +55,36 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
         }
     }
-    /// Active verified StoreKit 2 / RevenueCat paid tier (`.free`, `.plus`, or `.pro`).
-    public var paidSubscriptionTier: SubscriptionTier = .free {
-        didSet {
-            let paid = paidSubscriptionTier.isPaid
-            if isProEntitled != paid {
-                isProEntitled = paid
-            }
+    private var subscriptionStatus = AccountSubscriptionStatus<LiveServicesManager.ProductReadLease>()
+    @ObservationIgnored private var subscriptionCheckID: UInt64 = 0
+
+    var subscriptionAccount: LiveServicesManager.ProductReadLease? { subscriptionStatus.account }
+
+    var subscriptionVerification: LiveServicesManager.SubscriptionVerification? {
+        #if DEBUG
+        if isDebugProOverrideEnabled {
+            return .init(tier: .pro, checkedAt: .distantPast)
         }
+        #endif
+        guard subscriptionAccount != nil, subscriptionAccount == LiveServicesManager.productReadLease else { return nil }
+        return subscriptionStatus.verification()
     }
+
+    var isSubscriptionStatusUnavailable: Bool {
+        subscriptionAccount == LiveServicesManager.productReadLease && subscriptionStatus.isUnavailable
+    }
+
+    var canCheckOutSubscription: Bool {
+        subscriptionAccount != nil && subscriptionAccount == LiveServicesManager.productReadLease
+            && subscriptionStatus.canCheckOut()
+    }
+
+    /// Fail closed for paid features. UI must use subscriptionVerification to distinguish unknown from Free.
+    public var paidSubscriptionTier: SubscriptionTier { subscriptionVerification?.tier ?? .free }
+
     /// Preferred tier tab to pre-select when opening the subscription paywall (e.g., `.pro` from Frontier TTS).
     public var paywallPreferredTier: SubscriptionTier = .pro
-    /// True when the user holds any verified StoreKit 2 / RevenueCat paid subscription (Plus or Pro).
-    public var isProEntitled: Bool = false
+    public var isProEntitled: Bool { paidSubscriptionTier.isPaid }
     /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
     public var trialDaysRemaining: Int = 0
     /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
@@ -100,17 +117,39 @@ public final class ReaderPodAppStore {
     public var isDebugProOverrideEnabled: Bool = false
     #endif
 
-    /// Updates the live verified subscription tier from RevenueCat and reconciles trial state.
+    /// A purchase callback may refresh the display, but the callback tier alone is not account proof.
     public func applyPaidSubscriptionTier(_ tier: SubscriptionTier) {
-        #if DEBUG
-        if isDebugProOverrideEnabled && tier != .pro {
-            return
-        }
-        #endif
-        paidSubscriptionTier = tier
-        isProEntitled = tier.isPaid
-        syncSilentAutoTrial()
+        guard let account = subscriptionAccount,
+              let verified = LiveServicesManager.cachedPaidSubscription(for: account),
+              verified.tier == tier else { return }
+        applySubscriptionCheck(.verified(verified), for: account)
     }
+
+    func applySubscriptionCheck(
+        _ result: LiveServicesManager.SubscriptionCheck, for account: LiveServicesManager.ProductReadLease
+    ) {
+        guard !Task.isCancelled, LiveServicesManager.productReadLease == account, subscriptionAccount == account
+        else { return }
+        let previousTier = paidSubscriptionTier
+        subscriptionStatus.apply(result, for: account)
+        if paidSubscriptionTier != previousTier { syncSilentAutoTrial() }
+    }
+
+    func refreshSubscriptionStatus(for expectedAccount: LiveServicesManager.ProductReadLease? = nil) async {
+        guard let account = subscriptionAccount, expectedAccount == nil || expectedAccount == account,
+              LiveServicesManager.productReadLease == account else { return }
+        subscriptionCheckID &+= 1
+        let checkID = subscriptionCheckID
+        await LiveServicesManager.syncRevenueCatIdentity(userID: account.subject)
+        let result = await LiveServicesManager.checkSubscriptionStatus(for: account)
+        guard checkID == subscriptionCheckID else { return }
+        if result == .unavailable, let cached = LiveServicesManager.cachedPaidSubscription(for: account) {
+            // A previously confirmed, still-valid paid tier may remain visible during an outage.
+            applySubscriptionCheck(.verified(cached), for: account)
+        }
+        applySubscriptionCheck(result, for: account)
+    }
+
     public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
         didSet {
             UserDefaults.standard.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
@@ -468,7 +507,9 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
-        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        let lease = LiveServicesManager.productReadLease
+        subscriptionStatus.switchAccount(to: lease)
+        reconcilePrivateDocuments(with: lease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -584,12 +625,11 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
+        subscriptionStatus.switchAccount(to: nil)
         dismissUndo()
         cancelPendingMutationSyncTasks()
         await LiveServicesManager.signOut()
         isAuthenticated = false
-        paidSubscriptionTier = .free
-        isProEntitled = false
         trialDaysRemaining = 0
         reverseTrialExpiresAt = nil
         hasCompletedOnboarding = false
@@ -689,8 +729,7 @@ public final class ReaderPodAppStore {
         isGetStartedDismissed = false
         hasEnabledSaveFromPhone = false
         hasCompletedOnboarding = false
-        paidSubscriptionTier = .free
-        isProEntitled = false
+        subscriptionStatus.switchAccount(to: nil)
         trialDaysRemaining = 0
         reverseTrialExpiresAt = nil
         UserDefaults.standard.removeObject(forKey: Self.reverseTrialStateDefaultsKey)

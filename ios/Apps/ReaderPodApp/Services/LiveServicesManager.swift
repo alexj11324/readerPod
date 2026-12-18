@@ -107,6 +107,7 @@ public enum LiveServicesManager {
     public enum PurchaseConfigurationError: LocalizedError, Equatable, Sendable {
         case notConfigured
         case packageUnavailable
+        case subscriptionUnverified
 
         public var errorDescription: String? {
             switch self {
@@ -114,6 +115,8 @@ public enum LiveServicesManager {
                 return "Subscriptions are not configured in this build yet."
             case .packageUnavailable:
                 return "The selected subscription plan is not currently available."
+            case .subscriptionUnverified:
+                return "We couldn’t verify your subscription. Check your status before trying to subscribe again."
             }
         }
     }
@@ -979,46 +982,77 @@ public enum LiveServicesManager {
         )
     }
 
-    /// Checks RevenueCat Plus/Pro entitlements and repairs reinstall anonymous-ID drift via StoreKit 2 `Transaction.currentEntitlements` + `syncPurchases()`.
-    public static func refreshSubscriptionTierWithReinstallRepair() async -> SubscriptionTier {
-        configureIfNeeded()
-        guard Purchases.isConfigured else { return .free }
-        let knownProductIDs: Set<String> = [
-            "app.readerpod.plus.annual",
-            "app.readerpod.plus.monthly",
-            "app.readerpod.pro.annual",
-            "app.readerpod.pro.monthly"
-        ]
-        do {
-            let info = try await Purchases.shared.customerInfo()
-            let currentTier = resolvePaidSubscriptionTier(from: info)
-            if currentTier.isPaid {
-                return currentTier
-            }
-            // Reinstall safeguard: if StoreKit 2 already holds a verified active entitlement for our products,
-            // silently sync purchases with RevenueCat without prompting a StoreKit login sheet.
-            var hasVerifiedStoreKitEntitlement = false
-            for await result in Transaction.currentEntitlements {
-                if case .verified(let transaction) = result,
-                   knownProductIDs.contains(transaction.productID),
-                   transaction.revocationDate == nil {
-                    hasVerifiedStoreKitEntitlement = true
-                    break
-                }
-            }
-            if hasVerifiedStoreKitEntitlement {
-                let synced = try await Purchases.shared.syncPurchases()
-                return resolvePaidSubscriptionTier(from: synced)
-            }
-            return .free
-        } catch {
-            return .free
-        }
+    typealias SubscriptionVerification = AccountSubscriptionStatus<ProductReadLease>.Verification
+    typealias SubscriptionCheck = AccountSubscriptionStatus<ProductReadLease>.Check
+
+    static func hasSubscriptionIdentity(_ lease: ProductReadLease) -> Bool {
+        !Task.isCancelled && productReadLease == lease && Purchases.isConfigured
+            && Purchases.shared.appUserID == lease.subject
     }
 
-    /// Backwards-compatible wrapper returning `true` when any paid tier (Plus or Pro) is active.
-    public static func refreshProEntitlementWithReinstallRepair() async -> Bool {
-        await refreshSubscriptionTierWithReinstallRepair().isPaid
+    private static func subscriptionVerification(
+        from info: CustomerInfo, allowingFree: Bool
+    ) -> SubscriptionVerification? {
+        // Offline SDK entitlements prove a device's StoreKit purchase, not its ReaderPod account mapping.
+        guard info.entitlements.verification != .verifiedOnDevice,
+              info.entitlements.verification != .failed else { return nil }
+        let tier = resolvePaidSubscriptionTier(from: info)
+        if !tier.isPaid {
+            guard allowingFree, info.entitlements.active.isEmpty else { return nil }
+            return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
+        }
+
+        let entitlement = info.entitlements.active.first { entry in
+            ReaderPodSubscriptionCatalog.resolveTier(
+                activeEntitlementIDs: [entry.key], activeProductIDs: [entry.value.productIdentifier]
+            ) == tier
+        }?.value
+        return SubscriptionVerification(
+            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement?.expirationDate,
+            willRenew: entitlement?.willRenew ?? false, isIntroductoryTrial: entitlement?.periodType == .trial
+        )
+    }
+
+    static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
+        guard hasSubscriptionIdentity(lease), let info = Purchases.shared.cachedCustomerInfo,
+              hasSubscriptionIdentity(lease) else { return nil }
+        return subscriptionVerification(from: info, allowingFree: false)
+    }
+
+    static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
+        guard hasSubscriptionIdentity(lease) else { return .unavailable }
+        do {
+            let info = try await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent)
+            guard hasSubscriptionIdentity(lease),
+                  let result = subscriptionVerification(from: info, allowingFree: true) else { return .unavailable }
+            if result.tier.isPaid { return .verified(result) }
+
+            // Do not move a receipt from one ReaderPod account to another just to display a plan.
+            // A known receipt without an RC entitlement is unresolved until the customer restores it.
+            for await verification in Transaction.currentEntitlements {
+                switch verification {
+                case .verified(let transaction)
+                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
+                    && transaction.revocationDate == nil:
+                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                        result, unresolvedStoreKitSubscription: true
+                    )
+                case .unverified(let transaction, _)
+                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
+                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                        result, unresolvedStoreKitSubscription: true
+                    )
+                default:
+                    continue
+                }
+            }
+            guard hasSubscriptionIdentity(lease) else { return .unavailable }
+            return AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                result, unresolvedStoreKitSubscription: false
+            )
+        } catch {
+            return .unavailable
+        }
     }
 
     /// Reads verified, non-revoked StoreKit 2 `Transaction.currentEntitlements` for known ReaderPod subscription
@@ -1042,33 +1076,27 @@ public enum LiveServicesManager {
     /// Syncs StoreKit 2 and RevenueCat immediately after Apple's `.offerCodeRedemption` sheet completes,
     /// resolving the exact active tier (`.free`, `.plus`, or `.pro`) so redeeming either a Plus or Pro
     /// App Store Offer Code (including upgrading from Plus to Pro) updates entitlements accurately.
-    public static func refreshSubscriptionTierAfterOfferCodeRedemption() async -> SubscriptionTier {
-        configureIfNeeded()
-        // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2 before reconciling RevenueCat.
+    static func refreshSubscriptionTierAfterOfferCodeRedemption(
+        for lease: ProductReadLease
+    ) async -> SubscriptionTier? {
+        guard hasSubscriptionIdentity(lease) else { return nil }
+        // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2.
         try? await AppStore.sync()
-
+        guard hasSubscriptionIdentity(lease) else { return nil }
         let storeKitTier = await resolveVerifiedStoreKitSubscriptionTier()
+        guard hasSubscriptionIdentity(lease) else { return nil }
 
-        guard Purchases.isConfigured else {
-            return storeKitTier
-        }
-
-        // Invalidate cached CustomerInfo so a Plus -> Pro offer-code upgrade never returns stale `.plus`.
         Purchases.shared.invalidateCustomerInfoCache()
-
-        if storeKitTier.isPaid {
-            do {
-                let synced = try await Purchases.shared.syncPurchases()
-                let revenueCatTier = resolvePaidSubscriptionTier(from: synced)
-                return max(revenueCatTier, storeKitTier)
-            } catch {
-                logger.warning("RevenueCat sync after offer code redemption failed: \(error.localizedDescription, privacy: .public)")
-                let repaired = await refreshSubscriptionTierWithReinstallRepair()
-                return max(repaired, storeKitTier)
-            }
+        if storeKitTier.isPaid, let info = try? await Purchases.shared.syncPurchases(),
+           hasSubscriptionIdentity(lease),
+           let verified = subscriptionVerification(from: info, allowingFree: false) {
+            ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
+            return verified.tier
         }
-
-        return await refreshSubscriptionTierWithReinstallRepair()
+        let result = await checkSubscriptionStatus(for: lease)
+        guard hasSubscriptionIdentity(lease) else { return nil }
+        ReaderPodAppStore.current?.applySubscriptionCheck(result, for: lease)
+        return result.verification?.tier
     }
 
     /// Returns `true` when StoreKit 2 holds a verified, non-revoked `.code` offer transaction signed or
@@ -1281,7 +1309,7 @@ public enum LiveServicesManager {
     /// preventing anonymous-ID purchases when a user signed in immediately before opening the paywall.
     public static func syncRevenueCatIdentity(userID: String) async {
         let trimmed = userID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, Purchases.isConfigured else { return }
+        guard productReadLease?.subject == trimmed, Purchases.isConfigured else { return }
         guard Purchases.shared.appUserID != trimmed else { return }
         do {
             _ = try await Purchases.shared.logIn(trimmed)
@@ -1301,15 +1329,15 @@ public enum LiveServicesManager {
         strategy: StoreKitPromoPurchaseStrategy = .packageOnly
     ) async throws -> PurchaseFlowOutcome {
         configureIfNeeded()
-        guard Purchases.isConfigured else {
-            throw PurchaseConfigurationError.notConfigured
+        guard Purchases.isConfigured else { throw PurchaseConfigurationError.notConfigured }
+        guard let lease = productReadLease,
+              let store = ReaderPodAppStore.current, store.canCheckOutSubscription else {
+            throw PurchaseConfigurationError.subscriptionUnverified
         }
-
-        if let userID = currentUserID,
-           !userID.isEmpty,
-           Purchases.shared.appUserID != userID
-        {
-            await syncRevenueCatIdentity(userID: userID)
+        guard hasSubscriptionIdentity(lease) else { throw PurchaseConfigurationError.subscriptionUnverified }
+        let requestedTier = ReaderPodSubscriptionCatalog.tier(forProductID: package.storeProduct.productIdentifier)
+        if requestedTier.isPaid && requestedTier == store.paidSubscriptionTier {
+            return .activated(requestedTier)
         }
 
         let productID = package.storeProduct.productIdentifier
@@ -1327,34 +1355,37 @@ public enum LiveServicesManager {
                 result = try await Purchases.shared.purchase(package: package)
             }
 
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
             if result.userCancelled {
                 return .cancelled
             }
 
-            let resolvedTier = resolvePaidSubscriptionTier(from: result.customerInfo)
-            if resolvedTier.isPaid {
-                return .activated(resolvedTier)
+            if let verified = subscriptionVerification(from: result.customerInfo, allowingFree: false) {
+                store.applySubscriptionCheck(.verified(verified), for: lease)
+                return .activated(verified.tier)
             }
 
             // Handle rare TestFlight / StoreKit 2 sync lag before reporting pending approval.
-            let repairedTier = await refreshSubscriptionTierWithReinstallRepair()
-            if repairedTier.isPaid {
-                return .activated(repairedTier)
+            if let verified = await checkSubscriptionStatus(for: lease).verification, verified.tier.isPaid {
+                store.applySubscriptionCheck(.verified(verified), for: lease)
+                return .activated(verified.tier)
             }
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
 
             return .pendingApproval
         } catch {
-            if isPurchaseCancelledError(error) {
+            if !hasSubscriptionIdentity(lease) || isPurchaseCancelledError(error) {
                 return .cancelled
             }
             if isPaymentPendingError(error) {
                 return .pendingApproval
             }
             if isProductAlreadyPurchasedError(error) {
-                let repairedTier = await refreshSubscriptionTierWithReinstallRepair()
-                if repairedTier.isPaid {
-                    return .activated(repairedTier)
+                if let verified = await checkSubscriptionStatus(for: lease).verification, verified.tier.isPaid {
+                    store.applySubscriptionCheck(.verified(verified), for: lease)
+                    return .activated(verified.tier)
                 }
+                guard hasSubscriptionIdentity(lease) else { return .cancelled }
             }
 
             recordPurchaseFailureDiagnostics(error, productID: productID, isRestore: false)
@@ -1456,6 +1487,14 @@ public enum LiveServicesManager {
                     title: "Subscriptions Unavailable",
                     message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
                     diagnosticCode: "CFG-1"
+                )
+            case .subscriptionUnverified:
+                return PurchaseErrorPresentation(
+                    shouldShowAlert: true,
+                    isRetryable: false,
+                    title: "Subscription Status Unavailable",
+                    message: configError.localizedDescription,
+                    diagnosticCode: "CFG-4"
                 )
             case .packageUnavailable:
                 return PurchaseErrorPresentation(
@@ -1836,68 +1875,51 @@ public enum LiveServicesManager {
         track("purchase_failed", properties: properties)
     }
 
-    public static func observeSubscriptionTierUpdates(
-        _ onUpdate: @escaping @MainActor (SubscriptionTier) -> Void
+    static func observeSubscriptionTierUpdates(
+        for lease: ProductReadLease,
+        onPaid: @escaping @MainActor (SubscriptionVerification) -> Void,
+        onPaidEntitlementDisappeared: @escaping @MainActor () async -> Void
     ) async {
-        #if canImport(RevenueCat)
-        guard Purchases.isConfigured else { return }
-        for await info in Purchases.shared.customerInfoStream {
-            if Task.isCancelled { break }
-            onUpdate(resolvePaidSubscriptionTier(from: info))
+        guard hasSubscriptionIdentity(lease) else { return }
+        var hadPaid = cachedPaidSubscription(for: lease) != nil
+        for await _ in Purchases.shared.customerInfoStream {
+            guard hasSubscriptionIdentity(lease) else { return }
+            // Ignore replayed events; the SDK cache is keyed to the current RC identity.
+            if let current = cachedPaidSubscription(for: lease) {
+                hadPaid = true
+                onPaid(current)
+            } else if hadPaid {
+                // Recheck only the paid-to-absent edge. Cached absence never confirms Free.
+                hadPaid = false
+                await onPaidEntitlementDisappeared()
+            }
         }
-        #endif
-    }
-
-    public static func observeProEntitlementUpdates(
-        _ onUpdate: @escaping @MainActor (Bool) -> Void
-    ) async {
-        await observeSubscriptionTierUpdates { tier in
-            onUpdate(tier.isPaid)
-        }
-    }
-
-    public static func refreshSubscriptionTier() async -> SubscriptionTier {
-        guard Purchases.isConfigured else { return .free }
-        do {
-            let info = try await Purchases.shared.customerInfo()
-            return resolvePaidSubscriptionTier(from: info)
-        } catch {
-            return .free
-        }
-    }
-
-    public static func refreshProEntitlement() async -> Bool {
-        await refreshSubscriptionTier().isPaid
     }
 
     public static func restoreSubscriptionTier() async throws -> SubscriptionTier {
         configureIfNeeded()
-        guard Purchases.isConfigured else {
-            throw PurchaseConfigurationError.notConfigured
-        }
-        if let userID = currentUserID,
-           !userID.isEmpty,
-           Purchases.shared.appUserID != userID
-        {
-            await syncRevenueCatIdentity(userID: userID)
-        }
+        guard Purchases.isConfigured else { throw PurchaseConfigurationError.notConfigured }
+        guard let lease = productReadLease else { throw PurchaseConfigurationError.subscriptionUnverified }
+        await syncRevenueCatIdentity(userID: lease.subject)
+        guard hasSubscriptionIdentity(lease) else { throw PurchaseConfigurationError.subscriptionUnverified }
         do {
             let info = try await Purchases.shared.restorePurchases()
-            let tier = resolvePaidSubscriptionTier(from: info)
-            if tier.isPaid {
-                return tier
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+            if let verified = subscriptionVerification(from: info, allowingFree: false) {
+                ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
+                return verified.tier
             }
-            return await refreshSubscriptionTierWithReinstallRepair()
+            let result = await checkSubscriptionStatus(for: lease)
+            guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
+            ReaderPodAppStore.current?.applySubscriptionCheck(result, for: lease)
+            guard let verified = result.verification else { throw PurchaseConfigurationError.subscriptionUnverified }
+            return verified.tier
         } catch {
             if !isPurchaseCancelledError(error) {
                 recordPurchaseFailureDiagnostics(error, productID: "restore", isRestore: true)
             }
             throw error
         }
-    }
-
-    public static func restoreProPurchases() async throws -> Bool {
-        try await restoreSubscriptionTier().isPaid
     }
 
     private static func isUserNotFoundError(_ error: Error) -> Bool {

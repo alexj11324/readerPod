@@ -97,10 +97,11 @@ public struct ProPaywallView: View {
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
+    @State private var offerCodeAccount: LiveServicesManager.ProductReadLease?
     @State private var isSyncingOfferCode: Bool = false
     @State private var offerCodeSheetOpenedAt: Date = Date()
     @State private var redemptionToastMessage: String? = nil
-    @State private var pendingConfirmedTier: SubscriptionTier? = nil
+    @State private var pendingConfirmation: (tier: SubscriptionTier, account: LiveServicesManager.ProductReadLease)?
     @State private var redemptionSuccessTrigger: Int = 0
     @State private var dismissAfterRedemptionTask: Task<Void, Never>? = nil
     @State private var isShowingComparisonSheet: Bool
@@ -224,6 +225,12 @@ public struct ProPaywallView: View {
     private var hasBothTiersLoaded: Bool {
         guard case .loaded(let plansByTier) = offeringState else { return true }
         return !(plansByTier[.plus]?.isEmpty ?? true) && !(plansByTier[.pro]?.isEmpty ?? true)
+    }
+
+    @State private var isCheckingSubscription = false
+
+    private var canCheckOut: Bool {
+        ReaderPodAppStore.current?.canCheckOutSubscription == true
     }
 
     private var isSelectedTierAlreadyActive: Bool {
@@ -396,7 +403,7 @@ public struct ProPaywallView: View {
 
     private var closeButton: some View {
         Button {
-            if pendingConfirmedTier != nil {
+            if pendingConfirmation != nil {
                 completeOfferCodeDismissalImmediately()
             } else {
                 onDismiss()
@@ -623,6 +630,9 @@ public struct ProPaywallView: View {
         if isSelectedTierAlreadyActive {
             return "ReaderPod \(plan.tier.title) Active"
         }
+        if !canCheckOut {
+            return isCheckingSubscription ? "Checking subscription…" : "Check subscription status"
+        }
         if currentPaidTier == .plus && plan.tier == .pro {
             return "Upgrade to Pro · \(plan.headlinePrice)\(plan.periodSuffix)"
         }
@@ -644,7 +654,15 @@ public struct ProPaywallView: View {
             if let activePlan = activeLoadedPlan {
                 let isPurchasing = purchasingPlan != nil
                 Button {
-                    Task { await purchase(activePlan) }
+                    if canCheckOut {
+                        Task { await purchase(activePlan) }
+                    } else {
+                        isCheckingSubscription = true
+                        Task {
+                            defer { isCheckingSubscription = false }
+                            await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+                        }
+                    }
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
                         if isPurchasing {
@@ -664,7 +682,10 @@ public struct ProPaywallView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isSelectedTierAlreadyActive || purchasingPlan != nil || isRestoring || isSyncingOfferCode)
+                .disabled(
+                    isSelectedTierAlreadyActive || isCheckingSubscription || purchasingPlan != nil
+                        || isRestoring || isSyncingOfferCode
+                )
                 .opacity(isSelectedTierAlreadyActive ? 0.72 : 1.0)
             }
 
@@ -698,6 +719,8 @@ public struct ProPaywallView: View {
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     footerDotSeparator
                     Button {
+                        guard let account = LiveServicesManager.productReadLease else { return }
+                        offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
                             "offer_code_sheet_opened",
@@ -1024,13 +1047,15 @@ public struct ProPaywallView: View {
 
     @MainActor
     private func handleOfferCodeRedemptionResult(_ result: Result<Void, any Error>) async {
+        guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }
+        offerCodeAccount = nil
         switch result {
         case .success:
             isSyncingOfferCode = true
             defer { isSyncingOfferCode = false }
 
-            let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()
-            guard resolvedTier.isPaid else { return }
+            guard let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
+                  resolvedTier.isPaid else { return }
 
             let didActivateOrUpgrade = resolvedTier > currentPaidTier
             let didRedeemSameTierCode: Bool
@@ -1039,7 +1064,8 @@ public struct ProPaywallView: View {
             } else {
                 didRedeemSameTierCode = await LiveServicesManager.hasVerifiedOfferCodeTransaction(since: offerCodeSheetOpenedAt)
             }
-            guard didActivateOrUpgrade || didRedeemSameTierCode else { return }
+            guard LiveServicesManager.productReadLease == account,
+                  didActivateOrUpgrade || didRedeemSameTierCode else { return }
 
             pendingRetryAction = nil
             LiveServicesManager.track(
@@ -1049,7 +1075,7 @@ public struct ProPaywallView: View {
                     "tier": resolvedTier.rawValue
                 ]
             )
-            pendingConfirmedTier = resolvedTier
+            pendingConfirmation = (resolvedTier, account)
             redemptionToastMessage = "Offer code redeemed · ReaderPod \(resolvedTier.displayName) is active."
             redemptionSuccessTrigger &+= 1
 
@@ -1081,9 +1107,14 @@ public struct ProPaywallView: View {
     private func completeOfferCodeDismissalImmediately() {
         dismissAfterRedemptionTask?.cancel()
         dismissAfterRedemptionTask = nil
-        guard let confirmedTier = pendingConfirmedTier else { return }
-        pendingConfirmedTier = nil
-        onActivateTier(confirmedTier)
+        guard let confirmation = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        redemptionToastMessage = nil
+        guard LiveServicesManager.productReadLease == confirmation.account else {
+            onDismiss()
+            return
+        }
+        onActivateTier(confirmation.tier)
     }
 }
 

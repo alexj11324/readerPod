@@ -294,7 +294,7 @@ if os.path.exists(paywall_path):
 promo_popup_path = os.path.join(app_dir, "SharedUI", "PromotionalOfferPopupView.swift")
 if os.path.exists(promo_popup_path):
     pmtxt = open(promo_popup_path, encoding="utf-8").read()
-    if "restoreProPurchases" not in pmtxt or "/privacy" not in pmtxt or "/terms" not in pmtxt or "offerCodeRedemption" not in pmtxt:
+    if "LiveServicesManager.restoreSubscriptionTier()" not in pmtxt or "/privacy" not in pmtxt or "/terms" not in pmtxt or "offerCodeRedemption" not in pmtxt:
         emit("REQUIRE_PROMO_POPUP_COMPLIANCE_LINKS", promo_popup_path, 1, "PromotionalOfferPopupView must retain Restore Purchases, Offer Code Redemption, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 services_path = os.path.join(app_dir, "Services", "LiveServicesManager.swift")

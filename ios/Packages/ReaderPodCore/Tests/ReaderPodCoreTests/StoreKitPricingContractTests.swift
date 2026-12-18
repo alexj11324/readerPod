@@ -590,12 +590,11 @@ struct StoreKitPricingContractTests {
         #expect(annual.adHocOffers?.contains(where: { $0.offerID == "readerpod_pro_annual_promo_30" }) == true)
         #expect(annual.codeOffers?.contains(where: { $0.referenceName == "READERPOD30" }) == true)
 
-        // Verify exact product ID parity with LiveServicesManager.swift
+        // The StoreKit fixture and the consumer both use the same canonical catalog.
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
         let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
-        for pid in productIDs {
-            #expect(liveServicesSrc.contains("\"\(pid)\""), "LiveServicesManager.swift missing product ID \(pid)")
-        }
+        #expect(productIDs == ReaderPodSubscriptionCatalog.allKnownProductIDs)
+        #expect(liveServicesSrc.contains("ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)"))
         #expect(liveServicesSrc.contains("Transaction.currentEntitlements"))
         #expect(liveServicesSrc.contains("transaction.revocationDate == nil"))
         #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
@@ -832,7 +831,7 @@ struct StoreKitPricingContractTests {
         // 1. LiveServicesManager must sync StoreKit 2 + RevenueCat and resolve exact Plus/Pro SubscriptionTier
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
         let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
-        #expect(liveServicesSrc.contains("func refreshSubscriptionTierAfterOfferCodeRedemption() async -> SubscriptionTier"))
+        #expect(liveServicesSrc.contains("func refreshSubscriptionTierAfterOfferCodeRedemption("))
         #expect(liveServicesSrc.contains("AppStore.sync()"))
         #expect(liveServicesSrc.contains("Purchases.shared.invalidateCustomerInfoCache()"))
         #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
@@ -846,7 +845,7 @@ struct StoreKitPricingContractTests {
         #expect(paywallSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
         #expect(paywallSrc.contains("\"Redeem Code\""))
         #expect(paywallSrc.contains(".offerCodeRedemption(isPresented:"))
-        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
         #expect(paywallSrc.contains("onActivateTier("))
         #expect(paywallSrc.contains("\"offer_code_sheet_opened\""))
         #expect(paywallSrc.contains("\"offer_code_redeemed\""))
@@ -857,7 +856,7 @@ struct StoreKitPricingContractTests {
         let profileSubSrc = try String(contentsOf: profileSubURL, encoding: .utf8)
         #expect(profileSubSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
         #expect(profileSubSrc.contains(".offerCodeRedemption(isPresented:"))
-        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
         #expect(profileSubSrc.contains("store.applyPaidSubscriptionTier(resolvedTier)"))
         #expect(!profileSubSrc.contains("store.isProEntitled = true"))
 
@@ -865,7 +864,7 @@ struct StoreKitPricingContractTests {
         let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
         let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
         #expect(promoSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
-        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()"))
+        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
         #expect(promoSrc.contains("onActivateTier(resolvedTier)"))
 
         // 5. Tier resolution distinguishes Plus vs Pro offer code redemptions accurately (including Plus -> Pro upgrade)
