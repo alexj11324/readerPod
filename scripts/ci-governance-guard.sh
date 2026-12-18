@@ -140,12 +140,8 @@ ruby -ryaml -rjson -e '
         errors << ".mergify.yml uses retired `delete_head_branch` action; rely on GitHub repo `delete_branch_on_merge: true`"
       end
       mps = mergify_doc["merge_protections_settings"]
-      unless mps.is_a?(Hash) && mps.key?("auto_merge_conditions")
-        errors << ".mergify.yml must define `merge_protections_settings.auto_merge_conditions`"
-      else
-        unless mps["auto_merge_conditions"].to_s.include?("author = devin-ai-integration[bot]")
-          errors << ".mergify.yml `merge_protections_settings.auto_merge_conditions` must include `author = devin-ai-integration[bot]`"
-        end
+      unless mps.is_a?(Hash) && mps["auto_merge_conditions"] == ["base = main"]
+        errors << ".mergify.yml must auto-queue all eligible main PRs without author or label restrictions"
       end
       unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
         errors << ".mergify.yml must define at least one rule in `merge_protections`"
@@ -164,7 +160,7 @@ ruby -ryaml -rjson -e '
           end
           default_conds = Array(default_q["queue_conditions"]).map(&:to_s)
           if default_conds.any? { |c| c.strip == "label = ready-to-merge" }
-            errors << ".mergify.yml `default` queue must not gate `queue_conditions` on `label = ready-to-merge` (keep label gating in `auto_merge_conditions` so `@Mergifyio queue` works directly)"
+            errors << ".mergify.yml `default` queue must not gate `queue_conditions` on `label = ready-to-merge`"
           end
         end
       end

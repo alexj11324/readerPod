@@ -136,3 +136,7 @@ ReaderPod enforces a binding four-layer anti-regression architecture across all 
 2. **Unified Resilient Networking & Bounded Persistence**: All iOS network calls MUST route through `ResilientHTTPClient` / `ReaderPodAPIClient` (never ad-hoc `URLSession.shared` calls). `UserDefaults` MUST remain strictly scalar (< 64 KB); translations, author profiles, and media caches MUST use GRDB or bounded TTL/LRU disk caches.
 3. **Independent Visual Critique (Anti Self-Approval)**: All user-facing UI changes MUST be captured on a live Simulator via `scripts/sim-capture.sh`, compared side-by-side against Figma (`JS5EViwJvH8J0uUVNWff23`), and signed off by an independent reviewer (never self-approved by the author) against the Cognitive Load (Cowan ≤ 4), Apple iOS 26 Liquid Glass HIG, and Anti-AI-Slop rubric.
 4. **Post-Incident → Permanent Guard Loop**: Every production incident or regression bugfix MUST ship with a permanent automated guard (regression unit test, golden HTML/prompt fixture, contract test, snapshot test, or `scripts/ios-architecture-guard.sh` rule) so the exact failure class cannot recur.
+
+### Automatic PR admission
+
+ReaderPod PRs targeting main enter the existing Mergify queue when all required protections pass. No author or routine ready label is required. Drafts, conflicts and the explicit `do-not-merge` hold still block admission; `urgent` only changes queue priority.
