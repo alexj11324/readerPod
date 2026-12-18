@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class ReaderPodAcceptanceUITests: XCTestCase {
@@ -300,7 +301,14 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         }
         reveal(disclosure)
         XCTAssertTrue(disclosure.isHittable)
-        XCTAssertGreaterThan(disclosure.frame.height, 32, "Renewal copy must wrap at accessibility size")
+        let axFootnote = UIFont.preferredFont(
+            forTextStyle: .footnote,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityExtraLarge)
+        )
+        XCTAssertGreaterThanOrEqual(
+            disclosure.frame.height, floor(2 * axFootnote.lineHeight) - 1,
+            "The renewal disclosure needs at least two lines of the actual AX3 footnote font"
+        )
         snap("paywall_renewal_accessibility")
         reveal(restore)
         XCTAssertTrue(restore.isHittable)

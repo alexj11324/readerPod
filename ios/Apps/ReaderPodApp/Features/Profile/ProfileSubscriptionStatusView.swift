@@ -346,7 +346,6 @@ struct SubscriptionStatusView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, DesignTokens.Spacing.xs)
-                .accessibilityLabel("Upgrade to Pro")
             }
         }
         .padding(DesignTokens.Spacing.lg)
