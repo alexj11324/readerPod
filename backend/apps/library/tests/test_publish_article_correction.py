@@ -1,6 +1,7 @@
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
 
 from apps.accounts.models import UserProfile
 from apps.audio.models import Highlight
@@ -40,6 +41,12 @@ def test_correction_publishes_only_one_new_public_edition(settings, monkeypatch,
         })
         with pytest.raises(CommandError, match="does not match"):
             call_command("publish_article_correction", str(article.id), "1", str(correction))
+    if connection.vendor == "postgresql":
+        with pytest.raises(CommandError, match="must write to the configured R2 store"):
+            call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
+    # Exercise the command with temporary local object storage, including on the PG CI runner.
+    # The production admission check is tested above; the store's actual write backend stays local.
+    monkeypatch.setattr(type(content_store), "is_r2_enabled", property(lambda _store: True))
     correction.write_text("Changes only, deleting the anchor.", encoding="utf-8")
     with pytest.raises(CommandError, match="reading or annotation anchor"):
         call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
