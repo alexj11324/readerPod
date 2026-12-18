@@ -387,6 +387,15 @@ public enum LiveServicesManager {
         }
     }
 
+    static func reliabilityEnvironment(for declaredEnvironment: String?) -> String {
+        switch declaredEnvironment {
+        case "debug": return "debug"
+        case "staging": return "staging"
+        case "production": return "release" // Preserve the existing production dashboard label.
+        default: return "unknown"
+        }
+    }
+
     private static func buildTelemetryContext() -> ReliabilityTelemetryContext {
         let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0"
@@ -408,13 +417,9 @@ public enum LiveServicesManager {
             return .mac
             #endif
         }()
-        let environment: String = {
-            #if DEBUG
-            return "debug"
-            #else
-            return apiBaseURL.host?.contains("preview") == true ? "staging" : "release"
-            #endif
-        }()
+        let environment = reliabilityEnvironment(
+            for: Bundle.main.object(forInfoDictionaryKey: "READERPOD_ENVIRONMENT") as? String
+        )
         return ReliabilityTelemetryContext(
             appVersion: appVersion,
             appBuild: appBuild,

@@ -5,6 +5,15 @@ import XCTest
 
 @MainActor
 final class FeedReaderReliabilityTests: XCTestCase {
+    func testReliabilityLabelsUseDeclaredEnvironmentOnly() {
+        XCTAssertEqual(LiveServicesManager.reliabilityEnvironment(for: "debug"), "debug")
+        XCTAssertEqual(LiveServicesManager.reliabilityEnvironment(for: "staging"), "staging")
+        XCTAssertEqual(LiveServicesManager.reliabilityEnvironment(for: "production"), "release")
+        for missing in [nil, "", "$(READERPOD_ENVIRONMENT)", "unrecognized"] as [String?] {
+            XCTAssertEqual(LiveServicesManager.reliabilityEnvironment(for: missing), "unknown")
+        }
+    }
+
     func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
         let sspaiSnippet = """
         <?xml version="1.0" encoding="UTF-8"?>
