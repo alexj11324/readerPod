@@ -83,6 +83,8 @@ As a user who owns my reading archive and annotations, I want to request a compl
 
 As a user exercising my right to leave ReaderPod, I want to permanently delete my account and all personal data — with verifiable confirmation that every Zone B library/sync/annotation row in PlanetScale Postgres, every Zone C private artifact in PostgreSQL and Cloudflare R2, my Clerk authentication identity, and my local device databases are completely purged.
 
+**Shipped iOS client behavior (#610):** ReaderPod requests permanent erasure through the backend once. Only a completed receipt confirming the Clerk identity was deleted authorizes the local completion UI; the app does not issue a second Clerk user deletion. Local sign-out and erasure apply to the deleted account, not another account selected while that request was pending.
+
 **Why this priority**: Constitution Principle IV makes verifiable permanent deletion of Zone B/C personal data and R2 artifacts non-negotiable; orphaned R2 objects or lingering database rows are a critical privacy compliance failure.
 
 **Independent Test**: Create a test account populated with Zone B rows (library items, highlights, notes, history, subscriptions, sync logs, export artifacts) and Zone C private full-text/transcript/audio objects in PlanetScale Postgres and Cloudflare R2; execute the two-step confirmed erasure flow; verify the Cloudflare Workflow completes with an erasure receipt, confirm 0 remaining PostgreSQL rows across all user-scoped tables, confirm 0 remaining R2 objects under `private/<user_id>/` and `exports/<user_id>/`, confirm Clerk user deletion, and verify the iOS/iPadOS client wipes its local `GRDB.swift` App Group DB and Spotlight index.

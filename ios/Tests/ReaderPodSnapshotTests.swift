@@ -1342,3 +1342,18 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         )
     }
 }
+
+@MainActor
+final class AccountErasureAcknowledgementTests: XCTestCase {
+    func testOnlyTheCompletedServerDeletionEndsTheSession() {
+        for (payload, confirmed) in [
+            (#"{"status":"completed","receipt":{"clerk_deleted":true}}"#, true),
+            (#"{"status":"pending","receipt":{"clerk_deleted":true}}"#, false),
+            (#"{"status":"completed","receipt":{"clerk_deleted":false}}"#, false),
+            (#"{"status":"completed","receipt":null}"#, false),
+            ("{}", false)
+        ] {
+            XCTAssertEqual(LiveServicesManager.ErasureConfirmation.confirmsDeletion(Data(payload.utf8)), confirmed)
+        }
+    }
+}
