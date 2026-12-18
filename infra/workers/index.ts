@@ -4704,22 +4704,20 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
     }
     if (request.method === "GET" && url.pathname === "/v1/quota/me") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
-      const ledgerKey = auth.userId
-        ? `user:${auth.userId}`
+      const ledgerKey = productSubject
+        ? `user:${productSubject}`
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
       if (!stub) {
         return Response.json(
           {
-            effective_tier: auth.userId ? "trial" : "free",
+            effective_tier: productSubject ? "trial" : "free",
             paid_tier: "free",
-            trial_active: Boolean(auth.userId),
+            trial_active: Boolean(productSubject),
             trial_started_at: null,
             trial_expires_at: null,
-            trial_days_remaining: auth.userId ? 7 : 0,
-            frontier_tts_allowed: Boolean(auth.userId),
+            trial_days_remaining: productSubject ? 7 : 0,
+            frontier_tts_allowed: Boolean(productSubject),
           },
           { status: 200, headers: { "Cache-Control": "no-store" } }
         );
@@ -4727,15 +4725,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const paidTier = await resolveAuthoritativePaidTier({
         env,
         stub,
-        userId: auth.userId,
-        trustedWorkerTierHeader: auth.trustedWorker
-          ? request.headers.get("X-ReaderPod-Verified-Tier")
-          : null,
+        userId: productSubject,
       });
       const statusResp = await stub.fetch("https://quota-do.internal/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(auth.userId) }),
+        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
       });
       if (!statusResp.ok) {
         return Response.json(
@@ -4889,7 +4884,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
       return resp;
     }
-    const synthesizeAuthorizedClip = (clip: Request, authenticatedUserId?: string) =>
+    // The product gate already verified the Clerk subject and active account.
+    const synthesizeAuthorizedClip = (clip: Request) =>
       handleCachedTtsSynthesize(
         clip,
         env,
@@ -4903,17 +4899,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               workerSecret: getConfiguredWorkerSecret(env),
             })
           ),
-        { authenticatedUserId }
+        { authenticatedUserId: productSubject }
       );
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
-      if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "tts");
       if (limited) return limited;
-      return synthesizeAuthorizedClip(request, auth.userId);
+      return synthesizeAuthorizedClip(request);
     }
     if (
       request.method === "GET" &&

@@ -27,7 +27,8 @@ import {
   reconcileEdgeAdmission,
   resetDefaultEdgeBudgetGuard,
 } from "../cost-budget-guard.ts";
-import { handleCachedTtsSynthesize } from "../index.ts";
+import worker, { handleCachedTtsSynthesize, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INFRA_ROOT = path.resolve(__dirname, "../..");
@@ -133,6 +134,79 @@ function makeMockQuotaNamespace(storeByName = new Map()) {
     },
   };
 }
+
+it("keeps the admitted owner for cold Nova synthesis, preview and quota status (#547)", async (t) => {
+  const ids = {
+    intro: "fixture.rc.pro-intro",
+    paid: "fixture.rc.pro-paid",
+    trial: "fixture.readerpod.trial",
+    plus: "fixture.rc.plus",
+    capped: "fixture.rc.pro-cap",
+  };
+  const tiers = new Map([[ids.intro, "pro"], [ids.paid, "pro"], [ids.plus, "plus"], [ids.capped, "pro"]]);
+  const users = new Set(Object.values(ids));
+  const lookups = [];
+  let synthCalls = 0;
+  const expires = new Date(Date.now() + 86_400_000).toISOString();
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(typeof input === "string" ? input : input.url);
+    assert.equal(url.hostname, "api.revenuecat.com", "fixture must never call an audio provider");
+    const id = decodeURIComponent(url.pathname.slice("/v1/subscribers/".length));
+    assert.ok(users.has(id));
+    lookups.push(id);
+    const tier = tiers.get(id);
+    if (!tier) return Response.json({}, { status: 404 });
+    return Response.json({ subscriber: {
+      entitlements: { [tier]: { expires_date: expires, product_identifier: "product.fixture" } },
+      subscriptions: { "product.fixture": { period_type: id === ids.intro ? "trial" : "normal" } },
+    } });
+  });
+  setClerkJwtVerifierForTests(async token => users.has(token) ? { ok: true, sub: token } : { ok: false });
+  setContainerFetchForTests(async request => {
+    if (new URL(request.url).pathname === "/v1/internal/accounts/product-session") {
+      return existingOwnerReceipt(request, request.headers.get("Authorization"));
+    }
+    assert.equal(new URL(request.url).pathname, "/v1/reader-audio/audio/synthesize");
+    assert.equal((await request.json()).provider, "fish_audio");
+    synthCalls++;
+    return new Response("ID3fixture", { headers: { "Content-Type": "audio/mpeg" } });
+  });
+  t.after(() => { setClerkJwtVerifierForTests(null); setContainerFetchForTests(null); });
+
+  const capped = new InMemoryQuotaStore();
+  capped.sumActiveUsage = () => ({ dailyMicroUsd: 0, monthlyMicroUsd: DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyMicroUsd });
+  const stores = new Map([[`user:${ids.capped}`, { store: capped, core: new UserQuotaLedgerCore(capped) }]]);
+  // Match production's absent optional flag: only the product gate verifies the bearer.
+  const env = { USER_QUOTA_LEDGER: makeMockQuotaNamespace(stores), REVENUECAT_SECRET_API_KEY: "fixture-only" };
+  const ctx = { waitUntil() {} };
+  const send = (id, pathname, body) => worker.fetch(new Request("https://readerpod.invalid" + pathname, {
+    method: body ? "POST" : "GET",
+    headers: id ? { Authorization: "Bearer " + id } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  }), env, ctx);
+  const synthPath = "/v1/reader-audio/audio/synthesize";
+  const nova = { provider: "fish_audio", voice_id: "fish_en_nova", language: "en", text: "Synthetic Nova narration." };
+  assert.equal((await send(null, synthPath, nova)).status, 401);
+  for (const [id, tier] of [[ids.intro, "pro"], [ids.paid, "pro"], [ids.trial, "trial"]]) {
+    const speech = await send(id, synthPath, nova);
+    if (!speech.ok) assert.fail(id + " instead returned " + speech.status + " " + (await speech.json()).code);
+    assert.equal(await speech.text(), "ID3fixture");
+    const quota = await (await send(id, "/v1/quota/me")).json();
+    assert.equal(quota.effective_tier, tier);
+    assert.equal(quota.frontier_tts_allowed, true);
+  }
+  const preview = await send(ids.intro, "/v1/reader-audio/audio/voices/fish_en_nova/preview");
+  assert.equal(preview.status, 200);
+  assert.equal(await preview.text(), "ID3fixture");
+  for (const [id, code] of [[ids.plus, "TIER_REQUIRED"], [ids.capped, "QUOTA_EXCEEDED"]]) {
+    const refusal = await send(id, synthPath, nova);
+    assert.equal(refusal.status, 402);
+    assert.equal((await refusal.json()).code, code);
+  }
+  assert.deepEqual(lookups, Object.values(ids));
+  assert.equal(synthCalls, 4, "only entitled, within-allowance calls get to synthesis");
+  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+});
 
 describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
   const BASE_NOW = Date.UTC(2026, 11, 17, 5, 0, 0);
