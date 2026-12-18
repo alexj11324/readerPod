@@ -944,10 +944,10 @@ public final class ReaderPodAppStore {
     }
 
     public func refreshFromCloud() async {
-        let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
-        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        guard let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission() else { return }
+        reconcilePrivateDocuments(with: fileOwnerLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let apiClient, LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
         do {
             var remoteDTOs: [LibraryItemDTO] = []
             var seenDTOIDs = Set<String>()
@@ -962,6 +962,7 @@ public final class ReaderPodAppStore {
                     page = try await apiClient.listLibraryItems(
                         query: LibraryItemsQuery(cursor: nextCursor)
                     )
+                    guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
                 } catch {
                     if pageCount == 0 {
                         throw error
@@ -996,12 +997,17 @@ public final class ReaderPodAppStore {
             var hydrated: [LibraryItemViewModel] = []
             hydrated.reserveCapacity(remoteDTOs.count)
             var eagerContentFetchCount = 0
+            var fetchedWebEditions: [String: ArticleContentPayload] = [:]
             for dto in remoteDTOs {
                 guard !Task.isCancelled else { return }
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 let existing = existingByID[dto.id] ?? existingByURL[dto.article.canonicalURL.lowercased()]
                 let existingHasHydratedBlocks: Bool = {
+                    if dto.article.sourceType == .web {
+                        guard let existing else { return false }
+                        return existing.canReuseWebBody(for: dto) && existing.contentVersion == dto.article.contentVersion
+                    }
                     guard let existing, !existing.blocks.isEmpty else { return false }
                     let firstPlain = existing.blocks.first?.plainText ?? ""
                     let isPlaceholder = firstPlain.hasPrefix("Queued for extraction")
@@ -1015,19 +1021,32 @@ public final class ReaderPodAppStore {
                 } else if eagerContentFetchCount < Self.cloudRefreshMaxEagerContentFetches {
                     eagerContentFetchCount += 1
                     if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                            payload: content,
-                            preferMarkdown: preferMarkdown
-                        )
-                        blocks = projected.blocks
-                        persistArticleDocumentIfMarkdown(content)
+                        guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
+                        if dto.article.sourceType != .web
+                            || (content.articleID == dto.articleID && content.contentVersion == dto.article.contentVersion) {
+                            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                                payload: content,
+                                preferMarkdown: preferMarkdown
+                            )
+                            blocks = projected.blocks
+                            if dto.article.sourceType == .web {
+                                if LibraryItemViewModel.hasReadableWebBody(blocks) {
+                                    fetchedWebEditions[dto.id] = content
+                                } else {
+                                    blocks = []
+                                }
+                            } else {
+                                persistArticleDocumentIfMarkdown(content)
+                            }
+                        }
                     }
-                } else if let existing {
+                } else if let existing, dto.article.sourceType != .web {
                     blocks = existing.blocks
                 }
                 let vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
                 hydrated.append(vm)
             }
+            guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
             if !hydrated.isEmpty {
                 var merged = items
                 for remote in hydrated {
@@ -1054,7 +1073,16 @@ public final class ReaderPodAppStore {
                             || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
 
                         var updated = remote
-                        if keepLocalContent {
+                        let fetchedEdition = existing.id == remote.id && existing.articleID == remote.articleID
+                            && existing.accessState == remote.accessState && existing.contentVersion > remote.contentVersion
+                            ? nil : fetchedWebEditions[remote.id]
+                        if remote.sourceType == .web {
+                            // Do not prefer old prose just because a corrected edition is shorter.
+                            // An unavailable or skipped response must not acknowledge its version.
+                            if fetchedEdition == nil {
+                                updated.keepPreviousWebBody(existing)
+                            }
+                        } else if keepLocalContent {
                             updated.title = existing.title
                             updated.authors = existing.authors
                             updated.summary = existing.summary
@@ -1086,7 +1114,7 @@ public final class ReaderPodAppStore {
                                 updated.authors = existing.authors
                             }
                         }
-                        if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                        if remote.sourceType != .web && updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
                             updated.accessState = .publicFull
                             updated.fallbackReason = nil
                         }
@@ -1108,6 +1136,13 @@ public final class ReaderPodAppStore {
                         }
                         updated.queueOrder = existing.queueOrder
                         updated.savedAt = max(updated.savedAt, existing.savedAt)
+                        if let edition = fetchedEdition {
+                            do {
+                                try persistSyncedWebEdition(updated, edition: edition)
+                            } catch {
+                                updated.keepPreviousWebBody(existing)
+                            }
+                        }
                         merged[idx] = updated
                         if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
                             let itemID = updated.id
@@ -1119,13 +1154,21 @@ public final class ReaderPodAppStore {
                             }
                         }
                     } else {
-                        merged.append(remote)
+                        var added = remote
+                        if let edition = fetchedWebEditions[remote.id] {
+                            do {
+                                try persistSyncedWebEdition(added, edition: edition)
+                            } catch {
+                                added.keepPreviousWebBody(nil)
+                            }
+                        }
+                        merged.append(added)
                     }
                 }
                 items = merged
                 deduplicateLibraryItems()
                 for item in items {
-                    persist(item, includeContent: !item.blocks.isEmpty)
+                    persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
                 }
             }
             await refreshPrivateDocumentRows(lease: fileOwnerLease)
@@ -1133,6 +1176,22 @@ public final class ReaderPodAppStore {
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
         }
+    }
+
+    private func persistSyncedWebEdition(_ item: LibraryItemViewModel, edition: ArticleContentPayload) throws {
+        guard let store = libraryStore else { return }
+        let document: LocalArticleDocumentRecord?
+        if edition.contentFormat == MarkdownBlockProjector.canonicalContentFormat, let markdown = edition.markdownBody,
+           !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            document = LocalArticleDocumentRecord(
+                articleID: item.articleID, contentVersion: edition.contentVersion,
+                contentFormat: MarkdownBlockProjector.canonicalContentFormat, markdownBody: markdown,
+                contentSha256: edition.contentSha256, sidecarJSON: LocalArticleDocumentRecord.encodeSidecar(edition.sidecar)
+            )
+        } else {
+            document = nil
+        }
+        try store.database.saveLibraryEdition(item.toLocalRecord, blocks: item.blocks, document: document)
     }
 
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {

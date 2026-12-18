@@ -215,6 +215,31 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var bodyCompleteness: BodyCompleteness = .unknown
     public var contentVersion: Int = 1
 
+    static func hasReadableWebBody(_ blocks: [ContentBlock]) -> Bool {
+        blocks.contains {
+            let text = $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ["paragraph", "blockquote", "list_item", "code", "table"].contains($0.blockType)
+                && !text.isEmpty && !text.hasPrefix("Queued for extraction") && !text.hasPrefix("Extraction failed")
+        }
+    }
+
+    func canReuseWebBody(for dto: LibraryItemDTO) -> Bool {
+        id == dto.id && articleID == dto.articleID && sourceType == .web && savedVia == dto.savedVia
+            && accessState == dto.article.accessState && Self.hasReadableWebBody(blocks)
+    }
+
+    mutating func keepPreviousWebBody(_ previous: LibraryItemViewModel?) {
+        guard let previous, previous.id == id, previous.articleID == articleID,
+              previous.sourceType == .web, previous.savedVia == savedVia, previous.accessState == accessState else {
+            blocks = []
+            bodyCompleteness = .unknown
+            return
+        }
+        blocks = previous.blocks
+        bodyCompleteness = previous.bodyCompleteness
+        contentVersion = previous.contentVersion
+    }
+
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
     }
