@@ -31,8 +31,9 @@ final class TextKit2NativeReaderTests: XCTestCase {
         let spokenTranslation = String(repeating: "正在朗读的译文里有几个自然停顿。", count: 4)
         let block = ContentBlock(locatorID: "caption-runtime-different-translation", position: 0,
                                  blockType: "paragraph", plainText: original)
-        let newerTranslation = ArticleTranslationHelper.translatedText(for: block, targetLanguage: .zhHans)
-        XCTAssertNotEqual(newerTranslation, original)
+        let newerTranslation = "读者倾向于更安静的竖向阅读队列，这份译文晚于语音流到达。"
+        let cache = LiveTranslationCache.shared
+        let cacheFixture = [cache.cacheKey(locatorID: block.locatorID, targetLanguage: .zhHans): newerTranslation]
         XCTAssertNotEqual(spokenTranslation, newerTranslation)
         let progress = SpokenTextProgress(text: spokenTranslation)
         var item = ReaderNativeAcceptanceSeed.makeSeedItem()
@@ -118,18 +119,20 @@ final class TextKit2NativeReaderTests: XCTestCase {
         tick.spokenTrack = .original
         tick.spokenText = original
         tick.updateSpokenRange(from: SpokenTextProgress(text: original), position: 5, duration: 18)
-        let fallback = try XCTUnwrap(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text)
-        XCTAssertEqual(fallback.string, original, "Translation arriving after fallback playback must not replace the audible passage")
-        let fallbackSpoken = fallback.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
-        let fallbackUpcoming = fallback.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
-        XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
-        controller.pause()
-        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, original)
-        controller.isPlaying = true
-        controller.advanceAfterBlockFinished() // Same callback reached by live and buffered article audio.
-        XCTAssertNil(controller.activeLocatorID)
-        XCTAssertNil(controller.activeSpokenRange)
-        XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, newerTranslation)
+        try cache.withCommittedTranslationsForTesting(cacheFixture) {
+            let fallback = try XCTUnwrap(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text)
+            XCTAssertEqual(fallback.string, original, "Translation arriving after fallback playback must not replace the audible passage")
+            let fallbackSpoken = fallback.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+            let fallbackUpcoming = fallback.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
+            XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
+            controller.pause()
+            XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, original)
+            controller.isPlaying = true
+            controller.advanceAfterBlockFinished() // Same callback reached by live and buffered article audio.
+            XCTAssertNil(controller.activeLocatorID)
+            XCTAssertNil(controller.activeSpokenRange)
+            XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, newerTranslation)
+        }
     }
 
     func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {

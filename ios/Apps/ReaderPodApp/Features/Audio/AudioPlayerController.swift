@@ -977,8 +977,7 @@ public final class AudioPlayerController: NSObject {
            !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return translated
         }
-        let local = ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
-        return local != block.plainText ? local : nil
+        return nil
     }
 
     // MARK: - Private Speech & Media Session

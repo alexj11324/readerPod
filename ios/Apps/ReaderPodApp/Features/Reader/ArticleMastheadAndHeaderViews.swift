@@ -588,7 +588,7 @@ struct ArticleReaderHeaderView: View {
                     for: item.articleID,
                     originalTitle: item.title,
                     targetLanguage: targetLanguage
-                ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                ) ?? item.title
 
                 let primaryTitle = languageMode == .fullTranslation ? translatedTitle : item.title
                 Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
