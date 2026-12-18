@@ -1,13 +1,22 @@
 // Static editorial HTML pages served directly at https://getreaderpod.app
 // (Landing, Privacy Policy, Terms of Service, Support) so App Store Review & Paywall links always load cleanly.
 
-function renderPage(title: string, eyebrow: string, heading: string, bodyHtml: string): Response {
+function renderPage(
+  title: string,
+  eyebrow: string,
+  heading: string,
+  bodyHtml: string,
+  description?: string
+): Response {
+  const descriptionMeta = description
+    ? `\n  <meta name="description" content="${description.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")}" />`
+    : "";
   const html = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${title} — ReaderPod</title>
+  <title>${title} — ReaderPod</title>${descriptionMeta}
   <style>
     :root { color-scheme: light dark; }
     body {
@@ -121,7 +130,8 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <ul>
          <li><strong>In-App Account Deletion:</strong> You can delete your ReaderPod account directly inside the app via <strong>Settings → Account → Delete Account</strong>. Account deletion removes your Clerk authentication identity and purges your private library data, highlights, notes, and saved private translations from ReaderPod servers and your device. Deletion is fail-closed: the app reports honestly when it cannot confirm end-to-end account deletion rather than claiming completion, so you can retry or contact us for help. Deleting your ReaderPod account does not automatically cancel an active Apple App Store subscription (manage or cancel in iOS Settings → Apple Account → Subscriptions).</li>
          <li><strong>Data Export &amp; Privacy Requests:</strong> You can request a portable copy of your library, highlights, notes, and followed feeds (or use on-device Markdown/JSON export when enabled in <strong>Settings → Account</strong>). For any privacy, export, or deletion request, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</li>
-       </ul>`
+       </ul>`,
+      "Learn what data ReaderPod collects, how it uses your information, and how to export your data or delete your account."
     );
   }
 
@@ -152,7 +162,8 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
          <li><strong>Refunds:</strong> App Store billing and refund requests are handled directly by Apple at <a href="https://reportaproblem.apple.com">reportaproblem.apple.com</a>.</li>
        </ul>
        <h2>6. Account Deletion &amp; Contact</h2>
-       <p>You may delete your account anytime in the app via <strong>Settings → Account → Delete Account</strong>. Legal inquiries: <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a>.</p>`
+       <p>You may delete your account anytime in the app via <strong>Settings → Account → Delete Account</strong>. Legal inquiries: <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a>.</p>`,
+      "Read the ReaderPod terms for saving content, using AI features, and managing an App Store subscription."
     );
   }
 
@@ -185,7 +196,8 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <ul>
          <li><strong>Usage Analytics Opt-Out:</strong> Turn off PostHog product analytics anytime in the app&rsquo;s <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
          <li><strong>Delete Account:</strong> Open <strong>Settings → Account → Delete Account</strong> to permanently delete your ReaderPod account and private library data. Remember to cancel any active Apple App Store subscription separately in iOS <strong>Settings → Apple Account → Subscriptions</strong>. If you cannot access the app or deletion cannot be confirmed in-app, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> from your account email for assistance.</li>
-       </ul>`
+       </ul>`,
+      "Get help saving articles, forwarding newsletters, using ReaderPod on iPhone and iPad, or managing your subscription."
     );
   }
 
