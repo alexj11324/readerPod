@@ -454,7 +454,9 @@ async function initializeNativeProductAccount(request: Request, env: Env, url: U
       !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return unavailable();
 
   const reply = await fetchPairedDiscoverBackend(env,new Request(new URL(PRODUCT_ACCOUNT_INITIALIZATION,url),{
-    method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2"},
+    method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2",
+      ...(request.headers.get("X-ReaderPod-Onboarding") === "account-v1" ? {"X-ReaderPod-Onboarding":"account-v1"} : {}),
+    },
     body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
   })).catch(()=>null);
   if (reply?.status === 401) return denied();

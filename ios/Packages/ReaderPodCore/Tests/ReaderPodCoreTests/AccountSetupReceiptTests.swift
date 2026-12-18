@@ -38,6 +38,7 @@ private actor AccountSetupTransport: HTTPTransport {
     let calls = await success.requests
     let request = try #require(calls.first)
     #expect(calls.count == 1)
+    #expect(request.value(forHTTPHeaderField: "X-ReaderPod-Onboarding") == "account-v1")
     #expect(request.url?.absoluteString == "https://fixture.invalid/v1/users/session/initialize")
     #expect(request.httpMethod == "POST")
     #expect(request.httpBody == Data("{}".utf8))

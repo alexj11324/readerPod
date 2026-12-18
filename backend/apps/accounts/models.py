@@ -12,6 +12,8 @@ class UserProfile(models.Model):
     preferred_read_lang = models.CharField(max_length=16, default="zh-Hans")
     preferred_audio_lang = models.CharField(max_length=16, default="zh-Hans")
     pro_entitlement_active = models.BooleanField(default=False)
+    # Existing rows (including legacy clients) are returning owners without a backfill.
+    onboarding_pending = models.BooleanField(default=False, db_default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

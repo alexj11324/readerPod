@@ -16,6 +16,26 @@ security:
   - clerkBearerAuth: []
 
 paths:
+  /users/me/onboarding:
+    get:
+      operationId: getAccountOnboarding
+      summary: Read whether this ReaderPod owner still needs first-run setup
+      responses:
+        '200': &onboardingStatus
+          description: Authoritative state for the current account; never shared-cacheable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [required]
+                properties:
+                  required: {type: boolean}
+    post:
+      operationId: completeAccountOnboarding
+      summary: Idempotently finish setup for the authenticated owner
+      responses:
+        '200': *onboardingStatus
+
   /sync/push:
     post:
       operationId: pushSyncMutations

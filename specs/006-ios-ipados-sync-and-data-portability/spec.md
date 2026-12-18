@@ -167,3 +167,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 A signed-in reader must recover the latest genuine visits on another device, including unsaved articles. A glance, automatic scroll, manual read flag and unverified old event are not visits. Re-reading moves recency; a retry does not.
 
 Acceptance: order newest observation first, one row per work. No data for another reader or guest. Do not send pending work under a replacement login. Delta replay and fresh snapshot must agree with the authoritative save. If a previous page is no longer valid, require a fresh first page.
+
+## Account onboarding (#602)
+
+A signed-in returning ReaderPod owner on a new device skips setup; newly enrolled users are offered setup. Missing/failed cloud responses never classify an owner as new. Completion belongs to the current account, not the device or subscription.

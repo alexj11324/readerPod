@@ -69,8 +69,27 @@ def initialize_native_product_account(request):
             # that a missing identity is new when those receipts are present.
             if ErasureRequest.objects.filter(clerk_user_id="", status=ErasureRequest.Status.COMPLETED).exists():
                 return reply(503, unavailable)
-            UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={"email": email})
+            UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={
+                "email": email, "onboarding_pending": request.headers.get("X-ReaderPod-Onboarding") == "account-v1",
+            })
     return reply(200, {"policy": "readerpod-account-v1", "ready": True})
+
+
+class OnboardingStatus(Schema):
+    required: bool
+
+
+@api.get("/users/me/onboarding", response=OnboardingStatus, operation_id="getAccountOnboarding")
+@api.post("/users/me/onboarding", response=OnboardingStatus, operation_id="completeAccountOnboarding")
+def account_onboarding(request, response: HttpResponse):
+    """Read or finish first-run setup only for the authenticated owner."""
+    owner = request.auth
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    if request.method == "POST" and owner.onboarding_pending:
+        owner.onboarding_pending = False
+        owner.save(update_fields=["onboarding_pending"])
+    return {"required": owner.onboarding_pending}
 
 
 @api.get("/internal/accounts/product-session", auth=clerk_auth, include_in_schema=False)

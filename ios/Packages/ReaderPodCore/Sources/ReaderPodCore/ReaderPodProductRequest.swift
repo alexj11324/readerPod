@@ -3,10 +3,11 @@ import Foundation
 /// The app's protected first-party routes. Never authorizes a publisher URL.
 public struct ReaderPodProductRequest: Sendable {
     public enum Purpose: Sendable {
-        case author, publisher, artwork, voices, feed, extract, synthesis, document, documentLibrary
+        case author, publisher, artwork, voices, feed, extract, synthesis, document, documentLibrary, onboarding
 
         fileprivate func permits(_ method: String, _ path: [String]) -> Bool {
             switch self {
+            case .onboarding: return (method == "GET" || method == "POST") && path == ["users", "me", "onboarding"]
             case .documentLibrary:
                 guard method == "GET", path.prefix(2).elementsEqual(["library", "items"]) else { return false }
                 return path.count == 2 || (path.count == 4 && UUID(uuidString: path[2]) != nil && path[3] == "content")

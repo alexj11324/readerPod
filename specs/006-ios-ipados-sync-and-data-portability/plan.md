@@ -117,3 +117,7 @@ No Constitution violations requiring exception justification. All dependencies a
 ## Joined reading lifecycle
 
 Use the existing private history and authenticated snapshot. A verified work reference can stand alone without creating a Queue entry. Record visit and status independently. Check typed receipts under the current reader session before acknowledging a local intent. Follow the [joint contract](../002-discover-and-cold-start/contracts/reading-lifecycle.md).
+
+## Account onboarding (#602)
+
+Extend the existing authenticated ReaderPod profile with one pending-setup flag; initialize it only for newly provisioned, cloud-onboarding-capable clients. Read and clear it through the same authenticated owner boundary. Existing profiles and legacy clients require no backfill.
