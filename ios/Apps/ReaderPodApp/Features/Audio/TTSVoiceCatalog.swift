@@ -961,16 +961,17 @@ public struct VoicePickerSheet: View {
         return allForLang.filter { $0.provider.tier == filter }
     }
 
-    private var previewFailure: (voiceID: String, message: String)? {
-        if case .failed(let voiceID, let message) = controller.previewState {
-            return (voiceID, message)
+    private var previewFailure: (voiceID: String, failure: AudioPlaybackFailure)? {
+        if case .failed(let voiceID, let failure) = controller.previewState {
+            return (voiceID, failure)
         }
         return nil
     }
 
     private var retryablePreviewVoice: TTSVoiceOption? {
-        if let failedID = previewFailure?.voiceID,
-           let match = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil).first(where: { $0.id == failedID })
+        guard let previewFailure, previewFailure.failure.canRetry else { return nil }
+        let failedID = previewFailure.voiceID
+        if let match = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil).first(where: { $0.id == failedID })
             ?? TTSVoiceCatalog.allVoices.first(where: { $0.id == failedID }) {
             return match
         }
@@ -1185,7 +1186,7 @@ public struct VoicePickerSheet: View {
                     controller.stopVoicePreview()
                 }
             } message: {
-                Text(previewFailure?.message ?? "")
+                Text(previewFailure?.failure.message ?? "")
             }
         }
         .presentationDetents([.medium, .large])
@@ -1218,7 +1219,7 @@ public struct VoicePickerSheet: View {
 
 /// Playback error banner displayed inside `FullAudioPlayerSheet`.
 struct AudioPlayerErrorBannerView: View {
-    let message: String
+    let failure: AudioPlaybackFailure
     let onRetry: () -> Void
 
     var body: some View {
@@ -1228,26 +1229,28 @@ struct AudioPlayerErrorBannerView: View {
                 .foregroundStyle(.orange)
                 .accessibilityHidden(true)
 
-            Text(message)
+            Text(failure.message)
                 .font(DesignTokens.Typography.caption.weight(.medium))
                 .foregroundStyle(Color.white)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
 
             Spacer(minLength: DesignTokens.Spacing.xs)
 
-            Button(action: onRetry) {
-                Text("Retry")
-                    .font(DesignTokens.Typography.captionSemibold)
-                    .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.vertical, DesignTokens.Spacing.sm)
-                    .background(Color.white.opacity(0.92), in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+            if failure.canRetry {
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.vertical, DesignTokens.Spacing.sm)
+                        .background(Color.white.opacity(0.92), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry playback")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Retry playback")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.xs)

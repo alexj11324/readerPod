@@ -111,21 +111,27 @@ struct ResilientHTTPClientTests {
         let quotaError = try #require(error)
         #expect(quotaError.errorCode == code)
         #expect(attempts.withLock { $0 } == 1)
+        let feedback = AudioPlaybackFailure.admission(quotaError)
+        #expect(!feedback.canRetry)
+        #expect(!feedback.compactMessage.contains("retry"))
         switch quotaError {
         case .tierRequired(let requiredTier, let currentTier, _, _):
             #expect(code == "TIER_REQUIRED")
             #expect(requiredTier == .pro)
             #expect(currentTier == .plus)
+            #expect(feedback.compactMessage == "ReaderPod Pro required")
         case .quotaExceeded(let currentTier, let upgradeTier, let resetAt, let retryAfter, _, _):
             if code == "DAILY_QUOTA_EXCEEDED" {
                 #expect(currentTier == .trial)
                 #expect(upgradeTier == .pro)
                 #expect(retryAfter == 120)
                 #expect(quotaError.userMessage.contains("daily allowance"))
+                #expect(feedback.compactMessage == "Daily allowance reached")
             } else {
                 #expect(code == "QUOTA_EXCEEDED")
                 #expect(currentTier == .pro)
                 #expect(upgradeTier == nil)
+                #expect(feedback.compactMessage == "Usage limit reached")
             }
             #expect(resetAt != nil)
         case .rateLimited:

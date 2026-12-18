@@ -69,7 +69,7 @@ public enum VoicePreviewState: Equatable, Sendable {
     case idle
     case loading(String)
     case playing(String)
-    case failed(String, String)
+    case failed(String, AudioPlaybackFailure)
 }
 
 public enum TranscriptGenerationError: Equatable, Sendable {
@@ -144,7 +144,7 @@ public final class AudioPlayerController: NSObject {
     public var sleepTimerMinutes: Int? = nil
     public var sleepTimerOption: SleepTimerOption = .off
     public var sleepTimerRemainingLabel: String? = nil
-    public var playbackErrorMessage: String? = nil
+    public private(set) var playbackFailure: AudioPlaybackFailure? = nil
     public var isGeneratingTranscript: Bool = false
     public var isActiveItemUntranscribable: Bool = false
     public var transcriptGenerationError: TranscriptGenerationError? = nil
@@ -367,7 +367,7 @@ public final class AudioPlayerController: NSObject {
             transcriptGenerationError = nil
         }
         activeItem = item
-        playbackErrorMessage = nil
+        playbackFailure = nil
 
         if let streamURL = Self.directAudioStreamURL(for: item) {
             let startingSeconds: Double
@@ -425,10 +425,10 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func retryPlayback() {
-        guard let item = activeItem else { return }
+        guard playbackFailure?.canRetry != false, let item = activeItem else { return }
         stopVoicePreview()
         wasPlayingBeforePreview = false
-        playbackErrorMessage = nil
+        playbackFailure = nil
         if let streamURL = Self.directAudioStreamURL(for: item) {
             refreshRemoteCommandPreferences()
             configureAudioSession()
@@ -449,6 +449,7 @@ public final class AudioPlayerController: NSObject {
         if isPlaying {
             pause()
         } else {
+            guard playbackFailure?.canRetry != false else { return }
             stopVoicePreview()
             wasPlayingBeforePreview = false
             if let streamPlayer = remoteStreamPlayer {
@@ -519,7 +520,7 @@ public final class AudioPlayerController: NSObject {
         sleepTimerMinutes = nil
         sleepTimerOption = .off
         sleepTimerRemainingLabel = nil
-        playbackErrorMessage = nil
+        playbackFailure = nil
         activeItem = nil
         activeLocatorID = nil
         activeSpokenRange = nil
@@ -623,6 +624,7 @@ public final class AudioPlayerController: NSObject {
         stopVoicePreview()
         let shouldResume = isPlaying || wasPlayingBeforePreview
         wasPlayingBeforePreview = false
+        playbackFailure = nil
         selectedVoiceName = resolvedVoice.displayName
         let activeLang = activeSpokenLanguageCode
         TTSVoiceCatalog.setDefaultVoice(resolvedVoice, forLanguageCode: activeLang)
@@ -683,7 +685,7 @@ public final class AudioPlayerController: NSObject {
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
             guard let lease = LiveServicesManager.productReadLease else {
-                self.previewState = .failed(voice.id, "Sign in to preview this voice.")
+                self.previewState = .failed(voice.id, .retryable("Sign in to preview this voice."))
                 return
             }
             self.configureAudioSession()
@@ -703,7 +705,7 @@ public final class AudioPlayerController: NSObject {
                         if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                             self.previewState = .failed(
                                 voice.id,
-                                "Unable to load preview for \(voice.displayName). Check your connection and try again."
+                                .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
                             )
                         }
                     }
@@ -722,7 +724,7 @@ public final class AudioPlayerController: NSObject {
                 request = authorized
             } catch {
                 if self.previewState == .loading(voice.id), !Task.isCancelled {
-                    self.previewState = .failed(voice.id, "Unable to verify your session. Sign in and try again.")
+                    self.previewState = .failed(voice.id, .retryable("Unable to verify your session. Sign in and try again."))
                 }
                 return
             }
@@ -740,7 +742,7 @@ public final class AudioPlayerController: NSObject {
                     self.previewState = .playing(voice.id)
                 },
                 onComplete: { [weak self] completedData, _ in
-                    guard let self else { return }
+                    guard let self, LiveServicesManager.productReadLease == lease else { return }
                     if completedData.count > 256 {
                         self.previewAudioCache[voice.id] = completedData
                     }
@@ -761,8 +763,8 @@ public final class AudioPlayerController: NSObject {
                     if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                         self.previewState = .failed(
                             voice.id,
-                            (error as? EdgeQuotaError).map(Self.cloudTTSQuotaMessage)
-                                ?? "Unable to load preview for \(voice.displayName). Check your connection and try again."
+                            (error as? EdgeQuotaError).map(AudioPlaybackFailure.admission)
+                                ?? .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
                         )
                     }
                 }
@@ -1030,7 +1032,7 @@ public final class AudioPlayerController: NSObject {
     private func startRemoteAudioStream(url: URL, item: LibraryItemViewModel, startingAtSeconds: Double) {
         stopLocalAndCloudTTS()
         teardownRemoteStreamPlayer()
-        playbackErrorMessage = nil
+        playbackFailure = nil
 
         let playerItem = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: playerItem)
@@ -1104,7 +1106,7 @@ public final class AudioPlayerController: NSObject {
             Task { @MainActor in
                 guard let self, self.remoteStreamPlayer === player else { return }
                 Self.logger.error("Remote audio stream failed: \(rawMessage, privacy: .public)")
-                self.playbackErrorMessage = friendlyMessage
+                self.playbackFailure = .retryable(friendlyMessage)
                 self.isPlaying = false
                 self.teardownRemoteStreamPlayer(resetRemoteMode: false)
                 self.updateNowPlayingInfo()
@@ -1120,7 +1122,7 @@ public final class AudioPlayerController: NSObject {
                 let rawError = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 let rawMessage = rawError?.localizedDescription ?? "Audio stream failed before completion."
                 Self.logger.error("Remote audio stream failed to play to end: \(rawMessage, privacy: .public)")
-                self.playbackErrorMessage = Self.friendlyStreamErrorMessage(for: rawError)
+                self.playbackFailure = .retryable(Self.friendlyStreamErrorMessage(for: rawError))
                 self.isPlaying = false
                 self.teardownRemoteStreamPlayer(resetRemoteMode: false)
                 self.updateNowPlayingInfo()
@@ -1466,13 +1468,6 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private nonisolated static func cloudTTSQuotaMessage(_ error: EdgeQuotaError) -> String {
-        if case .tierRequired(.pro, _, _, _) = error {
-            return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
-        }
-        return error.userMessage
-    }
-
     private static func validateCloudTTSHeaders(_ http: HTTPURLResponse, requestedVoice: TTSVoiceOption) -> String? {
         if requestedVoice.provider != .edgeTTS,
            let resolvedProvider = http.value(forHTTPHeaderField: "X-ReaderPod-TTS-Provider"),
@@ -1519,7 +1514,7 @@ public final class AudioPlayerController: NSObject {
         activeLocatorID = block.locatorID
         activeSpokenRange = nil
         elapsedSeconds = cumulativeDuration(before: blockIdx)
-        playbackErrorMessage = nil
+        playbackFailure = nil
         isOfflinePreviewFallback = false
 
         let text = textToSpeak(for: block)
@@ -1543,10 +1538,10 @@ public final class AudioPlayerController: NSObject {
                     switch result {
                     case .success(let audio):
                         self.startPlayingBufferedBlock(
-                            audio, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
+                            audio, lease: prefetch.lease, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
                         )
                     case .failure(let quotaError):
-                        self.finishCloudTTSFailure(Self.cloudTTSQuotaMessage(quotaError))
+                        self.finishCloudTTSFailure(.admission(quotaError))
                     case nil:
                         self.startStreamingBlock(
                             text: text, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, attempt: 1
@@ -1569,6 +1564,7 @@ public final class AudioPlayerController: NSObject {
 
     private func startPlayingBufferedBlock(
         _ mp3Data: Data,
+        lease: LiveServicesManager.ProductReadLease,
         blockIdx: Int,
         voice: TTSVoiceOption,
         language: String,
@@ -1582,7 +1578,8 @@ public final class AudioPlayerController: NSObject {
             rate: playbackRate,
             startOffset: 0,
             onComplete: { [weak self] completedData, actualDuration in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
+                      LiveServicesManager.productReadLease == lease else { return }
                 if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
                     self.blockDurations[blockIdx] = actualDuration
                     self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
@@ -1592,7 +1589,8 @@ public final class AudioPlayerController: NSObject {
                 self.advanceAfterBlockFinished()
             },
             onError: { [weak self] error in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
+                      LiveServicesManager.productReadLease == lease else { return }
                 Self.logger.warning("Buffered block decode failed for voice \(voice.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 self.startStreamingBlock(text: text, blockIdx: blockIdx, voice: voice, language: language, attempt: 1)
             }
@@ -1617,6 +1615,10 @@ public final class AudioPlayerController: NSObject {
         attempt: Int
     ) {
         guard isPlaying, currentBlockIndex == blockIdx else { return }
+        guard let expectedLease = LiveServicesManager.productReadLease else {
+            finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+            return
+        }
         isBuffering = true
         configureAudioSession()
 
@@ -1624,16 +1626,17 @@ public final class AudioPlayerController: NSObject {
         activeSynthTask = Task { @MainActor [weak self] in
             guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
             do {
-                let (request, lease) = try await LiveServicesManager.signedProductRequest(original, purpose: .synthesis)
+                let (request, lease) = try await LiveServicesManager.signedProductRequest(
+                    original, purpose: .synthesis, expectedLease: expectedLease
+                )
                 guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 self.playAuthorizedSpeech(request: request, lease: lease,
                                           text: text, blockIdx: blockIdx, voice: voice, language: language, attempt: attempt)
             } catch {
                 guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
-                self.isBuffering = false
-                self.isPlaying = false
-                self.playbackErrorMessage = "Unable to verify your session. Sign in and try again."
-                self.updateNowPlayingInfo()
+                if LiveServicesManager.productReadLease == expectedLease {
+                    self.finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+                }
             }
         }
     }
@@ -1655,7 +1658,7 @@ public final class AudioPlayerController: NSObject {
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 self.isBuffering = false
                 self.streamingBlockHasStarted = true
-                self.playbackErrorMessage = nil
+                self.playbackFailure = nil
                 self.startCloudWordTimer()
                 self.updateNowPlayingInfo()
                 // Prefetch only the next single paragraph AFTER active playback begins, so
@@ -1663,7 +1666,8 @@ public final class AudioPlayerController: NSObject {
                 self.prefetchUpcomingBlocks(startingAfter: blockIdx, voice: voice, language: language)
             },
             onComplete: { [weak self] completedData, actualDuration in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
+                      LiveServicesManager.productReadLease == lease else { return }
                 if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
                     self.blockDurations[blockIdx] = actualDuration
                     self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
@@ -1705,19 +1709,19 @@ public final class AudioPlayerController: NSObject {
                     return
                 }
                 self.finishCloudTTSFailure(
-                    quotaError.map(Self.cloudTTSQuotaMessage)
-                        ?? "Couldn't load \(voice.displayName). Check your connection and tap to retry."
+                    quotaError.map(AudioPlaybackFailure.admission)
+                        ?? .retryable("Couldn't load \(voice.displayName). Check your connection and tap to retry.")
                 )
             }
         )
     }
 
-    private func finishCloudTTSFailure(_ message: String) {
+    func finishCloudTTSFailure(_ failure: AudioPlaybackFailure) {
         isBuffering = false
         isPlaying = false
         streamingBlockHasStarted = false
         stopCloudWordTimer()
-        playbackErrorMessage = message
+        playbackFailure = failure
         updateNowPlayingInfo()
     }
 

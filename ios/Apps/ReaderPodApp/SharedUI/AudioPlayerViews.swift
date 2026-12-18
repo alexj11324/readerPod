@@ -84,9 +84,10 @@ private struct MiniPlayerRow: View {
     let onOpenVoicePicker: () -> Void
 
     var body: some View {
+        let failure = controller.playbackFailure
         HStack(spacing: isInline ? 6 : DesignTokens.Spacing.sm) {
             Button {
-                if controller.playbackErrorMessage != nil {
+                if failure?.canRetry == true {
                     controller.retryPlayback()
                 } else {
                     onExpand()
@@ -101,29 +102,28 @@ private struct MiniPlayerRow: View {
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: DesignTokens.Spacing.xs) {
-                            if isInline, controller.playbackErrorMessage != nil {
+                            if isInline, failure != nil {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .accessibilityHidden(true)
                             }
-                            Text(item.title)
+                            Text(isInline && failure?.canRetry == false ? failure?.compactMessage ?? item.title : item.title)
                                 .font(DesignTokens.Typography.footnote.weight(.semibold))
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
                                 .lineLimit(1)
                         }
 
                         if !isInline {
-                            if controller.playbackErrorMessage != nil {
+                            if let failure {
                                 HStack(spacing: DesignTokens.Spacing.xs) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.caption2)
-                                    Text("Couldn't play · Tap to retry")
+                                    Text(failure.compactMessage)
                                         .font(.caption2.weight(.medium))
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(.orange)
-                                .accessibilityLabel("Playback error. Tap to retry.")
                             } else {
                                 Text(controller.remainingMinutesLabel)
                                     .font(.caption2.monospacedDigit())
@@ -138,10 +138,9 @@ private struct MiniPlayerRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                controller.playbackErrorMessage != nil
-                    ? "Playback error for \(item.title). Tap to retry."
-                    : "Open audio player for \(item.title)"
+                failure.map { "\(item.title). \($0.message)" } ?? "Open audio player for \(item.title)"
             )
+            .accessibilityHint(failure?.canRetry == true ? "Retries playback." : "Opens the audio player.")
 
             Button {
                 controller.togglePlayPause()
@@ -159,6 +158,7 @@ private struct MiniPlayerRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(failure?.canRetry == false)
             .accessibilityLabel(
                 controller.isBuffering
                     ? "Loading audio"
@@ -405,8 +405,8 @@ public struct FullAudioPlayerSheet: View {
                         .padding(.bottom, DesignTokens.Spacing.md)
                     }
 
-                    if let errorMessage = controller.playbackErrorMessage {
-                        AudioPlayerErrorBannerView(message: errorMessage) {
+                    if let failure = controller.playbackFailure {
+                        AudioPlayerErrorBannerView(failure: failure) {
                             controller.retryPlayback()
                         }
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
@@ -527,6 +527,7 @@ public struct FullAudioPlayerSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(controller.playbackFailure?.canRetry == false)
                             .accessibilityLabel(
                                 controller.isBuffering
                                     ? "Loading audio"

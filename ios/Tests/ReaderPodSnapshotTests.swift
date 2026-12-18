@@ -722,6 +722,39 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
     // MARK: - Table Block Skip & Indexed Annotation Count Regressions
 
+    func testAudioControlsRejectRepeatAfterKnownVoiceRefusal() {
+        let controller = AudioPlayerController()
+        controller.activeItem = makeSampleLibraryItem(
+            id: "voice-refusal-controls",
+            canonicalURL: "https://example.com/voice-refusal-controls",
+            sourceDomain: "example.com",
+            title: "ReaderPod audio controls",
+            authors: ["ReaderPod"],
+            accessState: .publicFull,
+            blocks: []
+        )
+        defer { controller.stop() }
+
+        let refusal = AudioPlaybackFailure.admission(
+            .tierRequired(requiredTier: .pro, currentTier: .plus, code: "TIER_REQUIRED", serverMessage: nil)
+        )
+        controller.finishCloudTTSFailure(refusal)
+        XCTAssertEqual(controller.playbackFailure?.compactMessage, "ReaderPod Pro required")
+        XCTAssertFalse(controller.playbackFailure?.canRetry ?? true)
+
+        // Exercise both user actions wired into the mini and full player.
+        controller.retryPlayback()
+        controller.togglePlayPause()
+        XCTAssertEqual(controller.playbackFailure, refusal)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertFalse(controller.isBuffering)
+
+        controller.finishCloudTTSFailure(.retryable("The connection was interrupted."))
+        XCTAssertTrue(controller.playbackFailure?.canRetry ?? false)
+        controller.retryPlayback()
+        XCTAssertNil(controller.playbackFailure)
+    }
+
     func testTableBlocksAreSkippedByTTSAndTranslationAndLanguageDetection() {
         let proseBlock = ContentBlock(
             locatorID: "blk_prose_1",

@@ -14,6 +14,37 @@ public enum StreamingMP3Error: Error, Sendable {
     case engineStartFailed(String)
 }
 
+/// User-facing playback failure and whether repeating the same request can help.
+public enum AudioPlaybackFailure: Equatable, Sendable {
+    case retryable(String)
+    case admission(EdgeQuotaError)
+
+    public var canRetry: Bool {
+        if case .retryable = self { return true }
+        return false
+    }
+
+    public var message: String {
+        switch self {
+        case .retryable(let message): return message
+        case .admission(.tierRequired(.pro, _, _, _)):
+            return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
+        case .admission(let error): return error.userMessage
+        }
+    }
+
+    public var compactMessage: String {
+        switch self {
+        case .retryable: return "Couldn't play · Tap to retry"
+        case .admission(.tierRequired(.pro, _, _, _)): return "ReaderPod Pro required"
+        case .admission(.tierRequired): return "Voice plan required"
+        case .admission(.quotaExceeded(_, _, _, _, "DAILY_QUOTA_EXCEEDED", _)): return "Daily allowance reached"
+        case .admission(.quotaExceeded): return "Usage limit reached"
+        case .admission(.rateLimited): return "Audio temporarily limited"
+        }
+    }
+}
+
 /// Incremental CoreAudio (`AudioFileStream` + `AVAudioConverter`) MP3 decoder.
 ///
 /// Accepts arbitrary incoming byte chunks from an HTTP stream (`Transfer-Encoding: chunked`)
