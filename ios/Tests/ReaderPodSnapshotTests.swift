@@ -822,7 +822,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         defer { UserDefaults.standard.set(previousAutoDetect, forKey: autoDetectKey) }
 
         let text = "Readers increasingly prefer quiet vertical queues over algorithmic feeds."
-        let translatedBlock = ContentBlock(locatorID: "p1", position: 0, blockType: "paragraph", plainText: text)
+        let translatedBlock = ContentBlock(locatorID: "voice-translation-probe-\(UUID())", position: 0, blockType: "paragraph", plainText: text)
         let missingTranslation = ContentBlock(
             locatorID: "p2", position: 1, blockType: "paragraph", plainText: "The article contains another paragraph."
         )
@@ -849,10 +849,19 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
         XCTAssertEqual(try selectedVoice(for: controller.speechInput(for: translatedBlock).language).id, nova.id)
         controller.syncReadingLanguage(isTranslated: true, targetLanguage: .zhHans)
-        let chinese = controller.speechInput(for: translatedBlock)
-        XCTAssertEqual(chinese.mode, .translated)
-        XCTAssertNotEqual(chinese.text, text)
-        XCTAssertEqual(try selectedVoice(for: chinese.language).id, "fish_yutong")
+        let localFallback = controller.speechInput(for: translatedBlock)
+        XCTAssertEqual(localFallback.mode, .original, "Bundled sample prose cannot become an available translation")
+        XCTAssertEqual(localFallback.text, text)
+        let cache = LiveTranslationCache.shared
+        let cachedText = "读者偏爱安静的垂直阅读队列。"
+        try cache.withCommittedTranslationsForTesting([
+            cache.cacheKey(locatorID: translatedBlock.locatorID, targetLanguage: .zhHans): cachedText,
+        ]) {
+            let chinese = controller.speechInput(for: translatedBlock)
+            XCTAssertEqual(chinese.mode, .translated)
+            XCTAssertEqual(chinese.text, cachedText)
+            XCTAssertEqual(try selectedVoice(for: chinese.language).id, "fish_yutong")
+        }
         let pending = controller.speechInput(for: missingTranslation)
         XCTAssertEqual(pending.mode, .original)
         XCTAssertEqual(pending.language, "en")
@@ -978,10 +987,6 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertFalse(LiveTranslationCache.isTranslatableBlock(tableBlock))
         XCTAssertNil(LiveTranslationCache.shared.translatedText(for: tableBlock, targetLanguage: .zhHans))
         XCTAssertNil(LiveTranslationCache.shared.committedTranslatedText(for: tableBlock, targetLanguage: .zhHans))
-        XCTAssertEqual(
-            ArticleTranslationHelper.translatedText(for: tableBlock, targetLanguage: .zhHans),
-            tableBlock.plainText
-        )
 
         // 3. Offline language detection must ignore table blocks when sampling prose.
         let detected = LanguagePreferences.detectArticleLanguage(
@@ -1317,68 +1322,53 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         )
     }
 
-    func testAutomaticTranslationModeRequiresCompleteCachedTitleAndEveryBlock() {
-        let blocks = [
-            ContentBlock(
-                locatorID: "blk_test_cached_1",
-                position: 0,
-                blockType: "paragraph",
-                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
-            ),
-            ContentBlock(
-                locatorID: "blk_test_cached_2",
-                position: 1,
-                blockType: "paragraph",
-                plainText: "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to."
-            ),
-        ]
+    func testAutomaticTranslationAndNativeFindRequireActualCacheForFormerSampleText() {
+        let cache = LiveTranslationCache.shared
+        let articleID = "translation-cache-probe-\(UUID())"
+        let title = "How to Do Great Work"
+        let translatedTitle = "做出出色的工作"
+        let original = "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
+        let translated = "找到一个自己愿意做好的领域。"
+        let block = ContentBlock(locatorID: "translation-cache-probe-\(UUID())", position: 0, blockType: "paragraph", plainText: original)
+        let anotherBlock = ContentBlock(
+            locatorID: "translation-cache-probe-\(UUID())", position: 1, blockType: "paragraph",
+            plainText: "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to."
+        )
+        let blocks = [block, anotherBlock]
+        let bodyKey = cache.cacheKey(locatorID: block.locatorID, targetLanguage: .zhHans)
+        let otherBodyKey = cache.cacheKey(locatorID: anotherBlock.locatorID, targetLanguage: .zhHans)
+        let titleKey = cache.cacheKey(
+            locatorID: cache.titleLocatorID(for: articleID, originalTitle: title), targetLanguage: .zhHans
+        )
 
-        XCTAssertTrue(
+        let controller = ReaderDocumentFindController()
+        func hasCompleteCache() -> Bool {
             ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                articleID: "article-cache-complete",
-                title: "How to Do Great Work",
-                blocks: blocks,
-                targetLanguage: .zhHans
-            ),
-            "A fully cached/offline translation may be shown automatically without any network generation."
-        )
-        XCTAssertFalse(
-            ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                articleID: "article-cache-miss-title",
-                title: "A title with no cached translation",
-                blocks: blocks,
-                targetLanguage: .zhHans
-            ),
-            "A missing title translation must keep automatic mode in original instead of triggering generation on open."
-        )
+                articleID: articleID, title: title, blocks: blocks, targetLanguage: .zhHans
+            )
+        }
+
+        XCTAssertFalse(hasCompleteCache(), "A sample title and paragraph must not qualify as an offline translation.")
+        XCTAssertEqual(cache.viewportDescriptors(for: [block], targetLanguage: .zhHans).first?.isTranslated, false)
+        controller.updateArticleSnapshot(signature: "cold", blocks: blocks, languageMode: .fullTranslation, targetLanguage: .zhHans)
+        controller.performSearch(query: "frontier")
+        XCTAssertEqual(controller.activeMatch?.track, .original)
+
+        cache.withCommittedTranslationsForTesting([bodyKey: translated, otherBodyKey: "好奇心会为你指引方向。"]) {
+            XCTAssertFalse(hasCompleteCache(), "A cached body alone is not enough when the title has not been translated.")
+        }
+        cache.withCommittedTranslationsForTesting([titleKey: translatedTitle, bodyKey: translated]) {
+            XCTAssertFalse(hasCompleteCache(), "A cached title and only one of two body blocks are not a complete translation.")
+        }
+        cache.withCommittedTranslationsForTesting([titleKey: translatedTitle, bodyKey: translated, otherBodyKey: "好奇心会为你指引方向。"]) {
+            XCTAssertTrue(hasCompleteCache(), "Committed title and body are sufficient for offline translation.")
+            XCTAssertEqual(cache.viewportDescriptors(for: [block], targetLanguage: .zhHans).first?.isTranslated, true)
+            controller.updateArticleSnapshot(signature: "committed", blocks: blocks, languageMode: .fullTranslation, targetLanguage: .zhHans)
+            controller.performSearch(query: translated)
+            XCTAssertEqual(controller.activeMatch?.track, .translation)
+        }
     }
 
-    func testAutomaticTranslationModeRejectsAnyUncachedBodyBlock() {
-        let blocks = [
-            ContentBlock(
-                locatorID: "blk_test_cached_3",
-                position: 0,
-                blockType: "paragraph",
-                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
-            ),
-            ContentBlock(
-                locatorID: "blk_test_uncached_4",
-                position: 1,
-                blockType: "paragraph",
-                plainText: "This paragraph has no authorized cached translation."
-            ),
-        ]
-
-        XCTAssertFalse(
-            ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                articleID: "article-cache-miss-block",
-                title: "How to Do Great Work",
-                blocks: blocks,
-                targetLanguage: .zhHans
-            ),
-            "Even one uncached body block must prevent open-triggered automatic translation display."
-        )
-    }
 }
 
 @MainActor

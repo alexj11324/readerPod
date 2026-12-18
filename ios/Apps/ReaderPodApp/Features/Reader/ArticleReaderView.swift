@@ -194,7 +194,7 @@ public struct ArticleReaderView: View {
 
     private func activeDisplayText(for block: ContentBlock) -> String {
         let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
-            ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+            ?? block.plainText
         switch languageMode {
         case .original: return block.plainText
         case .fullTranslation: return translated
@@ -1152,10 +1152,11 @@ public struct ArticleReaderView: View {
             return
         }
         guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
-        let track: HighlightTrack = languageMode == .fullTranslation ? .translation : .original
-        let trackText = track == .translation
-            ? (LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage))
-            : block.plainText
+        let translated = languageMode == .fullTranslation
+            ? LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
+            : nil
+        let trackText = translated ?? block.plainText
+        let track: HighlightTrack = trackText == block.plainText ? .original : .translation
         let quote = trackText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !quote.isEmpty else { return }
         let targetItem = ensurePersistedLibraryItem()

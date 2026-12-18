@@ -1571,10 +1571,11 @@ public final class LiveTranslationCache {
     public func translatedTitle(
         for articleID: String,
         originalTitle: String? = nil,
-        targetLanguage: SupportedLanguage
+        targetLanguage: SupportedLanguage,
+        includeStreaming: Bool = true
     ) -> String? {
         let key = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
-        return translations[key] ?? streamingTranslations[key]
+        return translations[key] ?? (includeStreaming ? streamingTranslations[key] : nil)
     }
 
     public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
@@ -1602,9 +1603,7 @@ public final class LiveTranslationCache {
         blocks.map { block in
             let isTranslatable = Self.isTranslatableBlock(block)
             let committed = translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
-            let isTranslated = !isTranslatable
-                || committed != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+            let isTranslated = !isTranslatable || committed != nil
             return TranslationViewportBlockDescriptor(
                 locatorID: block.locatorID,
                 isTranslatable: isTranslatable,
@@ -1629,6 +1628,19 @@ public final class LiveTranslationCache {
         }
         streamingTranslations = next
     }
+
+    #if DEBUG
+    /// Provides committed cache input to a native test without writing it to disk.
+    func withCommittedTranslationsForTesting<Result>(
+        _ fixture: [String: String],
+        run: () throws -> Result
+    ) rethrows -> Result {
+        let saved = translations
+        translations.merge(fixture) { _, new in new }
+        defer { translations = saved }
+        return try run()
+    }
+    #endif
 
     /// Immediately cancels any in-flight or queued translation work for this article so turning off
     /// translation halts network batches and clears spinners on Frame 0.
@@ -1695,9 +1707,7 @@ public final class LiveTranslationCache {
         let trimmedTitle = request.articleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let titleLocator = titleLocatorID(for: articleID, originalTitle: trimmedTitle)
         let titleKey = cacheKey(locatorID: titleLocator, targetLanguage: targetLanguage)
-        let needsTitleTranslation = !trimmedTitle.isEmpty
-            && translations[titleKey] == nil
-            && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
+        let needsTitleTranslation = !trimmedTitle.isEmpty && translations[titleKey] == nil
         return ViewportExecutionPlan(
             viewportPlan: viewportPlan,
             untranslatedBlocks: Array(untranslatedBlocks),
@@ -2301,111 +2311,6 @@ public final class LiveTranslationCache {
             Self.persistBuckets(articleBuckets)
         }
     }
-}
-
-// MARK: - 003 Faithful Block Translation Helper (Local Cache / Offline Fallback)
-
-public enum ArticleTranslationHelper {
-    /// Returns a deterministic translated string for a `ContentBlock` in `targetLanguage`.
-    /// Preserves code and formula blocks untouched (`is_passthrough`).
-    public static func translatedText(
-        for block: ContentBlock,
-        targetLanguage: SupportedLanguage
-    ) -> String {
-        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" {
-            return block.plainText
-        }
-        if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
-            return curated
-        }
-        // Return original text cleanly when no cached translation is available (never prepend fake prefixes).
-        return block.plainText
-    }
-
-    public static func translatedTitle(
-        _ originalTitle: String,
-        targetLanguage: SupportedLanguage
-    ) -> String {
-        if targetLanguage == .zhHans {
-            if let curated = curatedZhHansTitles[originalTitle] {
-                return curated
-            }
-            let normalized = originalTitle
-                .replacingOccurrences(of: "’", with: "'")
-                .replacingOccurrences(of: "‘", with: "'")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            if let match = curatedZhHansTitles.first(where: {
-                $0.key.replacingOccurrences(of: "’", with: "'").lowercased() == normalized
-            }) {
-                return match.value
-            }
-        }
-        return originalTitle
-    }
-
-    private static let curatedZhHansTitles: [String: String] = [
-        "Why Books Don't Work": "为什么书本并不奏效",
-        "The Making of the Modern Library": "现代图书馆的诞生",
-        "How AI Models Develop Internal World Representations": "AI 模型如何形成内部世界表征",
-        "The Architecture of Deep Attention": "深度注意力的架构",
-        "Treat your to-read pile like a river, not a bucket": "把待读清单当作河流，而非水桶",
-        "Things we learned about LLMs in 2024": "2024 年我们关于大语言模型的收获",
-        "Aggregation Theory": "聚合理论",
-        "As We May Think": "诚如所思",
-        "Local-First Software": "本地优先软件",
-        "Why Typography Matters": "为什么排版至关重要",
-        "How to Do Great Work": "如何做出伟大的工作",
-        "Aggregation, Distribution, and Calm Reading Software": "聚合、分发与克制的阅读软件",
-        "The Quiet Return of Long-Form Reading": "长文阅读的静谧回归",
-        "Designing Local-First Software for Calm Focus": "为专注而设计的本地优先软件",
-        "Why Typography Shapes How Deeply We Think": "为什么排版会影响我们思考的深度",
-        "The Architecture of Durable Personal Knowledge": "持久个人知识库的架构设计",
-        "Notes on Building Reliable Distributed Queues": "构建可靠分布式队列的工程笔记",
-        "On Reading Books Twice and Keeping Margin Notes": "关于重读经典与保留批注笔记",
-        "How Independent Newsletters Rebuilt Editorial Trust": "独立通讯如何重建编辑信任",
-        "The Craft of Writing Technical Essays That Age Well": "撰写经久不衰的技术长文之工艺",
-        "CS 61A Lecture 1: Functions & Higher-Order Abstraction": "CS 61A 第一讲：函数与高阶抽象"
-    ]
-
-    private static let curatedZhHansBlocks: [String: String] = [
-        "How to Do Great Work": "如何做出伟大的工作",
-        "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones.":
-            "四个步骤非常简单：选择一个领域，学习到足以触及前沿，留意其中的空白，然后探索最有前景的方向。",
-        "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to.":
-            "好奇心是最好的向导。你的好奇心从不说谎，它比你更清楚什么值得投入注意力。",
-        "Work doesn't just happen when you're trying to. There's a kind of undirected thinking you do when walking or taking a shower or lying in bed that can be very powerful.":
-            "工作并不仅仅发生在你刻意专注的时候。在散步、淋浴或躺在床上时那种漫无目的的思考，往往具有极其强大的力量。",
-        "Aggregation, Distribution, and Calm Reading Software": "聚合、分发与克制的阅读软件",
-        "Readers increasingly prefer quiet vertical queues over algorithmic feeds.":
-            "读者越来越偏爱安静的纵向阅读队列，而非喧嚣的算法信息流。",
-        "Only the public preview excerpt is available without publisher authorization.":
-            "在未获得出版方授权的情况下，仅可查看公开预览节选。",
-        "Local-first tools keep your library readable on flights, subways, and slow networks without sacrificing cross-device sync.":
-            "本地优先的工具让你的阅读库在航班、地铁和弱网环境下依然完整可读，同时不牺牲跨设备同步体验。",
-        "When every paragraph carries a deterministic locator ID, highlights, translations, and audio playback remain permanently aligned.":
-            "当每一个段落都拥有稳定的锚点时，高亮、译文与音频朗读就能始终保持精确对齐。",
-        "Good typography disappears so the author's argument can take center stage without visual fatigue.":
-            "优秀的排版会隐身于文字之后，让作者的论述成为焦点，而不带来视觉疲劳。",
-        "Separating discovery carousels from a quiet vertical reading queue prevents algorithmic fatigue while encouraging serendipity.":
-            "将杂志式的横向发现栏与安静的纵向阅读队列分开，既能激发偶遇好文的惊喜，又能避免算法疲劳。",
-        "A personal archive is only truly yours when open JSON and Markdown exports work reliably at any time.":
-            "只有当开放的 JSON 和 Markdown 导出随时可用时，个人知识档案才真正属于你。",
-        "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.":
-            "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。",
-        "Treat your to-read pile like a river, not a bucket":
-            "把待读清单当作河流，而非水桶",
-        "Most readers treat their list of saved articles and books like a bucket that demands to be emptied. Every new recommendation adds weight, until opening your reading app feels less like curiosity and more like overdue chores.":
-            "许多读者把收藏的文章和书籍清单当作一只必须清空的水桶。每一条新推荐都会增加重量，直到打开阅读应用时感觉不再像好奇探索，反而像处理逾期杂务。",
-        "The healthier mental model is to treat your reading queue like a river: a stream that flows past you, from which you pluck a few intriguing pieces here and there, without any guilt about the rest flowing onward to the sea.":
-            "更健康的心智模型是把你的待读清单当作一条河流：它从你面前缓缓流过，你只需随手掬起几篇打动你的文章，完全不必为流向大海的其余内容感到愧疚。",
-        "Once you accept that you will never read everything worth reading, your attention shifts from throughput to resonance. You read what genuinely pulls at your curiosity today, archive what no longer fits, and leave room for deeper reflection.":
-            "一旦你接受自己永远不可能读完所有值得一读的文章，你的注意力就会从「吞吐量」转向「共鸣」。今天真正勾起你好奇心的就去读，不再契合的就归档，为更深层的思考留出空间。",
-        "You don't have to drink the entire river to enjoy a cold glass of water.":
-            "你不必喝光整条河流，才能享受一杯清凉的水。",
-        "Good reading software should reinforce that calm rhythm — making it effortless to save things when they catch your eye, and equally effortless to let them go when the moment has passed.":
-            "好的阅读软件应当强化这种从容的节奏——让你在眼前一亮时毫不费力地收藏，也能在兴致过去后同样轻松自如地放下。"
-    ]
 }
 
 // MARK: - Privacy-Safe Reader Open & Avatar Reliability Tracker (Issue #30)
