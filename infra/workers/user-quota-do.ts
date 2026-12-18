@@ -145,7 +145,7 @@ export interface QuotaReconcileRequest {
 
 export interface QuotaStatusResponse {
   readonly effectiveTier: QuotaSubscriptionTier;
-  readonly paidTier: PaidSubscriptionTier;
+  readonly paidTier: PaidSubscriptionTier | null;
   readonly trialActive: boolean;
   readonly trialStartedAtMs: number | null;
   readonly trialExpiresAtMs: number | null;
@@ -648,7 +648,7 @@ export class UserQuotaLedgerCore {
   }
 
   status(params: {
-    paidTier: PaidSubscriptionTier;
+    paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
     trialDays?: number;
     nowMs?: number;
@@ -912,7 +912,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
       }
       if (url.pathname === "/status") {
         const body = (await request.json()) as {
-          paidTier: PaidSubscriptionTier;
+          paidTier: PaidSubscriptionTier | null;
           isAuthenticated: boolean;
           nowMs?: number;
         };
