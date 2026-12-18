@@ -131,9 +131,19 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
                 if tabButton.waitForExistence(timeout: 2), tabButton.isHittable {
                     tabButton.tap()
                 } else {
-                    let sidebarButton = app.buttons[targetTab].firstMatch
-                    if sidebarButton.waitForExistence(timeout: 1), sidebarButton.isHittable {
-                        sidebarButton.tap()
+                    let searchNavigation = app.buttons["readerpod.search.navigation"].firstMatch
+                    if searchNavigation.exists && searchNavigation.isHittable {
+                        if targetTab != "Search" {
+                            searchNavigation.tap()
+                            let destination = app.buttons[targetTab].firstMatch
+                            XCTAssertTrue(destination.waitForExistence(timeout: 2))
+                            destination.tap()
+                        }
+                    } else {
+                        let sidebarButton = app.buttons[targetTab].firstMatch
+                        if sidebarButton.waitForExistence(timeout: 1), sidebarButton.isHittable {
+                            sidebarButton.tap()
+                        }
                     }
                 }
 

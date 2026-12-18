@@ -1,15 +1,15 @@
 import ReaderPodCore
 import SwiftUI
+import UIKit
 
-/// Search home (Figma 05 · `28:308`):
-/// 2x2 shortcut cards with counts, Formats & Tags with counts/chevrons,
-/// `Queue | All Saved` scoped Search Results, and collection drill-down.
+/// Compact collections and bottom search on iPhone; iPad keeps native split-view search.
 public struct LibrarySearchView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
     @State private var activeReaderItem: LibraryItemViewModel? = nil
@@ -148,29 +148,64 @@ public struct LibrarySearchView: View {
         }
     }
 
+    private var usesPhoneSearchHome: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && !usesSplitDetailSelection
+    }
+
     private var surfaceBackground: Color {
-        ReaderPodPalette.surfaceBackground(for: colorScheme)
+        if usesPhoneSearchHome, colorScheme == .light {
+            return Color(red: 237 / 255, green: 237 / 255, blue: 236 / 255)
+        }
+        return ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
     private var cardBackground: Color {
-        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground)
+        if colorScheme == .dark { return Color(.secondarySystemGroupedBackground) }
+        if usesPhoneSearchHome { return Color(red: 245 / 255, green: 245 / 255, blue: 244 / 255) }
+        return Color(.systemBackground)
     }
 
     private var cardShadowColor: Color {
         Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05)
     }
 
-    public var body: some View {
+    private var cardOutline: Color {
+        colorScheme == .dark ? Color.white.opacity(0.09) : Color.white.opacity(0.7)
+    }
+
+    private var searchSurface: some View {
         ZStack {
             surfaceBackground.ignoresSafeArea()
-
             if trimmedQuery.isEmpty {
                 searchHomeContent
             } else {
                 searchResultsContent
             }
         }
-        .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
+    }
+
+    @ViewBuilder
+    private var searchPresentation: some View {
+        if usesPhoneSearchHome {
+            searchSurface
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    LibrarySearchDock(
+                        store: store,
+                        surfaceBackground: surfaceBackground,
+                        cardBackground: cardBackground,
+                        cardOutline: cardOutline,
+                        cardShadowColor: cardShadowColor
+                    )
+                }
+                .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
+        } else {
+            searchSurface
+                .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
+        }
+    }
+
+    public var body: some View {
+        searchPresentation
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
@@ -195,7 +230,7 @@ public struct LibrarySearchView: View {
         .navigationTitle("Search")
         .toolbarTitleDisplayMode(usesSplitDetailSelection ? .inline : .inlineLarge)
         .toolbar {
-            if !usesSplitDetailSelection {
+            if !usesSplitDetailSelection && !usesPhoneSearchHome {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         store.isPresentingProfileSheet = true
@@ -208,17 +243,19 @@ public struct LibrarySearchView: View {
         }
     }
 
-    // MARK: - Search home (Figma 33:2854)
-
     private var searchHomeContent: some View {
         ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: usesPhoneSearchHome ? 22 : 24) {
+                if usesPhoneSearchHome {
+                    LibrarySearchTitle()
+                        .padding(.horizontal, 2)
+                }
                 quickCollectionsGrid
                 contentTypesSection
                 tagsSection
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, usesPhoneSearchHome ? 0 : 10)
             .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -226,20 +263,29 @@ public struct LibrarySearchView: View {
     }
 
     private var quickCollectionsGrid: some View {
-        let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
+        let recentsTitle = usesPhoneSearchHome ? "Recents" : "All Library"
 
         return LazyVGrid(columns: columns, spacing: 12) {
             NavigationLink {
-                SearchCollectionListView(title: "All Library", kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+                SearchCollectionListView(title: recentsTitle, kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(title: "All Library", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count)
+                SearchHomeShortcutCard(
+                    title: recentsTitle, asset: "recents", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count,
+                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
+                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                )
             }
             .buttonStyle(.plain)
 
             NavigationLink {
                 SearchCollectionListView(title: "Favorites", kind: .favorites, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(title: "Favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count)
+                SearchHomeShortcutCard(
+                    title: "Favorites", asset: "favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count,
+                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
+                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                )
             }
             .buttonStyle(.plain)
 
@@ -250,63 +296,38 @@ public struct LibrarySearchView: View {
                     !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && !store.hasAnnotations(for: item.id)
                 }.count
-                quickCollectionCard(title: "Highlights", systemImage: "quote.opening", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount)
+                SearchHomeShortcutCard(
+                    title: "Highlights", asset: "highlights", systemImage: "quote.opening", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount,
+                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
+                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                )
             }
             .buttonStyle(.plain)
 
             NavigationLink {
                 ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(title: "Archive", systemImage: "archivebox.fill", iconColor: Color(.systemGray), count: store.items.filter { $0.state == .archive }.count)
+                SearchHomeShortcutCard(
+                    title: "Archive", asset: "archive", systemImage: "archivebox.fill", iconColor: Color(.systemGray), count: store.items.filter { $0.state == .archive }.count,
+                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
+                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                )
             }
             .buttonStyle(.plain)
         }
     }
 
-    private func quickCollectionCard(
-        title: String,
-        systemImage: String,
-        iconColor: Color,
-        count: Int
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(iconColor)
-
-                Spacer(minLength: 4)
-
-                Text("\(count)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
-            Text(title)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: cardShadowColor, radius: 8, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(count)")
-    }
-
     private var contentTypesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Formats")
+        let buckets = usesPhoneSearchHome ? ContentTypeBucket.allCases.filter { $0 != .articles } : ContentTypeBucket.allCases
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(usesPhoneSearchHome ? "Content Types" : "Formats")
                 .font(.headline)
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 8)
 
             VStack(spacing: 0) {
-                ForEach(Array(ContentTypeBucket.allCases.enumerated()), id: \.element.id) { index, bucket in
+                ForEach(Array(buckets.enumerated()), id: \.element.id) { index, bucket in
                     NavigationLink {
                         SearchCollectionListView(
                             title: bucket.title,
@@ -317,40 +338,50 @@ public struct LibrarySearchView: View {
                     } label: {
                         let count = store.items.filter { bucket.matches($0) }.count
                         HStack(spacing: 14) {
-                            Image(systemName: bucket.systemImage)
-                                .font(.system(size: 16, weight: .regular))
-                                .foregroundStyle(.primary)
-                                .frame(width: 22)
+                            if usesPhoneSearchHome {
+                                Image("SearchHome-\(bucket.rawValue)")
+                                    .foregroundStyle(.primary)
+                                    .accessibilityHidden(true)
+                            } else {
+                                Image(systemName: bucket.systemImage)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 22)
+                            }
 
                             Text(bucket.title)
-                                .font(.body)
+                                .font(.callout)
                                 .foregroundStyle(.primary)
 
                             Spacer()
 
-                            Text("\(count)")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                            if !usesPhoneSearchHome {
+                                Text("\(count)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 48)
                         .contentShape(Rectangle())
+                        .accessibilityLabel(bucket.title)
+                        .accessibilityValue(Text("\(count)"))
                     }
                     .buttonStyle(.plain)
 
-                    if index < ContentTypeBucket.allCases.count - 1 {
+                    if index < buckets.count - 1 {
                         Divider()
-                            .padding(.leading, 52)
+                            .padding(.leading, 54)
+                            .padding(.trailing, usesPhoneSearchHome ? 16 : 0)
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: cardShadowColor, radius: 8, y: 2)
+            .modifier(SearchHomePanel(background: cardBackground, outline: cardOutline, shadow: cardShadowColor, showsOutline: usesPhoneSearchHome))
         }
     }
 
@@ -359,7 +390,8 @@ public struct LibrarySearchView: View {
             HStack {
                 Text("Tags")
                     .font(.headline)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(usesPhoneSearchHome ? .secondary : .primary)
+                    .accessibilityAddTraits(.isHeader)
 
                 Spacer()
 
@@ -370,11 +402,17 @@ public struct LibrarySearchView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                    Group {
+                        if usesPhoneSearchHome {
+                            Image("SearchHome-sort")
+                        } else {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Sort tags")
             }
@@ -399,21 +437,26 @@ public struct LibrarySearchView: View {
                         } label: {
                             HStack {
                                 Text(entry.tag)
-                                    .font(.body)
+                                    .font(.callout)
                                     .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
-                                Text("\(entry.count)")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
+                                if !usesPhoneSearchHome {
+                                    Text("\(entry.count)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 14)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 48)
                             .contentShape(Rectangle())
+                            .accessibilityLabel(entry.tag)
+                            .accessibilityValue(Text("\(entry.count)"))
                         }
                         .buttonStyle(.plain)
 
@@ -424,8 +467,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: cardShadowColor, radius: 8, y: 2)
+            .modifier(SearchHomePanel(background: cardBackground, outline: cardOutline, shadow: cardShadowColor, showsOutline: usesPhoneSearchHome))
         }
     }
 
@@ -433,9 +475,15 @@ public struct LibrarySearchView: View {
 
     private var searchResultsContent: some View {
         VStack(spacing: 0) {
+            if usesPhoneSearchHome {
+                LibrarySearchTitle()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+            }
             Picker("Search Scope", selection: $searchScope) {
                 ForEach(SearchScope.allCases) { scope in
-                    Text(scope.rawValue).tag(scope)
+                    Text(usesPhoneSearchHome ? (scope == .queueOnly ? "Queue Only" : "Full Library") : scope.rawValue)
+                        .tag(scope)
                 }
             }
             .pickerStyle(.segmented)
