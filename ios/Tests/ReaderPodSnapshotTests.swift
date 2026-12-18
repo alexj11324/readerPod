@@ -722,6 +722,127 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
     // MARK: - Table Block Skip & Indexed Annotation Count Regressions
 
+    func testProAutomaticNarrationUsesFirstPremiumInEachSupportedLanguage() throws {
+        let suite = "voice-defaults-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let languageDefaults = [
+            "en": "fish_en_aria", "zh-Hans": "fish_yutong", "ja": "fish_ja_yuki",
+            "ko": "fish_ko_jihoon", "es": "fish_es_mateo", "fr": "fish_fr_claire"
+        ]
+        for (language, expected) in languageDefaults {
+            let pro = try TTSVoiceCatalog.playbackVoice(
+                forLanguageCode: language, accountID: "pro-a", frontierAllowed: true,
+                prefersFrontierByDefault: true, defaults: defaults
+            ).get()
+            XCTAssertEqual(pro.id, expected)
+            XCTAssertTrue(pro.supports(languageCode: language))
+
+            for canChooseFrontier in [false, true] {
+                // Free/Plus and ReaderPod's built-in trial get a Standard default.
+                // A verified Pro introduction uses the Pro branch above, not this built-in trial.
+                let standard = try TTSVoiceCatalog.playbackVoice(
+                    forLanguageCode: language, accountID: "a", frontierAllowed: canChooseFrontier,
+                    prefersFrontierByDefault: false, defaults: defaults
+                ).get()
+                XCTAssertEqual(standard.provider, .edgeTTS)
+            }
+        }
+        let unavailable = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "zxx", accountID: "pro-a", frontierAllowed: true,
+            prefersFrontierByDefault: true, defaults: defaults
+        )
+        guard case .failure(.unavailable) = unavailable else {
+            return XCTFail("A missing Pro language must not synthesize with a silent Standard fallback.")
+        }
+        XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true, "Automatic selections must not write preferences")
+    }
+
+    func testTranslatedNarrationUsesItsActualLanguageAndRestoresEnglishPreference() throws {
+        let suite = "voice-translation-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let autoDetectKey = "readerpod.customize.ttsAutoDetect"
+        let previousAutoDetect = UserDefaults.standard.object(forKey: autoDetectKey)
+        UserDefaults.standard.set(true, forKey: autoDetectKey)
+        defer { UserDefaults.standard.set(previousAutoDetect, forKey: autoDetectKey) }
+
+        let text = "Readers increasingly prefer quiet vertical queues over algorithmic feeds."
+        let translatedBlock = ContentBlock(locatorID: "p1", position: 0, blockType: "paragraph", plainText: text)
+        let missingTranslation = ContentBlock(
+            locatorID: "p2", position: 1, blockType: "paragraph", plainText: "The article contains another paragraph."
+        )
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.activeItem = makeSampleLibraryItem(
+            id: "voice-translation-fixture",
+            canonicalURL: "https://example.com/voice-translation-fixture",
+            sourceDomain: "example.com",
+            title: "How readers choose their queues",
+            authors: [],
+            accessState: .publicFull,
+            blocks: [translatedBlock, missingTranslation]
+        )
+
+        let nova = try XCTUnwrap(TTSVoiceCatalog.voices(forLanguageCode: "en").first(where: { $0.id == "fish_en_nova" }))
+        TTSVoiceCatalog.setExplicitVoice(nova, forLanguageCode: "en", accountID: "a", defaults: defaults)
+        func selectedVoice(for language: String, canChooseFrontier: Bool = true, proDefault: Bool = true) throws -> TTSVoiceOption {
+            try TTSVoiceCatalog.playbackVoice(
+                forLanguageCode: language, accountID: "a", frontierAllowed: canChooseFrontier,
+                prefersFrontierByDefault: proDefault, defaults: defaults
+            ).get()
+        }
+
+        XCTAssertEqual(try selectedVoice(for: controller.speechInput(for: translatedBlock).language).id, nova.id)
+        controller.syncReadingLanguage(isTranslated: true, targetLanguage: .zhHans)
+        let chinese = controller.speechInput(for: translatedBlock)
+        XCTAssertEqual(chinese.mode, .translated)
+        XCTAssertNotEqual(chinese.text, text)
+        XCTAssertEqual(try selectedVoice(for: chinese.language).id, "fish_yutong")
+        let pending = controller.speechInput(for: missingTranslation)
+        XCTAssertEqual(pending.mode, .original)
+        XCTAssertEqual(pending.language, "en")
+        XCTAssertEqual(try selectedVoice(for: pending.language).id, nova.id)
+
+        controller.syncReadingLanguage(isTranslated: false, targetLanguage: .zhHans)
+        XCTAssertEqual(try selectedVoice(for: controller.speechInput(for: translatedBlock).language).id, nova.id)
+        XCTAssertEqual(try selectedVoice(for: "en", proDefault: false).id, nova.id, "Built-in trial may explicitly choose Pro")
+        XCTAssertEqual(try selectedVoice(for: "en", canChooseFrontier: false, proDefault: false).provider, .edgeTTS)
+
+    }
+
+    func testOldAutomaticEdgeDoesNotOverrideProAndDeliberateChoiceIsPrivateToAnAccount() throws {
+        let suite = "voice-preference-provenance-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacyValues = ["readerpod.audio.voice": "Aria", "readerpod.audio.defaultVoice.en": "edge_en_aria",
+                            "readerpod.audio.defaultVoice.zh-Hans": "edge_zh_xiaoxiao"]
+        for (key, value) in legacyValues { defaults.set(value, forKey: key) }
+        func resolve(
+            _ language: String, _ account: String?, pro: Bool = true, mayChoosePro: Bool = true
+        ) throws -> TTSVoiceOption {
+            try TTSVoiceCatalog.playbackVoice(forLanguageCode: language, accountID: account, frontierAllowed: mayChoosePro,
+                                              prefersFrontierByDefault: pro, defaults: defaults).get()
+        }
+        XCTAssertEqual(try resolve("en", "a").id, "fish_en_aria")
+        XCTAssertEqual(try resolve("zh-Hans", "a").id, "fish_yutong")
+        XCTAssertNil(defaults.data(forKey: TTSVoiceCatalog.explicitVoicePreferencesKey))
+
+        let catalog = TTSVoiceCatalog.voices(forLanguageCode: "en")
+        let standard = try XCTUnwrap(catalog.first(where: { $0.id == "edge_en_guy" }))
+        let nova = try XCTUnwrap(catalog.first(where: { $0.id == "fish_en_nova" }))
+        TTSVoiceCatalog.setExplicitVoice(standard, forLanguageCode: "en", accountID: "a", defaults: defaults)
+        TTSVoiceCatalog.setExplicitVoice(nova, forLanguageCode: "en", accountID: "b", defaults: defaults)
+        XCTAssertEqual(try resolve("en", "a").id, standard.id)
+        XCTAssertEqual(try resolve("zh-Hans", "a").id, "fish_yutong")
+        XCTAssertEqual(try resolve("en", "b", pro: false).id, nova.id, "B explicitly chose Pro during B's built-in trial")
+        XCTAssertEqual(try resolve("en", "c", pro: false).provider, .edgeTTS, "Another trial account has no deliberate choice")
+        XCTAssertEqual(try resolve("en", nil, pro: false).provider, .edgeTTS)
+        XCTAssertEqual(try resolve("en", "b", pro: false, mayChoosePro: false).provider, .edgeTTS)
+        for (key, value) in legacyValues { XCTAssertEqual(defaults.string(forKey: key), value) }
+    }
+
     func testAudioControlsRejectRepeatAfterKnownVoiceRefusal() {
         let controller = AudioPlayerController()
         controller.activeItem = makeSampleLibraryItem(

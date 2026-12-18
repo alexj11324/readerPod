@@ -208,7 +208,6 @@ public final class AudioPlayerController: NSObject {
 
     private static let enhanceDialogueDefaultsKey = "readerpod.audio.enhanceDialogue"
     private static let playbackRateDefaultsKey = "readerpod.audio.playbackRate"
-    private static let voicePreferenceDefaultsKey = "readerpod.audio.voice"
     private static let ttsAutoDetectDefaultsKey = "readerpod.customize.ttsAutoDetect"
     private static let headphoneDoubleDefaultsKey = "readerpod.customize.headphoneDouble"
     private static let headphoneTripleDefaultsKey = "readerpod.customize.headphoneTriple"
@@ -269,7 +268,6 @@ public final class AudioPlayerController: NSObject {
     private var currentSpokenText: String = ""
     private var blockDurations: [Double] = []
     private var sleepDeadline: Date?
-    private var lastAppliedVoicePreference: String?
     private var activeTranscriptTask: Task<Void, Never>?
 
     public var isTTSAutoDetectEnabled: Bool {
@@ -294,7 +292,6 @@ public final class AudioPlayerController: NSObject {
                 }
             }
         }
-        syncVoiceFromUserDefaults(forLanguageCode: LanguagePreferences.defaultPreferredLanguage().rawValue, force: true)
         configureRemoteCommands()
         refreshRemoteCommandPreferences()
         configureAudioSessionObservers()
@@ -359,11 +356,16 @@ public final class AudioPlayerController: NSObject {
         startingAtLocatorID: String? = nil
     ) {
         guard keepArticleSpeechInCurrentSession() else { return }
+        let previousMode = audioMode
+        let previousTarget = self.targetLanguage
         self.targetLanguage = targetLanguage
         if let mode {
             self.audioMode = mode
         }
         let isSameItem = activeItem?.id == item.id
+        if isSameItem, previousMode != audioMode || (audioMode == .translated && previousTarget != targetLanguage) {
+            cancelAllPrefetches()
+        }
         if !isSameItem {
             articleSpeechLease = nil
             cancelAllPrefetches()
@@ -421,9 +423,6 @@ public final class AudioPlayerController: NSObject {
             elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
         }
         wasPlayingBeforePreview = false
-        let activeLang = activeSpokenLanguageCode
-        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
-        ensureSelectedVoiceSupports(languageCode: activeLang)
         refreshRemoteCommandPreferences()
         configureAudioSession()
         speakCurrentBlock()
@@ -562,13 +561,17 @@ public final class AudioPlayerController: NSObject {
         updateSleepTimerRemainingLabel()
     }
 
-    /// Active language code for TTS narration & Voice Picker filtering.
-    /// Returns the translated target language when in translated mode, detects the original article language
-    /// when Auto-Detect Language is enabled, and honors configured preferred audio language otherwise.
+    /// Language of the current spoken paragraph, not just the requested translation mode.
     public var activeSpokenLanguageCode: String {
-        if audioMode == .translated {
-            return TTSVoiceCatalog.normalizedLanguageCode(targetLanguage.rawValue)
+        guard audioMode == .translated else { return originalSpokenLanguageCode }
+        let blocks = spokenBlocks
+        if blocks.indices.contains(currentBlockIndex) {
+            return speechInput(for: blocks[currentBlockIndex]).language
         }
+        return targetLanguage.rawValue
+    }
+
+    private var originalSpokenLanguageCode: String {
         if isTTSAutoDetectEnabled, let item = activeItem {
             let firstText = item.blocks
                 .first(where: { $0.blockType != "image" && $0.blockType != "video" && !$0.plainText.isEmpty })?
@@ -588,19 +591,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func syncReadingLanguage(isTranslated: Bool, targetLanguage newTargetLanguage: SupportedLanguage) {
-        self.targetLanguage = newTargetLanguage
-        let desiredMode: AudioTrackMode = isTranslated ? .translated : .original
-        if audioMode != desiredMode {
-            switchAudioMode(to: desiredMode)
-        } else {
-            let lang = activeSpokenLanguageCode
-            let currentVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
-            if !currentVoice.supports(languageCode: lang) {
-                selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: lang).displayName
-            } else if currentVoice.displayName != selectedVoiceName {
-                selectedVoiceName = currentVoice.displayName
-            }
-        }
+        applyNarrationMode(isTranslated ? .translated : .original, target: newTargetLanguage)
     }
 
     public func stopVoicePreview() {
@@ -620,39 +611,27 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    public func selectVoice(_ voice: TTSVoiceOption) {
-        let resolvedVoice: TTSVoiceOption
-        if TTSVoiceCatalog.isVoiceAvailable(voice) {
-            resolvedVoice = voice
-        } else {
-            let fallbackLang = voice.languageCodes.first ?? activeSpokenLanguageCode
-            resolvedVoice = TTSVoiceCatalog.defaultVoice(forLanguageCode: fallbackLang)
+    public func selectVoice(_ voice: TTSVoiceOption, forLanguageCode languageCode: String? = nil) {
+        let currentLanguage = activeSpokenLanguageCode
+        let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
+        guard let accountID = LiveServicesManager.productReadLease?.subject,
+              TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
+        if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
+            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+            return
         }
+        TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
+        guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         stopVoicePreview()
         let shouldResume = isPlaying || wasPlayingBeforePreview
         wasPlayingBeforePreview = false
         playbackFailure = nil
-        selectedVoiceName = resolvedVoice.displayName
-        let activeLang = activeSpokenLanguageCode
-        TTSVoiceCatalog.setDefaultVoice(resolvedVoice, forLanguageCode: activeLang)
-        UserDefaults.standard.set(resolvedVoice.displayName, forKey: Self.voicePreferenceDefaultsKey)
-        lastAppliedVoicePreference = resolvedVoice.displayName
-        // Always discard any stale old-voice player/utterance/prefetch even when paused,
-        // so both immediate switch and subsequent Resume use the newly selected voice.
+        selectedVoiceName = voice.displayName
         cancelAllPrefetches()
-        if !isPlayingRemoteStream {
-            stopLocalAndCloudTTS(shuttingDownEngine: !shouldResume)
-            if shouldResume {
-                speakCurrentBlock()
-            }
-        }
+        stopLocalAndCloudTTS(shuttingDownEngine: !shouldResume)
+        if shouldResume { speakCurrentBlock() }
     }
 
-    public func selectVoice(_ name: String) {
-        selectVoice(TTSVoiceCatalog.voice(named: name))
-    }
-
-    /// Issue #6: Cached voice preview — replays from in-memory cache on repeat taps (zero duplicate TTS calls).
     public func previewVoice(_ voice: TTSVoiceOption) {
         guard TTSVoiceCatalog.isVoiceAvailable(voice) else {
             stopVoicePreview()
@@ -780,7 +759,16 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func switchAudioMode(to newMode: AudioTrackMode) {
-        guard audioMode != newMode else { return }
+        applyNarrationMode(newMode, target: targetLanguage)
+    }
+
+    private func applyNarrationMode(_ newMode: AudioTrackMode, target newTarget: SupportedLanguage) {
+        let changed = audioMode != newMode || (newMode == .translated && targetLanguage != newTarget)
+        targetLanguage = newTarget
+        guard changed else {
+            if !isPlaying, !isPlayingRemoteStream { updateNarrationVoiceDisplay() }
+            return
+        }
         guard !isPlayingRemoteStream else {
             audioMode = newMode
             updateNowPlayingInfo()
@@ -789,10 +777,8 @@ public final class AudioPlayerController: NSObject {
         let preservedLocator = activeLocatorID
         let wasPlaying = isPlaying
         stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
+        cancelAllPrefetches()
         audioMode = newMode
-        // Automatically switch to the user's saved default voice for the active language (Issue #6)
-        let targetLangCode = activeSpokenLanguageCode
-        selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLangCode).displayName
         recalculateDurations()
         if let preservedLocator,
            let idx = spokenBlocks.firstIndex(where: { $0.locatorID == preservedLocator }) {
@@ -803,6 +789,7 @@ public final class AudioPlayerController: NSObject {
         if wasPlaying {
             speakCurrentBlock()
         } else {
+            updateNarrationVoiceDisplay()
             updateNowPlayingInfo()
         }
     }
@@ -959,16 +946,26 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func textToSpeak(for block: ContentBlock) -> String {
-        switch audioMode {
-        case .original:
-            return block.plainText
-        case .translated:
-            if let liveTranslated = LiveTranslationCache.shared.committedTranslatedText(for: block, targetLanguage: targetLanguage),
-               !liveTranslated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return liveTranslated
-            }
-            return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        narrationTranslation(for: block) ?? block.plainText
+    }
+
+    /// Language and track of the actual narration, including the unmodified fallback
+    /// when a requested translation is not ready.
+    func speechInput(for block: ContentBlock) -> (text: String, language: String, mode: AudioTrackMode) {
+        if let translated = narrationTranslation(for: block) {
+            return (translated, targetLanguage.rawValue, .translated)
         }
+        return (block.plainText, originalSpokenLanguageCode, .original)
+    }
+
+    private func narrationTranslation(for block: ContentBlock) -> String? {
+        guard audioMode == .translated else { return nil }
+        if let translated = LiveTranslationCache.shared.committedTranslatedText(for: block, targetLanguage: targetLanguage),
+           !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return translated
+        }
+        let local = ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        return local != block.plainText ? local : nil
     }
 
     // MARK: - Private Speech & Media Session
@@ -1540,15 +1537,23 @@ public final class AudioPlayerController: NSObject {
         playbackFailure = nil
         isOfflinePreviewFallback = false
 
-        let text = textToSpeak(for: block)
+        let speech = speechInput(for: block)
+        let text = speech.text
+        let activeLang = speech.language
         currentSpokenText = text
+        let selectedVoice: TTSVoiceOption
+        switch narrationVoice(for: activeLang) {
+        case .success(let voice):
+            selectedVoice = voice
+            selectedVoiceName = voice.displayName
+        case .failure(let failure):
+            selectedVoiceName = ""
+            finishCloudTTSFailure(failure)
+            return
+        }
         isPlaying = true
         updateNowPlayingInfo()
 
-        let activeLang = activeSpokenLanguageCode
-        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
-        ensureSelectedVoiceSupports(languageCode: activeLang)
-        let selectedVoice = resolvedCloudVoice(for: text)
         let cacheKey = "\(blockIdx)::\(selectedVoice.id)"
 
         isBuffering = true
@@ -1764,9 +1769,10 @@ public final class AudioPlayerController: NSObject {
         guard targetIdx < spokenBlocks.count, let lease = articleSpeechLease else { return }
         let key = "\(targetIdx)::\(voice.id)"
         guard prefetchedAudioTasks[key] == nil else { return }
-        let nextText = textToSpeak(for: spokenBlocks[targetIdx])
+        let nextSpeech = speechInput(for: spokenBlocks[targetIdx])
+        guard nextSpeech.language == language else { return }
         let task = Task<PrefetchedSpeech?, Never> { @MainActor [weak self] in
-            await self?.fetchCloudTTSAudio(text: nextText, voice: voice, language: language, lease: lease)
+            await self?.fetchCloudTTSAudio(text: nextSpeech.text, voice: voice, language: language, lease: lease)
         }
         prefetchedAudioTasks[key] = (lease, task)
     }
@@ -1914,52 +1920,18 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private func ensureSelectedVoiceSupports(languageCode: String) {
-        let normalized = TTSVoiceCatalog.normalizedLanguageCode(languageCode)
-        let currentVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
-        if !currentVoice.supports(languageCode: normalized) {
-            selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: normalized).displayName
-        } else if currentVoice.displayName != selectedVoiceName {
-            selectedVoiceName = currentVoice.displayName
-        }
+    private func narrationVoice(for language: String) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
+        let store = ReaderPodAppStore.current
+        return TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: language,
+            accountID: LiveServicesManager.productReadLease?.subject,
+            frontierAllowed: store?.hasFrontierTTSAccess == true,
+            prefersFrontierByDefault: store?.paidSubscriptionTier == .pro
+        )
     }
 
-    private func syncVoiceFromUserDefaults(forLanguageCode langCode: String, force: Bool) {
-        let storedPref = UserDefaults.standard.string(forKey: Self.voicePreferenceDefaultsKey)
-        guard force || storedPref != lastAppliedVoicePreference else { return }
-        lastAppliedVoicePreference = storedPref
-        if let storedPref, !storedPref.isEmpty {
-            let mapped = mapPreferenceVoice(storedPref, fallbackLanguageCode: langCode)
-            selectedVoiceName = mapped.displayName
-        } else {
-            selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: langCode).displayName
-        }
-    }
-
-    private func mapPreferenceVoice(_ pref: String, fallbackLanguageCode: String) -> TTSVoiceOption {
-        if let exact = TTSVoiceCatalog.allVoices.first(where: { $0.displayName == pref || $0.id == pref }),
-           exact.supports(languageCode: fallbackLanguageCode) {
-            return exact
-        }
-        let lower = pref.lowercased()
-        let mappedID: String?
-        if lower.contains("elena") {
-            mappedID = "edge_en_aria"
-        } else if lower.contains("marcus") {
-            mappedID = "edge_en_guy"
-        } else if lower.contains("sora") {
-            mappedID = "edge_zh_xiaoxiao"
-        } else if lower.contains("clara") || lower.contains("yichen") {
-            mappedID = "fish_yutong"
-        } else {
-            mappedID = nil
-        }
-        if let mappedID,
-           let match = TTSVoiceCatalog.allVoices.first(where: { $0.id == mappedID }),
-           match.supports(languageCode: fallbackLanguageCode) {
-            return match
-        }
-        return TTSVoiceCatalog.defaultVoice(forLanguageCode: fallbackLanguageCode)
+    private func updateNarrationVoiceDisplay() {
+        selectedVoiceName = (try? narrationVoice(for: activeSpokenLanguageCode).get())?.displayName ?? ""
     }
 
     private func detectedLanguageCode(for text: String) -> String? {
@@ -1972,31 +1944,6 @@ public final class AudioPlayerController: NSObject {
             return TTSVoiceCatalog.normalizedLanguageCode(lang.rawValue)
         }
         return nil
-    }
-
-    private func resolvedCloudVoice(for text: String) -> TTSVoiceOption {
-        let baseVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
-        let articleLang = activeSpokenLanguageCode
-        let allowFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
-        if baseVoice.supports(languageCode: articleLang) {
-            if baseVoice.provider.tier == .premium && !allowFrontier {
-                let standardFallback = TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: articleLang)
-                selectedVoiceName = standardFallback.displayName
-                return standardFallback
-            }
-            if selectedVoiceName != baseVoice.displayName {
-                selectedVoiceName = baseVoice.displayName
-            }
-            return baseVoice
-        }
-        let targetLang = detectedLanguageCode(for: text) ?? articleLang
-        let fallback = allowFrontier
-            ? TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLang)
-            : TTSVoiceCatalog.defaultStandardVoice(forLanguageCode: targetLang)
-        if selectedVoiceName != fallback.displayName {
-            selectedVoiceName = fallback.displayName
-        }
-        return fallback
     }
 
     public func applyAudioSessionPreferences() {
