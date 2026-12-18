@@ -75,6 +75,7 @@ def _webhook_body(
             "type": event_type,
             "app_user_id": app_user_id,
             "product_id": product_id,
+            "environment": "PRODUCTION",
             "entitlement_ids": ["pro"],
             "store": "APP_STORE",
             "event_timestamp_ms": ts_ms,
@@ -390,3 +391,43 @@ def test_revenuecat_webhook_unknown_user_fails_safely_without_mutating_other_use
     assert bob.pro_entitlement_active is False
     evt = EntitlementEvent.objects.get(event_id="gd-evt-unknown-user")
     assert evt.processed_status == EntitlementEvent.ProcessedStatus.FAILED
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("environment", ["SANDBOX", None, "unrecognized"])
+def test_unrelated_environment_cannot_grant_revoke_or_consume_pro_receipt(
+    sync_client, sync_users, environment
+):
+    user = sync_users["alice"]
+    event = _webhook_body(
+        event_id="env-check", event_type="INITIAL_PURCHASE", app_user_id=user.clerk_user_id,
+        ts_ms=1_800_000_010_000,
+    )
+    def deliver():
+        return sync_client.post("/billing/webhooks/revenuecat", json=event, headers=WEBHOOK_AUTH).json()
+
+    if environment is None:
+        del event["event"]["environment"]
+    else:
+        event["event"]["environment"] = environment
+    assert deliver()["status"] == "ignored_environment"
+    assert not UserEntitlement.objects.filter(user=user).exists()
+    assert not EntitlementEvent.objects.filter(event_id="env-check").exists()
+    event["event"]["environment"] = "PRODUCTION"
+    assert deliver()["status"] == "applied"
+    event["event"].update(id="other-refund", type="REFUND", environment=environment)
+    assert deliver()["status"] == "ignored_environment"
+    user.refresh_from_db()
+    assert user.pro_entitlement_active
+
+@pytest.mark.django_db
+def test_plus_purchase_does_not_write_to_legacy_pro_projection(sync_client, sync_users):
+    user = sync_users["alice"]
+    event = _webhook_body(
+        event_id="plus-only", event_type="INITIAL_PURCHASE", app_user_id=user.clerk_user_id,
+        ts_ms=1_800_000_010_000, product_id="app.readerpod.plus.monthly",
+    )
+    event["event"]["entitlement_ids"] = ["plus"]
+    result = sync_client.post("/billing/webhooks/revenuecat", json=event, headers=WEBHOOK_AUTH)
+    assert result.json()["status"] == "ignored_entitlement"
+    user.refresh_from_db()
+    assert not user.pro_entitlement_active

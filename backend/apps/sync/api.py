@@ -153,6 +153,7 @@ class UserEntitlementSchema(Schema):
 
 
 class RevenueCatEventSchema(Schema):
+    environment: str | None = None
     id: str
     type: str
     app_user_id: str
@@ -169,7 +170,7 @@ class RevenueCatWebhookPayloadSchema(Schema):
 
 
 class RevenueCatWebhookResponseSchema(Schema):
-    status: Literal["applied", "ignored_duplicate", "ignored_stale"]
+    status: Literal["applied", "ignored_duplicate", "ignored_stale", "ignored_environment", "ignored_entitlement"]
     event_id: str
 
 

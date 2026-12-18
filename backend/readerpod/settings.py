@@ -107,6 +107,7 @@ CLERK_ISSUER = os.environ.get("CLERK_ISSUER", "")
 CLERK_AUDIENCE = os.environ.get("CLERK_AUDIENCE", "")
 # The paired gateway supplies the explicit V2 cutover state, even when its key is unavailable.
 # The credential is not propagated to Django.
+REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = os.environ.get("REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT", "production")
 REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = os.environ.get("REVENUECAT_DJANGO_MEMBERSHIP_ENABLED") == "true"
 
 

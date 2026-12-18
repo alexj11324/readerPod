@@ -4417,6 +4417,7 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: revenueCatPurchaseEnvironment(env),
       REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED ?? "false",
       ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",

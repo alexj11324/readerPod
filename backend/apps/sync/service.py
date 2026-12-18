@@ -1335,6 +1335,12 @@ def _ms_to_dt(ms: int | None) -> datetime | None:
 def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
     """Idempotently process RevenueCat StoreKit 2 lifecycle events with zero data loss."""
     event_id = str(event["id"])
+    expected_environment = settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT.upper()
+    if expected_environment not in {"SANDBOX", "PRODUCTION"} or event.get("environment") != expected_environment:
+        # The same integration can deliver sandbox and production events. Do not even
+        # resolve the account, consume an event ID or advance its clock for the wrong store.
+        return {"status": "ignored_environment", "event_id": event_id}
+
     event_type = str(event["type"]).upper()
     app_user_id = str(event["app_user_id"])
     event_ts_ms = int(event["event_timestamp_ms"])
@@ -1351,6 +1357,11 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
     with transaction.atomic():
         if EntitlementEvent.objects.filter(event_id=event_id).exists():
             return {"status": "ignored_duplicate", "event_id": event_id}
+
+        # This legacy table projects only the Pro entitlement; it must never promote
+        # a Plus-only purchase to Pro, nor revoke Pro because an unrelated product expired.
+        if "pro" not in (event.get("entitlement_ids") or []):
+            return {"status": "ignored_entitlement", "event_id": event_id}
 
         user = _resolve_user_for_revenuecat(app_user_id)
         if user is None:

@@ -814,6 +814,8 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
         json={
             "api_version": "1.0",
             "event": {
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
                 "id": "rc-evt-001",
                 "type": "INITIAL_PURCHASE",
                 "app_user_id": str(alice.id),
@@ -832,6 +834,8 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
         json={
             "api_version": "1.0",
             "event": {
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
                 "id": "rc-evt-001",
                 "type": "INITIAL_PURCHASE",
                 "app_user_id": str(alice.id),
@@ -853,6 +857,8 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
         json={
             "api_version": "1.0",
             "event": {
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
                 "id": "rc-evt-001",
                 "type": "INITIAL_PURCHASE",
                 "app_user_id": str(alice.id),
@@ -870,6 +876,8 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
         json={
             "api_version": "1.0",
             "event": {
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
                 "id": "rc-evt-000-stale",
                 "type": "EXPIRATION",
                 "app_user_id": str(alice.id),
@@ -889,6 +897,8 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
         json={
             "api_version": "1.0",
             "event": {
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
                 "id": "rc-evt-002-expire",
                 "type": "EXPIRATION",
                 "app_user_id": str(alice.id),

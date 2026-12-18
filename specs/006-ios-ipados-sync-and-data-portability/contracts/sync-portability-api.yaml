@@ -236,7 +236,7 @@ paths:
                 properties:
                   status:
                     type: string
-                    enum: [applied, ignored_duplicate, ignored_stale]
+                    enum: [applied, ignored_duplicate, ignored_stale, ignored_environment, ignored_entitlement]
                   event_id:
                     type: string
         '401':
