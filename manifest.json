@@ -1,0 +1,2154 @@
+{
+  "main-00-main": {
+    "head": "6c0bd53ac3e2bff7cf8d516b2a9442277d957867",
+    "changes": [
+      {
+        "status": " M",
+        "path": "AGENTS.md",
+        "mode": "100644",
+        "blob": "b5e7128f95de22d82614058401a8b6e81236c418"
+      },
+      {
+        "status": "??",
+        "path": ".agents/skills/kubai-design-tips",
+        "mode": "120000",
+        "target_relative_to_home": ".vibedesign-skills/skills/kubai-design-tips"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/animate",
+        "mode": "120000",
+        "blob": "2721d210812ffc4bd389bf29818530bcf83ed22b"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/animate-expo",
+        "mode": "120000",
+        "blob": "43dd90b07424253e428746c3f507bae72fe777d2"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/animation-performance",
+        "mode": "120000",
+        "blob": "71e58673afccb39b5acba8e38242425360a27d4c"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/animation-vocabulary",
+        "mode": "120000",
+        "blob": "91c866fd849f18bf9873ae0ef76511fe5f10044c"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/apple-design",
+        "mode": "120000",
+        "blob": "fd3d854241a4f8526ef0d1c99b03bd63dc6e4862"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/ask-emil",
+        "mode": "120000",
+        "blob": "3abe309f3b21999953a7b5c810cd5813ea028a10"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/ask-sonner",
+        "mode": "120000",
+        "blob": "6feac5a430e96fc4aaaf4ecd1c47a5be3a6ff37d"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/break-ui",
+        "mode": "120000",
+        "blob": "83815655eb8e77a77f35e2510eb0cff867d4f457"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/choreograph",
+        "mode": "120000",
+        "blob": "ec650dfa2ba9d1554e547232686f13003f3686ef"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/emil-design-eng",
+        "mode": "120000",
+        "blob": "0f0ee981cfefeecad73c93d9a5f80dc7b7fb6998"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/find-animation-opportunities",
+        "mode": "120000",
+        "blob": "6ed274fdb4d20991f834226c8c194330e7e183fc"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/fix-layout-shift",
+        "mode": "120000",
+        "blob": "ccdc090a792b34307e7e94241a43e0b5d64c7cff"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/gestures",
+        "mode": "120000",
+        "blob": "220d651ed31ac2aca8cb470b023e68762c7bf04d"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/improve-animations",
+        "mode": "120000",
+        "blob": "2c68fbcaac960de0c7218a9725a5dfcb342f76da"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/learn-taste",
+        "mode": "120000",
+        "blob": "6531ce825901ca73e359282b6ba3a78cabd0349f"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/mobile-native",
+        "mode": "120000",
+        "blob": "3952c19e418ad724aeeac6a8c3b3afed4c2ad7f5"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/pick-ui-library",
+        "mode": "120000",
+        "blob": "a8c0f2442f205d31ee1bb6f29956034ad91af51b"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/prototype",
+        "mode": "120000",
+        "blob": "bc911ddbf132b894ba1cdd0bfc87010e528b0c9c"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/remove-animations",
+        "mode": "120000",
+        "blob": "2a6315801ffa525340af34873a5b1f22a0df5e82"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/review-animations",
+        "mode": "120000",
+        "blob": "cf985074694dd75b3a234843b22479ffacaa879e"
+      },
+      {
+        "status": "??",
+        "path": ".claude/skills/write-swift",
+        "mode": "120000",
+        "blob": "553f26da2f324a7f030d8c750af2bcaab59bee87"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animate-expo/RECIPES.md",
+        "mode": "100644",
+        "blob": "5f702a71a9c531187ae98fc03ae4c47b4048daa2"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animate-expo/SKILL.md",
+        "mode": "100644",
+        "blob": "051c24efeb2c09846bb544c8be0425f0fae5ed08"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animate/RECIPES.md",
+        "mode": "100644",
+        "blob": "20bc376c15b16541b1e45c94b60b23d73ab59656"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animate/SKILL.md",
+        "mode": "100644",
+        "blob": "a8c5e591263b7e0f907598decb27e76cdea3e289"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animation-performance/SKILL.md",
+        "mode": "100644",
+        "blob": "8a385474587cab5462e772522ff58b28e660cb26"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/animation-vocabulary/SKILL.md",
+        "mode": "100644",
+        "blob": "88d18f839890ab86704a19b74bfb6a68ac72c7e7"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/apple-design/SKILL.md",
+        "mode": "100644",
+        "blob": "966d40295e6f21343e1fbe5432498168cf34085b"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/ask-emil/SKILL.md",
+        "mode": "100644",
+        "blob": "bd82c1e9afbd6de03ebf5f8fd9f7793faba07dc1"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/ask-sonner/API.md",
+        "mode": "100644",
+        "blob": "74c883d5ffbe43cb6f6044c396e4a303c2917a54"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/ask-sonner/SKILL.md",
+        "mode": "100644",
+        "blob": "7b7175d1f50818f0461e21ff2f0df0ebf15a84d5"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/break-ui/CATALOG.md",
+        "mode": "100644",
+        "blob": "40e348ba2c469cb8e36768223e4b1c0dd135e4fd"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/break-ui/SKILL.md",
+        "mode": "100644",
+        "blob": "cd6b648da70c09477f97eedad59da82481a40a12"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/choreograph/RECIPES.md",
+        "mode": "100644",
+        "blob": "35461d735091b12a97a52e7669df5c425b825e7f"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/choreograph/SKILL.md",
+        "mode": "100644",
+        "blob": "b92ee1f45bb60069185e39318f575752502cb3d9"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/emil-design-eng/SKILL.md",
+        "mode": "100644",
+        "blob": "811548c3543aa11743888cfa948921adbf8f3c6f"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/find-animation-opportunities/SKILL.md",
+        "mode": "100644",
+        "blob": "3f6043aae784fe565a4dc3b9422601644704b555"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/fix-layout-shift/CATALOG.md",
+        "mode": "100644",
+        "blob": "e47a90ddf0a61e378ca5b9e11117b65ef3963fa5"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/fix-layout-shift/SKILL.md",
+        "mode": "100644",
+        "blob": "a411de738c5b592da8d4d2f42fb58463c571e870"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/fix-layout-shift/Untitled",
+        "mode": "100644",
+        "blob": "7a24109a0e928f775d5f4342c7a7ca30e23590e6"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/fix-layout-shift/scripts/shifts.cjs",
+        "mode": "100644",
+        "blob": "fc273c66c1a78a700e399fbdb17f5c1642fc9701"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/gestures/SKILL.md",
+        "mode": "100644",
+        "blob": "3b3d1d348a547c02f5b50b413bddb52f85714f34"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/improve-animations/AUDIT.md",
+        "mode": "100644",
+        "blob": "bde2a512b062ca768c01a6b18fc65a42c531bb15"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/improve-animations/PLAN-TEMPLATE.md",
+        "mode": "100644",
+        "blob": "53fb58d5f17b3a5505a0110942a883db65c87ec3"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/improve-animations/SKILL.md",
+        "mode": "100644",
+        "blob": "87413caa18ce7bece207b9d8b50762fe2d3735c5"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/learn-taste/SKILL.md",
+        "mode": "100644",
+        "blob": "b810855e0246b61f65677ba4cdea0f92af079c18"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/mobile-native/SKILL.md",
+        "mode": "100644",
+        "blob": "7c91307808edcef8086befe17d588b5d6404690d"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/pick-ui-library/SKILL.md",
+        "mode": "100644",
+        "blob": "4b5e3378a8bf27314844772ee2560001c507af66"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/prototype/PICKER.md",
+        "mode": "100644",
+        "blob": "f61186257d9b9f7a4ccd672754be030de6e1aec4"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/prototype/SKILL.md",
+        "mode": "100644",
+        "blob": "6e5b12010e3dc6c06bede657db1ec58aa55c19a4"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/remove-animations/SKILL.md",
+        "mode": "100644",
+        "blob": "2b47a9a299d04377d4ab857d4072733c7881d63a"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/review-animations/SKILL.md",
+        "mode": "100644",
+        "blob": "dc8336d61f85fba1a1724d103e517d1cb786f785"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/review-animations/STANDARDS.md",
+        "mode": "100644",
+        "blob": "065db58d4331a93c8efe4ea4e9b5f62b599527dc"
+      },
+      {
+        "status": "??",
+        "path": "agent/skills/write-swift/SKILL.md",
+        "mode": "100644",
+        "blob": "fbfba799c5ceb74fde983a8b49c79a5ec12392e5"
+      },
+      {
+        "status": "??",
+        "path": "skills-lock.json",
+        "mode": "100644",
+        "blob": "21a57718ea816f0817c974ddd444dc4b88370dff"
+      }
+    ],
+    "snapshot": "4cc6df751ae6de4124d2ffa559a9803ed1c2e348",
+    "tree": "1a6ea9c94d5d1b278db9ee9e7623853c0e0727c5"
+  },
+  "main-12-fix-reinstall-keychain-logout": {
+    "head": "68cf1110a8d4533de5b6e851fb63069832ee38a1",
+    "changes": [
+      {
+        "status": "M ",
+        "path": "backend/apps/sync/api.py",
+        "mode": "100644",
+        "blob": "093f25f03e285b5b24eb205dd3467fcd7b26305d",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "093f25f03e285b5b24eb205dd3467fcd7b26305d",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "backend/apps/sync/service.py",
+        "mode": "100644",
+        "blob": "06c0a3f7f6064f1e15a595bb186c5d0801694e54",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "06c0a3f7f6064f1e15a595bb186c5d0801694e54",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "backend/apps/sync/tests/test_sync_and_portability.py",
+        "mode": "100644",
+        "blob": "889a1d99233e99964379d355691f17e1bc8c1192",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "889a1d99233e99964379d355691f17e1bc8c1192",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "docs/governance/code-architecture-rule-registry.json",
+        "mode": "100644",
+        "blob": "a35f0e313caa612ce64ae6304364b0b4624ce876",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "a35f0e313caa612ce64ae6304364b0b4624ce876",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/types/cloudflare.d.ts",
+        "mode": "100644",
+        "blob": "450b68c8a6f7a50b9908de0b1031ef27b6f66d99",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "450b68c8a6f7a50b9908de0b1031ef27b6f66d99",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/__tests__/ai-handlers.test.mjs",
+        "mode": "100644",
+        "blob": "fd38836b312ce11d943d5455b99009e3bae934e0",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "fd38836b312ce11d943d5455b99009e3bae934e0",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "infra/workers/__tests__/legal-pages.test.mjs",
+        "mode": "100644",
+        "blob": "6cdf6f97fe5eb16d58f95875d65c6a63007825bf",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "6cdf6f97fe5eb16d58f95875d65c6a63007825bf",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "infra/workers/__tests__/user-quota-ledger.test.mjs",
+        "mode": "100644",
+        "blob": "185404a60ca73e603da6d5a44d527aa7fd2858a1",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "185404a60ca73e603da6d5a44d527aa7fd2858a1",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/ai/folio-chat.ts",
+        "mode": "100644",
+        "blob": "5436334e5f14c8de1231604e9b2b5923adf1eebf",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "5436334e5f14c8de1231604e9b2b5923adf1eebf",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/cost-budget-guard.ts",
+        "mode": "100644",
+        "blob": "9148750de2872dc64eac967b7a96ccc4284eb67e",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "9148750de2872dc64eac967b7a96ccc4284eb67e",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/discover.ts",
+        "mode": "100644",
+        "blob": "2adaeae538e8ce84617d14de76f9be8cde3871e9",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "2adaeae538e8ce84617d14de76f9be8cde3871e9",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/index.ts",
+        "mode": "100644",
+        "blob": "2132edc5b9ed23830bfb31d9c8ab85ff9799963d",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "2132edc5b9ed23830bfb31d9c8ab85ff9799963d",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/workers/legal-pages.ts",
+        "mode": "100644",
+        "blob": "ab02f1dfaa12f28f58cb0e2478febf3fb5fbf602",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "ab02f1dfaa12f28f58cb0e2478febf3fb5fbf602",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "infra/workers/user-quota-do.ts",
+        "mode": "100644",
+        "blob": "41a87fe95d8feac35b19a62fa046cf07aa209499",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "41a87fe95d8feac35b19a62fa046cf07aa209499",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "infra/wrangler.jsonc",
+        "mode": "100644",
+        "blob": "16eadaac8c343d1e6b8b07f7d6194542240ea86a",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "16eadaac8c343d1e6b8b07f7d6194542240ea86a",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift",
+        "mode": "100644",
+        "blob": "6de66354a2eb95a7b9e839d7a20f41a7a5b177ea",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "6de66354a2eb95a7b9e839d7a20f41a7a5b177ea",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift",
+        "mode": "100644",
+        "blob": "14011f5a9e5649023dd9a8b963d3deab080fe242",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "14011f5a9e5649023dd9a8b963d3deab080fe242",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Inbox/InboxGmailAndNewslettersView.swift",
+        "mode": "100644",
+        "blob": "007b46dfb1b29d4ef6245f627e10c3591339df84",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "007b46dfb1b29d4ef6245f627e10c3591339df84",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Inbox/InboxListView.swift",
+        "mode": "100644",
+        "blob": "e6d8295b2bd4dba7b57b9f61c6cc4209c987f102",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "e6d8295b2bd4dba7b57b9f61c6cc4209c987f102",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+HighlightGRDB.swift",
+        "mode": "100644",
+        "blob": "5cdac79d5d516fa775dcbff83b8af09cf9a4af2d",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "5cdac79d5d516fa775dcbff83b8af09cf9a4af2d",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+NewsletterAlias.swift",
+        "mode": "100644",
+        "blob": "fdcb598214b514c0c753d06e2bfcede13cea6a26",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "fdcb598214b514c0c753d06e2bfcede13cea6a26",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+SubscriptionSync.swift",
+        "mode": "100644",
+        "blob": "72ff8f556d2370923ee539a2a2b0270142208be5",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "72ff8f556d2370923ee539a2a2b0270142208be5",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift",
+        "mode": "100644",
+        "blob": "4340e113d137a12dabadf3690d5f35ef92421579",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "4340e113d137a12dabadf3690d5f35ef92421579",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Onboarding/OnboardingPostCarouselFlow.swift",
+        "mode": "100644",
+        "blob": "ee495fc847076e868dddc478132369211a600c77",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "ee495fc847076e868dddc478132369211a600c77",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Onboarding/OnboardingView.swift",
+        "mode": "100644",
+        "blob": "a8da60f7adb8e954e4500206ccaac7163b29002a",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "a8da60f7adb8e954e4500206ccaac7163b29002a",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileAppearanceView.swift",
+        "mode": "100644",
+        "blob": "304a84170d5eee60dcd3f280c1f27fa16e75a4af",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "304a84170d5eee60dcd3f280c1f27fa16e75a4af",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileConnectionsView.swift",
+        "mode": "100644",
+        "blob": "d8a387900c06f18a19b881bfeb85903174cab260",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "d8a387900c06f18a19b881bfeb85903174cab260",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileGmailConnectionView.swift",
+        "mode": "100644",
+        "blob": "b7cdd58603492d060ba8d4ab63778f936f0c5692",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "b7cdd58603492d060ba8d4ab63778f936f0c5692",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileKindleAndImportView.swift",
+        "mode": "100644",
+        "blob": "3058c95b8b2014604f37e00360640692e8c9b130",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "3058c95b8b2014604f37e00360640692e8c9b130",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileNotificationsAndExportView.swift",
+        "mode": "100644",
+        "blob": "83428ae945b40873624dc242ebbca6a729891e74",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "83428ae945b40873624dc242ebbca6a729891e74",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift",
+        "mode": "100644",
+        "blob": "bdafa23982340a812202387c2db12c16312c2702",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "bdafa23982340a812202387c2db12c16312c2702",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileSubscriptionStatusView.swift",
+        "mode": "100644",
+        "blob": "b09387ca364bd96be3cc0acfd4b1f194aef667ae",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "b09387ca364bd96be3cc0acfd4b1f194aef667ae",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Queue/QueueListView.swift",
+        "mode": "100644",
+        "blob": "85a1cc5f6b9cc649756df99df7db8747a9762442",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "85a1cc5f6b9cc649756df99df7db8747a9762442",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Queue/QueueRowComponents.swift",
+        "mode": "100644",
+        "blob": "3a7c3b56e0f31321e3a09acafe9beac8fac911a5",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "3a7c3b56e0f31321e3a09acafe9beac8fac911a5",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Queue/QueueSheetsView.swift",
+        "mode": "100644",
+        "blob": "1cc5522213c443cd0334d760203000304c7d6892",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "1cc5522213c443cd0334d760203000304c7d6892",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Queue/QueueToolbarsAndArchiveView.swift",
+        "mode": "100644",
+        "blob": "e1b52250a1e51f9c9c0ab658cda40a471b86a236",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "e1b52250a1e51f9c9c0ab658cda40a471b86a236",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift",
+        "mode": "100644",
+        "blob": "7b11e5213e76123d201f4e0a903638b4e1b74f94",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7b11e5213e76123d201f4e0a903638b4e1b74f94",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/AuthorDetailView.swift",
+        "mode": "100644",
+        "blob": "93f8ef118d4d8e5f5902bafcd7f6b31457829ca8",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "93f8ef118d4d8e5f5902bafcd7f6b31457829ca8",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift",
+        "mode": "100644",
+        "blob": "cc3aade8b9bfd9dd2fc0795eeaf8174bc78235c5",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "cc3aade8b9bfd9dd2fc0795eeaf8174bc78235c5",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ReaderFindBarView.swift",
+        "mode": "100644",
+        "blob": "f5a3177ac33c48d6b977b3aac155284f19d3335a",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "f5a3177ac33c48d6b977b3aac155284f19d3335a",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ReaderModels.swift",
+        "mode": "100644",
+        "blob": "bb2358f7913170e0113dcc36b185f3df6c74ff83",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "bb2358f7913170e0113dcc36b185f3df6c74ff83",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/TextKit2ParagraphView.swift",
+        "mode": "100644",
+        "blob": "bdb5cc72d93c6d51197114a31c45cf9a3c2bc0af",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "bdb5cc72d93c6d51197114a31c45cf9a3c2bc0af",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Subscriptions/AddSourcesCategoryView.swift",
+        "mode": "100644",
+        "blob": "a176694c1bc1af4a4ac36b35313ffd78aa7707e4",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "a176694c1bc1af4a4ac36b35313ffd78aa7707e4",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Subscriptions/AddSourcesView.swift",
+        "mode": "100644",
+        "blob": "0d213553e9b78c678d6b987e8c3df9f87eadfbe7",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "0d213553e9b78c678d6b987e8c3df9f87eadfbe7",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Subscriptions/SourceAddCoordinator.swift",
+        "mode": "100644",
+        "blob": "0a246fdbdcd6e1038616d8aecd8bddce2a4d9162",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "0a246fdbdcd6e1038616d8aecd8bddce2a4d9162",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift",
+        "mode": "100644",
+        "blob": "affcb666cb82cb9a00636fbd48eb93ec23a3528c",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "affcb666cb82cb9a00636fbd48eb93ec23a3528c",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Info.plist",
+        "mode": "100644",
+        "blob": "785b70753b4f84f85602bdc1c1331485ab9c5688",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "785b70753b4f84f85602bdc1c1331485ab9c5688",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/PrivacyInfo.xcprivacy",
+        "mode": "100644",
+        "blob": "8423f89ae213c463316df2b31cb56cc150e608b7",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "8423f89ae213c463316df2b31cb56cc150e608b7",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/ReaderPodApp.swift",
+        "mode": "100644",
+        "blob": "48a85ef2e4159b9796f940e6d8b4333623daa625",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "48a85ef2e4159b9796f940e6d8b4333623daa625",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Services/GrowthEngagementCoordinator.swift",
+        "mode": "100644",
+        "blob": "d3e6de84cea8be1eb03b90c49c1361cd47b72f32",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "d3e6de84cea8be1eb03b90c49c1361cd47b72f32",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Services/IntegrationsService.swift",
+        "mode": "100644",
+        "blob": "7e5763eed643cf2f81f6098c30613dbe373262f2",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7e5763eed643cf2f81f6098c30613dbe373262f2",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/Services/LiveDiscoverService.swift",
+        "mode": "100644",
+        "blob": "7c75056023e4fd5dcb9cbf1cc5c5d92be1c164ed",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7c75056023e4fd5dcb9cbf1cc5c5d92be1c164ed",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Services/LiveServicesManager+Growth.swift",
+        "mode": "100644",
+        "blob": "5bad08ab104360c5f78cba1d5dbf86c25a579198",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "5bad08ab104360c5f78cba1d5dbf86c25a579198",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "UU",
+        "path": "ios/Apps/ReaderPodApp/Services/LiveServicesManager.swift",
+        "mode": "100644",
+        "blob": "1a60820f8260cafac3e8378a556bd53ce8ff20ea",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7c49b454b5be0c99f732960f272f62b9ccc67cf9",
+            "stage": 1
+          },
+          {
+            "mode": "100644",
+            "blob": "ca8bfb89b8396b1ecbb8110770cc4b0f3c3a20c3",
+            "stage": 2
+          },
+          {
+            "mode": "100644",
+            "blob": "51085e688b1af8c6d2a2082a3fec442c073eea1e",
+            "stage": 3
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/Services/ReaderPodQuotaClient.swift",
+        "mode": "100644",
+        "blob": "52b0ffc8e50a53ab69fc8d0ffcbc66b35cba3c2f",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "52b0ffc8e50a53ab69fc8d0ffcbc66b35cba3c2f",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/AudioPlayerViews.swift",
+        "mode": "100644",
+        "blob": "046444513a157575f6db63f28c745aa913c1f93f",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "046444513a157575f6db63f28c745aa913c1f93f",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/DiscoverCardViews.swift",
+        "mode": "100644",
+        "blob": "1464bcade58dc08dde09341f7b69c23c7cdc7510",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "1464bcade58dc08dde09341f7b69c23c7cdc7510",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/DiscoverView.swift",
+        "mode": "100644",
+        "blob": "a04fd7f1db74d0e3b6913659fa7c663a8ee7b1e1",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "a04fd7f1db74d0e3b6913659fa7c663a8ee7b1e1",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/FolioSheetView.swift",
+        "mode": "100644",
+        "blob": "4d4b101ad2f52a9bcecf3594a01f86e5083c9829",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "4d4b101ad2f52a9bcecf3594a01f86e5083c9829",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/NotebookView.swift",
+        "mode": "100644",
+        "blob": "cee25a5a33726cef666a8fc06dcd8a42965adb38",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "cee25a5a33726cef666a8fc06dcd8a42965adb38",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/ProFeatureGateOverlay.swift",
+        "mode": "100644",
+        "blob": "2d98da89553e2d14f97092f5e841e281b91db8cb",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "2d98da89553e2d14f97092f5e841e281b91db8cb",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/ProPaywallComponents.swift",
+        "mode": "100644",
+        "blob": "104ad7d08c99f830be375af5ada1380e2356faeb",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "104ad7d08c99f830be375af5ada1380e2356faeb",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/ProPaywallView.swift",
+        "mode": "100644",
+        "blob": "054453b4153fb6e016453842735a9ecf0008563f",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "054453b4153fb6e016453842735a9ecf0008563f",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift",
+        "mode": "100644",
+        "blob": "edc248abf96c7ba6f6cb74c2a2a0157a4adab4dd",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "edc248abf96c7ba6f6cb74c2a2a0157a4adab4dd",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift",
+        "mode": "100644",
+        "blob": "07b40419c95d6e6c90a349cc7cb5712436b123c1",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "07b40419c95d6e6c90a349cc7cb5712436b123c1",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift",
+        "mode": "100644",
+        "blob": "4b2abef5c4a5e2df2979283c13a341d11f83a0c3",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "4b2abef5c4a5e2df2979283c13a341d11f83a0c3",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/iPad/iPadRootSplitView.swift",
+        "mode": "100644",
+        "blob": "feef3b6f4679dc849b8722b78888f3587a468f71",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "feef3b6f4679dc849b8722b78888f3587a468f71",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Apps/ReaderPodApp/iPhone/MainTabView.swift",
+        "mode": "100644",
+        "blob": "f37bdd8eb851e5b73922e7df5023aa6bab1805c1",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "f37bdd8eb851e5b73922e7df5023aa6bab1805c1",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Config/Debug.xcconfig",
+        "mode": "100644",
+        "blob": "43a8615681bfc06df47ce03d988e948c224c5131",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "43a8615681bfc06df47ce03d988e948c224c5131",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Config/ReaderPod.storekit",
+        "mode": "100644",
+        "blob": "8e91dddb6caa8f0321e9dd78e7f203f116e41dfb",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "8e91dddb6caa8f0321e9dd78e7f203f116e41dfb",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Config/Release.xcconfig",
+        "mode": "100644",
+        "blob": "f40b6176b9aa9790e2e880cb43ec53c9120ea866",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "f40b6176b9aa9790e2e880cb43ec53c9120ea866",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Config/Staging.xcconfig",
+        "mode": "100644",
+        "blob": "17ac53bef5aa93d75303efe39dd71c0582e44e38",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "17ac53bef5aa93d75303efe39dd71c0582e44e38",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Package.resolved",
+        "mode": "100644",
+        "blob": "837fea9089ea30ec56e7874175550abefbda6504",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "837fea9089ea30ec56e7874175550abefbda6504",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/AudioAndNotebookModels.swift",
+        "mode": "100644",
+        "blob": "ca9e5719c9b65e8796cdc8fbaad46e79f5adb708",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "ca9e5719c9b65e8796cdc8fbaad46e79f5adb708",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/CloudSTTClient.swift",
+        "mode": "100644",
+        "blob": "db16945d41786ca3cc4b24999740657eab1108a9",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "db16945d41786ca3cc4b24999740657eab1108a9",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/FeatureFlags.swift",
+        "mode": "100644",
+        "blob": "0a3481396d805d994bc698c8b79bd13a4f1f8999",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "0a3481396d805d994bc698c8b79bd13a4f1f8999",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/InAppReviewPolicy.swift",
+        "mode": "100644",
+        "blob": "7b7947d42673f109b01114b3ed249d5fb63b3a60",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7b7947d42673f109b01114b3ed249d5fb63b3a60",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/PromotionalOfferPolicy.swift",
+        "mode": "100644",
+        "blob": "d1dac21687d49edbd61cdb4c8b441d722b0adf0f",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "d1dac21687d49edbd61cdb4c8b441d722b0adf0f",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/QuotaStatusModels.swift",
+        "mode": "100644",
+        "blob": "f53a991e172c844cc36562de0262cef286e102a8",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "f53a991e172c844cc36562de0262cef286e102a8",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift",
+        "mode": "100644",
+        "blob": "b0cbf08fea205f26916b4ab841deddd4f5724f89",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "b0cbf08fea205f26916b4ab841deddd4f5724f89",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReverseTrialPolicy.swift",
+        "mode": "100644",
+        "blob": "6561bac9cbddb004e5e38f025b9ad591f4ca1fce",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "6561bac9cbddb004e5e38f025b9ad591f4ca1fce",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/SubscriptionTier.swift",
+        "mode": "100644",
+        "blob": "f8c8096d7e0a1325107d5db72d962bedfdcc897a",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "f8c8096d7e0a1325107d5db72d962bedfdcc897a",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AuthSignInCompletionContractTests.swift",
+        "mode": "100644",
+        "blob": "631c18471f4ba99277105477d18bf8a62e0e4219",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "631c18471f4ba99277105477d18bf8a62e0e4219",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/FeatureFlagsTests.swift",
+        "mode": "100644",
+        "blob": "d0658ece2ca46f11b5f37f7fce6b63f313e308ac",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "d0658ece2ca46f11b5f37f7fce6b63f313e308ac",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/HighlightPersistenceMigrationTests.swift",
+        "mode": "100644",
+        "blob": "e7eec17197cb4460a573f2b50deb3f6c1e25e22e",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "e7eec17197cb4460a573f2b50deb3f6c1e25e22e",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/InAppReviewPolicyTests.swift",
+        "mode": "100644",
+        "blob": "74a0cea48f9cf9babf87af6473382deeed50461b",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "74a0cea48f9cf9babf87af6473382deeed50461b",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/PrivacyManifestContractTests.swift",
+        "mode": "100644",
+        "blob": "b41eca6156ae2ebf839a9df3d774ae13903e7f67",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "b41eca6156ae2ebf839a9df3d774ae13903e7f67",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/PromotionalOfferPolicyTests.swift",
+        "mode": "100644",
+        "blob": "ed7a5496af2d0f1e8397ed5bde35ed91fa68e8d9",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "ed7a5496af2d0f1e8397ed5bde35ed91fa68e8d9",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/QuotaErrorMappingTests.swift",
+        "mode": "100644",
+        "blob": "c37c7ff7079a7822af5e5bfc1c31fbd4036121db",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "c37c7ff7079a7822af5e5bfc1c31fbd4036121db",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ReaderScrollPerformanceContractTests.swift",
+        "mode": "100644",
+        "blob": "710b935338bef68b5380ffa7af79ccab1d7cf55a",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "710b935338bef68b5380ffa7af79ccab1d7cf55a",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ReverseTrialPolicyTests.swift",
+        "mode": "100644",
+        "blob": "5716c7227c3a9065f8b5055807fd3f9a64d54f9b",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "5716c7227c3a9065f8b5055807fd3f9a64d54f9b",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/StoreKitPricingContractTests.swift",
+        "mode": "100644",
+        "blob": "7de5edceb18511285f47b331f186ffbbe5d2d516",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "7de5edceb18511285f47b331f186ffbbe5d2d516",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/SubscriptionTierTests.swift",
+        "mode": "100644",
+        "blob": "1274dacb1896d591b096ead04a22576516e94204",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "1274dacb1896d591b096ead04a22576516e94204",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/ReaderPod.xcodeproj/project.pbxproj",
+        "mode": "100644",
+        "blob": "d2cebd413cd6c885f189783d451c2883128f80c2",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "d2cebd413cd6c885f189783d451c2883128f80c2",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodApp.xcscheme",
+        "mode": "100644",
+        "blob": "b4b0e3e0d39ccf063c3b3cd8edcfd9bc2fc11b38",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "b4b0e3e0d39ccf063c3b3cd8edcfd9bc2fc11b38",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "A ",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodReleasePerformance.xcscheme",
+        "mode": "100644",
+        "blob": "588f19d08fc4465f577e1d9a768d6e63caa270e8",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "588f19d08fc4465f577e1d9a768d6e63caa270e8",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "ios/project.yml",
+        "mode": "100644",
+        "blob": "99671279953bfdeb03fc9199701693f7ada4d3fd",
+        "index": [
+          {
+            "mode": "100644",
+            "blob": "99671279953bfdeb03fc9199701693f7ada4d3fd",
+            "stage": 0
+          }
+        ]
+      },
+      {
+        "status": "M ",
+        "path": "scripts/ios-architecture-guard.sh",
+        "mode": "100755",
+        "blob": "5698f3d2cc9aad57ab5fab43bb35df37bf7e8776",
+        "index": [
+          {
+            "mode": "100755",
+            "blob": "5698f3d2cc9aad57ab5fab43bb35df37bf7e8776",
+            "stage": 0
+          }
+        ]
+      }
+    ],
+    "merge": {
+      "head": "f64919739e59ad1f35abf9ac441b8c9db798a53a",
+      "conflict": "ios/Apps/ReaderPodApp/Services/LiveServicesManager.swift",
+      "auto_merge_tree": "57e92a4ce68e66ecfd907041bd5e5d29bddca073",
+      "stage_zero_changes": 97
+    },
+    "snapshot": "25edb304fc0639b5e82c6b92db49a167dd480235",
+    "tree": "57e92a4ce68e66ecfd907041bd5e5d29bddca073"
+  },
+  "main-17-release-build-5": {
+    "head": "e2e0049e6f495821e854704282b16d7897235218",
+    "changes": [
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Info.plist",
+        "mode": "100644",
+        "blob": "a2c42c67e93826418b5ef17846d980dbcaf63b3c"
+      },
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/project.pbxproj",
+        "mode": "100644",
+        "blob": "befdab6d51edf96f7a8b28cdad60cc06ad016662"
+      }
+    ],
+    "snapshot": "cae283884505593bc535d047472993ac7821df64",
+    "tree": "c2fe04c6eb8dfdb3d1318af5ec0d5c15e5d40c95"
+  },
+  "main-18-chore-ios-focused-feedback-1214": {
+    "head": "4427e332ed31b05c355d9d776ced781566930532",
+    "changes": [
+      {
+        "status": " M",
+        "path": "README.md",
+        "mode": "100644",
+        "blob": "898c0e11db5395afeb823ade8c669f61a51825fd"
+      },
+      {
+        "status": "??",
+        "path": "docs/testing/ios-focused.md",
+        "mode": "100644",
+        "blob": "bc99d43ac747afccf046eb4d469c2ee67c004041"
+      },
+      {
+        "status": "??",
+        "path": "scripts/__tests__/test_ios_focused.py",
+        "mode": "100644",
+        "blob": "f9fa56fdf172631746cebb209f65f5580ecf5e92"
+      },
+      {
+        "status": "??",
+        "path": "scripts/ios-focused.py",
+        "mode": "100644",
+        "blob": "c4e896818db7b415f513d658338c561829a737c2"
+      }
+    ],
+    "snapshot": "eecc95be56384361d4f084a165d6b803b801e12b",
+    "tree": "113510a014eb314ff6efa0c06377c2c8829c5b74"
+  },
+  "main-19-feat-discover-recently-read-1214": {
+    "head": "4427e332ed31b05c355d9d776ced781566930532",
+    "changes": [
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Inbox/InboxListView.swift",
+        "mode": "100644",
+        "blob": "c8e037225627537504c58206f3ba9002a48be26e"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift",
+        "mode": "100644",
+        "blob": "7b079bd0fd67d2f380cf310e0ec76e573770ce7a"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileNotificationsAndExportView.swift",
+        "mode": "100644",
+        "blob": "41c33554754a78489b71c4b31d1495bb550da856"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/ProfileSheetView.swift",
+        "mode": "100644",
+        "blob": "9614a4753184feeebb048ccc73cde2517fa04e72"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift",
+        "mode": "100644",
+        "blob": "4c9aa8772b054267d75d062b67fa800e1c716123"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/DiscoverView.swift",
+        "mode": "100644",
+        "blob": "c1bfa21eaab1e91b96ced9879ea993b007541cc8"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift",
+        "mode": "100644",
+        "blob": "a0fbdcdccf38c5b969836d2243a2abf814ad0bf0"
+      },
+      {
+        "status": " M",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift",
+        "mode": "100644",
+        "blob": "74b3a4ec95f0c3c7cf0a464e1951b802e067875e"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/RecentlyReadHistory.swift",
+        "mode": "100644",
+        "blob": "3d744a4e7d36b115f383c21878dacca946b1614e"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Features/Profile/RecentlyReadView.swift",
+        "mode": "100644",
+        "blob": "2256ba926ac3c62a9cd545fb54ac1a4d42fd62c6"
+      },
+      {
+        "status": "??",
+        "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/RecentlyRead.swift",
+        "mode": "100644",
+        "blob": "8d384df5172d6d4c67038f9ddefc525a6849a672"
+      },
+      {
+        "status": "??",
+        "path": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/RecentlyReadTests.swift",
+        "mode": "100644",
+        "blob": "44aec250e539ecd1d764d208be0f8030e886e1f7"
+      },
+      {
+        "status": "??",
+        "path": "ios/Tests/RecentlyReadHistoryTests.swift",
+        "mode": "100644",
+        "blob": "647715e3c30ebca76117ee61ba94d7806e6802c2"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/analysis-report.md",
+        "mode": "100644",
+        "blob": "80f8578c5d1af4890c7b1ff7e7d7d594bba7f9c6"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/checklists/requirements.md",
+        "mode": "100644",
+        "blob": "e4c3746d04a395f35b9ab7c9f0c2808d61c2c2a9"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/contracts/local-history.md",
+        "mode": "100644",
+        "blob": "0328c35c73fdd7c2817d094318ade5e19d9a0bde"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/data-model.md",
+        "mode": "100644",
+        "blob": "dbb0a5b7874fbeac6015a6d70637399315c8cc5e"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/plan.md",
+        "mode": "100644",
+        "blob": "22bcb7f9c4e962bec146ca63c96cc3456d34af9a"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/research.md",
+        "mode": "100644",
+        "blob": "712a6dc4ea0e2b0ea67628c2e3a8e8ed249f7124"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/spec.md",
+        "mode": "100644",
+        "blob": "91e7c8746771a5ef517f79e6c883e248b106253e"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/tasks.md",
+        "mode": "100644",
+        "blob": "508de1484e31fe6aee12fa5070ae25b5e3da3999"
+      },
+      {
+        "status": "??",
+        "path": "specs/008-recently-read/verification-plan.md",
+        "mode": "100644",
+        "blob": "2f8e012763c83b61618e4fc67b2243cdd751de28"
+      }
+    ],
+    "snapshot": "0e626047476fecf6d3098dd849ea799d74d3095b",
+    "tree": "17ca0cec31bd5bb5dc983c5afc07a9616f04dfb8"
+  },
+  "main-25-fix-31-semantic-guards": {
+    "head": "182c08ed3cd7a755a8df1924649b2c7c857661d5",
+    "changes": [
+      {
+        "status": "??",
+        "path": "tasks/todo.md",
+        "mode": "100644",
+        "blob": "0d969e8cbf268a7a0683cd4c8483b5eb6500e336"
+      }
+    ],
+    "snapshot": "82696b0e4adbd1729d1d944e813b6bf7c27e5996",
+    "tree": "a08c2a994e0c7c6d287607a964f608d7e05e0b62"
+  },
+  "docs-04-397-internal-native-checkpoint": {
+    "head": "d7ff2480e02c718c9db03712b2adb9fbb91403bc",
+    "changes": [
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/project.pbxproj",
+        "mode": "100644",
+        "blob": "45aeab5a6137770c60b37bc02b65bdea8dbc02e0"
+      },
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodApp.xcscheme",
+        "mode": "100644",
+        "blob": "b4b0e3e0d39ccf063c3b3cd8edcfd9bc2fc11b38"
+      },
+      {
+        "status": "??",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodReleasePerformance.xcscheme",
+        "mode": "100644",
+        "blob": "588f19d08fc4465f577e1d9a768d6e63caa270e8"
+      }
+    ],
+    "snapshot": "4e1af82cb9a6634b142a80e8c836e25b8053faa2",
+    "tree": "68a181d7b942818407a001f77a1439e5d2cc2e56"
+  },
+  "docs-10-source": {
+    "head": "6270abf5ef78069a3f4188d7c2251ba5c00ff052",
+    "changes": [
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/project.pbxproj",
+        "mode": "100644",
+        "blob": "4a39ba42a5fe433aa0668317a746ae9b70dd240e"
+      },
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodApp.xcscheme",
+        "mode": "100644",
+        "blob": "b4b0e3e0d39ccf063c3b3cd8edcfd9bc2fc11b38"
+      },
+      {
+        "status": "??",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodReleasePerformance.xcscheme",
+        "mode": "100644",
+        "blob": "588f19d08fc4465f577e1d9a768d6e63caa270e8"
+      }
+    ],
+    "snapshot": "e29665f7454652abd7ca49ebdf942e894632ad21",
+    "tree": "7ee21c9d1d01e358ec7a5246f74ec00e6ea337ea"
+  },
+  "docs-11-source": {
+    "head": "c964ee351c1a4dafd889d6b45ddb3e47dee3e2f5",
+    "changes": [
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift",
+        "mode": "100644",
+        "blob": "115fa7123da97709a2f19baeac29aa6984ae93ce"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift",
+        "mode": "100644",
+        "blob": "374426cff89f430dc143fad6352da9650acdc363"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Info.plist",
+        "mode": "100644",
+        "blob": "15deb9f6f43ac7ae5c07c8467d5ee178db9eb225"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements",
+        "mode": "100644",
+        "blob": "c6d7defb720b806e3b0e280d4580590ffa99a4ad"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/ReaderPodApp.swift",
+        "mode": "100644",
+        "blob": "45f20f077ff28152339e03e37c4277f1042a2c53"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/Services/IntegrationsService.swift",
+        "mode": "100644",
+        "blob": "96a08cb80d8e567909465b9b375ec76d287c1f0b"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift",
+        "mode": "100644",
+        "blob": "bb45bdcc7a49e83fad9c5392cb7491205f4d910c"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ShareExtension/ShareExtension.entitlements",
+        "mode": "100644",
+        "blob": "c6d7defb720b806e3b0e280d4580590ffa99a4ad"
+      },
+      {
+        "status": " M",
+        "path": "ios/Apps/ShareExtension/ShareViewController.swift",
+        "mode": "100644",
+        "blob": "d7c27230159d84c419ada1361080edcb4dcb3133"
+      },
+      {
+        "status": " M",
+        "path": "ios/Packages/ReaderPodCore/Package.resolved",
+        "mode": "100644",
+        "blob": "e0ca97ca2c63f9169bf0056c5fe76a61449a08d0"
+      },
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/project.pbxproj",
+        "mode": "100644",
+        "blob": "a69f4d39ad91ee6d58f5d3db3741f842525dfd10"
+      },
+      {
+        "status": " M",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodApp.xcscheme",
+        "mode": "100644",
+        "blob": "b4b0e3e0d39ccf063c3b3cd8edcfd9bc2fc11b38"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover0.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "ec5fce01aea7fdde265f01929a9bbcf31802cf50"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover0.imageset/cover-0.png",
+        "mode": "100644",
+        "blob": "f11e0481a7f437fd423564dc6e6385590ddd45be"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover1.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "7d0aef24ff86e86047ca5f58715dba8852e2dedc"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover1.imageset/cover-1.png",
+        "mode": "100644",
+        "blob": "471fad479dd1d1ef8c97dbc4a67a5b7f69048391"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover2.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "58a9f0a946c04bd7ff35b4ad17d05304891aded0"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover2.imageset/cover-2.png",
+        "mode": "100644",
+        "blob": "596512f7c3d885197c16d82dd274844fa88cfa13"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover3.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "dc51cf9e6a4fa44fb4d6bdfe999292dcb3c854dc"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover3.imageset/cover-3.png",
+        "mode": "100644",
+        "blob": "21dbc96bf7b049adb05d2bb769e65d5ce202adbd"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover4.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "7bae861f808178d7d832f5a2f4efd45337f411e0"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover4.imageset/cover-4.png",
+        "mode": "100644",
+        "blob": "0fd4ff62bd85508c762921e2549377237cc31216"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover5.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "cb063a548f512d7f298edde89ea805e736dafd0d"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreCaptureCover5.imageset/cover-5.png",
+        "mode": "100644",
+        "blob": "628e23757f5914194a8a47eb5d3bde26d3150fc6"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork0.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork0.imageset/art.png",
+        "mode": "100644",
+        "blob": "83f0cb346dde537cdca1a23394a98ab2a300fde6"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork1.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork1.imageset/art.png",
+        "mode": "100644",
+        "blob": "eee25b95cb9b65382eec9c127ea15589c8d86ef1"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork2.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork2.imageset/art.png",
+        "mode": "100644",
+        "blob": "a1bdd9508118275629745d8b8d1e6d7d604ad0ff"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork3.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork3.imageset/art.png",
+        "mode": "100644",
+        "blob": "9c7846958ecbef92e2bb956ddbeaeb3e21b2117c"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork4.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork4.imageset/art.png",
+        "mode": "100644",
+        "blob": "39ca4889551f7ae64533ac5f2f1838c13bb22065"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork5.imageset/Contents.json",
+        "mode": "100644",
+        "blob": "8307df9980012fc06713b0fbfbb43da8a01a9a5b"
+      },
+      {
+        "status": "??",
+        "path": "ios/Apps/ReaderPodApp/Assets.xcassets/StoreQueueArtwork5.imageset/art.png",
+        "mode": "100644",
+        "blob": "d86d12b3ad5147e6b232e4a61b37deca6695a969"
+      },
+      {
+        "status": "??",
+        "path": "ios/ReaderPod.xcodeproj/xcshareddata/xcschemes/ReaderPodReleasePerformance.xcscheme",
+        "mode": "100644",
+        "blob": "588f19d08fc4465f577e1d9a768d6e63caa270e8"
+      }
+    ],
+    "snapshot": "9fa9f4ccc7dd6d552b78b851fc32b2575b2773a8",
+    "tree": "11e7408b2ce530bf1ec8fc57d36c6475068fcc80"
+  },
+  "qa-03-qa-343-lifecycle-rehearsal": {
+    "head": "311ee1bbf7238ee067688e8472cbee63e92359bf",
+    "changes": [
+      {
+        "status": " M",
+        "path": "docs/architecture/xcode-worktree-cache.md",
+        "mode": "100644",
+        "blob": "dd658b91923551671a9345ccf9c62f61f3eaccb7"
+      },
+      {
+        "status": " M",
+        "path": "scripts/readerpod-build-lifecycle.pl",
+        "mode": "100644",
+        "blob": "0471c8b481701e964fe0b3d12a89754bab56693e"
+      },
+      {
+        "status": " M",
+        "path": "scripts/test-readerpod-build-lifecycle.sh",
+        "mode": "100644",
+        "blob": "c3df2614f2a51ce14c0d5be025ed63da5ff16e52"
+      }
+    ],
+    "snapshot": "134c793957f1be5bd39c4866a3380c1265c9881c",
+    "tree": "49703f006de10fde183d8a55d4db7a73e52fc88a"
+  }
+}
