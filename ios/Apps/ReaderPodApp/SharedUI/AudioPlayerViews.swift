@@ -75,36 +75,6 @@ private struct NativeAccessoryMiniPlayerBody: View {
     }
 }
 
-private struct PlayingArticleThumbnail: View {
-    let item: LibraryItemViewModel
-    let size: CGFloat
-    let cornerRadius: CGFloat
-
-    var body: some View {
-        Group {
-            if let imageURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                FixedAspectImage(
-                    url: imageURL, fillsParentFrame: true,
-                    cornerRadius: cornerRadius, contentMode: .fill,
-                    placeholder: { Color.secondary.opacity(0.12) },
-                    failure: { publicationMark }
-                )
-            } else {
-                publicationMark
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-
-    private var publicationMark: some View {
-        SourceFaviconView(
-            domain: item.sourceDomain, fallbackTitle: item.sourceDomain,
-            size: size, cornerRadius: cornerRadius
-        )
-    }
-}
-
 private struct MiniPlayerRow: View {
     let item: LibraryItemViewModel
     let controller: AudioPlayerController

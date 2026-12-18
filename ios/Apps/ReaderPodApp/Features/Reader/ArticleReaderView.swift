@@ -708,12 +708,7 @@ public struct ArticleReaderView: View {
                             guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
                             jumpAndFlash(locatorID: locatorID, proxy: proxy)
                         },
-                        onOpenArticle: { playing in
-                            activeSheet = nil
-                            if playing.id != liveItem.id {
-                                pushedReaderArticle = store.resolvedLibraryItem(for: playing)
-                            }
-                        }
+                        onOpenArticle: openArticleFromPlayer
                     )
                 case .notebook:
                     ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })

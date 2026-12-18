@@ -1022,6 +1022,13 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
 // MARK: - Article Reader Next-Article Navigation
 
 extension ArticleReaderView {
+    func openArticleFromPlayer(_ playing: LibraryItemViewModel) {
+        activeSheet = nil
+        guard playing.id != liveItem.id else { return }
+        pushedReaderArticle = store.resolvedLibraryItem(for: playing)
+    }
+
+
     var nextQueueArticle: LibraryItemViewModel? {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
