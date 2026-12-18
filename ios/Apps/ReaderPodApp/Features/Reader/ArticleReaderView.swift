@@ -702,14 +702,7 @@ public struct ArticleReaderView: View {
                     }
                     FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
                 case .audioPlayer:
-                    FullAudioPlayerSheet(
-                        controller: store.audioPlayer,
-                        onSelectLocator: { locatorID in
-                            guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
-                            jumpAndFlash(locatorID: locatorID, proxy: proxy)
-                        },
-                        onOpenArticle: openArticleFromPlayer
-                    )
+                    audioPlayerSheet(in: proxy)
                 case .notebook:
                     ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
                 case .similar:

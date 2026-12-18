@@ -1022,6 +1022,17 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
 // MARK: - Article Reader Next-Article Navigation
 
 extension ArticleReaderView {
+    func audioPlayerSheet(in proxy: ScrollViewProxy) -> some View {
+        FullAudioPlayerSheet(
+            controller: store.audioPlayer,
+            onSelectLocator: { locatorID in
+                guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
+                jumpAndFlash(locatorID: locatorID, proxy: proxy)
+            },
+            onOpenArticle: openArticleFromPlayer
+        )
+    }
+
     func openArticleFromPlayer(_ playing: LibraryItemViewModel) {
         activeSheet = nil
         guard playing.id != liveItem.id else { return }
