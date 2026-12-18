@@ -38,12 +38,27 @@ test("rewritePloyOriginText rewrites canonical, og:url, and sitemap hosts to get
 
 test("public HTTP reads redirect once to the same HTTPS URL before the origin is fetched", async () => {
   for (const method of ["GET", "HEAD"]) {
-    for (const path of ["/", "/listen-to-articles?utm_source=guide", "/support/"]) {
+    for (const path of ["/", "/listen-to-articles?utm_source=guide", "/support"]) {
       const response = await handlePloySiteProxy(new Request("http://getreaderpod.app" + path, { method }), undefined, () => {
         throw new Error("a redirect should not fetch Ploy");
       });
       assert.equal(response.status, 308);
       assert.equal(response.headers.get("location"), "https://getreaderpod.app" + path);
+    }
+  }
+});
+
+test("legal slash aliases are one hop to the canonical HTTPS GET/HEAD, including tracking queries", async () => {
+  for (const method of ["GET", "HEAD"]) {
+    for (const protocol of ["http", "https"]) {
+      for (const path of ["privacy", "terms", "support"]) {
+        const res = await handlePloySiteProxy(new Request(protocol + "://getreaderpod.app/" + path + "/?source=help", { method }));
+        assert.equal(res.status, 308);
+        assert.equal(res.headers.get("location"), "https://getreaderpod.app/" + path + "?source=help");
+        const canonical = await handlePloySiteProxy(new Request(res.headers.get("location"), { method }));
+        assert.equal(canonical.status, 200);
+        if (method === "HEAD") assert.equal(await canonical.text(), "");
+      }
     }
   }
 });
@@ -104,7 +119,8 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     return new Response("stale marketing Co-Reader copy", { status: 200 });
   };
 
-  for (const path of ["/privacy", "/privacy/"]) {
+  {
+    const path = "/privacy";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
       DEFAULT_PLOY_SITE_ORIGIN,
@@ -123,7 +139,8 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     assert.doesNotMatch(body, /stale marketing Co-Reader copy/);
   }
 
-  for (const path of ["/terms", "/terms/"]) {
+  {
+    const path = "/terms";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
       DEFAULT_PLOY_SITE_ORIGIN,
@@ -139,7 +156,8 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     assert.doesNotMatch(body, /stale marketing Co-Reader copy/);
   }
 
-  for (const path of ["/support", "/support/"]) {
+  {
+    const path = "/support";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
       DEFAULT_PLOY_SITE_ORIGIN,
