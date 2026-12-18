@@ -170,7 +170,7 @@ public struct LibrarySearchView: View {
                 searchResultsContent
             }
         }
-        .searchable(text: $store.searchQuery, placement: .automatic, prompt: "Search")
+        .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)

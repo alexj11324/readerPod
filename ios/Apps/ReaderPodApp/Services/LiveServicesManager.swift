@@ -5,6 +5,7 @@ import os
 import PostHog
 import ReaderPodCore
 import RevenueCat
+import Security
 import StoreKit
 #if canImport(UIKit)
 import UIKit
@@ -228,12 +229,12 @@ public enum LiveServicesManager {
     }
 
     public static var currentUserID: String? {
-        guard isClerkConfigured else { return nil }
+        guard isClerkConfigured, !productSigningOut else { return nil }
         return Clerk.shared.user?.id
     }
 
     public static var currentUserEmail: String? {
-        guard isClerkConfigured else { return nil }
+        guard isClerkConfigured, !productSigningOut else { return nil }
         return Clerk.shared.user?.primaryEmailAddress?.emailAddress
     }
 
@@ -258,7 +259,9 @@ public enum LiveServicesManager {
     }
 
     private static var productGeneration: UInt64 = 0
-    private static var productSigningOut = false
+    private static var activeSignOutCount = 0
+    private static var productSigningOut: Bool { activeSignOutCount > 0 }
+    private static var freshInstallSignOutTask: Task<Void, Never>?
 
     // Pin the SDK-owned user and active session before and after token retrieval.
     // This is the same first-party lease boundary used by the protected native client.
@@ -338,7 +341,10 @@ public enum LiveServicesManager {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // An initialization/identity refusal is not a product transport error.
+            // Only onboarding may distinguish airplane mode, to read already-downloaded items.
+            // Token, server, and admission refusals remain closed for every protected request.
+            if case .onboarding = purpose, let offline = error as? URLError,
+               offline.code == .notConnectedToInternet { throw offline }
             throw URLError(.userAuthenticationRequired)
         }
         guard let token, hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }
@@ -422,6 +428,28 @@ public enum LiveServicesManager {
         guard !isConfigured else { return }
         isConfigured = true
 
+        // Reconcile fresh install / uninstall+reinstall BEFORE Clerk hydrates iOS Keychain items.
+        // iOS wipes UserDefaults on uninstall while preserving Keychain; ClerkKit's own
+        // `reconcileBiometricCredentialsForCurrentInstallation()` only clears biometric entries
+        // and leaves `clerkDeviceToken` and `cachedClient` intact unless purged here first.
+        let installResetDecision = InstallSessionResetPolicy.evaluate(defaults: .standard)
+        let isFreshInstallPurge: Bool
+        switch installResetDecision {
+        case .preserveSession:
+            isFreshInstallPurge = false
+        case .preserveSessionAndMarkSentinel:
+            InstallSessionResetPolicy.markInstalled(in: .standard)
+            isFreshInstallPurge = false
+        case .purgeStaleKeychainSession:
+            isFreshInstallPurge = true
+            let purgeResult = purgeStaleInstallKeychainItems()
+            if purgeResult {
+                InstallSessionResetPolicy.markInstalled(in: .standard)
+            } else {
+                InstallSessionResetPolicy.markPurgePending(in: .standard)
+            }
+        }
+
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
@@ -440,6 +468,24 @@ public enum LiveServicesManager {
            !rcKey.isEmpty
         {
             Purchases.configure(withAPIKey: rcKey)
+        }
+
+        if isFreshInstallPurge {
+            let hasResidualClerkSession = isClerkConfigured && (Clerk.shared.user != nil || Clerk.shared.session != nil)
+            let hasResidualPurchasesUser = Purchases.isConfigured && !Purchases.shared.isAnonymous
+            if hasResidualClerkSession || hasResidualPurchasesUser {
+                if hasResidualClerkSession {
+                    activeSignOutCount += 1
+                    productGeneration &+= 1
+                    preparedProductLease = nil
+                }
+                freshInstallSignOutTask = Task { @MainActor in
+                    await performDefensiveFreshInstallSignOut(
+                        clearClerk: hasResidualClerkSession,
+                        clearPurchases: hasResidualPurchasesUser
+                    )
+                }
+            }
         }
 
         if let phToken = Bundle.main.object(forInfoDictionaryKey: "POSTHOG_PROJECT_TOKEN") as? String,
@@ -466,6 +512,61 @@ public enum LiveServicesManager {
                 refreshPostHogFeatureFlagCache()
             }
             refreshPostHogFeatureFlagCache()
+        }
+    }
+
+    @discardableResult
+    private static func purgeStaleInstallKeychainItems() -> Bool {
+        let result = InstallSessionResetPolicy.purgeKeychainItems(
+            bundleIdentifier: Bundle.main.bundleIdentifier
+        ) { query in
+            SecItemDelete(query)
+        }
+        for attempt in result.attempts {
+            switch attempt.classification {
+            case .cleared, .unsupportedInEnvironment:
+                break
+            case .deferredDeviceLocked:
+                logger.warning(
+                    "Deferred fresh-install Keychain purge for \(attempt.service, privacy: .public) (dataProtection=\(attempt.isDataProtectionQuery)): device locked"
+                )
+            case .failed(let code):
+                logger.error(
+                    "Fresh-install Keychain purge failed for \(attempt.service, privacy: .public) (dataProtection=\(attempt.isDataProtectionQuery)): OSStatus \(code)"
+                )
+            }
+        }
+        return result.allCleared
+    }
+
+    private static func performDefensiveFreshInstallSignOut(
+        clearClerk: Bool,
+        clearPurchases: Bool
+    ) async {
+        defer {
+            if clearClerk {
+                activeSignOutCount = max(0, activeSignOutCount - 1)
+            }
+            freshInstallSignOutTask = nil
+        }
+        if clearClerk && isClerkConfigured {
+            try? await Clerk.shared.auth.signOut()
+            Clerk.clearAllKeychainItems()
+            UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        }
+        if clearPurchases && Purchases.isConfigured && !Purchases.shared.isAnonymous {
+            // Reset RevenueCat to an anonymous user without wiping StoreKit 2 entitlements.
+            _ = try? await Purchases.shared.logOut()
+        }
+        if clearClerk {
+            if Clerk.shared.user == nil && Clerk.shared.session == nil && purgeStaleInstallKeychainItems() {
+                InstallSessionResetPolicy.markInstalled(in: .standard)
+            }
+            ReaderPodAppStore.current?.reconcileAuthenticationState()
+            NotificationCenter.default.post(
+                name: Notification.Name("app.readerpod.authDidChange"),
+                object: nil
+            )
         }
     }
 
@@ -550,11 +651,6 @@ public enum LiveServicesManager {
     /// Remote-controlled promotional discount popup configuration (PostHog JSON payload with safe local defaults).
     public static func promoPopupRemoteConfig() -> PromoPopupRemoteConfig {
         featureFlagPayload(PromoPopupRemoteConfig.self, for: .promoPopupEnabled) ?? .default
-    }
-
-    /// Remote-controlled silent 7-day complimentary trial configuration (PostHog JSON payload with safe local defaults).
-    public static func reverseTrialRemoteConfig() -> ReverseTrialRemoteConfig {
-        featureFlagPayload(ReverseTrialRemoteConfig.self, for: .autoFreeTrialEnabled) ?? .default
     }
 
     /// Numeric App Store Connect ID resolved from Info.plist (`APP_STORE_ID`) or PostHog remote config payload.
@@ -683,6 +779,7 @@ public enum LiveServicesManager {
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
     /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
+        await freshInstallSignOutTask?.value
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
@@ -813,6 +910,7 @@ public enum LiveServicesManager {
     /// so step-up reverification produces a freshly verified session instead of failing with `session_exists`.
     public static func sendEmailCode(to email: String, reauthenticate: Bool = false) async throws -> ClerkEmailFlow {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured else {
             throw AccountActionError.notConfigured
         }
@@ -862,6 +960,7 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured else {
             throw AccountActionError.notConfigured
         }
@@ -972,16 +1071,6 @@ public enum LiveServicesManager {
         return false
     }
 
-    /// Resolves the highest active paid subscription tier (`.free`, `.plus`, `.pro`) from RevenueCat `CustomerInfo`.
-    public static func resolvePaidSubscriptionTier(from info: CustomerInfo) -> SubscriptionTier {
-        let activeKeys = Set(info.entitlements.active.keys)
-        let activeProducts = Set(info.entitlements.active.values.map(\.productIdentifier))
-        return ReaderPodSubscriptionCatalog.resolveTier(
-            activeEntitlementIDs: activeKeys,
-            activeProductIDs: activeProducts
-        )
-    }
-
     typealias SubscriptionVerification = AccountSubscriptionStatus<ProductReadLease>.Verification
     typealias SubscriptionCheck = AccountSubscriptionStatus<ProductReadLease>.Check
 
@@ -990,27 +1079,35 @@ public enum LiveServicesManager {
             && Purchases.shared.appUserID == lease.subject
     }
 
-    private static func subscriptionVerification(
+    /// Only RevenueCat's server-verified current-store answer can authorize the signed-in account.
+    /// The SDK's shorter `active` property deliberately includes purchases from *both* environments.
+    static func subscriptionVerification(
         from info: CustomerInfo, allowingFree: Bool
     ) -> SubscriptionVerification? {
-        // Offline SDK entitlements prove a device's StoreKit purchase, not its ReaderPod account mapping.
-        guard info.entitlements.verification != .verifiedOnDevice,
-              info.entitlements.verification != .failed else { return nil }
-        let tier = resolvePaidSubscriptionTier(from: info)
-        if !tier.isPaid {
-            guard allowingFree, info.entitlements.active.isEmpty else { return nil }
+        guard info.entitlements.verification == .verified else { return nil }
+        let entitlements = info.entitlements.activeInCurrentEnvironment
+        let tier = ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: Set(entitlements.keys),
+            activeProductIDs: Set(entitlements.values.map(\.productIdentifier))
+        )
+        guard tier.isPaid else {
+            guard allowingFree, entitlements.isEmpty else { return nil }
             return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
         }
 
-        let entitlement = info.entitlements.active.first { entry in
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [entry.key], activeProductIDs: [entry.value.productIdentifier]
-            ) == tier
-        }?.value
+        // Pro products can unlock both "pro" and "plus". By preference use the entitlement for
+        // the winning tier, never the period/date of the first unrelated dictionary entry.
+        guard let entitlement = entitlements[tier.rawValue] ?? entitlements.values.first(where: {
+            ReaderPodSubscriptionCatalog.tier(forProductID: $0.productIdentifier) == tier
+        }) else { return nil }
         return SubscriptionVerification(
-            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement?.expirationDate,
-            willRenew: entitlement?.willRenew ?? false, isIntroductoryTrial: entitlement?.periodType == .trial
+            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement.expirationDate,
+            willRenew: entitlement.willRenew, isIntroductoryTrial: entitlement.periodType == .trial
         )
+    }
+
+    static func matchesStoreEnvironment(_ environment: AppStore.Environment, isSandbox: Bool) -> Bool {
+        isSandbox ? (environment == .sandbox || environment == .xcode) : environment == .production
     }
 
     static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
@@ -1032,13 +1129,15 @@ public enum LiveServicesManager {
             for await verification in Transaction.currentEntitlements {
                 switch verification {
                 case .verified(let transaction)
-                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
+                    where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
+                    && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
                     && transaction.revocationDate == nil:
                     return AccountSubscriptionStatus<ProductReadLease>.confirmed(
                         result, unresolvedStoreKitSubscription: true
                     )
                 case .unverified(let transaction, _)
-                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
+                    where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
+                    && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
                     return AccountSubscriptionStatus<ProductReadLease>.confirmed(
                         result, unresolvedStoreKitSubscription: true
                     )
@@ -1061,6 +1160,7 @@ public enum LiveServicesManager {
         var verifiedProductIDs: Set<String> = []
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
+               matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
                ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
                transaction.revocationDate == nil
             {
@@ -1106,6 +1206,8 @@ public enum LiveServicesManager {
         let cutoff = referenceDate.addingTimeInterval(-15)
         for await result in Transaction.currentEntitlements {
             guard case .verified(let transaction) = result,
+                  Purchases.isConfigured,
+                  matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
                   ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
                   transaction.revocationDate == nil
             else {
@@ -1121,13 +1223,14 @@ public enum LiveServicesManager {
     }
 
     public static func signOut() async {
-        productSigningOut = true
+        activeSignOutCount += 1
         productGeneration &+= 1
-        defer { productSigningOut = false }
+        defer { activeSignOutCount = max(0, activeSignOutCount - 1) }
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         if isClerkConfigured {
             try? await Clerk.shared.auth.signOut()
         }
@@ -1171,6 +1274,7 @@ public enum LiveServicesManager {
     /// The profile screen signs out and clears local data after this server confirmation.
     public static func deleteCurrentAccount() async throws -> String {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }

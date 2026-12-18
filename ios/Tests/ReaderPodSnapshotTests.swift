@@ -435,6 +435,41 @@ final class ReaderPodSnapshotTests: XCTestCase {
         }
     }
 
+    /// Real shipping SwiftUI views, no live account or purchase. The existing iOS
+    /// test bundle stores the images for independent review with the exact build.
+    func testOnboardingAndSubscriptionLegibilityAtPhoneSizes() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), seedItems: [], apiBaseURL: nil)
+        #if DEBUG
+        store.isDebugProOverrideEnabled = true // Visual fixture for the Active badge, not purchase verification.
+        #endif
+        let darkAX3 = SnapshotTraitConfiguration(
+            suffix: "iPhone_Dark_IncreasedContrast_AX3", size: defaultIPhoneLightTrait.size,
+            colorScheme: .dark, dynamicTypeSize: .accessibility3, uiContentSizeCategory: .accessibilityExtraLarge,
+            horizontalSizeClass: .compact, uiHorizontalSizeClass: .compact
+        )
+        for trait in [defaultIPhoneLightTrait, darkAX3] {
+            func capture<V: View>(_ view: V, _ name: String) throws {
+                let image = try renderSwiftUIView(
+                    view, minHeight: trait.size.height, trait: trait,
+                    contrast: trait.colorScheme == .dark ? .high : .normal
+                )
+                let pixels = try XCTUnwrap(image.cgImage)
+                XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 4, "Empty \(name) surface")
+                let attachment = XCTAttachment(image: image)
+                attachment.name = "\(name)_\(trait.suffix)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            for (step, name) in [(OnboardingFlowStep.signIn, "SignIn"), (.pickTopics, "Topics"), (.saveFromAnyApp, "Share")] {
+                try capture(OnboardingPostCarouselFlow(
+                    mode: .getStarted, initialStep: step,
+                    onDismissToCarousel: {}, onComplete: {}, onExplorePro: {}
+                ), name)
+            }
+            try capture(NavigationStack { SubscriptionStatusView(store: store) }, "Subscription")
+        }
+    }
+
     // MARK: - Snapshot Harness
 
     @discardableResult
@@ -518,7 +553,8 @@ final class ReaderPodSnapshotTests: XCTestCase {
     private func renderSwiftUIView<V: View>(
         _ view: V,
         minHeight: CGFloat,
-        trait: SnapshotTraitConfiguration
+        trait: SnapshotTraitConfiguration,
+        contrast: UIAccessibilityContrast = .normal
     ) throws -> UIImage {
         let width = trait.size.width
         let hosting = UIHostingController(
@@ -531,6 +567,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         hosting.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
         hosting.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
         hosting.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+        hosting.traitOverrides.accessibilityContrast = contrast
         hosting.view.backgroundColor = .systemBackground
 
         let measured = hosting.sizeThatFits(
@@ -543,6 +580,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         window.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
         window.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
         window.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+        window.traitOverrides.accessibilityContrast = contrast
         window.rootViewController = hosting
         window.makeKeyAndVisible()
 

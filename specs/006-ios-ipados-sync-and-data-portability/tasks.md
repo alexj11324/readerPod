@@ -106,3 +106,7 @@ description: "Actionable, user-story-sliced implementation tasks for 006-ios-ipa
 
 - [x] Define the joined acceptance contract and add deterministic offline regression cases.
 - [ ] Run PostgreSQL transaction, erasure/export, replay, old-client and iPhone↔iPad [acceptance](../002-discover-and-cold-start/verification-plan.md).
+
+## Account onboarding (#602)
+
+Regression cases: existing record after reinstall, new profile across retries, explicit completion, separate account, and unavailable or late replies. No membership, Apple transaction, or local device bit determines onboarding.

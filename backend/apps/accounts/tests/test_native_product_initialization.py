@@ -112,3 +112,26 @@ def test_ordinary_setup_confirms_django_capability_without_echoing_the_client(cl
         assert accepted.status_code == 200 and accepted.json() == {"policy": "readerpod-account-v1", "ready": True}
         assert accepted[CAPABILITY] == "readerpod-native-setup-v1" and OBSERVED not in accepted.headers
     assert UserProfile.objects.filter(clerk_user_id=subject).count() == 1
+
+
+@pytest.mark.django_db
+def test_onboarding_follows_cloud_profile_not_device_or_auth_flow(client, bearer):
+    path = "/v1/users/me/onboarding"
+    legacy = bearer("fixture-existing-native")
+    alice = bearer("fixture-cloud-new-account") | {"X-ReaderPod-Onboarding": "account-v1"}
+    bob = bearer("fixture-other-new-account") | {"X-ReaderPod-Onboarding": "account-v1"}
+    assert initialize(client, legacy).status_code == 200
+    assert initialize(client, legacy | {"X-ReaderPod-Onboarding": "account-v1"}).status_code == 200
+    assert client.get(path, headers=legacy).json() == {"required": False}
+    for auth in (alice, alice, bob):  # enrollment retry and a different owner
+        assert initialize(client, auth).status_code == 200
+        response = client.get(path, headers=auth)
+        assert response.json() == {"required": True}
+        assert response["Cache-Control"] == "private, no-store"
+        assert response["Vary"] == "Authorization"
+    for _ in range(2):  # completion can safely be retried after a lost response
+        assert client.post(path, headers=alice).json() == {"required": False}
+    assert initialize(client, alice).status_code == 200
+    assert client.get(path, headers=alice).json() == {"required": False}
+    assert client.get(path, headers=bob).json() == {"required": True}
+    assert client.get(path).status_code == client.post(path).status_code == 401
