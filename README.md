@@ -1,11 +1,17 @@
 # ReaderPod
 
-**ReaderPod** is a Matter-first global content discovery, cross-language reading, and AI audio reading application built for native **iOS and iPadOS** with a **Cloudflare-first Python/Django + PostgreSQL** backend.
+**ReaderPod** is a Matter-first **personal reading & knowledge library** built for native **iOS and iPadOS** with a **Cloudflare-first Python/Django + PostgreSQL** backend.
 
 - **Product Positioning**: [Issue #1 — ReaderPod Epic](https://github.com/alexj11324/readerPod/issues/1)
-  - Core loop: Matter-style content discovery & aggregation + Original / Full Translation / Paragraph-by-Paragraph Bilingual reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture) + Original & Translated AI TTS + Grounded AI Co-Reader.
+  - **Layer 1 — Personal Reading & Knowledge Library (`Discover · Feeds · Queue · Search`)**:
+    1. **Discover** — Curated global long-form recommendations and editorial discovery.
+    2. **Feeds** — Unified subscription stream for RSS feeds, newsletters, and followed writers (with integrated subscription/source management).
+    3. **Queue & Personal Library** — Durable personal reading & knowledge library anchored by **`Queue`** (collecting articles, PDFs, X posts/threads, WeChat, YouTube, and podcasts from any app including iOS Share Sheet and URL import) alongside `Notebook` (highlights & notes) and `Archive` for offline reading, annotation, and archiving.
+    4. **Search** — Native standalone search across Discover, Feeds, Queue, Archive, PDFs, and Notebook (highlights & notes).
+  - **Layer 2 — Built-in In-Reader Superpowers (Inside Content Detail)**:
+    - Cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture: Original / Full Translation / Paragraph-by-Paragraph Bilingual), Original & Translated AI TTS audio, and **Folio** (our grounded AI reading companion with verifiable citations).
   - Native Apple experience (SwiftUI default, selective UIKit/WebKit/TextKit, restrained Liquid Glass) across a single shared Swift project for iPhone and iPad. macOS is deferred to a post-MVP spec; Android/Windows/Linux/standalone Web readers are non-goals.
-  - EPUB e-book support is a P1 supplement and does not block the article-first P0 MVP.
+  - Native DRM-free PDF import and reading is supported in the iOS Library; EPUB e-book support remains a P1 supplement (`007`) and does not block the article-first P0 MVP.
 - **Engineering Governance**: [Issue #2 — Spec Kit SDD & Architecture Governance](https://github.com/alexj11324/readerPod/issues/2)
 
 ---
@@ -15,7 +21,7 @@
 | Document | Purpose |
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | Runtime workflow, agent skill syntax, feature startup, lightweight track & quality gates |
-| [.specify/memory/constitution.md](.specify/memory/constitution.md) | Binding project constitution (`v1.0.0`) |
+| [.specify/memory/constitution.md](.specify/memory/constitution.md) | Binding project constitution (`v1.2.0`) |
 | [docs/architecture/governance.md](docs/architecture/governance.md) | Module ownership, decided baseline vs. candidates, contracts, migrations, privacy zones |
 | [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records (`ADR 0001` Cloudflare/Django/PG topology, `ADR 0002` Spec Kit) |
 | [specs/ROADMAP.md](specs/ROADMAP.md) | Breakdown of Issue #1 into 7 independently verifiable P0/P1 specs (`001`–`007`) |
