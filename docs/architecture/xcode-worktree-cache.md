@@ -26,9 +26,15 @@ worktree or global Xcode preferences are changed.
 Do not build from a symlink spelling of the checkout.
 
 Managed local build/test commands require 30 GiB free on the worktree and cache
-volumes, with one local ReaderPod build lease per user. Only direct version/SDK
-listing is exempt; Xcode settings queries may resolve packages. Output goes
-to this worktree's DerivedData, including existing TestResults pins. Local
+volumes. The managed local helper queues conflicting work against the same
+verified destination or worktree output; each device test is serial and
+specifies one destination that resolves to an actual available iOS device.
+Generic compile-only work has no device lease. Known separate destinations
+with verified separate writable outputs can coexist. ReleasePerformance is
+host-exclusive among managed runs and waits for active outside Xcode work.
+Only direct version/SDK listing is exempt; Xcode settings queries may
+resolve packages. Output stays inside this worktree's DerivedData, including
+existing TestResults pins. Local
 signed archive/export commands retain their existing authorized release path,
 not this managed test wrapper. Put no private or persistent files in the
 wrapper's marked disposable scratch. The wrapper supplies it as TMPDIR for
@@ -41,9 +47,19 @@ disk refusal never starts a build or cleanup. A second refusal under the
 lease may leave only canonical cache/lock bookkeeping created after the
 initial successful preflight. A nonempty inherited XCODE_XCCONFIG_FILE is
 refused, not changed. GUI
-workspace settings select the same DerivedData and CAS locations, but do not
-enforce this CLI's process, capacity, or scratch lifecycle. Use the managed
-entrypoint for controlled work; do not start an unrelated GUI build in parallel.
+workspace settings select the same DerivedData and CAS locations, but GUI
+and raw Xcode invocations do not acquire the managed leases. The CLI waits
+before launch when a busy destination or writable output is unverified. It
+uses bounded current process probes, and resolves a device name only from an unambiguous current device inventory
+for the declared platform; it does not guess, boot, create, or clone a
+device. During an owned run it stops only that owned Xcode process on a real
+or unverified new conflict or loss of disk headroom, and keeps any result
+and scratch evidence. Different worktrees, platform strings, or one
+unrelated opened file are not by themselves evidence of safe concurrency.
+No new destinations are needed: use the existing already-booted authorized
+simulator for the local UI gate. Keep physical Instruments comparisons
+exclusive and independently verify real host/device conditions. See
+[Apple's Parallel Destination Testing guidance](https://developer.apple.com/videos/play/wwdc2020/10221/).
 Recheck the measured cross-worktree hit rate after a lifecycle/toolchain change;
 prior cache measurements do not apply to the new wrapper automatically.
 
