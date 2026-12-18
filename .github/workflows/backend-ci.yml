@@ -50,7 +50,7 @@ jobs:
       - id: filter
         env:
           PUSH_BEFORE: ${{ github.event.before }}
-          APPLIED_MIGRATION_SOURCE: 62bf743f062c2a648e05e16e330c762f1e6e4f1a
+          APPLIED_MIGRATION_SOURCE: 1779db05425b0c42b6c3fd58d9e1fdf1695a6c28
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
