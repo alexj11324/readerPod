@@ -1254,6 +1254,44 @@ final class DiscoverBylineSemanticsTests: XCTestCase {
 }
 
 @MainActor
+final class DiscoverPublicationTimeTests: XCTestCase {
+    private func decodeCard(publication: Any? = nil) throws -> LiveDiscoverCard {
+        var payload: [String: Any] = [
+            "id": "fixture-story", "url": "https://writer.example/story", "title": "Fixture"
+        ]
+        payload["published_at"] = publication
+        return try JSONDecoder().decode(
+            LiveDiscoverCard.self, from: JSONSerialization.data(withJSONObject: payload)
+        )
+    }
+
+    func testUnknownPublicationDateIsNotMadeUpInDiscoverOrReaderPreview() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        for publication: Any? in [nil, NSNull(), "", "not a date"] {
+            let card = try decodeCard(publication: publication)
+            XCTAssertNil(card.publishedAt)
+            let restored = try JSONDecoder().decode(LiveDiscoverCard.self, from: JSONEncoder().encode(card))
+            XCTAssertNil(restored.publishedAt)
+            let item = restored.toDiscoverCardItem(index: 0)
+            XCTAssertEqual(item.publishedAt, .distantPast)
+            XCTAssertNil(store.makePreviewItem(from: item).publishedAt)
+        }
+    }
+
+    func testValidSourceTimestampsRoundTripWithAndWithoutFractionalSeconds() throws {
+        for (timestamp, fractionalSeconds) in [
+            ("2020-01-01T00:00:00Z", 0.0), ("2020-01-01T00:00:00.125Z", 0.125)
+        ] {
+            let expected = Date(timeIntervalSince1970: 1_577_836_800 + fractionalSeconds)
+            let card = try decodeCard(publication: timestamp)
+            let restored = try JSONDecoder().decode(LiveDiscoverCard.self, from: JSONEncoder().encode(card))
+            XCTAssertEqual(restored.publishedAt, expected)
+            XCTAssertEqual(restored.toDiscoverCardItem(index: 0).publishedAt, expected)
+        }
+    }
+}
+
+@MainActor
 final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
     func testTranslationGenerationRequiresExplicitApprovalEvenInTranslatedDisplayMode() {
         XCTAssertFalse(

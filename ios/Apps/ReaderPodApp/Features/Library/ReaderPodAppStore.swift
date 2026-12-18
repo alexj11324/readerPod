@@ -3562,7 +3562,7 @@ public final class ReaderPodAppStore {
                 fallbackReason: nil,
                 importStatus: isVerifiedFull ? "ready" : "queued",
                 estimatedMinutes: estimatedMinutes,
-                publishedAt: entry.publishedAt ?? Date(),
+                publishedAt: entry.publishedAt,
                 savedAt: Date(),
                 progressLocatorID: nil,
                 progressRatio: 0,

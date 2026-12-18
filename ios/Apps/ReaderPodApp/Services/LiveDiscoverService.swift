@@ -163,7 +163,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let coverImageAspectRatio: Double?
     public let topics: [String]
     public let readingTimeMinutes: Int
-    public let publishedAt: String
+    public let publishedAt: Date?
     public let contentKind: String
     public let audioEnclosureURL: String?
     public let durationSeconds: Int?
@@ -273,7 +273,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         coverImageAspectRatio: Double? = nil,
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
-        publishedAt: String = Date().formatted(.iso8601),
+        publishedAt: String? = nil,
         contentKind: String = "article",
         audioEnclosureURL: String? = nil,
         durationSeconds: Int? = nil,
@@ -306,7 +306,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.coverImageAspectRatio = coverImageAspectRatio
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
-        self.publishedAt = publishedAt
+        self.publishedAt = Self.parsePublicationDate(publishedAt)
         self.contentKind = contentKind
         self.audioEnclosureURL = audioEnclosureURL
         self.durationSeconds = durationSeconds
@@ -372,7 +372,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         }
         let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 5
         self.readingTimeMinutes = max(1, minutes)
-        self.publishedAt = Self.firstString(in: container, keys: [.publishedAt]) ?? Date().formatted(.iso8601)
+        self.publishedAt = Self.parsePublicationDate(Self.firstString(in: container, keys: [.publishedAt]))
         self.contentKind = Self.firstString(in: container, keys: [.contentKind]) ?? "article"
         self.audioEnclosureURL = Self.firstString(in: container, keys: [.audioEnclosureURL])
         self.durationSeconds = Self.firstInt(in: container, keys: [.durationSeconds])
@@ -394,6 +394,13 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.publisherLogoDarkURL = Self.firstString(in: container, keys: [.publisherLogoDarkURL])
         self.publisherLogoSVGURL = Self.firstString(in: container, keys: [.publisherLogoSVGURL])
         self.publisherIconURL = Self.firstString(in: container, keys: [.publisherIconURL])
+    }
+
+    private static func parsePublicationDate(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        let timestamp = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(timestamp))
+            ?? (try? Date.ISO8601FormatStyle().parse(timestamp))
     }
 
     private static func firstString(
@@ -441,7 +448,10 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(coverImageAspectRatio, forKey: .coverImageAspectRatio)
         try container.encode(topics, forKey: .topics)
         try container.encode(readingTimeMinutes, forKey: .readingTimeMinutes)
-        try container.encode(publishedAt, forKey: .publishedAt)
+        try container.encodeIfPresent(
+            publishedAt?.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)),
+            forKey: .publishedAt
+        )
         try container.encode(contentKind, forKey: .contentKind)
         try container.encodeIfPresent(audioEnclosureURL, forKey: .audioEnclosureURL)
         try container.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
@@ -458,9 +468,6 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
 
     public func toDiscoverCardItem(index: Int, sectionKey: String = "top_picks") -> DiscoverCardItem {
         let tones: [EditorialCoverTone] = [.terracotta, .navy, .slate, .sage, .deepInk, .warmPaper]
-        let parsedDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(publishedAt))
-            ?? (try? Date.ISO8601FormatStyle().parse(publishedAt))
-            ?? Date()
         // `authors` is semantic attribution evidence only. Presentation may still fall back to
         // `primaryAuthor`/`sourceName`, but a discovery channel must never become an implicit author
         // that can be muted across unrelated publishers.
@@ -507,7 +514,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             topics: topics,
             reasonKind: resolvedReasonKind,
             reasonLabel: reasonLabel ?? fallbackTopic,
-            publishedAt: parsedDate,
+            publishedAt: publishedAt ?? .distantPast,
             // Leave blocks empty before on-demand extraction so ArticleReaderView shows its native loading skeleton
             // instead of flashing a truncated RSS snippet or colliding on a shared placeholder locator ID.
             blocks: [],
