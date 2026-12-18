@@ -487,4 +487,71 @@ struct ReaderPodCoreTests {
             )
         }
     }
+
+    @Test("A different or unproven account cannot reuse a device's saved library")
+    func localLibraryAccountAdmissionDoesNotTransferExistingData() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        func resolve(_ subject: String, owner: String?) throws -> LocalLibraryAccountAdmission {
+            let hasData = try db.hasLocalAccountData()
+            return LocalLibraryAccountAdmission.resolve(subject: subject, owner: owner, hasUnverifiedExistingData: hasData)
+        }
+        #expect(try resolve("account-a", owner: nil) == .claimEmpty)
+        try db.enqueuePendingImport(.init(
+            idempotencyKey: "pending-a", submittedURL: "https://example.invalid/private", savedVia: "share_extension",
+            tags: ["account-a"], note: "unsynced", isFavorite: false, isArchived: false, retryCount: 0
+        ))
+        #expect(try resolve("account-a", owner: "account-a") == .reuse)
+        #expect(try resolve("account-b", owner: "account-a") == .differentAccount)
+        #expect(try resolve("account-b", owner: nil) == .unverifiedExistingData)
+        #expect(try db.fetchPendingImports().first?.tags == ["account-a"])
+
+        try db.wipeAllTables() // An explicit local reset, never a side effect of resolution or reauthentication.
+        #expect(try resolve("account-b", owner: nil) == .claimEmpty)
+    }
+    @Test("The same verification form survives Clerk replacing the current session")
+    func authWindowWaitsForSameAccountVerificationBeforeAcceptingNavigation() {
+        func route(_ admission: LocalLibraryAccountAdmission?, request: Bool?) -> ReaderPodWindowAccess {
+            .init(hasOwnedSession: admission == .reuse || admission == .claimEmpty, signInRequest: request)
+        }
+
+        #expect(route(nil, request: nil) == .signIn)
+        #expect(route(.reuse, request: nil) == .product) // Authenticated cold launch can immediately route.
+        #expect(route(.reuse, request: true) == .verifyAccount)
+        #expect(route(nil, request: true) == .verifyAccount) // Clerk signs out before delivering the email code.
+        #expect(route(.differentAccount, request: true) == .verifyAccount)
+        #expect(route(.reuse, request: true) == .verifyAccount)
+        #expect(route(.reuse, request: nil) == .product) // Only completed verification returns to the product.
+        #expect(route(.differentAccount, request: nil) == .signIn)
+    }
+
+    @Test("A late save result cannot repopulate another session's local library or pending queue")
+    func lateSaveCompletionCannotWriteAfterSessionChanges() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let library = LibraryStore(database: db)
+        let first = LocalLibraryOperationScope(subject: "account-a", session: "session-a", generation: 1)
+        let other = LocalLibraryOperationScope(subject: "account-b", session: "session-b", generation: 2)
+        let reauthenticated = LocalLibraryOperationScope(subject: "account-a", session: "session-a2", generation: 2)
+        let url = "https://example.invalid/late-save"
+        func acceptResult(current: LocalLibraryOperationScope?, wasSuccessful: Bool) throws {
+            guard first.permitsCompletion(in: current) else { return }
+            if wasSuccessful {
+                try library.upsert(.init(id: "local-saved", articleID: "local-article", canonicalURL: url, title: "Saved"))
+            } else {
+                try db.enqueuePendingImport(.init(idempotencyKey: "local-pending", submittedURL: url, tags: ["local"]))
+            }
+        }
+
+        for current in [nil, other, reauthenticated] {
+            try acceptResult(current: current, wasSuccessful: true)
+            try acceptResult(current: current, wasSuccessful: false)
+        }
+        #expect(try library.fetchItems(sort: .manual).isEmpty)
+        #expect(try db.fetchPendingImports().isEmpty)
+
+        try acceptResult(current: first, wasSuccessful: true)
+        try acceptResult(current: first, wasSuccessful: false)
+        #expect(try library.fetchItems(sort: .manual).first?.canonicalURL == url)
+        #expect(try db.fetchPendingImports().first?.tags == ["local"])
+    }
+
 }

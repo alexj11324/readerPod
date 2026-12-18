@@ -46,7 +46,24 @@ public final class ReaderPodAppStore {
 
     private static let reverseTrialStateDefaultsKey = "readerpod.growth.reverseTrialState.v1"
 
-    public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
+    private static let accountDefaultsKeys = [
+        subscriptionsDefaultsKey, annotationsDefaultsKey, readingActivityTimestampsDefaultsKey,
+        dismissedDiscoverTargetsDefaultsKey, kindleEmailDefaultsKey, reverseTrialStateDefaultsKey,
+        forwardingAliasDefaultsKey, forwardingAliasOwnerDefaultsKey, "readerpod.account.email",
+        "readerpod.gmail.followedSendersJSON", "readerpod.gmail.lastSyncTimestamp", "readerpod.gmail.lastSyncCount"
+    ]
+    private static let accountCredentialKeys: [IntegrationCredentialKey] = [
+        .gmailAccessToken, .gmailRefreshToken, .gmailAccountEmail, .gmailTokenExpiresAt,
+        .notionAPIKey, .notionDatabaseID, .readwiseToken
+    ]
+
+    enum LocalAccountConflict {
+        case differentAccount, unverifiedExistingData
+    }
+    private(set) var localAccountConflict: LocalAccountConflict?
+
+    public var isAuthenticated: Bool = false
+    private(set) var isSigningOut: Bool = false
     private var privateDocumentLease: LiveServicesManager.ProductReadLease?
     private var privateDocumentVersions: [String: Int] = [:]
     private var privateDocumentRefreshSequence: UInt64 = 0
@@ -396,6 +413,9 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
+        if authTokenProvider is ClerkAuthTokenProvider {
+            reconcileAuthenticationState()
+        }
         if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cachedDiscover)
         }
@@ -463,12 +483,37 @@ public final class ReaderPodAppStore {
         return try? ReaderPodDatabase.inMemory()
     }
 
+    private static func hasUnverifiedAccountData(in database: ReaderPodDatabase?) -> Bool {
+        // The old store recorded titles, annotations and preferences but did not record their owner.
+        // Neither a current Clerk user nor a matching email can confer ownership of its rows.
+        accountDefaultsKeys.contains { UserDefaults.standard.object(forKey: $0) != nil }
+            || accountCredentialKeys.contains { IntegrationCredentialStore.load($0) != nil }
+            || (database.flatMap { try? $0.hasLocalAccountData() } ?? true)
+    }
+
     public func reconcileAuthenticationState() {
         LiveServicesManager.configureIfNeeded()
-        let signedIn = LiveServicesManager.isSignedIn
+        if !isSigningOut, authTokenProvider is ClerkAuthTokenProvider, let incoming = LiveServicesManager.clerkSessionLease {
+            switch LocalLibraryAccountAdmission.resolve(
+                subject: incoming.subject,
+                owner: LiveServicesManager.localAccountOwner,
+                hasUnverifiedExistingData: Self.hasUnverifiedAccountData(in: database)
+            ) {
+            case .reuse: localAccountConflict = nil
+            case .claimEmpty:
+                LiveServicesManager.localAccountOwner = incoming.subject
+                localAccountConflict = nil
+            case .differentAccount: localAccountConflict = .differentAccount
+            case .unverifiedExistingData: localAccountConflict = .unverifiedExistingData
+            }
+        } else {
+            localAccountConflict = nil
+        }
+        let lease = isSigningOut ? nil : LiveServicesManager.productReadLease
+        let signedIn = lease != nil
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
-        reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
+        reconcilePrivateDocuments(with: lease)
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -499,7 +544,7 @@ public final class ReaderPodAppStore {
             currentAccountID: currentAccountID,
             isAuthorized: isAuthorizedForSpotlight
         )
-        syncSilentAutoTrial()
+        if signedIn { syncSilentAutoTrial() }
     }
 
     /// Silently activates a one-time 7-day complimentary Pro trial when a user signs in (Gmail / Apple / Email),
@@ -562,6 +607,7 @@ public final class ReaderPodAppStore {
 
     public func completeSignIn() {
         reconcileAuthenticationState()
+        guard isAuthenticated else { return }
         NotificationCenter.default.post(
             name: Notification.Name("app.readerpod.authDidChange"),
             object: nil
@@ -581,13 +627,16 @@ public final class ReaderPodAppStore {
     }
 
     public func signOut() async {
+        guard !isSigningOut else { return }
         let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
+        isSigningOut = true
+        defer { isSigningOut = false }
+        isAuthenticated = false
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
         cancelPendingMutationSyncTasks()
         await LiveServicesManager.signOut()
-        isAuthenticated = false
         paidSubscriptionTier = .free
         isProEntitled = false
         trialDaysRemaining = 0
@@ -607,7 +656,13 @@ public final class ReaderPodAppStore {
             currentCandidates: []
         )
         _ = await spotlightIndexService.handleSignOut(previousAccountID: previousAccountID)
-        try? database?.wipeAllTables()
+        var clearedDatabase = false
+        do {
+            try database?.wipeAllTables()
+            clearedDatabase = true
+        } catch {
+            // Retain the previous account binding when the local database could not be cleared.
+        }
         items = []
         subscriptions = []
         annotations = []
@@ -615,39 +670,31 @@ public final class ReaderPodAppStore {
         lastReadTimestamps = [:]
         dismissedDiscoverTargets = []
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
+        liveDiscoverSections = []
+        discoverCatalog = []
+        pendingJumpLocatorID = nil
+        searchQuery = ""
+        queueFilter.reset()
+        inboxFilter.reset()
         selectedArticleID = nil
         userKindleEmail = ""
 
-        let credentialKeys: [IntegrationCredentialKey] = [
-            .gmailAccessToken,
-            .gmailRefreshToken,
-            .gmailAccountEmail,
-            .gmailTokenExpiresAt,
-            .notionAPIKey,
-            .notionDatabaseID,
-            .readwiseToken
-        ]
-        for key in credentialKeys {
+        for key in Self.accountCredentialKeys {
             IntegrationCredentialStore.delete(key)
         }
         IntegrationsService.setGmailSessionExpired(false)
         IntegrationsService.setNotionAuthInvalid(false)
         IntegrationsService.setReadwiseAuthInvalid(false)
         IntegrationsService.setKindleVerified(false)
-
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: Self.subscriptionsDefaultsKey)
-        defaults.removeObject(forKey: Self.annotationsDefaultsKey)
-        defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
-        defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
-        defaults.removeObject(forKey: "readerpod.gmail.followedSendersJSON")
-        defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
-        defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
-        defaults.removeObject(forKey: Self.forwardingAliasDefaultsKey)
-        defaults.removeObject(forKey: Self.forwardingAliasOwnerDefaultsKey)
+        for key in Self.accountDefaultsKeys {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         newsletterForwardingAddress = ""
 
         clearLocalCachesAndNotifications()
+        if clearedDatabase { LiveServicesManager.localAccountOwner = nil }
+        localAccountConflict = nil
 
         NotificationCenter.default.post(
             name: Notification.Name("app.readerpod.gmailAuthDidChange"),
@@ -904,11 +951,35 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    #if DEBUG
+    static var isVisualFixture: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--acceptance-screen") || arguments.contains("--marketing-mode")
+    }
+    #endif
+
+    private func libraryAPIClient(for lease: LiveServicesManager.ProductReadLease?) -> ReaderPodAPIClient? {
+        if authTokenProvider is ClerkAuthTokenProvider, let lease, let apiBaseURL {
+            return ReaderPodAPIClient(
+                baseURL: apiBaseURL,
+                tokenProvider: ClerkAuthTokenProvider(expectedLease: lease),
+                requireAuthToken: true
+            )
+        }
+        return apiClient
+    }
+
     public func refreshFromCloud() async {
+        let cacheLease = LiveServicesManager.productReadLease
+        let isProductStore = authTokenProvider is ClerkAuthTokenProvider
+        func canUseLocalCache() -> Bool {
+            !isProductStore || cacheLease?.permitsCompletion(in: LiveServicesManager.productReadLease) == true
+        }
+        guard canUseLocalCache() else { return }
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let apiClient = libraryAPIClient(for: cacheLease) else { return }
         do {
             var remoteDTOs: [LibraryItemDTO] = []
             var seenDTOIDs = Set<String>()
@@ -917,7 +988,7 @@ public final class ReaderPodAppStore {
             var pageCount = 0
 
             while pageCount < Self.cloudRefreshMaxPages, remoteDTOs.count < Self.cloudRefreshMaxItems {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, canUseLocalCache() else { return }
                 let page: LibraryItemListResponseDTO
                 do {
                     page = try await apiClient.listLibraryItems(
@@ -958,7 +1029,7 @@ public final class ReaderPodAppStore {
             hydrated.reserveCapacity(remoteDTOs.count)
             var eagerContentFetchCount = 0
             for dto in remoteDTOs {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, canUseLocalCache() else { return }
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
                 let existing = existingByID[dto.id] ?? existingByURL[dto.article.canonicalURL.lowercased()]
@@ -976,6 +1047,7 @@ public final class ReaderPodAppStore {
                 } else if eagerContentFetchCount < Self.cloudRefreshMaxEagerContentFetches {
                     eagerContentFetchCount += 1
                     if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
+                        guard canUseLocalCache() else { return }
                         let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
                             payload: content,
                             preferMarkdown: preferMarkdown
@@ -989,6 +1061,7 @@ public final class ReaderPodAppStore {
                 let vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
                 hydrated.append(vm)
             }
+            guard canUseLocalCache() else { return }
             if !hydrated.isEmpty {
                 var merged = items
                 for remote in hydrated {
@@ -1073,6 +1146,7 @@ public final class ReaderPodAppStore {
                         if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
                             let itemID = updated.id
                             Task { [apiClient] in
+                                guard canUseLocalCache() else { return }
                                 _ = try? await apiClient.updateLibraryItem(
                                     itemID: itemID,
                                     patch: UpdateLibraryItemPatch(tags: mergedTags)
@@ -1387,6 +1461,16 @@ public final class ReaderPodAppStore {
         savedVia: SavedVia = .manual,
         silentDuplicateBanner: Bool = false
     ) -> (item: LibraryItemViewModel, deduplicated: Bool)? {
+        let saveScope = LiveServicesManager.productReadLease
+        let needsLiveSession = authTokenProvider is ClerkAuthTokenProvider
+        func canContinueSave() -> Bool {
+            #if DEBUG
+            if Self.isVisualFixture { return true }
+            #endif
+            return !needsLiveSession
+                || saveScope?.permitsCompletion(in: LiveServicesManager.productReadLease) == true
+        }
+        guard canContinueSave() else { return nil }
         guard let parsed = normalizedWebURL(from: rawURL),
               let host = parsed.host?.lowercased(),
               !host.isEmpty else {
@@ -1440,7 +1524,9 @@ public final class ReaderPodAppStore {
                 let targetID = updated.id
                 Task { [weak self] in
                     guard let self else { return }
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard canContinueSave() else { return }
+                    switch result {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
                     case .failure(let error):
@@ -1513,10 +1599,11 @@ public final class ReaderPodAppStore {
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
         }
-        if let apiClient {
+        if let apiClient = libraryAPIClient(for: saveScope) {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
+                guard canContinueSave() else { return }
                 do {
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
@@ -1528,9 +1615,11 @@ public final class ReaderPodAppStore {
                         ),
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
+                    guard canContinueSave() else { return }
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
                     let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    guard canContinueSave() else { return }
                     let backendBlocks: [ContentBlock]
                     if let content {
                         let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -1598,7 +1687,9 @@ public final class ReaderPodAppStore {
                     if backendTextCount < 2
                         || synced.accessState != .publicFull
                         || (synced.sourceType == .web && !backendHasCover) {
-                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                        let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                        guard canContinueSave() else { return }
+                        switch result {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                             let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1615,6 +1706,7 @@ public final class ReaderPodAppStore {
                         }
                     }
                 } catch {
+                    guard canContinueSave() else { return }
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
                             url: normalizedURL,
@@ -1625,7 +1717,9 @@ public final class ReaderPodAppStore {
                         )
                     }
                     // The native extractor separately checks the same active product account before any fallback.
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard canContinueSave() else { return }
+                    switch result {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                     case .failure(let error):
@@ -1646,7 +1740,9 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
-                switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                guard canContinueSave() else { return }
+                switch result {
                 case .success(let extracted):
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                 case .failure(let error):

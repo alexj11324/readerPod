@@ -248,23 +248,31 @@ public enum LiveServicesManager {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
-    struct ProductReadLease: Equatable, Sendable {
-        let subject: String
-        let session: String
-        let generation: UInt64
-    }
+    typealias ProductReadLease = LocalLibraryOperationScope
 
     private static var productGeneration: UInt64 = 0
     private static var productSigningOut = false
 
-    // Pin the SDK-owned user and active session before and after token retrieval.
-    // This is the same first-party lease boundary used by the protected native client.
-    static var productReadLease: ProductReadLease? {
+    private static let localAccountOwnerKey = "readerpod.library.localOwner.v1"
+
+    static var localAccountOwner: String? {
+        get { UserDefaults.standard.string(forKey: localAccountOwnerKey) }
+        set { UserDefaults.standard.set(newValue, forKey: localAccountOwnerKey) }
+    }
+
+    static var clerkSessionLease: ProductReadLease? {
         guard !productSigningOut, isClerkConfigured, let session = Clerk.shared.session, session.status == .active,
               session.expireAt > Date(), let user = Clerk.shared.user,
               session.user?.id == user.id, !user.id.isEmpty, !session.id.isEmpty else { return nil }
         return .init(subject: user.id, session: session.id, generation: productGeneration)
     }
+
+    // All native product requests share the same subject binding as the visible local library.
+    static var productReadLease: ProductReadLease? {
+        guard let lease = clerkSessionLease, lease.subject == localAccountOwner else { return nil }
+        return lease
+    }
+
 
     nonisolated static func isFirstPartyAPILocation(_ url: URL) -> Bool {
         ReaderPodProductRequest(baseURL: apiBaseURL).isAPILocation(url)
@@ -273,8 +281,9 @@ public enum LiveServicesManager {
     private static var preparedProductLease: ProductReadLease?
     private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
 
-    fileprivate static func preparedProductToken() async throws -> String? {
-        guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
+    fileprivate static func preparedProductToken(expectedLease: ProductReadLease? = nil) async throws -> String? {
+        guard let lease = productReadLease, expectedLease == nil || expectedLease == lease,
+              let token = try await Clerk.shared.auth.getToken(),
               !token.isEmpty, productReadLease == lease, !Task.isCancelled else { return nil }
         if preparedProductLease != lease {
             let task: Task<Void, Error>
@@ -680,10 +689,10 @@ public enum LiveServicesManager {
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
     /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
+        guard let userID = productReadLease?.subject else { return }
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
-        guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
             PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(
                 userID: userID,
@@ -1951,9 +1960,13 @@ public enum ClerkEmailFlow: Sendable {
 
 /// Bridges ClerkKit 1.8.0 active session JWTs to `ReaderPodAPIClient` Bearer Authorization.
 public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
-    public init() {}
+    private let expectedLease: LocalLibraryOperationScope?
+
+    public init() { expectedLease = nil }
+
+    init(expectedLease: LocalLibraryOperationScope) { self.expectedLease = expectedLease }
 
     public func bearerToken() async throws -> String? {
-        try await LiveServicesManager.preparedProductToken()
+        try await LiveServicesManager.preparedProductToken(expectedLease: expectedLease)
     }
 }

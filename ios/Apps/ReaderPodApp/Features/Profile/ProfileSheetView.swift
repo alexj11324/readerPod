@@ -22,7 +22,7 @@ public struct ProfileSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private enum ProfileNestedSheet: String, Identifiable {
-        case feedback, paywall, signIn, reauthenticate
+        case feedback, paywall
         var id: String { rawValue }
     }
 
@@ -245,10 +245,6 @@ public struct ProfileSheetView: View {
                     userEmail = liveEmail
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
-                let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
-                activeNestedSheet = reauth ? .reauthenticate : .signIn
-            }
             .sheet(item: $activeNestedSheet) { sheet in
                 switch sheet {
                 case .feedback:
@@ -264,12 +260,6 @@ public struct ProfileSheetView: View {
                         },
                         onDismiss: { activeNestedSheet = nil }
                     )
-                case .signIn, .reauthenticate:
-                    SignInSheet(store: store, reauthenticate: sheet == .reauthenticate) {
-                        activeNestedSheet = nil
-                        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !liveEmail.isEmpty { userEmail = liveEmail }
-                    }
                 }
             }
         }

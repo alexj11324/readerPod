@@ -17,6 +17,8 @@ There is no anonymous product experience. Gate all product APIs before reading c
 
 Sign-in, registration/recovery, public support/privacy/marketing and health probes remain reachable; internal service routes keep their existing service authentication rather than becoming user-public. No second identity provider or permission model. This decision supersedes anonymous Discover and guest-content assumptions in ADR-0014 and supplements ADR 0003; the auth technology itself is unchanged. Verify authenticated positive access, anonymous and invalid-token denial, wrong owner denial, cached sign-out, expired logout and sign-in callbacks across the same new app/backend pair.
 
+The native window chooses the regular sign-in surface before mounting product navigation, overlays or URL handlers. Persisted onboarding is not authorization; it governs setup only after an active Clerk session. Product UI returns to sign-in when the session is lost, and explicit sign-out closes the product before local cleanup. Authenticated offline access does not require a fresh network request to mount.
+
 The gateway admits product traffic only after an existing-owner receipt from the same private Django service. Django ordinary auth is read-only and rejects held/removed owners; native setup is the only creation entry. The browser extension and service callbacks keep their own credential types and existing scopes. No second user registry, persistent edge permit, or shared HTTP product cache.
 Native requests attach the same active session only to matching first-party routes and never follow redirects with a credential. A direct publisher fallback cannot replace account setup or admission and must keep the same admitted session before and after the request.
 

@@ -1223,21 +1223,26 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
+    private static let localAccountTables = [
+        "local_library_items", "local_content_blocks", "local_article_documents",
+        "local_transcript_segments", "local_highlights", "highlights", "local_translations",
+        "local_sync_cursor", "pending_import_queue"
+    ]
+
+    /// A legacy device store with rows is not safe to assign to an unproven account.
+    public func hasLocalAccountData() throws -> Bool {
+        try dbWriter.read { db in
+            for table in Self.localAccountTables {
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table))") == true { return true }
+            }
+            return false
+        }
+    }
+
     /// Atomically deletes all rows across every local SQLite table inside a single write transaction.
     public func wipeAllTables() throws {
         try dbWriter.write { db in
-            let tables = [
-                "local_library_items",
-                "local_content_blocks",
-                "local_article_documents",
-                "local_transcript_segments",
-                "local_highlights",
-                "highlights",
-                "local_translations",
-                "local_sync_cursor",
-                "pending_import_queue"
-            ]
-            for table in tables {
+            for table in Self.localAccountTables {
                 try db.execute(sql: "DELETE FROM \(table)")
             }
         }
