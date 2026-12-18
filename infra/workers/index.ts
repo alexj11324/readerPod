@@ -213,6 +213,7 @@ export interface Env
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
+  REVENUECAT_DJANGO_MEMBERSHIP_ENABLED?: "true" | "false";
   // Omitted in production; isolated server-owned harnesses may select sandbox.
   REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
   RELEASE_VERIFY_HOST?: string;
@@ -4418,7 +4419,7 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
-      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: String(Boolean(env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim())),
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED ?? "false",
       ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
@@ -5392,9 +5393,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // Only billing-sensitive Django routes need a fresh membership verdict.
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-    if (revenueCatReadKey && productSubject && needsDjangoMembership(request.method, endpointPath)) {
+    if (env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED === "true" &&
+        productSubject && needsDjangoMembership(request.method, endpointPath)) {
       const workerSecret = getConfiguredWorkerSecret(env);
-      const membership = workerSecret ? await verifiedDjangoMembership(
+      const membership = workerSecret && revenueCatReadKey ? await verifiedDjangoMembership(
         productSubject,
         revenueCatReadKey,
         env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production",

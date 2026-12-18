@@ -12,6 +12,7 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
   const env = {
     INTERNAL_WORKER_SECRET: secret,
     REVENUECAT_DJANGO_READ_ONLY_API_KEY: billingKey,
+    REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
   };
   const calls = [];
   const forwarded = [];
@@ -143,8 +144,13 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
   provider = () => page([subscription()]);
   assert.equal((await (await request(self)).json()).tier, "pro");
   const beforeOrdinaryRead = calls.length;
-  assert.deepEqual(await (await request(self, {
+  const withoutKey = await request(self, {
     bindings: { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined },
+  });
+  assert.equal(withoutKey.status, 503);
+  assert.equal((await withoutKey.json()).error_code, "membership_unavailable");
+  assert.deepEqual(await (await request(self, {
+    bindings: { ...env, REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: undefined },
   })).json(), { unrelated: true });
   const unrelated = await request("/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba");
   assert.deepEqual(await unrelated.json(), { unrelated: true });
