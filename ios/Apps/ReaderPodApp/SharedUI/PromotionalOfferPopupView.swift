@@ -32,6 +32,7 @@ public struct PromotionalOfferPopupView: View {
     @State private var isPurchasing: Bool = false
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
+    @State private var offerCodeAccount: LiveServicesManager.ProductReadLease?
     @State private var isSyncingOfferCode: Bool = false
     @State private var pendingRetryAction: RetryAction? = nil
     @State private var feedbackAlertTitle: String = ""
@@ -171,13 +172,15 @@ public struct PromotionalOfferPopupView: View {
         .interactiveDismissDisabled(isPurchasing || isRestoring || isSyncingOfferCode)
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
+                guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }
+                offerCodeAccount = nil
                 switch result {
                 case .success:
                     isSyncingOfferCode = true
                     defer { isSyncingOfferCode = false }
 
-                    let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption()
-                    if resolvedTier.isPaid {
+                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
+                       resolvedTier.isPaid {
                         pendingRetryAction = nil
                         LiveServicesManager.track(
                             "offer_code_redeemed",
@@ -447,7 +450,11 @@ public struct PromotionalOfferPopupView: View {
                         ProgressView()
                             .tint(.black)
                     }
-                    Text(isProEntitled ? "ReaderPod Pro Active" : presentation.ctaTitle)
+                    Text(
+                        isProEntitled ? "ReaderPod Pro Active"
+                            : (ReaderPodAppStore.current?.canCheckOutSubscription == true
+                                ? presentation.ctaTitle : "Subscription status unverified")
+                    )
                         .font(DesignTokens.Typography.cardTitle)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
@@ -460,7 +467,10 @@ public struct PromotionalOfferPopupView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(isProEntitled || isPurchasing || isRestoring || isSyncingOfferCode)
+            .disabled(
+                ReaderPodAppStore.current?.canCheckOutSubscription != true
+                    || isProEntitled || isPurchasing || isRestoring || isSyncingOfferCode
+            )
             .opacity(isProEntitled ? 0.72 : 1.0)
             .sensoryFeedback(.impact(weight: .medium), trigger: ctaTapCount)
             .accessibilityIdentifier("promoPopupClaimButton")
@@ -498,6 +508,8 @@ public struct PromotionalOfferPopupView: View {
                 if presentation.allowsOfferCodeRedemption && LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     dotSeparator
                     Button {
+                        guard let account = LiveServicesManager.productReadLease else { return }
+                        offerCodeAccount = account
                         LiveServicesManager.track(
                             "promo_popup_redeem_code_tapped",
                             properties: ["campaign_id": presentation.campaignID]
@@ -598,8 +610,7 @@ public struct PromotionalOfferPopupView: View {
             switch outcome {
             case .activated(let resolvedTier):
                 pendingRetryAction = nil
-                let fallbackTier = ReaderPodSubscriptionCatalog.tier(forProductID: presentation.productID)
-                onActivateTier(resolvedTier.isPaid ? resolvedTier : (fallbackTier.isPaid ? fallbackTier : .pro))
+                onActivateTier(resolvedTier)
             case .pendingApproval:
                 pendingRetryAction = nil
                 feedbackAlertTitle = "Purchase Pending"
@@ -607,11 +618,6 @@ public struct PromotionalOfferPopupView: View {
                 isPresentingFeedbackAlert = true
             case .cancelled:
                 pendingRetryAction = nil
-                // User cancelled StoreKit confirmation sheet — return silently without nagging error alert.
-                let refreshedTier = await LiveServicesManager.refreshSubscriptionTier()
-                if refreshedTier.isPaid {
-                    onActivateTier(refreshedTier)
-                }
             }
         } catch {
             let errorPresentation = LiveServicesManager.classifyPurchaseError(error, isRestore: false)
@@ -638,11 +644,10 @@ public struct PromotionalOfferPopupView: View {
         )
 
         do {
-            let active = try await LiveServicesManager.restoreProPurchases()
+            let restoredTier = try await LiveServicesManager.restoreSubscriptionTier()
             pendingRetryAction = nil
-            if active {
-                let restoredTier = await LiveServicesManager.refreshSubscriptionTier()
-                onActivateTier(restoredTier.isPaid ? restoredTier : .pro)
+            if restoredTier.isPaid {
+                onActivateTier(restoredTier)
             } else {
                 feedbackAlertTitle = "No Active Subscription"
                 feedbackAlertMessage = "No active ReaderPod Plus or Pro subscription was found for this Apple Account."

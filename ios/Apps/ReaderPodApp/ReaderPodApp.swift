@@ -195,6 +195,9 @@ struct ReaderPodApp: App {
                     Task {
                         _ = await store.flushPendingImports()
                         await store.healIncompleteQueueItems()
+                        if store.subscriptionVerification != nil || store.isSubscriptionStatusUnavailable {
+                            await store.refreshSubscriptionStatus()
+                        }
                     }
                 } else if newPhase == .background {
                     store.growthCoordinator.cancelScheduledEvaluation()
@@ -218,17 +221,19 @@ struct ReaderPodApp: App {
                 Task {
                     await store.backfillMissingAutoTagsIfNeeded()
                 }
-                // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
-                // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
-                let paidTier = await LiveServicesManager.refreshSubscriptionTierWithReinstallRepair()
-                store.applyPaidSubscriptionTier(paidTier)
                 LiveServicesManager.reloadFeatureFlags {
                     store.syncSilentAutoTrial()
                     scheduleCalmGrowthEvaluation(delayMilliseconds: 1_800)
                 }
-                await LiveServicesManager.observeSubscriptionTierUpdates { tier in
-                    store.applyPaidSubscriptionTier(tier)
-                }
+            }
+            .task(id: store.subscriptionAccount) {
+                guard let account = store.subscriptionAccount else { return }
+                await store.refreshSubscriptionStatus()
+                await LiveServicesManager.observeSubscriptionTierUpdates(
+                    for: account,
+                    onPaid: { store.applySubscriptionCheck(.verified($0), for: account) },
+                    onPaidEntitlementDisappeared: { await store.refreshSubscriptionStatus(for: account) }
+                )
             }
             .task {
                 var wasOffline: Bool?

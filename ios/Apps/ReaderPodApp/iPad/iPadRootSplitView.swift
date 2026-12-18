@@ -12,6 +12,14 @@ public struct iPadRootSplitView: View {
         self.store = store
     }
 
+    private var subscriptionButtonTitle: String {
+        if store.paidSubscriptionTier == .pro { return "ReaderPod Pro Active" }
+        if !store.canCheckOutSubscription { return "Subscription Status" }
+        if store.paidSubscriptionTier == .plus { return "Plus · Upgrade to Pro" }
+        if store.isReverseTrialActive { return "Trial · \(store.trialDaysRemaining)d left" }
+        return "Upgrade to Plus or Pro"
+    }
+
     public var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: $store.selectedSidebarDestination) {
@@ -70,22 +78,13 @@ public struct iPadRootSplitView: View {
 
                 ToolbarItem(placement: .bottomBar) {
                     Button {
-                        if store.paidSubscriptionTier == .pro {
+                        if !store.canCheckOutSubscription || store.paidSubscriptionTier == .pro {
                             isPresentingSubscriptionStatus = true
                         } else {
                             store.openSubscriptionPaywall(preferredTier: .pro)
                         }
                     } label: {
-                        Label(
-                            store.paidSubscriptionTier == .pro
-                                ? "ReaderPod Pro Active"
-                                : (
-                                    store.paidSubscriptionTier == .plus
-                                        ? "Plus · Upgrade to Pro"
-                                        : (store.isReverseTrialActive ? "Trial · \(store.trialDaysRemaining)d left" : "Upgrade to Plus or Pro")
-                                ),
-                            systemImage: "bubble.left"
-                        )
+                        Label(subscriptionButtonTitle, systemImage: "bubble.left")
                         .labelStyle(.titleAndIcon)
                     }
                     .font(.footnote)
