@@ -1079,7 +1079,7 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
+    func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
         if let targetIdx = displayBlocks.firstIndex(where: { $0.locatorID == locatorID }), targetIdx >= 4 {
             scrollMetrics.scrollOffsetY = 64
         }
