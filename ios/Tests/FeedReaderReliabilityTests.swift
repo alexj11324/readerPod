@@ -77,6 +77,13 @@ final class FeedReaderReliabilityTests: XCTestCase {
         otherUpdate.keepPreviousWebBody(old)
         XCTAssertTrue(otherUpdate.blocks.isEmpty)
         XCTAssertEqual(otherUpdate.contentVersion, 2)
+
+        var restricted = fresh
+        restricted.accessState = AccessState.paywallPreview.rawValue
+        var restrictedUpdate = LibraryItemViewModel(from: restricted, blocks: [], transcriptSegments: [])
+        restrictedUpdate.keepPreviousWebBody(old)
+        XCTAssertTrue(restrictedUpdate.blocks.isEmpty)
+        XCTAssertEqual(restrictedUpdate.accessState, .paywallPreview)
     }
 
     func testHonestFeedErrorMessagesNeverSayOfflineOnHTTPFailures() {

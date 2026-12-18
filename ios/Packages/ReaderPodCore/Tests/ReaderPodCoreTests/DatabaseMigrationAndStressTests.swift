@@ -37,6 +37,14 @@ struct DatabaseMigrationAndStressTests {
         #expect(saved.contentVersion == 2 && saved.note == "Keep this note" && saved.progressRatio == 0.6)
         #expect(try database.fetchContentBlocks(articleID: "article").map(\.plainText) == ["Corrected."])
         #expect(try database.fetchArticleDocument(articleID: "article")?.contentVersion == 2)
+
+        item.contentVersion = 3
+        item.accessState = "paywall_preview"
+        try database.saveLibraryEdition(item, blocks: [], document: nil)
+        // The same persistence reads used at startup cannot resurrect either old representation.
+        #expect(try database.fetchItem(id: item.id)?.accessState == "paywall_preview")
+        #expect(try database.fetchContentBlocks(articleID: "article").isEmpty)
+        #expect(try database.fetchArticleDocument(articleID: "article") == nil)
     }
 
     // MARK: - Forward Schema Migration Integrity (v1 -> v2 -> v4)

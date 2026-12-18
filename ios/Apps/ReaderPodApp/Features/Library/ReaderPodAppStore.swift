@@ -1043,12 +1043,16 @@ public final class ReaderPodAppStore {
                 } else if let existing, dto.article.sourceType != .web {
                     blocks = existing.blocks
                 }
-                let vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
+                var vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
+                if fetchedWebEditions[dto.id] != nil {
+                    vm.bodyCompleteness = [.publicFull, .authorizedFull].contains(dto.article.accessState) ? .full : .partial
+                }
                 hydrated.append(vm)
             }
             guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
             if !hydrated.isEmpty {
                 var merged = items
+                var failedWebInvalidations: Set<String> = []
                 for remote in hydrated {
                     if Self.isPoisonedGmailLoginItem(remote) {
                         continue
@@ -1143,6 +1147,15 @@ public final class ReaderPodAppStore {
                                 updated.keepPreviousWebBody(existing)
                             }
                         }
+                        if remote.sourceType == .web, updated.blocks.isEmpty, existing.articleID == remote.articleID,
+                           existing.accessState != remote.accessState || existing.savedVia != remote.savedVia {
+                            // An access change cannot leave an older readable body on disk under the new row.
+                            do {
+                                try libraryStore?.database.saveLibraryEdition(updated.toLocalRecord, blocks: [], document: nil)
+                            } catch {
+                                failedWebInvalidations.insert(updated.id)
+                            }
+                        }
                         merged[idx] = updated
                         if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
                             let itemID = updated.id
@@ -1167,7 +1180,7 @@ public final class ReaderPodAppStore {
                 }
                 items = merged
                 deduplicateLibraryItems()
-                for item in items {
+                for item in items where !failedWebInvalidations.contains(item.id) {
                     persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
                 }
             }

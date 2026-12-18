@@ -224,8 +224,9 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     }
 
     func canReuseWebBody(for dto: LibraryItemDTO) -> Bool {
-        id == dto.id && articleID == dto.articleID && sourceType == .web && savedVia == dto.savedVia
-            && accessState == dto.article.accessState && Self.hasReadableWebBody(blocks)
+        guard id == dto.id, articleID == dto.articleID, sourceType == .web, savedVia == dto.savedVia,
+              accessState == dto.article.accessState, Self.hasReadableWebBody(blocks) else { return false }
+        return bodyCompleteness == .full || (bodyCompleteness == .partial && accessState == .paywallPreview)
     }
 
     mutating func keepPreviousWebBody(_ previous: LibraryItemViewModel?) {
