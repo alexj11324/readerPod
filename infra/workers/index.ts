@@ -1,3 +1,6 @@
+import {
+  authoritativeGrantedAccess, claimComplimentaryPro, grantsEnabled, grantWritesEnabled, type TrialClaimWindow,
+} from "./revenuecat-granted-trial";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, revenueCatPurchaseEnvironment,
@@ -4626,6 +4629,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     let productSubject: string | undefined;
+    let clerkProductOwner = false;
     const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
       endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
       endpointPath === "/v1/integrations/sync/notion/import";
@@ -4647,6 +4651,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         if (admission !== "active") return Response.json({code:"account_access_unavailable"}, {status: 503});
       }
       productSubject = access.userId;
+      clerkProductOwner = access.authType === "bearer";
     }
 
     if (retiredIntegrationPath) return retiredIntegration();
@@ -4716,13 +4721,44 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
     }
+    if (request.method === "POST" && url.pathname === "/v1/quota/complimentary-trial") {
+      if (!grantWritesEnabled(env)) return new Response(null, {status: 404});
+      if (!clerkProductOwner || !productSubject) return new Response(null, {status: 403});
+      const owner = productSubject;
+      const stub = resolveQuotaStub(env, `user:${owner}`);
+      if (!stub) return quotaMembershipUnavailable(env);
+      const call = (path: string) => stub.fetch("https://quota-do.internal/grant/" + path, {method: "POST"});
+      const result = await claimComplimentaryPro({
+        env, owner, access: await authoritativeGrantedAccess(env, owner),
+        verifyProductionInstall: async () => {
+          const secret = getConfiguredWorkerSecret(env);
+          if (!secret) return null;
+          const bytes = await readBoundedBytes(new Response(request.body), 25001, 2500);
+          if (!bytes.length || bytes.length > 25000) return false;
+          const proof = await fetchDjangoContainer(env, new Request("https://backend.internal/v1/internal/accounts/store-download", {
+            method: "POST", headers: {"Content-Type": "application/json", "X-Worker-Secret": secret}, body: new TextDecoder().decode(bytes),
+          }));
+          return proof.status === 204 ? true : (proof.status === 403 || proof.status === 422) ? false : null;
+        },
+        claimWindow: async () => {
+          const res = await call("window");
+          return res.ok ? await res.json() as TrialClaimWindow : null;
+        },
+        markDelivered: async () => { if (!(await call("ack")).ok) throw new Error("claim_not_recorded"); },
+      });
+      // No customer IDs, receipts or credentials in logs. This is grant delivery, not billing.
+      console.info("readerpod_complimentary_pro", {outcome: result});
+      if (result === "unavailable" || result === "pending") return quotaMembershipUnavailable(env);
+      return new Response(null, {status: result === "ineligible" ? 403 : 204,
+        headers: {"Cache-Control": "private, no-store"}});
+    }
     if (request.method === "GET" && url.pathname === "/v1/quota/me") {
       const ledgerKey = productSubject
         ? `user:${productSubject}`
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
       if (!stub) {
-        if (revenueCatV2Enabled(env)) return quotaMembershipUnavailable(env);
+        if (grantsEnabled(env) || revenueCatV2Enabled(env)) return quotaMembershipUnavailable(env);
         return Response.json(
           {
             effective_tier: productSubject ? "trial" : "free",
@@ -4736,7 +4772,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           { status: 200, headers: { "Cache-Control": "no-store" } }
         );
       }
-      const paidTier = await resolveAuthoritativePaidTier({
+      const providerAccess = grantsEnabled(env) ? await authoritativeGrantedAccess(env, productSubject) : null;
+      if (grantsEnabled(env) && !providerAccess) return quotaMembershipUnavailable(env);
+      const paidTier = providerAccess?.paidTier ?? await resolveAuthoritativePaidTier({
         env,
         stub,
         userId: productSubject,
@@ -4745,7 +4783,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
+        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject), ...(providerAccess ? {providerAccess} : {}) }),
       });
       if (!statusResp.ok) {
         if (paidTier === null) return quotaMembershipUnavailable(env);
@@ -4755,11 +4793,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       const snap = (await statusResp.json()) as QuotaStatusResponse;
-      if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
+      if (snap.providerConfirmationPending || (paidTier === null && !snap.trialActive)) return quotaMembershipUnavailable(env);
       return Response.json(
         {
           effective_tier: snap.effectiveTier,
           paid_tier: paidTier,
+          ...(providerAccess ? {
+            access_source: providerAccess.source, trial_claim_available: snap.trialClaimAvailable === true,
+          } : {}),
           trial_active: snap.trialActive,
           trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
           trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
@@ -5374,10 +5415,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // Only billing-sensitive Django routes need a fresh membership verdict.
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-    if (revenueCatV2Enabled(env) &&
+    if ((grantsEnabled(env) || revenueCatV2Enabled(env)) &&
         productSubject && needsDjangoMembership(request.method, endpointPath)) {
       const workerSecret = getConfiguredWorkerSecret(env);
-      const membership = workerSecret && revenueCatReadKey ? await verifiedRevenueCatMembership(
+      const membership = grantsEnabled(env)
+        ? (workerSecret ? (await authoritativeGrantedAccess(env, productSubject))?.membership : null)
+        : workerSecret && revenueCatReadKey ? await verifiedRevenueCatMembership(
         productSubject,
         revenueCatReadKey,
         revenueCatPurchaseEnvironment(env),

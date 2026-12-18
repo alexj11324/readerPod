@@ -84,7 +84,8 @@ public final class ReaderPodAppStore {
 
     /// Preferred tier tab to pre-select when opening the subscription paywall (e.g., `.pro` from Frontier TTS).
     public var paywallPreferredTier: SubscriptionTier = .pro
-    public var isProEntitled: Bool { paidSubscriptionTier.isPaid }
+    public var isProEntitled: Bool { paidSubscriptionTier.isPaid || hasGrantedPro }
+    var hasGrantedPro: Bool { subscriptionVerification?.hasComplimentaryPro() == true }
     /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
     public var trialDaysRemaining: Int = 0
     /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
@@ -95,11 +96,11 @@ public final class ReaderPodAppStore {
     }
     /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
     public var hasPlusAccess: Bool {
-        paidSubscriptionTier >= .plus || isReverseTrialActive
+        paidSubscriptionTier >= .plus || isReverseTrialActive || hasGrantedPro
     }
     /// Unlocks Frontier TTS models (Fish Audio, MiMo) — Pro tier or active 7-day complimentary trial.
     public var hasFrontierTTSAccess: Bool {
-        paidSubscriptionTier == .pro || isReverseTrialActive
+        paidSubscriptionTier == .pro || isReverseTrialActive || hasGrantedPro
     }
     /// Effective paid/trial feature access for Discover, Inbox, and Following surfaces.
     public var hasProAccess: Bool {

@@ -52,19 +52,29 @@ public struct AccountSubscriptionStatus<Account: Equatable & Sendable>: Sendable
         public let expiresAt: Date?
         public let willRenew: Bool
         public let isIntroductoryTrial: Bool
+        public let complimentaryProGranted: Bool
+        public let complimentaryProExpiresAt: Date?
+
+        public func hasComplimentaryPro(at now: Date = Date()) -> Bool {
+            complimentaryProGranted && (complimentaryProExpiresAt.map { now < $0 } ?? true)
+        }
 
         public init(
             tier: SubscriptionTier,
             checkedAt: Date,
             expiresAt: Date? = nil,
             willRenew: Bool = false,
-            isIntroductoryTrial: Bool = false
+            isIntroductoryTrial: Bool = false,
+            complimentaryProGranted: Bool = false,
+            complimentaryProExpiresAt: Date? = nil
         ) {
             self.tier = tier
             self.checkedAt = checkedAt
             self.expiresAt = expiresAt
             self.willRenew = willRenew
             self.isIntroductoryTrial = isIntroductoryTrial
+            self.complimentaryProGranted = complimentaryProGranted
+            self.complimentaryProExpiresAt = complimentaryProExpiresAt
         }
 
         fileprivate func isCurrent(at now: Date) -> Bool {
@@ -118,7 +128,7 @@ public struct AccountSubscriptionStatus<Account: Equatable & Sendable>: Sendable
 
     public func verification(at now: Date = Date()) -> Verification? {
         guard let lastVerification, lastVerification.isCurrent(at: now),
-              !isUnavailable || lastVerification.tier.isPaid else { return nil }
+              !isUnavailable || lastVerification.tier.isPaid || lastVerification.hasComplimentaryPro(at: now) else { return nil }
         return lastVerification
     }
 

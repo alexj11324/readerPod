@@ -33,8 +33,10 @@ import { DurableObject } from "cloudflare:workers";
 import { EDGE_SKU_REGISTRY, MICROUSD_PER_USD } from "./cost-budget-guard";
 import {
   revenueCatPurchaseEnvironment, revenueCatV2Enabled, verifiedRevenueCatMembership,
-  type PurchaseEnvironment, type RevenueCatMembershipEnv,
+  type PurchaseEnvironment, type RevenueCatAccess,
 } from "./revenuecat-membership";
+
+import { authoritativeGrantedAccess, grantsEnabled, grantWritesEnabled, type GrantedTrialEnv } from "./revenuecat-granted-trial";
 
 export type QuotaSubscriptionTier = "free" | "trial" | "plus" | "pro";
 export type PaidSubscriptionTier = "free" | "plus" | "pro";
@@ -45,7 +47,7 @@ export type QuotaCapability =
   | "folio"
   | "stt";
 
-export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
+export interface QuotaLedgerEnv extends GrantedTrialEnv {
   USER_QUOTA_LEDGER?: DurableObjectNamespace<UserQuotaLedgerDO>;
   QUOTA_TRIAL_DAYS?: string;
   QUOTA_TRIAL_MONTHLY_MICROUSD?: string;
@@ -87,6 +89,7 @@ export interface TierQuotaPolicy {
 
 export interface QuotaReservationRequest {
   readonly skuId: string;
+  readonly providerAccess?: RevenueCatAccess;
   readonly capability: QuotaCapability;
   readonly estimatedUnits: number;
   readonly estimatedOutputUnits?: number;
@@ -147,6 +150,8 @@ export interface QuotaStatusResponse {
   readonly effectiveTier: QuotaSubscriptionTier;
   readonly paidTier: PaidSubscriptionTier | null;
   readonly trialActive: boolean;
+  readonly trialClaimAvailable?: boolean;
+  readonly providerConfirmationPending?: boolean;
   readonly trialStartedAtMs: number | null;
   readonly trialExpiresAtMs: number | null;
   readonly trialDaysRemaining: number;
@@ -406,6 +411,7 @@ export class UserQuotaLedgerCore {
     paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
     trialDays?: number;
+    providerAccess?: RevenueCatAccess;
     nowMs: number;
   }): {
     effectiveTier: QuotaSubscriptionTier;
@@ -415,6 +421,18 @@ export class UserQuotaLedgerCore {
   } {
     const existingTrial = this.store.getTrialState();
 
+    const provider = params.providerAccess;
+    if (provider) {
+      const isGrant = provider.source === "complimentary" && provider.membership.tier === "pro";
+      const end = isGrant && provider.membership.expires_at ? Date.parse(provider.membership.expires_at) : null;
+      const start = isGrant && end !== null && existingTrial?.expiresAtMs === end
+        ? existingTrial.startedAtMs : isGrant ? provider.startsAtMs : null;
+      return {
+        effectiveTier: isGrant && end !== null ? "trial" : provider.membership.tier,
+        trialStartedAtMs: start, trialExpiresAtMs: end,
+        trialDaysRemaining: end === null ? 0 : Math.max(0, Math.ceil((end - params.nowMs) / 86400000)),
+      };
+    }
     if (params.paidTier === "pro" || params.paidTier === "plus") {
       return {
         effectiveTier: params.paidTier,
@@ -489,6 +507,7 @@ export class UserQuotaLedgerCore {
       paidTier: req.paidTier,
       isAuthenticated: req.isAuthenticated,
       trialDays: req.trialDays,
+      providerAccess: req.providerAccess,
       nowMs,
     });
     const policy = this.policyFor(tierState.effectiveTier, req.policyOverrides);
@@ -656,6 +675,7 @@ export class UserQuotaLedgerCore {
     paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
     trialDays?: number;
+    providerAccess?: RevenueCatAccess;
     nowMs?: number;
   }): QuotaStatusResponse {
     const nowMs = params.nowMs ?? Date.now();
@@ -666,6 +686,7 @@ export class UserQuotaLedgerCore {
       paidTier: params.paidTier,
       isAuthenticated: params.isAuthenticated,
       trialDays: params.trialDays,
+      providerAccess: params.providerAccess,
       nowMs,
     });
     const policy = this.policyFor(tierState.effectiveTier);
@@ -902,8 +923,25 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     }
 
     try {
+      if (grantWritesEnabled(this.env) && url.pathname === "/grant/window") {
+        // Synchronous SQLite, one singleton per authenticated owner. Keep the legacy absolute dates
+        // for retries/rollback; recording eligibility NEVER grants access in provider mode.
+        let window = this.sqliteStore.getTrialState();
+        if (!window) {
+          const now = Date.now();
+          this.sqliteStore.insertTrialState(now, now + 7 * 86400000, 7);
+          window = this.sqliteStore.getTrialState();
+        }
+        const delivered = await this.ctx.storage.get<boolean>("rc-grant-delivered");
+        return this.jsonResponse({expiresAtMs: window?.expiresAtMs, delivered: delivered === true});
+      }
+      if (grantWritesEnabled(this.env) && url.pathname === "/grant/ack") {
+        await this.ctx.storage.put("rc-grant-delivered", true);
+        return this.jsonResponse({ok: true});
+      }
       if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
         const body = (await request.json()) as QuotaReservationRequest;
+        if (grantsEnabled(this.env) && !body.providerAccess) return quotaMembershipUnavailable(this.env);
         if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const result = this.core.reserve({
           ...body,
@@ -922,14 +960,27 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           paidTier: PaidSubscriptionTier | null;
           isAuthenticated: boolean;
           nowMs?: number;
+          providerAccess?: RevenueCatAccess;
         };
+        if (grantsEnabled(this.env) && !body.providerAccess) return quotaMembershipUnavailable(this.env);
         if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
         const status = this.core.status({
           ...body,
           paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
           trialDays: resolveTrialDaysFromEnv(this.env),
         });
-        return this.jsonResponse(status, 200);
+        if (!body.providerAccess) return this.jsonResponse(status);
+        const eligibility = this.sqliteStore.getTrialState();
+        const delivered = await this.ctx.storage.get<boolean>("rc-grant-delivered");
+        const freeWithoutGrant = body.providerAccess.membership.tier === "free" &&
+          body.providerAccess.historyComplete && body.providerAccess.customerExists && !body.providerAccess.priorProGrant;
+        return this.jsonResponse({
+          ...status,
+          trialClaimAvailable: grantWritesEnabled(this.env) && freeWithoutGrant && !delivered &&
+            (!eligibility || eligibility.expiresAtMs > Date.now()),
+          providerConfirmationPending: freeWithoutGrant && delivered === true &&
+            Boolean(eligibility && eligibility.expiresAtMs > Date.now()),
+        });
       }
       const v2Cache = url.pathname.startsWith("/tier-cache-v2/");
       if (url.pathname === "/tier-cache/get" || url.pathname === "/tier-cache-v2/get") {
@@ -1167,12 +1218,15 @@ export async function enforceEdgeUserQuota(params: {
     : `anon:${(params.clientIp || "unknown").trim()}`;
   const stub = resolveQuotaStub(params.env, ledgerKey);
   if (!stub) {
-    if (revenueCatV2Enabled(params.env)) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
+    if (grantsEnabled(params.env) || revenueCatV2Enabled(params.env)) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
     // When USER_QUOTA_LEDGER is unbound in legacy hermetic unit tests, fall back to stateless admission.
     return degradedReason ? { allowed: true, degradedReason } : { allowed: true };
   }
 
-  const paidTier = await resolveAuthoritativePaidTier({
+  const providerAccess = grantsEnabled(params.env)
+    ? await authoritativeGrantedAccess(params.env, params.userId, params.revenueCatFetcher) : null;
+  if (grantsEnabled(params.env) && !providerAccess) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
+  const paidTier = providerAccess?.paidTier ?? await resolveAuthoritativePaidTier({
     env: params.env,
     stub,
     userId: params.userId,
@@ -1191,6 +1245,7 @@ export async function enforceEdgeUserQuota(params: {
       estimatedUnits: params.estimatedUnits,
       estimatedOutputUnits: params.estimatedOutputUnits,
       cacheHit: false,
+      ...(providerAccess ? {providerAccess} : {}),
       paidTier,
       isAuthenticated: Boolean(params.userId),
       nowMs: params.nowMs,

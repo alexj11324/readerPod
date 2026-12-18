@@ -338,3 +338,34 @@ Inspect one exact UTC partition and canonical publisher from the existing comple
 The Worker selects Worth Reading (Top Picks) from the current published recommendation catalog. Django no longer selects the old Top Picks or Timeless Classics shelves; generic requests for those old Django sections return `section_not_found`. Preserve historical editorial records and normally eligible catalog works. Keep Django's signed bodyless Top Picks completion response, personalized projections, other shelves, and current ranking unchanged.
 
 Verify against seeded historical records and a separate current publication, using two signed isolated readers. A completed article must disappear only for the reader who completed it. Normal protected publication and post-release verification stay separate; do not use production user activity or add a release gate to prove this change.
+
+### Complimentary Pro via RevenueCat (#612, opt-in; not a store subscription)
+
+A signed-in, eligible App Store customer receives one seven-day Pro grant without a
+purchase, charge or automatic renewal. RevenueCat supplies the same current entitlement
+to iOS and the backend. An existing claim keeps its original absolute expiration,
+including an already-expired claim. The per-account ledger records eligibility and
+retries only: it cannot grant Pro, extend a trial, or override an upstream revocation.
+Paid Pro and Plus remain actual purchases with their own dates; a grant never produces
+a “renews” date, even if a paid Plus subscription coexists.
+
+The public iOS app uses its Apple-signed *app download* (not a purchase) when first
+claiming. The production service verifies the download's bundle and distribution with
+Apple's library and only accepts the authenticated ReaderPod account; an ordinary
+Clerk login or client-supplied environment flag is not installation proof. RevenueCat
+records promotional grants as production even if invoked by tests. TestFlight, Xcode
+and staging must not issue grants in the live project. Provider unavailability is not
+verified Free. A grant response alone never unlocks access before RevenueCat confirms.
+
+**Rollout:** This change configures no live credentials, flags, accounts, or migrations.
+Default is off. Before a separately approved rollout, verify the ReaderPod project and
+`pro` entitlement, use a dedicated server-side credential with the documented customer
+write permission distinct from the read-only membership key, and keep test credentials
+and identities isolated. A safe rollback uses `REVENUECAT_GRANTED_TRIALS_ENABLED=read_only`:
+stop new grants but honor existing vendor access. Do not revoke customers or switch
+back to independently issuing local eligibility during the outstanding windows.
+
+Sources: [RevenueCat granted entitlements](https://www.revenuecat.com/docs/dashboard-and-metrics/customer-profile#granted-entitlements),
+[grant API](https://www.revenuecat.com/docs/api-v2/customer#tag/Customer/operation/grant-entitlement-to-customer),
+[environment isolation](https://www.revenuecat.com/docs/guides/environment-strategies),
+[Apple signed AppTransaction](https://developer.apple.com/documentation/storekit/apptransaction).

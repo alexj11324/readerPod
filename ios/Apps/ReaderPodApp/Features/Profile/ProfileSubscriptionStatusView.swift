@@ -37,6 +37,7 @@ struct SubscriptionStatusView: View {
     ]
 
     private var statusBadgeTitle: String? {
+        if store.hasGrantedPro && store.paidSubscriptionTier != .pro { return "Complimentary" }
         if store.paidSubscriptionTier.isPaid {
             return store.subscriptionVerification?.isIntroductoryTrial == true ? "Trial" : "Active"
         }
@@ -47,10 +48,16 @@ struct SubscriptionStatusView: View {
     }
 
     private var activeBadgeLabel: String {
-        store.paidSubscriptionTier == .plus ? "PLUS" : "PRO"
+        store.paidSubscriptionTier == .plus && !store.hasGrantedPro ? "PLUS" : "PRO"
     }
 
     private var billingSummaryCopy: String? {
+        if store.hasGrantedPro && store.paidSubscriptionTier != .pro {
+            let end = store.subscriptionVerification?.complimentaryProExpiresAt?.formatted(date: .abbreviated, time: .omitted)
+            let period = end.map { " ends \($0)" } ?? " is active"
+            return "Complimentary Pro\(period). It doesn’t renew or charge you." +
+                (store.paidSubscriptionTier == .plus ? " Your Plus subscription is separate." : "")
+        }
         if let verification = store.subscriptionVerification, verification.tier.isPaid,
            let expiresAt = verification.expiresAt {
             let date = expiresAt.formatted(date: .abbreviated, time: .omitted)

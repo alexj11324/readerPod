@@ -8,6 +8,7 @@ from pydantic import Field
 
 from apps.accounts.auth import ClerkBearerAuth, ClerkEnrollmentIdentityAuth
 from apps.accounts.models import UserProfile
+from apps.accounts.store_download import production_readerpod_download
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -87,6 +88,18 @@ def confirm_existing_product_account(request):
     if mounted is not None:
         reply["X-ReaderPod-Django-Artifact"] = mounted
     return reply
+
+
+class AppDownloadProof(Schema):
+    signed_app_transaction: str = Field(min_length=1, max_length=24576)
+
+
+@api.post("/internal/accounts/store-download", auth=worker_secret_auth, include_in_schema=False)
+def confirm_store_download(request, payload: AppDownloadProof):
+    """Internal provenance check only. No IDs, signed payloads or customer changes are retained."""
+    verified = production_readerpod_download(payload.signed_app_transaction)
+    return HttpResponse(status=204 if verified else 503 if verified is None else 403,
+                        headers={"Cache-Control": "private, no-store"})
 
 
 api.add_router("/library", library_router, tags=["library"])
