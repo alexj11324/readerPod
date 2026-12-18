@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import worker from "../index.ts";
+import { handleWebExtract } from "../extract.ts";
 import {
   drainLegacyPrewarmMessages,
 } from "../discover-prewarm.ts";
@@ -33,6 +34,43 @@ const PRE_PROMO_MS = Date.parse("2026-12-15T00:00:00Z");
 const POST_PROMO_MS = Date.parse("2027-01-02T00:00:00Z");
 
 describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards (Issue #32)", () => {
+  it("retains the Browser reservation after dispatch when no document identity can be proved", async (test) => {
+    const articleUrl = "https://example.com/readerpod-browser-budget-fixture";
+    const browserUrl = "https://browser.example.com/content";
+    resetDefaultEdgeBudgetGuard();
+    test.after(resetDefaultEdgeBudgetGuard);
+
+    let browserCalls = 0;
+    test.mock.method(globalThis, "fetch", async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === articleUrl) {
+        return new Response("<html><head><title>Fixture</title></head><body><p>Tiny.</p></body></html>", {
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      if (url === browserUrl) {
+        browserCalls++;
+        return Response.json({ success: true, result: "<article><p>UNVERIFIED_BROWSER_ONLY</p></article>" }, {
+          headers: { "X-Browser-Ms-Used": "3500" },
+        });
+      }
+      assert.fail("unexpected fixture fetch: " + url);
+    });
+    const response = await handleWebExtract(new Request("https://readerpod.example/v1/extract", {
+      method: "POST",
+      body: JSON.stringify({ url: articleUrl, force_refresh: true }),
+    }), { CF_BROWSER_RUN_URL: browserUrl });
+
+    assert.equal(browserCalls, 1);
+    assert.doesNotMatch(await response.text(), /UNVERIFIED_BROWSER_ONLY/);
+    const settled = getDefaultEdgeBudgetGuard().getAuditTrail()
+      .filter((entry) => entry.skuId === "cloudflare:browser_run").at(-1);
+    assert.equal(settled?.outcome, "retained_unknown_actual");
+    assert.equal(settled.actualUnits, null);
+    assert.ok(settled.grossMicroUsd > 0);
+    assert.equal(settled.grossMicroUsd, settled.estimatedGrossMicroUsd);
+  });
+
   it("EDGE_SKU_REGISTRY maintains 100% SSOT parity with backend/apps/core/provider_pricing_registry.json", () => {
     const registryPath = path.join(REPO_ROOT, "backend/apps/core/provider_pricing_registry.json");
     const backendRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));

@@ -115,6 +115,9 @@ public struct AccessStateBannerView: View {
         case .partialExtraction:
             return "Only a preview was available from the publisher. Open the original page in Safari to read the full text."
         case .fetchFailed:
+            if fallbackReason == "publisher_restricted" {
+                return "The publisher didn't make this article available to ReaderPod. You can open the original in Safari."
+            }
             return "We couldn't load a clean reader view for this page. You can read the original directly in Safari."
         case .unsupportedFormat:
             return "View this file directly in Safari."

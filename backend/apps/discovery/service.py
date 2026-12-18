@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from apps.accounts.models import UserProfile
 from apps.discovery.jev.scoring import compute_discover_rank_score
+from apps.discovery.owner_paywall_snapshot import with_owner_paywall_operation
 
 if TYPE_CHECKING:
     from apps.discovery.jev.client import JevDecisionClient
@@ -1952,6 +1953,7 @@ def determine_personalization_state(
     return "personalized"
 
 
+@with_owner_paywall_operation
 def build_discover_feed(
     *,
     user: UserProfile | None,

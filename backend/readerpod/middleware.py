@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
 import time
 from collections.abc import Callable
 
-from django.http import HttpRequest, HttpResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
+
+from apps.discovery.owner_paywall_snapshot import current_owner_paywall, owner_paywall_operation
 
 SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SLOW_REQUEST_THRESHOLD_MS = 1000
@@ -33,7 +36,16 @@ class RequestIdMiddleware:
         request_id = extract_safe_request_id(request.META.get("HTTP_X_REQUEST_ID"))
         request.request_id = request_id  # type: ignore[attr-defined]
         started = time.monotonic_ns()
-        response = self.get_response(request)
+        with owner_paywall_operation():
+            revision = request.headers.get("X-ReaderPod-Owner-Paywall-Revision", "")
+            if revision and _worker_has_owner_policy_pin(request):
+                snapshot = current_owner_paywall()
+                # Don't persist a Worker decision under a different owner revision
+                # if approval changed while this same operation was in progress.
+                if snapshot is None or str(snapshot.revision) != revision:
+                    return JsonResponse({"code": "owner_paywall_snapshot_changed"}, status=503,
+                                        headers={"Cache-Control": "private, no-store", "Retry-After": "1"})
+            response = self.get_response(request)
         elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
 
         if request_id and "X-Request-Id" not in response:
@@ -49,3 +61,12 @@ class RequestIdMiddleware:
                 elapsed_ms,
             )
         return response
+
+
+
+def _worker_has_owner_policy_pin(request: HttpRequest) -> bool:
+    from apps.accounts.auth import _get_worker_shared_secret
+
+    expected = _get_worker_shared_secret()
+    supplied = request.headers.get("X-Worker-Secret", "")
+    return bool(expected and supplied and hmac.compare_digest(expected, supplied))

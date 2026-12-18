@@ -848,6 +848,7 @@ public actor CoreSpotlightIndexService {
             .first { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?
             .plainText ?? ""
         let resolvedImportStatus = ImportStatus(rawValue: item.importStatus) ?? .failed
+        let accessibleBody = item.sourceType != .web || item.hasReadableAuthorizedWebBody(item.blocks)
         let fallbackSnippet = item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? firstProseSnippet
             : item.note
@@ -861,9 +862,10 @@ public actor CoreSpotlightIndexService {
             canonicalURL: item.canonicalURL,
             sourceType: item.sourceType,
             tags: item.tags,
-            summary: item.summary,
-            snippet: fallbackSnippet,
+            summary: accessibleBody ? item.summary : "",
+            snippet: accessibleBody ? fallbackSnippet : "",
             accessState: item.accessState,
+            // Keep ready metadata searchable while leaving unverified Web text out.
             importStatus: resolvedImportStatus,
             savedVia: .manual,
             publishedAt: item.publishedAt,

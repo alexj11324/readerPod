@@ -1,4 +1,5 @@
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
+import { canonicalizeUrl } from "./article-identity";
 import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
@@ -54,6 +55,8 @@ import {
 } from "./cost-budget-guard";
 import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
+  originRestrictionStatusFromReason,
+  isOriginRestrictionStatus,
   isPrivateOrBlockedHost,
   matchUrlResolverAdapter,
   resolveCanonicalUrl,
@@ -103,33 +106,8 @@ export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuard
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
-  PAYWALL_ALLOWLIST_DOMAINS?: string;
 }
 
-export const KNOWN_PAYWALLED_DOMAINS: readonly string[] = [
-  "wsj.com",
-  "washingtonpost.com",
-  "ft.com",
-  "economist.com",
-  "bloomberg.com",
-  "barrons.com",
-  "theathletic.com",
-  "theinformation.com",
-  "newyorker.com",
-  "theatlantic.com",
-  "wired.com",
-  "hbr.org",
-  "stratechery.com",
-  "nytimes.com",
-  "scmp.com",
-  "nikkei.com",
-  "caixin.com",
-];
-
-export const DEFAULT_PAYWALL_ALLOWLIST_DOMAINS: readonly string[] = ["nytimes.com"];
-
-// Explicit admin blocklist is empty by default; paywalled publishers are governed by
-// KNOWN_PAYWALLED_DOMAINS + PAYWALL_ALLOWLIST_DOMAINS unless explicitly blocklisted via env.
 export const EXTRACTION_BLOCKLIST_DOMAINS: readonly string[] = [];
 
 const PUBLISHER_DISPLAY_NAMES: Record<string, string> = {
@@ -155,13 +133,11 @@ const PUBLISHER_DISPLAY_NAMES: Record<string, string> = {
 export type PaywallPolicyDecisionKind =
   | "blocklisted"
   | "paywall_handoff"
-  | "allowlisted_paywall"
   | "open";
 
 export type PaywallPolicyLabel =
   | "domain_blocklisted"
-  | "allowlist_handoff"
-  | "allowlisted"
+  | "owner_paywall"
   | "open_web";
 
 export interface PaywallPolicyEvaluation {
@@ -214,13 +190,6 @@ export function getEffectiveBlocklistDomains(blocklistCsv?: string, extraCsv?: s
   return Array.from(domains);
 }
 
-export function getEffectivePaywallAllowlistDomains(allowlistCsv?: string): string[] {
-  if (allowlistCsv === undefined) {
-    return [...DEFAULT_PAYWALL_ALLOWLIST_DOMAINS];
-  }
-  return parseCsvDomains(allowlistCsv);
-}
-
 /**
  * Matches apex domain AND any subdomain (e.g. `wsj.com`, `www.wsj.com`, `cn.wsj.com`).
  * Accepts either a bare hostname or a full URL.
@@ -235,23 +204,12 @@ export function isBlocklistedDomain(
   return matchDomainList(host, getEffectiveBlocklistDomains(blocklistCsv, extraCsv)) !== null;
 }
 
-export function isKnownPaywalledDomain(domainOrUrl: string): boolean {
-  const host = extractNormalizedHostname(domainOrUrl);
-  return matchDomainList(host, KNOWN_PAYWALLED_DOMAINS) !== null;
-}
-
-export function isPaywallAllowlistedDomain(domainOrUrl: string, allowlistCsv?: string): boolean {
-  const host = extractNormalizedHostname(domainOrUrl);
-  return matchDomainList(host, getEffectivePaywallAllowlistDomains(allowlistCsv)) !== null;
-}
-
 export function evaluatePaywallPolicy(
   domainOrUrl: string,
   env?: ExtractEnv
 ): PaywallPolicyEvaluation {
   const host = extractNormalizedHostname(domainOrUrl);
-  const matchedPaywall = matchDomainList(host, KNOWN_PAYWALLED_DOMAINS);
-  const isKnownPaywalled = matchedPaywall !== null;
+  const isKnownPaywalled = discoverOwnerPaywallHeld(host);
 
   const blocklist = getEffectiveBlocklistDomains(
     env?.EXTRACTION_DOMAIN_BLOCKLIST,
@@ -271,26 +229,14 @@ export function evaluatePaywallPolicy(
   }
 
   if (isKnownPaywalled) {
-    const allowlist = getEffectivePaywallAllowlistDomains(env?.PAYWALL_ALLOWLIST_DOMAINS);
-    if (matchDomainList(host, allowlist) !== null) {
-      return {
-        decision: "allowlisted_paywall",
-        domain: host,
-        isKnownPaywalled: true,
-        isPaywallAllowlisted: true,
-        isBlocklisted: false,
-        paywallPolicy: "allowlisted",
-        matchedPublisherDomain: matchedPaywall,
-      };
-    }
     return {
       decision: "paywall_handoff",
       domain: host,
       isKnownPaywalled: true,
       isPaywallAllowlisted: false,
       isBlocklisted: false,
-      paywallPolicy: "allowlist_handoff",
-      matchedPublisherDomain: matchedPaywall,
+      paywallPolicy: "owner_paywall",
+      matchedPublisherDomain: host.replace(/^www\./, ""),
     };
   }
 
@@ -349,10 +295,13 @@ function parsePositiveInt(raw: string | null | undefined): number | null {
   return value > 0 ? value : null;
 }
 
+function documentCanonicalClaim(doc: Document): string | null {
+  return doc.querySelector('link[rel="canonical"]')?.getAttribute("href")?.trim() ||
+    getMetaContent(doc, ["og:url", "twitter:url"]) || null;
+}
+
 function canonicalDocumentUrl(doc: Document, effectiveUrl: string): string {
-  const canonicalLink = doc.querySelector('link[rel="canonical"]')?.getAttribute("href") || null;
-  const ogUrl = getMetaContent(doc, ["og:url", "twitter:url"]);
-  const resolved = resolveHttpUrl(canonicalLink || ogUrl || effectiveUrl, effectiveUrl);
+  const resolved = resolveHttpUrl(documentCanonicalClaim(doc) || effectiveUrl, effectiveUrl);
   if (!resolved) return effectiveUrl;
   const safe = validateSafePublicHttpUrl(resolved, effectiveUrl);
   if (!safe.ok) return effectiveUrl;
@@ -2296,7 +2245,19 @@ export class PublicArticleShortfall extends Error {
   }
 }
 
-export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string, publicOnly = false): Promise<WebExtractResponse> {
+class ConflictingArticleIdentityError extends Error {}
+
+function readingArticleIdentity(url: string): string | null {
+  const canonical = canonicalizeUrl(url);
+  if (!canonical) return null;
+  const normalized = new URL(canonical);
+  normalized.hostname = normalized.hostname.replace(/^www\./, "");
+  return normalized.href;
+}
+
+export async function extractArticleFromHtml(
+  rawHtml: string, effectiveUrl: string, publicOnly = false, enforceOriginIdentity = false,
+): Promise<WebExtractResponse> {
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
   const isWeChat = cleanHost.includes("weixin.qq.com");
@@ -2325,6 +2286,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   }
 
   const { document: origDoc } = parseHTML(rawHtml);
+  const canonicalClaim = documentCanonicalClaim(origDoc);
+  if (enforceOriginIdentity && canonicalClaim) {
+    const claimed = validateSafePublicHttpUrl(canonicalClaim, effectiveUrl);
+    if (!claimed.ok || readingArticleIdentity(claimed.url.href) !== readingArticleIdentity(effectiveUrl)) {
+      throw new ConflictingArticleIdentityError("article_identity_conflict");
+    }
+  }
   const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
 
   // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
@@ -2707,6 +2675,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     isAccessibleForFree: jsonLd.isAccessibleForFree,
     articleAccess: articleAccessMeta,
     articleTemplate: articleTemplateMeta,
+    // Account controls in site chrome are not part of the article.
+    passwordWall: Array.from(origDoc.querySelectorAll('input[type="password" i]')).some(input => {
+      if (!origDoc.querySelector("article") || input.closest("article, main")) return true;
+      const dialog = input.closest("dialog");
+      if (dialog) return dialog.hasAttribute("open");
+      return input.closest("header, nav, footer") === null;
+    }),
   });
 
   if (publicOnly && jsonLd.declaredWordCount) {
@@ -2913,6 +2888,7 @@ export function classifyExtractedAccessState(params: {
   isAccessibleForFree?: boolean | null;
   articleAccess?: string | null;
   articleTemplate?: string | null;
+  passwordWall?: boolean;
 }): {
   accessState: "public_full" | "paywall_preview" | "partial_extraction" | "fetch_failed";
   fallbackReason: string | null;
@@ -2931,11 +2907,19 @@ export function classifyExtractedAccessState(params: {
 
   const extractedWords = params.qualitySignals.word_count;
   const declaredWords = params.declaredWordCount ?? null;
-  const isPaidMeta =
+  const declaredRestricted =
     params.isAccessibleForFree === false ||
-    params.articleAccess === "paid" ||
-    params.articleAccess === "subscriber" ||
-    params.articleTemplate === "preview";
+    /^(?:paid|premium|subscriber(?:s|_only)?|metered)$/i.test(params.articleAccess || "") ||
+    /(?:^|[^a-z])(?:paid|premium|subscriber(?:s)?|metered)(?:[^a-z]|$)/i.test(params.articleTemplate || "");
+  const visibleRestriction = params.rawHtml &&
+    ((params.passwordWall ?? /<input\b[^>]*type\s*=\s*["']?password/i.test(params.rawHtml)) ||
+      /<[^>]+data-paywall\s*=\s*["']?true/i.test(params.rawHtml) ||
+      (/<input\b[^>]*type\s*=\s*["']?password/i.test(params.rawHtml) &&
+        /(?:sign in|log in|subscribe) to (?:continue|keep|finish) reading/i.test(params.blocks.map(b => b.plain_text).join(" "))));
+  if (declaredRestricted || visibleRestriction) {
+    return { accessState: "paywall_preview", fallbackReason: "publisher_restricted" };
+  }
+  const isPaidMeta = params.articleTemplate === "preview";
 
   // Publisher metadata declares a full word count, is marked paid/preview, and extracted prose is severely truncated
   if (
@@ -3013,7 +2997,8 @@ async function fetchHtmlWithTimeout(
   try {
     const resp = await fetch(targetUrl, {
       method: "GET",
-      redirect: "follow",
+      redirect: "manual",
+      credentials: "omit",
       signal: controller.signal,
       headers: {
         "User-Agent": isWeChat ? MOBILE_USER_AGENT : DESKTOP_USER_AGENT,
@@ -3088,11 +3073,7 @@ class UnsupportedContentTypeError extends Error {
   }
 }
 
-function buildUpstreamHttpErrorResponse(
-  err: HttpStatusError,
-  skippedProviders?: string[]
-): Response {
-  const status = err.status;
+function upstreamHttpDiagnostics(status: number) {
   const errorCategory =
     status === 401
       ? "http_401"
@@ -3105,13 +3086,15 @@ function buildUpstreamHttpErrorResponse(
             : status >= 500 && status <= 599
               ? "http_5xx"
               : "http_other";
+  return { code: "UPSTREAM_HTTP_ERROR", status, upstream_status: status, error_category: errorCategory };
+}
+
+function buildUpstreamHttpErrorResponse(err: HttpStatusError, skippedProviders?: string[]): Response {
+  const status = err.status;
   const accessState = status === 401 || status === 403 ? "access_restricted" : "fetch_failed";
   return Response.json(
     {
-      code: "UPSTREAM_HTTP_ERROR",
-      status,
-      upstream_status: status,
-      error_category: errorCategory,
+      ...upstreamHttpDiagnostics(status),
       access_state: accessState,
       fallback_reason: `http_${status}`,
       message: err.message,
@@ -3149,6 +3132,11 @@ function measureExtractionRichness(result: WebExtractResponse | null): {
     }
   }
   return { textBlockCount, totalChars };
+}
+
+function isRestrictedArticleResult(result: WebExtractResponse | null): boolean {
+  return result?.access_state === "paywall_preview" || result?.access_state === "paywall_direct" ||
+    result?.fallback_reason === "publisher_restricted" || result?.fallback_reason === "bot_challenge_shell";
 }
 
 function isThinExtraction(result: WebExtractResponse | null): boolean {
@@ -3400,6 +3388,7 @@ async function buildExtractResponseFromMarkdown(params: {
     sidecar,
     blocks,
     quality_signals: qualitySignals,
+    canonical_url: params.effectiveUrl,
     extractor_provider: params.provider,
   };
 }
@@ -3961,9 +3950,10 @@ async function fetchFirecrawlLocalFallback(
     let best: WebExtractResponse | null = null;
     if (data.html?.trim()) {
       try {
-        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl, false, true);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl_local");
-      } catch {
+      } catch (error) {
+        if (error instanceof ConflictingArticleIdentityError) return null;
         // Fall through to markdown formatter
       }
     }
@@ -3984,11 +3974,12 @@ async function fetchFirecrawlLocalFallback(
   }
 }
 
-async function fetchCfBrowserRunFallback(
+export async function fetchCfBrowserRunFallback(
   targetUrl: string,
   browserRunUrl: string,
-  token?: string
-): Promise<WebExtractResponse | null> {
+  token?: string,
+  onDispatch?: () => void
+): Promise<WebExtractResponse | "publisher_restricted" | "article_identity_conflict" | null> {
   if (!browserRunUrl.trim()) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CF_BROWSER_RUN_TIMEOUT_MS);
@@ -4001,6 +3992,7 @@ async function fetchCfBrowserRunFallback(
     if (token?.trim()) {
       headers.Authorization = `Bearer ${token.trim()}`;
     }
+    onDispatch?.();
     const resp = await fetch(browserRunUrl.trim(), {
       method: "POST",
       signal: controller.signal,
@@ -4009,21 +4001,31 @@ async function fetchCfBrowserRunFallback(
     });
     if (!resp.ok) return null;
 
-    const ct = (resp.headers.get("content-type") || "").toLowerCase();
-    let html = "";
-    if (ct.includes("application/json")) {
-      const data = (await resp.json()) as { html?: string; result?: string };
-      html = data.html || data.result || "";
-    } else {
-      html = await resp.text();
+    // Browser Run /content JSON reports the origin outcome after browser redirects.
+    // A bare HTML bridge response cannot prove the document came from targetUrl.
+    if (!(resp.headers.get("content-type") || "").toLowerCase().includes("application/json")) return null;
+    const data = (await resp.json()) as {
+      success?: boolean;
+      result?: string;
+      meta?: { finalUrl?: string; status?: number };
+    };
+    if (data?.success !== true || typeof data.meta?.finalUrl !== "string" ||
+        typeof data.meta.status !== "number") return null;
+    const final = validateSafePublicHttpUrl(data.meta.finalUrl);
+    if (!final.ok || readingArticleIdentity(final.url.href) !== readingArticleIdentity(targetUrl)) {
+      return "article_identity_conflict";
     }
-    if (!html.trim()) return null;
-    const extracted = await extractArticleFromHtml(html, targetUrl);
+    if (isOriginRestrictionStatus(data.meta.status)) return "publisher_restricted";
+    if (!Number.isInteger(data.meta.status) || data.meta.status < 200 || data.meta.status >= 300 ||
+        typeof data.result !== "string" || !data.result.trim()) return null;
+    const extracted = await extractArticleFromHtml(data.result, final.url.href, false, true);
+    if (isRestrictedArticleResult(extracted)) return "publisher_restricted";
     return {
       ...extracted,
       extractor_provider: "cf_browser_run",
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof ConflictingArticleIdentityError) return "article_identity_conflict";
     return null;
   } finally {
     clearTimeout(timer);
@@ -4143,9 +4145,10 @@ async function fetchFirecrawlFallback(
     let best: WebExtractResponse | null = null;
     if (data.html?.trim()) {
       try {
-        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl, false, true);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl");
-      } catch {
+      } catch (error) {
+        if (error instanceof ConflictingArticleIdentityError) return null;
         // Fall through to markdown formatter
       }
     }
@@ -4189,9 +4192,10 @@ async function fetchApifyCrawlerFallback(
   let best: WebExtractResponse | null = null;
   if (crawled.html?.trim()) {
     try {
-      const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl);
+      const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl, false, true);
       best = mergeFallbackMetadata(fromHtml, meta, "apify_crawler");
-    } catch {
+    } catch (error) {
+      if (error instanceof ConflictingArticleIdentityError) return null;
       // Fall through to markdown formatter
     }
   }
@@ -4205,147 +4209,6 @@ async function fetchApifyCrawlerFallback(
     best = pickRicherExtraction(best, fromMd);
   }
   return best;
-}
-
-const PAYWALL_META_TIMEOUT_MS = 2_500;
-const PAYWALL_META_MAX_BYTES = 64 * 1024;
-
-interface LightweightPublicMeta {
-  title: string;
-  author: string | null;
-  siteName: string;
-  canonicalUrl: string;
-  leadExcerpt: string | null;
-  heroImageUrl: string | null;
-  publishedAt: string | null;
-  accessState: "paywall_preview" | "paywall_direct";
-}
-
-async function fetchLightweightPublicMetadata(
-  targetUrl: string,
-  matchedPublisherDomain: string | null
-): Promise<LightweightPublicMeta> {
-  const cleanHost = extractNormalizedHostname(targetUrl).replace(/^www\./, "");
-  const fallbackSiteName =
-    (matchedPublisherDomain && PUBLISHER_DISPLAY_NAMES[matchedPublisherDomain]) ||
-    PUBLISHER_DISPLAY_NAMES[cleanHost] ||
-    cleanHost ||
-    "Publisher";
-  const fallbackTitle = cleanFallbackTitle(targetUrl);
-
-  const fallbackMeta: LightweightPublicMeta = {
-    title: fallbackTitle,
-    author: null,
-    siteName: fallbackSiteName,
-    canonicalUrl: targetUrl,
-    leadExcerpt: null,
-    heroImageUrl: null,
-    publishedAt: null,
-    accessState: "paywall_direct",
-  };
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PAYWALL_META_TIMEOUT_MS);
-
-  try {
-    const resp = await fetch(targetUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": DESKTOP_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-      },
-    });
-
-    if (!resp.ok) {
-      return fallbackMeta;
-    }
-
-    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
-    if (!contentType.includes("text/html") && !contentType.includes("application/xhtml+xml")) {
-      return fallbackMeta;
-    }
-
-    let headHtml = "";
-    if (resp.body) {
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder("utf-8", { fatal: false });
-      let totalBytes = 0;
-      try {
-        while (totalBytes < PAYWALL_META_MAX_BYTES) {
-          const { done, value } = await reader.read();
-          if (done || !value) break;
-          totalBytes += value.byteLength;
-          headHtml += decoder.decode(value, { stream: true });
-          const headEndIdx = headHtml.toLowerCase().indexOf("</head>");
-          if (headEndIdx !== -1) {
-            headHtml = headHtml.slice(0, headEndIdx + 7);
-            break;
-          }
-        }
-      } finally {
-        reader.cancel().catch(() => {});
-      }
-    } else {
-      headHtml = (await resp.text()).slice(0, PAYWALL_META_MAX_BYTES);
-    }
-
-    if (!headHtml.trim()) {
-      return fallbackMeta;
-    }
-
-    const { document: doc } = parseHTML(
-      headHtml.toLowerCase().includes("<html") ? headHtml : `<html><head>${headHtml}</head><body></body></html>`
-    );
-
-    const rawTitle =
-      getMetaContent(doc, ["og:title", "twitter:title", "title"]) ||
-      cleanTextWhitespace(doc.querySelector("title")?.textContent || "");
-    const title = rawTitle && !BOT_CHALLENGE_TITLE_RE.test(rawTitle) ? rawTitle : fallbackTitle;
-
-    const rawAuthor = getMetaContent(doc, ["author", "article:author", "parsely-author", "byl", "twitter:creator"]);
-    const author =
-      rawAuthor && !rawAuthor.startsWith("http://") && !rawAuthor.startsWith("https://")
-        ? rawAuthor.replace(/^by\s+/i, "").trim() || null
-        : null;
-
-    const siteName = getMetaContent(doc, ["og:site_name", "application-name"]) || fallbackSiteName;
-
-    const canonicalHref = doc.querySelector('link[rel="canonical"]')?.getAttribute("href");
-    const canonicalUrl =
-      resolveHttpUrl(canonicalHref || getMetaContent(doc, ["og:url"]), resp.url || targetUrl) ||
-      resp.url ||
-      targetUrl;
-
-    const rawExcerpt = getMetaContent(doc, ["og:description", "description", "twitter:description"]);
-    const leadExcerpt =
-      rawExcerpt && rawExcerpt.length >= 20 && !BOT_CHALLENGE_TITLE_RE.test(rawExcerpt) ? rawExcerpt : null;
-
-    const heroImageUrl = resolveHttpUrl(
-      getMetaContent(doc, ["og:image", "twitter:image", "twitter:image:src"]),
-      canonicalUrl
-    );
-    const publishedAt = parseIsoDate(
-      getMetaContent(doc, ["article:published_time", "og:article:published_time", "publish-date", "date"])
-    );
-
-    return {
-      title,
-      author,
-      siteName,
-      canonicalUrl,
-      leadExcerpt,
-      heroImageUrl,
-      publishedAt,
-      accessState: leadExcerpt ? "paywall_preview" : "paywall_direct",
-    };
-  } catch {
-    return fallbackMeta;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function buildUrlResolutionSummary(res: UrlResolutionResult | null) {
@@ -4362,6 +4225,32 @@ function buildUrlResolutionSummary(res: UrlResolutionResult | null) {
   };
 }
 
+function buildOriginUnavailableResponse(
+  url: string,
+  resolution?: UrlResolutionResult,
+  reason = "publisher_restricted",
+  upstreamStatus?: number,
+): Response {
+  // Terminal product outcome, not an edge outage. A non-2xx here would restart
+  // native local extraction even though the origin has already refused.
+  return Response.json({
+    ...(upstreamStatus === undefined ? {} : upstreamHttpDiagnostics(upstreamStatus)),
+    access_state: "fetch_failed",
+    fallback_reason: reason,
+    paywall_policy: "open_web",
+    canonical_url: url,
+    title: resolution?.wrapperMeta?.title?.trim() || cleanFallbackTitle(url),
+    domain: extractNormalizedHostname(url).replace(/^www\./, ""),
+    site_name: resolution?.wrapperMeta?.publisher?.trim()
+      || PUBLISHER_DISPLAY_NAMES[extractNormalizedHostname(url).replace(/^www\./, "")] || null,
+    summary: "",
+    hero_image_url: resolution?.wrapperMeta?.imageUrl || null,
+    ...(resolution?.sourceUrl !== undefined && resolution.sourceUrl !== url
+      ? { original_url: resolution.sourceUrl, url_resolution: buildUrlResolutionSummary(resolution) } : {}),
+    blocks: [],
+  }, { headers: { "Cache-Control": "private, no-store" } });
+}
+
 async function buildPaywallHandoffResponse(
   targetUrl: string,
   policy: PaywallPolicyEvaluation,
@@ -4374,27 +4263,13 @@ async function buildPaywallHandoffResponse(
   }
 ): Promise<Response> {
   const cleanDomain = policy.domain.replace(/^www\./, "");
-  const meta = await fetchLightweightPublicMetadata(targetUrl, policy.matchedPublisherDomain);
   const wrapperMeta = resolutionContext?.wrapperMeta;
-  const fallbackSlugTitle = cleanFallbackTitle(targetUrl);
-
-  // If the paywalled publisher blocked lightweight metadata fetch (e.g. 401 DataDome on WSJ),
-  // enrich with verified metadata from the wrapper (never Apple News app icon or interstitial text).
-  const finalTitle =
-    meta.title && meta.title !== fallbackSlugTitle
-      ? meta.title
-      : wrapperMeta?.title?.trim() || meta.title;
-  const finalLeadExcerpt =
-    meta.leadExcerpt ||
-    (wrapperMeta?.description && wrapperMeta.description.trim().length >= 20
-      ? wrapperMeta.description.trim()
-      : null);
-  const finalHeroImageUrl = meta.heroImageUrl || wrapperMeta?.imageUrl || null;
-  const finalAccessState: "paywall_preview" | "paywall_direct" = finalLeadExcerpt
-    ? "paywall_preview"
-    : meta.accessState;
-
-  const authors = meta.author ? [meta.author] : [meta.siteName];
+  const finalTitle = wrapperMeta?.title?.trim() || cleanFallbackTitle(targetUrl);
+  const finalLeadExcerpt = wrapperMeta?.description?.trim() || null;
+  const finalHeroImageUrl = wrapperMeta?.imageUrl || null;
+  const finalAccessState = finalLeadExcerpt ? "paywall_preview" : "paywall_direct";
+  const siteName = PUBLISHER_DISPLAY_NAMES[policy.matchedPublisherDomain || cleanDomain] || cleanDomain;
+  const authors = [siteName];
   const summary = finalLeadExcerpt || "";
 
   capturePostHogEvent(
@@ -4402,7 +4277,7 @@ async function buildPaywallHandoffResponse(
     "extraction_paywall_handoff",
     {
       domain: cleanDomain,
-      url: meta.canonicalUrl,
+      url: targetUrl,
       access_state: finalAccessState,
       paywall_policy: policy.paywallPolicy,
       is_paywall_allowlisted: false,
@@ -4413,7 +4288,7 @@ async function buildPaywallHandoffResponse(
   );
 
   const originalUrl =
-    resolutionContext?.originalUrl && resolutionContext.originalUrl !== meta.canonicalUrl
+    resolutionContext?.originalUrl && resolutionContext.originalUrl !== targetUrl
       ? resolutionContext.originalUrl
       : undefined;
   const urlResolutionSummary = buildUrlResolutionSummary(resolutionContext?.urlResolution ?? null);
@@ -4421,27 +4296,27 @@ async function buildPaywallHandoffResponse(
   return Response.json(
     {
       access_state: finalAccessState,
-      fallback_reason: "paywall_allowlist_handoff",
+      fallback_reason: "owner_paywall_policy",
       paywall_policy: policy.paywallPolicy,
       is_paywall_allowlisted: false,
       domain: cleanDomain,
       title: finalTitle,
-      author: meta.author,
+      author: null,
       authors,
       author_avatar_url: null,
-      site_name: meta.siteName,
-      canonical_url: meta.canonicalUrl,
+      site_name: siteName,
+      canonical_url: targetUrl,
       ...(originalUrl ? { original_url: originalUrl } : {}),
       ...(urlResolutionSummary ? { url_resolution: urlResolutionSummary } : {}),
       lead_excerpt: finalLeadExcerpt,
       summary,
       hero_image_url: finalHeroImageUrl,
-      published_at: meta.publishedAt,
+      published_at: null,
       estimated_reading_minutes: 0,
       blocks: [],
       extractor_provider: "paywall_allowlist_policy",
       message:
-        "This publication is not on the paywall extraction allowlist. Open the original page in Safari to read with your subscription.",
+        "This article is from a publication on the ReaderPod paywall list. Open the original to continue.",
     },
     {
       status: 200,
@@ -4472,7 +4347,7 @@ function buildBlocklistedResponse(
   return Response.json(
     {
       code: "DOMAIN_BLOCKLISTED",
-      access_state: "paywall_preview",
+      access_state: "fetch_failed",
       paywall_policy: "domain_blocklisted",
       is_paywall_allowlisted: false,
       domain: cleanDomain,
@@ -4666,7 +4541,7 @@ export async function handleWebExtract(
     if (activePolicy.decision === "blocklisted") {
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
-    if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
+    if (activePolicy.decision === "paywall_handoff") {
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
@@ -4719,11 +4594,32 @@ export async function handleWebExtract(
       urlResolution = await resolveCanonicalUrl(effectiveUrl, env, ctx, {
         forceRefresh: body.force_refresh,
         context: body.context,
+        allowUrl: target => evaluatePaywallPolicy(target, env).decision === "open",
       });
 
       // An in-flight resolver may finish after this import handed off to Django.
       // Do not start a new publisher or provider phase from the abandoned result.
       if (didImportFallbackStart?.()) return new Response(null, { status: 499 });
+
+      if (urlResolution.status === "blocked" && urlResolution.fallbackReason === "publisher_restricted") {
+        const resolved = new URL(urlResolution.resolvedUrl);
+        const policy = evaluatePaywallPolicy(resolved.hostname, env);
+        if (policy.decision === "paywall_handoff") {
+          return buildPaywallHandoffResponse(resolved.href, policy, env, ctx, {
+            originalUrl: rawUrl, wrapperMeta: urlResolution.wrapperMeta, urlResolution,
+          });
+        }
+        if (policy.decision === "blocklisted") return buildBlocklistedResponse(resolved.hostname, resolved.href, env, ctx);
+      }
+      const denial = urlResolution.fallbackReason;
+      const deniedStatus = originRestrictionStatusFromReason(denial);
+      if (deniedStatus !== null) {
+        const reason = denial?.startsWith("google_news_decode_http_") ? denial : "publisher_restricted";
+        return buildOriginUnavailableResponse(
+          urlResolution.resolvedUrl, urlResolution, reason,
+          reason === "publisher_restricted" ? deniedStatus : undefined
+        );
+      }
 
       if (urlResolution.status === "blocked") {
         return Response.json(
@@ -5007,7 +4903,7 @@ export async function handleWebExtract(
           );
         }
 
-        const domExtracted = await extractArticleFromHtml(html, effectiveUrl);
+        const domExtracted = await extractArticleFromHtml(html, effectiveUrl, false, true);
         stage1Result = {
           ...domExtracted,
           extractor_provider: domExtracted.extractor_provider ?? "dom_readability",
@@ -5028,6 +4924,21 @@ export async function handleWebExtract(
     //            and NEVER executes for Discover context.
     let bestResult: WebExtractResponse | null = stage1Result;
     const skippedProviders: string[] = [];
+
+    // The approved resolver owns redirect following. If a subsequent
+    // direct read now redirects, do not grant a broader second route.
+    if (stage1Error instanceof ConflictingArticleIdentityError) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "article_identity_conflict");
+    }
+    if (stage1Error instanceof HttpStatusError && stage1Error.status >= 300 && stage1Error.status < 400) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "publisher_redirect_unverified");
+    }
+    const restrictedUpstream = stage1Error instanceof HttpStatusError &&
+      isOriginRestrictionStatus(stage1Error.status) ? stage1Error.status : undefined;
+    const restrictedPage = isRestrictedArticleResult(stage1Result);
+    if (restrictedUpstream !== undefined || restrictedPage) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "publisher_restricted", restrictedUpstream);
+    }
 
     if (isThinExtraction(bestResult) && !suppliedHtml.trim()) {
       // Stage 2a: Firecrawl Local v2 (non-cloud container only)
@@ -5058,21 +4969,29 @@ export async function handleWebExtract(
         if (!browserRunUrl || !browserGate.allowed) {
           skippedProviders.push("cf_browser_run");
         } else {
-          let browserSucceeded = false;
+          let browserDispatched = false;
+          let browserReturnedResult = false;
           try {
             const browserResult = await fetchCfBrowserRunFallback(
               effectiveUrl,
               browserRunUrl,
-              env?.CF_BROWSER_RUN_TOKEN
+              env?.CF_BROWSER_RUN_TOKEN,
+              () => { browserDispatched = true; }
             );
-            browserSucceeded = browserResult !== null;
+            browserReturnedResult = browserResult !== null;
+            if (typeof browserResult === "string") {
+              return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, browserResult);
+            }
             bestResult = pickRicherExtraction(bestResult, browserResult);
           } finally {
             reconcileEdgeAdmission(browserGate.handle, {
-              actualUnits: browserSucceeded ? 1 : undefined,
-              succeeded: browserSucceeded,
-              cancelled: !browserSucceeded,
-              reason: browserSucceeded ? "cf_browser_run_ok" : "cf_browser_run_failed",
+              // A sent request may consume browser time even without usable content.
+              actualUnits: browserReturnedResult ? 1 : undefined,
+              succeeded: browserDispatched,
+              cancelled: !browserDispatched,
+              reason: browserReturnedResult
+                ? "cf_browser_run_ok"
+                : browserDispatched ? "cf_browser_run_usage_estimated" : "cf_browser_run_not_dispatched",
             });
           }
         }
@@ -5162,6 +5081,15 @@ export async function handleWebExtract(
       throw stage1Error ?? new Error("Extraction failed across all configured providers");
     }
 
+    // A renderer or text provider cannot silently substitute another article.
+    if (bestResult.canonical_url && readingArticleIdentity(bestResult.canonical_url) !== readingArticleIdentity(effectiveUrl)) {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined, "article_identity_conflict");
+    }
+    // Provider output never grants access that the actual article has denied.
+    if (bestResult.access_state === "paywall_preview" || bestResult.access_state === "paywall_direct") {
+      return buildOriginUnavailableResponse(effectiveUrl, urlResolution ?? undefined);
+    }
+
     const qualitySignals =
       bestResult.quality_signals ??
       computeQualitySignals(0, bestResult.blocks, bestResult.hero_image_url);
@@ -5182,7 +5110,7 @@ export async function handleWebExtract(
     if (
       !isDiscoverContext &&
       resolvedAccessState === "public_full" &&
-      (activePolicy.decision === "open" || activePolicy.decision === "allowlisted_paywall") &&
+      activePolicy.decision === "open" &&
       (env?.CF_AIG_TOKEN || "").trim().length > 0
     ) {
       const textExcerpt = bestResult.blocks

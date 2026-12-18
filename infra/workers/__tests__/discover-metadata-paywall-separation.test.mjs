@@ -1,8 +1,8 @@
-import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection } from "../discover-owner-paywall.ts";
+import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection, withOwnerPaywallSnapshot } from "../discover-owner-paywall.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, sourceStateDigest } from "../discover.ts";
-import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "../extract.ts";
+import { evaluatePaywallPolicy } from "../extract.ts";
 import { activeReadingSources, canConsiderDiscoverMetadata, canReadLink, currentReviewRows, scanCatalog } from "../reading-catalog.ts";
 
 const old = [
@@ -12,6 +12,8 @@ const old = [
 ];
 const overlaps = ["wsj.com","washingtonpost.com","ft.com","bloomberg.com","barrons.com","scmp.com"];
 const policyEnv = {};
+const fixturePolicy = { revision: 1, domains: new Set(["ft.com"]) };
+const testWithApproval = (name, run) => test(name, () => withOwnerPaywallSnapshot(fixturePolicy, run));
 const sample = (domain, host=domain) => ({
   canonical_url: `https://${host}/article/longform-observation`,
   source_domain: host.replace(/^www\./, ""),
@@ -19,18 +21,17 @@ const sample = (domain, host=domain) => ({
   content_kind: "article", rights_state: "metadata_only"
 });
 
-test("old extraction roster is unchanged; Discover metadata honors only the separate FT hold", ()=>{
-  assert.deepEqual([...KNOWN_PAYWALLED_DOMAINS],old);
+testWithApproval("the former extraction roster has no separate policy authority", ()=>{
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
       assert.equal(discoverOwnerPaywallHeld(hostname),host === "ft.com",hostname);
       assert.equal(canConsiderDiscoverMetadata(item,policyEnv),host !== "ft.com",hostname);
-      assert.equal(canReadLink(item,policyEnv),false,hostname);
-      assert.notEqual(evaluatePaywallPolicy(item.canonical_url).decision,"open",hostname);
+      assert.equal(canReadLink(item,policyEnv),host !== "ft.com",hostname);
+      assert.equal(evaluatePaywallPolicy(item.canonical_url).decision,host === "ft.com" ? "paywall_handoff" : "open",hostname);
     }
   }
-  assert.equal(evaluatePaywallPolicy("https://www.nytimes.com/article/example").decision,"allowlisted_paywall");
+  assert.equal(evaluatePaywallPolicy("https://www.nytimes.com/article/example").decision,"open");
   const ordinary = sample("ordinary.example.org");
   assert.equal(canReadLink(ordinary,policyEnv),true);
   assert.equal(canConsiderDiscoverMetadata(ordinary,{EXTRACTION_DOMAIN_BLOCKLIST:"ordinary.example.org"}),false);
@@ -47,7 +48,7 @@ test("old extraction roster is unchanged; Discover metadata honors only the sepa
   assert.match(wired.advisoryNote,/WIRED.*some links require/);
 });
 
-test("explicit current feed pauses preserve ordinary admission on neighboring endpoints",async()=>{
+testWithApproval("explicit current feed pauses preserve ordinary admission on neighboring endpoints",async()=>{
   const legacy=CURATED_DISCOVER_SOURCES.filter(x=>overlaps.includes(x.domain));
   assert.equal(new Set(legacy.map(x=>x.domain)).size,6);
   assert.ok(legacy.every(x=>x.isActive!==false));
@@ -85,7 +86,7 @@ test("explicit current feed pauses preserve ordinary admission on neighboring en
   } finally {globalThis.fetch=orig;}
 });
 
-test("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
+testWithApproval("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
   const orig=globalThis.fetch;
   const calls=[];
   const expectedIDs=[16,2,4].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);

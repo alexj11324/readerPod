@@ -1,4 +1,5 @@
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+import { OWNER_PAYWALL_INTERNAL_PATH } from "../discover-owner-paywall.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,6 +25,13 @@ const APPLE_NEWS_WSJ_FIXTURE = fs.readFileSync(
   path.join(__dirname, "fixtures", "apple-news-wsj-interstitial.html"),
   "utf8"
 );
+
+function emptyOwnerRevision(request, secret) {
+  assert.equal(request.method, "GET");
+  assert.equal(request.headers.get("X-Worker-Secret"), secret);
+  assert.equal(request.headers.get("Authorization"), null);
+  return Response.json({ revision: 17, domains: [] }, { headers: { "Cache-Control": "private, no-store" } });
+}
 
 function createMemoryR2Bucket() {
   const store = new Map();
@@ -121,7 +129,42 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(decodeCalls, 1);
   });
 
-  it("handleWebExtract on Apple News WSJ returns wsj.com paywall_preview with real cover/title, 0 interstitial blocks, and 0 Firecrawl calls even when WSJ returns 401 DataDome", async () => {
+  it("keeps a Google News adapter refusal terminal without paid resolution", async () => {
+    const wrapperUrl = "https://news.google.com/rss/articles/testarticleid?oc=5";
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;testarticleid&quot;,1,&quot;signature&quot;]';
+    const originalFetch = globalThis.fetch;
+    let decodeCalls = 0;
+    let providerCalls = 0;
+    globalThis.fetch = async input => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === wrapperUrl) {
+        return new Response(`<html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`, {
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+        decodeCalls++;
+        return new Response("", { status: 429 });
+      }
+      providerCalls++;
+      throw new Error("No origin recovery or provider may follow the adapter denial");
+    };
+    try {
+      const result = await handleWebExtract(new Request("https://edge.example/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: wrapperUrl }),
+      }), { FIRECRAWL_API_KEY: "synthetic", ALLOW_PAID_EXTRACTION_FALLBACK: "true" });
+      const payload = await result.json();
+      assert.equal(decodeCalls, 1);
+      assert.equal(providerCalls, 0);
+      assert.equal(payload.access_state, "fetch_failed");
+      assert.equal(payload.fallback_reason, "google_news_decode_http_429");
+      assert.deepEqual(payload.blocks, []);
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
+  it("handleWebExtract on Apple News WSJ returns an unbadged WSJ origin denial with verified wrapper cover/title, 0 interstitial blocks, and 0 Firecrawl calls even when WSJ returns 401 DataDome", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     globalThis.fetch = async (input) => {
@@ -161,18 +204,19 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
 
       assert.equal(data.canonical_url, EXPECTED_WSJ_URL);
       assert.equal(data.original_url, APPLE_NEWS_WSJ_URL);
-      assert.equal(data.domain, "wsj.com");
+
       assert.equal(data.site_name, "The Wall Street Journal");
       assert.equal(
         data.title,
         "Analysis | OpenAI and Anthropic Are Threatened by a Mass Shift to Cheap Chinese Models"
       );
-      assert.equal(data.access_state, "paywall_preview");
-      assert.equal(data.paywall_policy, "allowlist_handoff");
+      assert.equal(data.access_state, "fetch_failed");
+      assert.equal(data.paywall_policy, "open_web");
+      assert.equal(data.fallback_reason, "publisher_restricted");
       assert.deepEqual(data.blocks, []);
       assert.ok(data.hero_image_url?.startsWith("https://c.apple.news/"));
       assert.ok(!data.hero_image_url?.includes("Appicon"));
-      assert.ok(data.lead_excerpt?.includes("American frontier labs"));
+      assert.equal(data.lead_excerpt, undefined);
       assert.equal(data.url_resolution?.provider, "domain_adapter_apple_news");
       assert.equal(data.url_resolution?.credits_used, 0);
       assert.equal(firecrawlCalls, 0);
@@ -271,8 +315,13 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(request.url).pathname;
       containerPaths.push(path);
+      if (path === OWNER_PAYWALL_INTERNAL_PATH) return emptyOwnerRevision(request, "fixture-import-secret");
       assert.equal(path, "/v1/library/imports");
-      assert.equal((await request.json()).url, APPLE_NEWS_WSJ_URL);
+      // At timeout the Worker forwards no verdict; Django decides afresh.
+      assert.equal(request.headers.get("X-ReaderPod-Owner-Paywall-Revision"), null);
+      const forwarded = await request.json();
+      assert.equal(forwarded.url, APPLE_NEWS_WSJ_URL);
+      assert.equal(forwarded.preextracted_content, undefined);
       return Response.json({ deduplicated: false }, { status: 201 });
     });
     try {
@@ -298,7 +347,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       assert.equal((await pending).status, 201);
       releaseWrapper();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, [OWNER_PAYWALL_INTERNAL_PATH, "/v1/library/imports"]);
       assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
     } finally {
       releaseWrapper();
@@ -333,9 +382,11 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(req.url).pathname;
       containerPaths.push(path);
+      if (path === OWNER_PAYWALL_INTERNAL_PATH) return emptyOwnerRevision(req, "real-edge-secret-999");
       assert.equal(path, "/v1/library/imports", "known wrapper must resolve normally without attempting stored replay");
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
+        ownerRevision: req.headers.get("X-ReaderPod-Owner-Paywall-Revision"),
         body: JSON.parse(await req.text()),
       });
       return Response.json({ deduplicated: false, import_job_id: "job-apple-wsj" }, { status: 201 });
@@ -360,12 +411,14 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 201);
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, [OWNER_PAYWALL_INTERNAL_PATH, "/v1/library/imports"]);
       assert.equal(captured.length, 1);
+      assert.equal(captured[0].ownerRevision, "17");
       const forwarded = captured[0].body;
       assert.equal(forwarded.url, EXPECTED_WSJ_URL);
       assert.equal(forwarded.original_url, APPLE_NEWS_WSJ_URL);
-      assert.equal(forwarded.preextracted_content.access_state, "paywall_preview");
+      assert.equal(forwarded.preextracted_content.access_state, "fetch_failed");
+      assert.equal(forwarded.preextracted_content.fallback_reason, "publisher_restricted");
       assert.deepEqual(forwarded.preextracted_content.blocks, []);
       assert.equal(
         forwarded.preextracted_content.title,
@@ -771,7 +824,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       "https://paid-paper.example.org/story"
     );
     assert.equal(previewRes.access_state, "paywall_preview");
-    assert.equal(previewRes.fallback_reason, "metadata_preview_truncated");
+    assert.equal(previewRes.fallback_reason, "publisher_restricted");
 
     // 3. Legitimate short open-web article (no paywall metadata) stays public_full
     const shortNoteHtml = `<!doctype html><html><head>
@@ -806,7 +859,8 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       const resp = await handleWebExtract(req, {}, { waitUntil() {} });
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(data.access_state, "paywall_direct");
+      assert.equal(data.access_state, "fetch_failed");
+      assert.equal(data.fallback_reason, "publisher_restricted");
       assert.equal(data.domain, "wsj.com");
       assert.equal(data.site_name, "The Wall Street Journal");
       assert.ok(!/7ae7665b/i.test(data.title), `Unexpected opaque hash in title: ${data.title}`);

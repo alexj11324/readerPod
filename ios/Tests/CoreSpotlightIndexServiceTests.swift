@@ -447,11 +447,16 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             importStatus: "ready"
         )
 
-        let publicVM = LibraryItemViewModel(from: publicRecord, blocks: [], transcriptSegments: [])
+        var publicVM = LibraryItemViewModel(from: publicRecord, blocks: [], transcriptSegments: [])
+        publicVM.summary = "Synthetic unhydrated summary"
+        publicVM.note = "Synthetic note not admitted as body text"
         let gmailVM = LibraryItemViewModel(from: gmailRecord, blocks: [], transcriptSegments: [])
         let paywallVM = LibraryItemViewModel(from: paywallRecord, blocks: [], transcriptSegments: [])
         let allVMs = [publicVM, gmailVM, paywallVM]
         let candidates = allVMs.map(CoreSpotlightIndexService.makeCandidate(from:))
+        XCTAssertEqual(candidates[0].importStatus, .ready)
+        XCTAssertTrue(candidates[0].summary.isEmpty)
+        XCTAssertTrue(candidates[0].snippet.isEmpty)
 
         let initialReport = await service.reindexLibrary(
             candidates: candidates,

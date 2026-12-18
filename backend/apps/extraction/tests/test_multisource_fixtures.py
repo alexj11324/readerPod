@@ -275,7 +275,7 @@ def test_http200_cookie_wall_is_never_classified_as_public_full():
     assert result.fallback_reason == "http200_incomplete"
 
 
-def test_http200_paywall_teaser_is_classified_as_paywall_preview():
+def test_http200_off_list_publisher_restriction_has_no_readerpod_badge_or_body():
     url = "https://news.example.com/chip-race"
     primary = StubFetcher(
         responses={
@@ -293,8 +293,10 @@ def test_http200_paywall_teaser_is_classified_as_paywall_preview():
 
     result = service.extract(url)
 
-    assert result.access_state == "paywall_preview"
-    assert result.fallback_reason == "http200_incomplete"
+    assert result.access_state == "fetch_failed"
+    assert result.fallback_reason == "publisher_restricted"
+    assert result.paywall_policy == "open_web"
+    assert result.blocks == []
 
 
 def test_web_partial_extraction_escalates_to_firecrawl_when_configured():
@@ -470,8 +472,8 @@ def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code):
 
     result = service.extract(url)
 
-    assert result.access_state == "paywall_preview"
-    assert result.fallback_reason == "paywall_401_403"
+    assert result.access_state == "fetch_failed"
+    assert result.fallback_reason == "publisher_restricted"
     assert firecrawl.calls == []  # Must NOT attempt bypass via Firecrawl
 
 

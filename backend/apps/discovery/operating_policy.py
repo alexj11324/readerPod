@@ -8,7 +8,7 @@ Scope:
   synchronized atomically with `DiscoverySource`
 
 Out of scope by design:
-- The owner-approved paywall domain list (`discover_owner_paywall.json`) and its
+- The separate owner-approved PostgreSQL paywall snapshot and its
   separate owner-approval workflow remain untouched. Paywall exclusion stays an
   independent `#341` overlay and cannot be altered or bypassed via this policy.
 

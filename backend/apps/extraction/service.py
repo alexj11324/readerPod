@@ -274,6 +274,19 @@ class DirectHTTPFetcher:
             hops = 0
             response: httpx.Response | None = None
             while True:
+                policy = evaluate_extraction_policy(current_url)
+                if policy.decision != "open":
+                    return FetchedDocument(
+                        url=url,
+                        canonical_url=current_url,
+                        source_domain=domain,
+                        status_code=0,
+                        provider_used=self.provider_name,
+                        error_category=(
+                            "owner_paywall_policy" if policy.decision == "paywall_handoff" else "domain_blocklisted"
+                        ),
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                    )
                 response = client.get(current_url)
                 if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
                     hops += 1
@@ -805,15 +818,33 @@ class CloudflareBrowserRunProvider:
                     error_category="provider_http_error",
                     latency_ms=latency_ms,
                 )
+            # Cloudflare Browser Run's existing /content contract reports actual origin metadata.
             ct = (resp.headers.get("content-type") or "").lower()
-            html_out = resp.json().get("html", "") if "application/json" in ct else resp.text
+            data = resp.json() if "application/json" in ct else None
+            meta = data.get("meta") if isinstance(data, dict) and data.get("success") is True else None
+            final_url = meta.get("finalUrl") if isinstance(meta, dict) else None
+            status = meta.get("status") if isinstance(meta, dict) else None
+            if not isinstance(final_url, str) or not isinstance(status, int) or isinstance(status, bool):
+                return FetchedDocument(
+                    url=url, canonical_url=canonical_url, source_domain=domain, status_code=0,
+                    provider_used=self.provider_name, error_category="provider_origin_unverified",
+                    latency_ms=latency_ms,
+                )
+            final_url = assert_safe_public_url(final_url, resolve_dns=self.resolve_dns)
+            if _article_identity(final_url) != _article_identity(canonical_url):
+                return FetchedDocument(
+                    url=url, canonical_url=canonical_url, source_domain=domain, status_code=0,
+                    provider_used=self.provider_name, error_category="article_identity_conflict",
+                    latency_ms=latency_ms,
+                )
+            html_out = data.get("result")
             return FetchedDocument(
                 url=url,
-                canonical_url=canonical_url,
-                source_domain=domain,
-                status_code=200,
+                canonical_url=final_url,
+                source_domain=(urlsplit(final_url).hostname or "").lower(),
+                status_code=status,
                 content_type="text/html",
-                html=str(html_out or ""),
+                html=html_out if 200 <= status < 300 and isinstance(html_out, str) else "",
                 provider_used=self.provider_name,
                 latency_ms=latency_ms,
                 cost_units=0.0,
@@ -951,6 +982,8 @@ class ParsedDocument:
     raw_text_lower: str
     jsonld_accessible_for_free: bool | None = None
     duration_seconds: int | None = None
+    conflicting_canonical: bool = False
+    password_wall: bool | None = None
 
 
 def clean_wechat_html(raw_html: str) -> str:
@@ -1232,8 +1265,37 @@ class SemanticHTMLParser:
         from bs4 import BeautifulSoup
 
         soup = BeautifulSoup(html or "", "html.parser")
+        has_article = soup.find("article") is not None
+        password_wall = False
+        for control in soup.select('input[type="password" i]'):
+            if not has_article or control.find_parent(("article", "main")) is not None:
+                password_wall = True
+                break
+            dialog = control.find_parent("dialog")
+            is_outside_chrome = control.find_parent(("header", "nav", "footer")) is None
+            if (dialog.has_attr("open") if dialog is not None else is_outside_chrome):
+                password_wall = True
+                break
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)
         title, authors, published_at, html_lang = self._extract_meta(soup, meta)
+        conflicting_canonical = False
+        canonical = soup.select_one('link[rel="canonical"]')
+        href = str(canonical.get("href") or "").strip() if canonical else ""
+        if source_type == "web" and not href:
+            for meta_name in ("og:url", "twitter:url"):
+                tag = soup.find("meta", attrs={"property": meta_name}) or soup.find("meta", attrs={"name": meta_name})
+                if tag and (value := str(tag.get("content") or "").strip()):
+                    href = value
+                    break
+        if source_type == "web" and href:
+            try:
+                claim = urlsplit(urljoin(base_url, href))
+                if claim.username or claim.password:
+                    conflicting_canonical = True
+                else:
+                    conflicting_canonical = _article_identity(claim.geturl()) != _article_identity(base_url)
+            except (ValueError, UnsafeURLError):
+                conflicting_canonical = True
         og_hero_url: str | None = None
         for meta_key in ("og:image:secure_url", "og:image", "twitter:image"):
             m = soup.find("meta", attrs={"property": meta_key}) or soup.find("meta", attrs={"name": meta_key})
@@ -1404,12 +1466,22 @@ class SemanticHTMLParser:
             raw_text_lower=raw_text_lower,
             jsonld_accessible_for_free=jsonld_free,
             duration_seconds=duration_seconds,
+            conflicting_canonical=conflicting_canonical,
+            password_wall=password_wall,
         )
 
 
 # ---------------------------------------------------------------------------
 # Access-State Classifier (NEVER equates HTTP 200 with public_full)
 # ---------------------------------------------------------------------------
+
+
+def _article_identity(address: str) -> tuple[str, str, int | None, str, str]:
+    normalized = urlsplit(canonicalize_url(address)[0])
+    return (
+        normalized.scheme, (normalized.hostname or "").removeprefix("www."),
+        normalized.port, normalized.path, normalized.query,
+    )
 
 
 def classify_access_state(
@@ -1425,8 +1497,12 @@ def classify_access_state(
     ):
         return "unsupported_format", "unsupported_mime"
 
-    if fetched.status_code in {401, 403}:
-        return "paywall_preview", "paywall_401_403"
+    if fetched.error_category == "owner_paywall_policy":
+        return "paywall_preview", "owner_paywall_policy"
+    if fetched.error_category == "domain_blocklisted":
+        return "fetch_failed", "domain_blocklisted"
+    if fetched.status_code in {401, 402, 403, 429, 451}:
+        return "paywall_preview", "publisher_restricted"
 
     if fetched.status_code == 0 or fetched.status_code >= 400 or fetched.error_category in {
         "timeout",
@@ -1446,6 +1522,9 @@ def classify_access_state(
     if source_type in {"youtube", "podcast"} and transcript is not None and len(transcript.segments) > 0:
         return ("authorized_full", None) if fetched.authorized else ("public_full", None)
 
+    if parsed.conflicting_canonical:
+        return "fetch_failed", "article_identity_conflict"
+
     combined_text = parsed.raw_text_lower
 
     # Reject Apple News / redirect interstitial shells (never classify as public_full)
@@ -1463,10 +1542,17 @@ def classify_access_state(
 
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
-    if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
-        return "paywall_preview", "http200_incomplete"
-    if parsed.jsonld_accessible_for_free is False and parsed.word_count < 120:
-        return "paywall_preview", "http200_incomplete"
+    password_wall = parsed.password_wall
+    if password_wall is None:
+        password_wall = bool(re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b""", fetched.html, re.I))
+    hard_wall = password_wall or re.search(r"""<[^>]+data-paywall\s*=\s*["']?true\b""", fetched.html, re.I)
+    reading_gate = re.search(r"""<input\b[^>]*type\s*=\s*["']?password\b""", fetched.html, re.I) and re.search(
+        r"(?:sign in|log in|subscribe) to (?:continue|keep|finish) reading", combined_text
+    )
+    if not fetched.authorized and (parsed.jsonld_accessible_for_free is False or hard_wall or reading_gate or (
+        has_paywall_marker and parsed.word_count < 180
+    )):
+        return "paywall_preview", "publisher_restricted"
 
     # Detect HTTP 200 cookie-wall / JS-placeholder / bot-challenge pages
     has_cookie_or_js_wall = any(marker in combined_text for marker in COOKIE_OR_JS_WALL_MARKERS)
@@ -1644,7 +1730,7 @@ class ContentExtractionService:
                 authors=[],
                 published_at=None,
                 detected_language="und",
-                access_state="paywall_preview",
+                access_state="fetch_failed",
                 fallback_reason="domain_blocklisted",
                 blocks=[],
                 word_count=0,
@@ -1665,7 +1751,7 @@ class ContentExtractionService:
                 published_at=None,
                 detected_language="und",
                 access_state="paywall_preview",
-                fallback_reason="paywall_allowlist_handoff",
+                fallback_reason="owner_paywall_policy",
                 blocks=[],
                 word_count=0,
                 provider_used="paywall_allowlist_policy",
@@ -1751,7 +1837,12 @@ class ContentExtractionService:
         #   Stage 2a: Firecrawl Local (non-cloud container)
         #   Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
         #   Stage 3: Firecrawl Cloud (ONLY if explicitly approved & non-Discover)
-        if source_type == "web" and authorized_html is None and access_state in {"partial_extraction", "fetch_failed"}:
+        if (
+            source_type == "web"
+            and authorized_html is None
+            and fallback_reason not in {"domain_blocklisted", "article_identity_conflict"}
+            and access_state in {"partial_extraction", "fetch_failed"}
+        ):
             escalation_chain: list[ContentAcquisitionProvider] = []
             if (
                 self.firecrawl_local_provider is not None
@@ -1772,6 +1863,15 @@ class ContentExtractionService:
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
+                if escalated_fetched.error_category == "article_identity_conflict":
+                    access_state, fallback_reason = "fetch_failed", "article_identity_conflict"
+                    break
+                try:
+                    same_article = _article_identity(escalated_fetched.canonical_url) == _article_identity(fetched.canonical_url)
+                except (ValueError, UnsafeURLError):
+                    same_article = False
+                if not same_article:
+                    continue
                 escalated_parsed = self.parser.parse(
                     html=escalated_fetched.html,
                     base_url=escalated_fetched.canonical_url,
@@ -1785,12 +1885,21 @@ class ContentExtractionService:
                     source_type=source_type,
                     transcript=None,
                 )
+                if esc_reason == "publisher_restricted":
+                    fetched = escalated_fetched
+                    parsed = escalated_parsed
+                    access_state, fallback_reason = esc_state, esc_reason
+                    break
                 if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
                     fetched = escalated_fetched
                     parsed = escalated_parsed
                     access_state, fallback_reason = esc_state, esc_reason
                     all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
 
+        if access_state == "paywall_preview" and fallback_reason != "owner_paywall_policy":
+            # Real origin restriction does not grant a ReaderPod paywall badge.
+            access_state = "fetch_failed"
+        restricted = access_state == "fetch_failed" or fallback_reason == "owner_paywall_policy"
         detected_lang = parsed.detected_language
         if transcript is not None and (not parsed.blocks or parsed.word_count < 15):
             detected_lang = transcript.audio_language
@@ -1805,8 +1914,8 @@ class ContentExtractionService:
             detected_language=detected_lang,
             access_state=access_state,
             fallback_reason=fallback_reason,
-            blocks=parsed.blocks,
-            word_count=parsed.word_count,
+            blocks=[] if restricted else parsed.blocks,
+            word_count=0 if restricted else parsed.word_count,
             provider_used=fetched.provider_used,
             duration_seconds=parsed.duration_seconds,
             external_media_id=external_media_id,
@@ -1816,6 +1925,6 @@ class ContentExtractionService:
             resolved_target_url=None,
             latency_ms=fetched.latency_ms,
             cost_units=fetched.cost_units,
-            paywall_policy=policy.paywall_policy,
-            is_paywall_allowlisted=policy.is_paywall_allowlisted,
+            paywall_policy="owner_paywall" if fallback_reason == "owner_paywall_policy" else policy.paywall_policy,
+            is_paywall_allowlisted=False,
         )

@@ -346,7 +346,14 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     }
   });
 
-  it("routes Layer 1 via RSSHUB_CONTAINER when RSSHUB_BASE_URL is empty, caches Radar rules in R2, and immediately stops container", async () => {
+  it("routes Layer 1 via RSSHUB_CONTAINER when RSSHUB_BASE_URL is empty, caches Radar rules in R2, and immediately stops container", async t => {
+    const directPublisherLookups = [];
+    t.mock.method(globalThis, "fetch", async input => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      directPublisherLookups.push(url);
+      // This fixture exercises the RSSHub fallback: no direct publisher feed.
+      return new Response(null, { status: 404 });
+    });
     const radarRules = {
       "example-journal.org": {
         _name: "Example Journal",
@@ -446,6 +453,9 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     const cachedRules = await loadRssHubRadarRules(env);
     assert.ok(cachedRules);
     assert.equal(harness.containerFetchCalls.length, 3);
+    assert.ok(directPublisherLookups.length > 0);
+    assert.ok(directPublisherLookups.every(url =>
+      url.origin === "https://www.example-journal.org" && url.pathname.startsWith("/profile/oliver-bullough")));
   });
 
   it("stops container immediately when cold Radar cache populates but domain does not match any route", async () => {

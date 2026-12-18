@@ -491,6 +491,7 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let articleID: String
     public let contentVersion: Int
+    public let ownerPaywallDecision: String?
     public let detectedLanguage: String
     public let blocks: [ContentBlock]
     public let transcript: TranscriptPayload?
@@ -503,6 +504,7 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case articleID = "article_id"
         case contentVersion = "content_version"
+        case ownerPaywallDecision = "owner_paywall_decision"
         case detectedLanguage = "detected_language"
         case blocks
         case transcript
@@ -516,6 +518,7 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         schemaVersion: Int = 1,
         articleID: String,
         contentVersion: Int,
+        ownerPaywallDecision: String? = nil,
         detectedLanguage: String,
         blocks: [ContentBlock],
         transcript: TranscriptPayload? = nil,
@@ -527,6 +530,7 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         self.schemaVersion = schemaVersion
         self.articleID = articleID
         self.contentVersion = contentVersion
+        self.ownerPaywallDecision = ownerPaywallDecision
         self.detectedLanguage = detectedLanguage
         self.blocks = blocks
         self.transcript = transcript
@@ -541,6 +545,7 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         self.articleID = try container.decode(String.self, forKey: .articleID)
         self.contentVersion = try container.decode(Int.self, forKey: .contentVersion)
+        self.ownerPaywallDecision = try container.decodeIfPresent(String.self, forKey: .ownerPaywallDecision)
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.blocks = try container.decodeIfPresent([ContentBlock].self, forKey: .blocks) ?? []
         self.transcript = try container.decodeIfPresent(TranscriptPayload.self, forKey: .transcript)
@@ -564,6 +569,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
     public let detectedLanguage: String
     public let accessState: AccessState
     public let fallbackReason: String?
+    public let ownerPaywallDecision: String?
     public let wordCount: Int
     public let durationSeconds: Int?
     public let contentVersion: Int
@@ -581,6 +587,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         case detectedLanguage = "detected_language"
         case accessState = "access_state"
         case fallbackReason = "fallback_reason"
+        case ownerPaywallDecision = "owner_paywall_decision"
         case wordCount = "word_count"
         case durationSeconds = "duration_seconds"
         case contentVersion = "content_version"
@@ -599,6 +606,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         detectedLanguage: String = "en",
         accessState: AccessState = .publicFull,
         fallbackReason: String? = nil,
+        ownerPaywallDecision: String? = nil,
         wordCount: Int = 0,
         durationSeconds: Int? = nil,
         contentVersion: Int = 1
@@ -615,6 +623,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.detectedLanguage = detectedLanguage
         self.accessState = accessState
         self.fallbackReason = fallbackReason
+        self.ownerPaywallDecision = ownerPaywallDecision
         self.wordCount = wordCount
         self.durationSeconds = durationSeconds
         self.contentVersion = contentVersion
@@ -634,6 +643,7 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.accessState = try container.decode(AccessState.self, forKey: .accessState)
         self.fallbackReason = try container.decodeIfPresent(String.self, forKey: .fallbackReason)
+        self.ownerPaywallDecision = try container.decodeIfPresent(String.self, forKey: .ownerPaywallDecision)
         self.wordCount = try container.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
         self.durationSeconds = try container.decodeIfPresent(Int.self, forKey: .durationSeconds)
         self.contentVersion = try container.decode(Int.self, forKey: .contentVersion)
@@ -653,6 +663,7 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
     public let progressRatio: Double
     public let savedVia: SavedVia
     public let importStatus: ImportStatus
+    public let ownerPaywallRecoveryPending: Bool
     public let savedAt: Date
     public let article: ArticleSummaryDTO
 
@@ -669,6 +680,7 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         case progressRatio = "progress_ratio"
         case savedVia = "saved_via"
         case importStatus = "import_status"
+        case ownerPaywallRecoveryPending = "owner_paywall_recovery_pending"
         case savedAt = "saved_at"
         case article
     }
@@ -686,6 +698,7 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         progressRatio: Double = 0,
         savedVia: SavedVia = .manual,
         importStatus: ImportStatus = .ready,
+        ownerPaywallRecoveryPending: Bool = false,
         savedAt: Date = Date(),
         article: ArticleSummaryDTO
     ) {
@@ -701,6 +714,7 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         self.progressRatio = progressRatio
         self.savedVia = savedVia
         self.importStatus = importStatus
+        self.ownerPaywallRecoveryPending = ownerPaywallRecoveryPending
         self.savedAt = savedAt
         self.article = article
     }
@@ -719,6 +733,7 @@ public struct LibraryItemDTO: Codable, Equatable, Sendable, Identifiable {
         self.progressRatio = try container.decodeIfPresent(Double.self, forKey: .progressRatio) ?? 0
         self.savedVia = try container.decode(SavedVia.self, forKey: .savedVia)
         self.importStatus = try container.decode(ImportStatus.self, forKey: .importStatus)
+        self.ownerPaywallRecoveryPending = try container.decodeIfPresent(Bool.self, forKey: .ownerPaywallRecoveryPending) ?? false
         self.savedAt = try container.decode(Date.self, forKey: .savedAt)
         self.article = try container.decode(ArticleSummaryDTO.self, forKey: .article)
     }

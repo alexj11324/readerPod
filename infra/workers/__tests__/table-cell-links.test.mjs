@@ -313,7 +313,7 @@ test("links remain clickable after markdown_v1 translation including Defuddle-es
 });
 
 test("origin HTTP 403 is classified distinctly without bypass or double-fetch, and raw plaintext is never labeled a rich parse", async (t) => {
-  // 1. Origin HTTP 403 -> single fetch, explicit http_403 + access_restricted classification
+  // 1. Origin HTTP 403 -> one fetch, precise upstream diagnostics, and terminal unavailable content.
   const blockedOrigin = t.mock.method(globalThis, "fetch", () =>
     Promise.resolve(
       new Response("<html><head><title>403 Forbidden</title></head><body>Access denied</body></html>", {
@@ -328,17 +328,20 @@ test("origin HTTP 403 is classified distinctly without bypass or double-fetch, a
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: "https://waf-blocked.publisher.example/story" }),
     }),
-    {}
+    { FIRECRAWL_API_KEY: "synthetic", ALLOW_PAID_EXTRACTION_FALLBACK: "true" }
   );
-  assert.equal(resp403.status, 502);
-  assert.equal(blockedOrigin.mock.callCount(), 1, "403 origin must not be redundantly fetched twice");
+  assert.equal(resp403.status, 200, "a known origin denial is a terminal Reader result");
+  assert.equal(blockedOrigin.mock.callCount(), 1, "403 must not refetch the origin or invoke a paid provider");
   const err403 = await resp403.json();
   assert.equal(err403.code, "UPSTREAM_HTTP_ERROR");
   assert.equal(err403.status, 403);
   assert.equal(err403.upstream_status, 403);
   assert.equal(err403.error_category, "http_403");
-  assert.equal(err403.access_state, "access_restricted");
-  assert.equal(err403.fallback_reason, "http_403");
+  assert.equal(err403.access_state, "fetch_failed");
+  assert.equal(err403.fallback_reason, "publisher_restricted");
+  assert.equal(err403.paywall_policy, "open_web");
+  assert.deepEqual(err403.blocks, []);
+  assert.equal(err403.markdown_body, undefined);
 
   // 2. Origin text/plain -> HTTP 422 UNSUPPORTED_CONTENT_TYPE (never 502 parser crash or rich parse)
   t.mock.method(globalThis, "fetch", () =>

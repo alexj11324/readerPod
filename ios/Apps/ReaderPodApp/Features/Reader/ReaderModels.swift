@@ -1262,7 +1262,10 @@ public final class ArticleDocumentProjectionCache {
             contentVersion: payload.contentVersion,
             contentSha256: "\(preferMarkdown ? "md" : "v1"):\(resolvedSha)"
         )
-        if var existing = entriesByKey[key] {
+        // A block count is not a content digest. A newly fetched legacy payload
+        // must replace the projection even if its block count is unchanged.
+        if payload.contentSha256?.isEmpty == false || payload.markdownBody?.isEmpty == false,
+           var existing = entriesByKey[key] {
             existing.lastAccessedAt = Date()
             entriesByKey[key] = existing
             latestKeyByArticleID[payload.articleID] = key
@@ -2470,7 +2473,7 @@ final class ReaderOpenTelemetryTracker {
             activeTimer = nil
             let errCategory: ReliabilityErrorCategory = isOffline
                 ? .offline
-                : (item.accessState == .paywallPreview ? .paywall : .extractionEmpty)
+                : (item.hasOwnerPaywallBadge ? .paywall : .extractionEmpty)
             LiveServicesManager.reliabilityTelemetry.recordReaderLoadFailed(
                 operationID: timer.operationID,
                 sourceType: sourceType,
@@ -2578,7 +2581,7 @@ final class ReaderOpenTelemetryTracker {
         hasPlaceholderOnly: Bool
     ) -> ReliabilityBodyCompleteness {
         if item.accessState == .paywallPreview {
-            return .paywallPreview
+            return item.hasOwnerPaywallBadge ? .paywallPreview : .empty
         }
         if item.bodyCompleteness != .unknown {
             return ReliabilityBodyCompleteness(bodyCompleteness: item.bodyCompleteness)

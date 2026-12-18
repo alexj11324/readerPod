@@ -17,6 +17,7 @@ from pydantic import Field
 
 from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
+from apps.discovery.owner_paywall_snapshot import current_owner_paywall
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
     LOCATOR_ANY_RE,
@@ -126,6 +127,7 @@ class ArticleSummarySchema(Schema):
     detected_language: str
     access_state: AccessStateLiteral
     fallback_reason: str | None = None
+    owner_paywall_decision: Literal["held", "not_listed", "unknown"] | None = None
     word_count: int
     duration_seconds: int | None = None
     content_version: int
@@ -146,6 +148,7 @@ class LibraryItemSchema(Schema):
     read_revision: int
     saved_via: SavedViaLiteral
     import_status: ImportStatusLiteral
+    owner_paywall_recovery_pending: bool = False
     saved_at: datetime
     article: ArticleSummarySchema
 
@@ -273,6 +276,7 @@ class ArticleContentPayloadSchema(Schema):
     schema_version: Literal[1] = 1
     article_id: UUID
     content_version: int
+    owner_paywall_decision: Literal["held", "not_listed", "unknown"] | None = None
     detected_language: str
     blocks: list[ContentBlockSchema]
     transcript: TranscriptPayloadSchema | None = None
@@ -593,7 +597,35 @@ def _normalize_authors(raw_authors: Any) -> list[str]:
     return result
 
 
+def _owner_paywall_holds_public_article(article: CanonicalArticle) -> bool:
+    from apps.discovery.metadata_policy import discover_owner_paywall_held
+
+    return (
+        article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and discover_owner_paywall_held(article.canonical_url)
+    )
+
+
+def _public_owner_paywall_decision(article: CanonicalArticle) -> Literal["held", "not_listed", "unknown"] | None:
+    if article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC:
+        return None
+    if _owner_paywall_holds_public_article(article):
+        return "held"
+    return "not_listed" if current_owner_paywall() is not None else "unknown"
+
+
 def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
+    access_state = article.access_state
+    fallback_reason = article.fallback_reason or None
+    owner_decision = _public_owner_paywall_decision(article)
+    if owner_decision == "held":
+        access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
+        fallback_reason = "owner_paywall_policy"
+    elif access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW:
+        # Legacy preview flags are not live owner decisions or origin evidence.
+        access_state = CanonicalArticle.AccessState.FETCH_FAILED
+        if fallback_reason != "publisher_restricted":
+            fallback_reason = "article_public_access_unverified"
     return ArticleSummarySchema(
         id=article.id,
         source_type=article.source_type,  # type: ignore[arg-type]
@@ -603,15 +635,18 @@ def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
         authors=_normalize_authors(article.authors),
         published_at=article.published_at,
         detected_language=article.detected_language,
-        access_state=article.access_state,  # type: ignore[arg-type]
-        fallback_reason=article.fallback_reason or None,
+        access_state=access_state,  # type: ignore[arg-type]
+        fallback_reason=fallback_reason,
+        owner_paywall_decision=owner_decision,
         word_count=article.word_count,
         duration_seconds=article.duration_seconds,
         content_version=article.content_version,
     )
 
 
-def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
+def _serialize_library_item(
+    item: LibraryItem, *, page_holds: set[tuple[str, str]] | None = None,
+) -> LibraryItemSchema:
     return LibraryItemSchema(
         id=item.id,
         article_id=item.article_id,
@@ -626,6 +661,7 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         **completion_fields(item),
         saved_via=item.saved_via,  # type: ignore[arg-type]
         import_status=item.import_status,  # type: ignore[arg-type]
+        owner_paywall_recovery_pending=_is_awaiting_confirmed_owner_removal(item, page_holds),
         saved_at=item.saved_at,
         article=_serialize_article(item.article),
     )
@@ -738,6 +774,8 @@ def find_existing_readable_import(request: Any,
     )
     if item is None or (job is not None and item.idempotency_key != idempotency_key.strip()):
         return missing
+    if _owner_paywall_holds_public_article(item.article):
+        return missing
     try:
         document = article_content_repo.read_article_content(
             item.article, requesting_user_id=user.id
@@ -762,6 +800,141 @@ def find_existing_readable_import(request: Any,
             library_item=_serialize_library_item(item),
         ),
     )
+
+
+_OWNER_PAYWALL_HOLD_PROVIDER = "owner_paywall_policy"
+
+
+def _owner_hold_jobs(user_id: UUID):
+    return ImportJob.objects.filter(
+        user_id=user_id, provider_used=_OWNER_PAYWALL_HOLD_PROVIDER,
+        status__in=(ImportJob.Status.FALLBACK, ImportJob.Status.FAILED),
+    )
+
+
+def _can_have_owner_hold(item: LibraryItem) -> bool:
+    return (
+        item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and bool(item.idempotency_key)
+        and item.import_status in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED)
+    )
+
+
+def _is_awaiting_confirmed_owner_removal(
+    item: LibraryItem, page_holds: set[tuple[str, str]] | None = None,
+) -> bool:
+    if not _can_have_owner_hold(item):
+        return False
+    if page_holds is not None:
+        return (item.idempotency_key, item.article.canonical_url) in page_holds
+    return _owner_hold_jobs(item.user_id).filter(
+        idempotency_key=item.idempotency_key, submitted_url=item.article.canonical_url,
+    ).exists()
+
+
+def _recover_owner_held_import(
+    request: Any,
+    payload: ImportRequestSchema,
+    item: LibraryItem,
+    canonical_url: str,
+    url_hash: str,
+) -> ImportJob | None:
+    """Retry only the original owner-policy hold, not unrelated deduplicated imports."""
+    if (
+        item.import_status not in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED)
+        or not item.idempotency_key
+        or payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
+        or item.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
+        or item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
+        or item.article.source_type != CanonicalArticle.SourceType.WEB
+        or item.article.canonical_url != canonical_url
+        or item.article.url_hash != url_hash
+    ):
+        return None
+    original_jobs = _owner_hold_jobs(item.user_id).filter(
+        idempotency_key=item.idempotency_key, submitted_url=canonical_url,
+    )
+    # Ordinary public reading degrades without a badge if the owner authority
+    # is unreadable. That is not an approved release of a previously held item.
+    if not original_jobs.exists() or _public_owner_paywall_decision(item.article) != "not_listed":
+        return None
+
+    receipt = payload.preextracted_content
+    if receipt is not None and (not _get_worker_shared_secret() or not _can_trust_preextracted_content(request)):
+        return None
+    if receipt is None and not _article_has_stored_content(item.article):
+        from apps.extraction.service import ContentExtractionService
+
+        # Resolve ordinary origin access before holding either database row lock.
+        try:
+            native = ContentExtractionService().extract(canonical_url)
+            if canonicalize_url(native.canonical_url) != (canonical_url, url_hash):
+                return None
+            receipt = PreextractedContentSchema(
+                title=native.title, authors=native.authors, published_at=native.published_at,
+                detected_language=native.detected_language, access_state=native.access_state,
+                fallback_reason=native.fallback_reason, word_count=native.word_count,
+                extractor_provider=native.provider_used, blocks=[block.to_dict() for block in native.blocks],
+            )
+        except Exception:
+            return None
+
+    article = CanonicalArticle.objects.select_for_update().filter(
+        pk=item.article_id, visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user__isnull=True, canonical_url=canonical_url, url_hash=url_hash,
+    ).first()
+    if article is None:
+        return None
+    locked_item = LibraryItem.objects.select_for_update().filter(
+        pk=item.pk, user_id=item.user_id, article_id=article.pk,
+        idempotency_key=item.idempotency_key,
+    ).first()
+    if locked_item is None:
+        return None
+    if locked_item.import_status not in (LibraryItem.ImportStatus.FALLBACK, LibraryItem.ImportStatus.FAILED):
+        item.import_status = locked_item.import_status
+        item.article = article
+        return None
+    job = original_jobs.select_for_update().first()
+    if job is None:
+        return None
+
+    try:
+        with transaction.atomic():
+            if _article_has_stored_content(article):
+                # Reuse an independently verified edition, never write over its bytes.
+                mark_import_job_extracted(article=article, item=locked_item, job=job)
+            elif receipt is not None and receipt.access_state == CanonicalArticle.AccessState.PUBLIC_FULL:
+                if not _apply_preextracted_content(article, locked_item, job, receipt):
+                    return None
+            elif receipt is not None and receipt.access_state == CanonicalArticle.AccessState.FETCH_FAILED:
+                # A truthful denial is metadata, not an empty stored edition that
+                # would make a future otherwise-authorized recovery impossible.
+                reason = (receipt.fallback_reason or "fetch_failed")[:64]
+                article.access_state = CanonicalArticle.AccessState.FETCH_FAILED
+                article.fallback_reason = reason
+                article.save(update_fields=["access_state", "fallback_reason", "updated_at"])
+                finish_unreadable_web_import(
+                    locked_item, job, (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, reason),
+                    provider=_OWNER_PAYWALL_HOLD_PROVIDER,
+                )
+            else:
+                return None
+    except Exception:
+        # Keep the original hold recoverable after a transient storage error.
+        return None
+
+    if locked_item.import_status == LibraryItem.ImportStatus.READY:
+        job.error_category = ""
+        job.save(update_fields=["error_category"])
+    else:
+        # Preserve the initial reason for recovery; the article reports any
+        # different access verdict separately and no incomplete reply is a body.
+        job.provider_used = _OWNER_PAYWALL_HOLD_PROVIDER
+        job.save(update_fields=["provider_used"])
+    item.import_status = locked_item.import_status
+    item.article = article
+    return job
 
 
 @router.post(
@@ -809,6 +982,8 @@ def import_content_url(
                     .first()
                 )
             if existing_item is not None:
+                if existing_job.submitted_url == canonical_url:
+                    _recover_owner_held_import(request, payload, existing_item, canonical_url, url_hash)
                 return Status(
                     200,
                     ImportResponseSchema(
@@ -858,11 +1033,12 @@ def import_content_url(
             .first()
         )
         if existing_item is not None:
+            recovered = _recover_owner_held_import(request, payload, existing_item, canonical_url, url_hash)
             return Status(
                 200,
                 ImportResponseSchema(
                     deduplicated=True,
-                    import_job_id=None,
+                    import_job_id=recovered.id if recovered else None,
                     library_item=_serialize_library_item(existing_item),
                 ),
             )
@@ -893,6 +1069,18 @@ def import_content_url(
             idempotency_key=idem_key,
         )
         item.article = article
+
+    if _owner_paywall_holds_public_article(article):
+        # A live hold controls serving and new acquisition only. Never replace
+        # existing bytes or store a durable website restriction from this overlay.
+        finish_unreadable_web_import(
+            item, job,
+            (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, "owner_paywall_policy"),
+            provider=_OWNER_PAYWALL_HOLD_PROVIDER,
+        )
+        return Status(201, ImportResponseSchema(
+            deduplicated=False, import_job_id=job.id, library_item=_serialize_library_item(item),
+        ))
 
     # ADR-0019 Single Source of Truth (SSOT): When the Cloudflare Edge Gateway has already
     # extracted canonical content via Defuddle/Readability/FxTwitter, persist it directly
@@ -1036,10 +1224,15 @@ def list_library_items(
     page = items[offset : offset + limit]
     next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
 
+    # One user-scoped lookup for this page only. An empty __in needs no SQL.
+    keys = [item.idempotency_key for item in page if _can_have_owner_hold(item)]
+    page_holds = set(_owner_hold_jobs(user.id).filter(
+        idempotency_key__in=keys,
+    ).values_list("idempotency_key", "submitted_url"))
     return Status(
         200,
         LibraryItemListResponseSchema(
-            items=[_serialize_library_item(item) for item in page],
+            items=[_serialize_library_item(item, page_holds=page_holds) for item in page],
             next_cursor=next_cursor,
         ),
     )
@@ -1202,7 +1395,7 @@ def delete_library_item(request: Any, item_id: UUID):
 
 @router.get(
     "/items/{item_id}/content",
-    response={200: ArticleContentPayloadSchema, 404: ErrorResponseSchema},
+    response={200: ArticleContentPayloadSchema, 404: ErrorResponseSchema, 503: ErrorResponseSchema},
     operation_id="getArticleContent",
 )
 def get_article_content(
@@ -1216,6 +1409,15 @@ def get_article_content(
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
     article = item.article
+    owner_decision = _public_owner_paywall_decision(article)
+    if owner_decision == "held":
+        return Status(404, ErrorResponseSchema(
+            code="owner_paywall_policy", message="Public Reader content is withheld by owner policy.",
+        ))
+    if owner_decision == "unknown" and _is_awaiting_confirmed_owner_removal(item):
+        return Status(503, ErrorResponseSchema(
+            code="owner_paywall_removal_unverified", message="The saved edition's current access could not be verified.",
+        ))
     try:
         raw_payload = article_content_repo.read_article_content(
             article, requesting_user_id=user.id
@@ -1299,6 +1501,7 @@ def get_article_content(
             schema_version=1,
             article_id=article.id,
             content_version=int(raw_payload.get("content_version", article.content_version)),
+            owner_paywall_decision=owner_decision,
             detected_language=str(raw_payload.get("detected_language", article.detected_language)),
             blocks=blocks,
             transcript=transcript_payload,

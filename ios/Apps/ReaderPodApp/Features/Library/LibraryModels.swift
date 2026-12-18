@@ -199,13 +199,111 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var note: String
     public var accessState: AccessState
     public var fallbackReason: String?
+
+    // A disk-restored row cannot attest current membership. Only the
+    // authenticated server projection or a new extraction sets this in memory.
+    var ownerPaywallConfirmedInSession = false
+
+    var hasOwnerPaywallBadge: Bool {
+        ownerPaywallConfirmedInSession && accessState == .paywallPreview && fallbackReason == "owner_paywall_policy"
+    }
+
+    var needsConfirmedOwnerPaywallRemoval: Bool {
+        sourceType == .web && (fallbackReason == "owner_paywall_policy" || fallbackReason == "owner_paywall_removal_unverified")
+    }
+
+    var readerPresentationAccess: AccessState {
+        accessState == .paywallPreview && !hasOwnerPaywallBadge ? .fetchFailed : accessState
+    }
+
+    var suppressesReaderBody: Bool {
+        Self.shouldSuppressReaderBody(sourceType: sourceType, accessState: accessState, fallbackReason: fallbackReason)
+    }
+
+    nonisolated private static func shouldSuppressReaderBody(
+        sourceType: SourceType,
+        accessState: AccessState,
+        fallbackReason: String?
+    ) -> Bool {
+        // Handoff rows do not attest that cached blocks were an authorized excerpt.
+        if accessState == .paywallPreview { return true }
+        return sourceType == .web && accessState == .fetchFailed &&
+            (fallbackReason == "publisher_restricted" || fallbackReason == "article_identity_conflict" ||
+             fallbackReason == "article_public_access_unverified" || fallbackReason == "owner_paywall_removal_unverified")
+    }
+
+    mutating func recordVerifiedPublisherRestriction() {
+        accessState = .fetchFailed
+        fallbackReason = "publisher_restricted"
+        ownerPaywallConfirmedInSession = false
+        importStatus = "failed"
+    }
+
+    mutating func clearOwnerBadgeAfterIncompleteRecheck() {
+        guard needsConfirmedOwnerPaywallRemoval else { return }
+        markOwnerPaywallRemovalPending()
+    }
+
+    mutating func markOwnerPaywallRemovalPending() {
+        guard sourceType == .web else { return }
+        accessState = .fetchFailed
+        fallbackReason = "owner_paywall_removal_unverified"
+        ownerPaywallConfirmedInSession = false
+        importStatus = "failed"
+    }
+
+    func canRunReaderProseFeature(_ displayedBlocks: [ContentBlock]) -> Bool {
+        let prose = displayedBlocks.filter {
+            !["image", "cover", "video", "divider"].contains($0.blockType)
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        if sourceType == .web { return hasReadableAuthorizedWebBody(prose) }
+        return accessState != .fetchFailed && accessState != .unsupportedFormat && !prose.isEmpty
+    }
+
+    mutating func preserveReadableWebEdition(from existing: Self, in remote: Self) {
+        // Ambiguous legacy handoff cannot revoke the verified same saved edition.
+        let isNeutral = remote.fallbackReason == "article_public_access_unverified"
+        let hasCurrentAuthorizedAccess = remote.accessState == .authorizedFull && existing.accessState == .authorizedFull
+        let hasPublicCopy = existing.accessState == .publicFull && (remote.accessState == .publicFull || isNeutral)
+        guard hasPublicCopy || hasCurrentAuthorizedAccess else { return }
+        guard !remote.hasOwnerPaywallBadge,
+              existing.articleID == remote.articleID,
+              existing.contentVersion == remote.contentVersion else { return }
+        guard existing.sourceType == .web, existing.bodyCompleteness == .full,
+              existing.hasReadableAuthorizedWebBody(existing.blocks) else { return }
+        blocks = existing.blocks
+        bodyCompleteness = existing.bodyCompleteness
+        accessState = existing.accessState
+        fallbackReason = existing.fallbackReason
+        importStatus = existing.importStatus
+    }
+
+    var hasVerifiedSavedWebBody: Bool {
+        sourceType == .web && importStatus == "ready" && bodyCompleteness == .full
+            && !suppressesReaderBody && hasReadableAuthorizedWebBody(blocks)
+    }
+
+    nonisolated func hasReadableAuthorizedWebBody(_ inspectedBlocks: [ContentBlock]) -> Bool {
+        guard accessState == .publicFull || accessState == .authorizedFull else { return false }
+        let readable = inspectedBlocks.filter {
+            !["image", "cover", "video", "divider", "heading"].contains($0.blockType)
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed:")
+        }
+        return !readable.isEmpty && BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: bodyCompleteness, accessState: accessState, importStatus: importStatus,
+            blocks: readable, savedVia: savedVia.rawValue
+        ) == .full
+    }
     public var importStatus: String
     public var estimatedMinutes: Int
     public var publishedAt: Date?
     public var savedAt: Date
     public var progressLocatorID: String?
     public var progressRatio: Double
-    public var blocks: [ContentBlock]
+    public var blocks: [ContentBlock] { didSet { bodyContext = nil } }
     public var transcriptMetadata: TranscriptMetadata?
     public var transcriptSegments: [TranscriptSegment]
     public var authorID: String? = nil
@@ -213,7 +311,16 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
-    public var contentVersion: Int = 1
+    public var contentVersion: Int = 1 { didSet { if contentVersion != oldValue { bodyContext = nil } } }
+
+    // The signed list identifies the owner even if a content read fails.
+    // Only a successful body read may skip the next content request.
+    struct BodyContext: Equatable, Sendable {
+        let lease: LiveServicesManager.ProductReadLease
+        let preferMarkdown: Bool
+        var isCacheFallback = false
+    }
+    var bodyContext: BodyContext?
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -352,7 +459,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
             lhs.savedVia == rhs.savedVia &&
             lhs.bodyCompleteness == rhs.bodyCompleteness &&
-            lhs.contentVersion == rhs.contentVersion
+            lhs.contentVersion == rhs.contentVersion &&
+            lhs.bodyContext == rhs.bodyContext
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -375,7 +483,11 @@ public extension LibraryItemViewModel {
             .split(separator: ",")
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
         let derivedSummary: String = {
+            if Self.shouldSuppressReaderBody(
+                sourceType: resolvedSourceType, accessState: resolvedAccessState, fallbackReason: record.fallbackReason
+            ) { return "" }
             if let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty }) {
                 return firstParagraph.plainText
             }
@@ -398,7 +510,6 @@ public extension LibraryItemViewModel {
             }
             return nil
         }()
-        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
         let persistedCompleteness = BodyCompleteness(rawValue: record.bodyCompleteness)
         let resolvedCompleteness: BodyCompleteness = {
             if let persistedCompleteness, persistedCompleteness != .unknown {

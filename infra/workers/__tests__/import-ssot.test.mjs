@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import worker, { handleLibraryImportWithEdgeSSOT, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import { OWNER_PAYWALL_INTERNAL_PATH } from "../discover-owner-paywall.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+
+function setImportBackend(handler) {
+  setContainerFetchForTests(async req => new URL(req.url).pathname === OWNER_PAYWALL_INTERNAL_PATH
+    ? Response.json({ revision: 1, domains: [] }, { headers: { "Cache-Control": "private, no-store" } })
+    : handler(req));
+}
 
 describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports)", () => {
   it("enriches public POST /v1/library/imports with Defuddle preextracted_content + X-Worker-Secret and strips untrusted client preextracted_content", async () => {
@@ -47,7 +54,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
-    setContainerFetchForTests(async (req) => {
+    setImportBackend(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
@@ -122,7 +129,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
-    setContainerFetchForTests(async (req) => {
+    setImportBackend(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
@@ -170,7 +177,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
 
     const capturedContainerCalls = [];
     setClerkJwtVerifierForTests(async token => ({ok:token==="clerk-user-jwt",sub:"fixture-import-owner"}));
-    setContainerFetchForTests(async (req) => {
+    setImportBackend(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
       if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
@@ -219,11 +226,12 @@ describe("same-owner readable replay before origin", () => {
     const origin = globalThis.fetch;
     const calls = [];
     globalThis.fetch = async () => { calls.push("origin"); throw new Error("unexpected origin"); };
-    setContainerFetchForTests(async (req) => {
+    setImportBackend(async (req) => {
       calls.push(new URL(req.url).pathname);
       assert.equal(req.headers.get("X-ReaderPod-Api-User-Id"), null);
       assert.equal(req.headers.get("Authorization"), "Bearer fixture-clerk");
       assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
+      assert.equal(req.headers.get("X-ReaderPod-Owner-Paywall-Revision"), "1");
       assert.equal(req.headers.get("X-Worker-Secret"), "fixture-import-secret");
       assert.equal((await req.json()).preextracted_content, undefined);
       return Response.json({ deduplicated: true }, { status: 200 });
@@ -262,7 +270,7 @@ describe("same-owner readable replay before origin", () => {
       cutoff = fn;
       return originalSetTimeout(() => {}, 60_000);
     };
-    setContainerFetchForTests(async (req) => {
+    setImportBackend(async (req) => {
       const path = new URL(req.url).pathname;
       calls.push(path);
       if (path.endsWith("/existing-readable")) {

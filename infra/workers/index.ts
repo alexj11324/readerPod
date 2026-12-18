@@ -97,6 +97,7 @@ import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
+import { OWNER_PAYWALL_INTERNAL_PATH, ownerPaywallSnapshot, readOwnerPaywallSnapshot, withOwnerPaywallSnapshot } from "./discover-owner-paywall";
 import { isPrivateVisibilityZone, normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import { readBoundedBytes } from "./bounded-body";
 import { finalDiscoverRecommendations, liveRecommendationKeys, type ExposureCard } from "./discover-exposure";
@@ -277,7 +278,6 @@ export interface Env
   DISCOVER_JEV_PERSONALIZED_RERANK?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
-  PAYWALL_ALLOWLIST_DOMAINS?: string;
   DISCOVER_VIEWPORT_OWNER_MODE?: string;
   EDGE_REQUIRE_AUTH?: string;
   EDGE_RATE_LIMIT_MAX_PER_MIN?: string;
@@ -395,6 +395,17 @@ function getConfiguredWorkerSecret(
 }
 
 function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+  const peerRevision = "x-readerpod-owner-paywall-revision";
+  const scoped = ownerPaywallSnapshot();
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (request.headers.has(peerRevision) || scoped) {
+    const headers = new Headers(request.headers);
+    headers.delete(peerRevision);
+    if (scoped && workerSecret && headers.get("X-Worker-Secret") === workerSecret) {
+      headers.set(peerRevision, String(scoped.revision));
+    }
+    request = new Request(request, { headers });
+  }
   if (containerFetchOverride) {
     return containerFetchOverride(request, env);
   }
@@ -414,6 +425,30 @@ async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<R
   // A private ready probe can race a Container replacement. Check the
   // mounted artifact on every successful signed Discover backend response.
   return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
+}
+
+function loadOwnerPaywallForOperation(env: Env) {
+  const secret = getConfiguredWorkerSecret(env);
+  if (!secret || (!env.DJANGO_BACKEND && !containerFetchOverride)) return Promise.resolve(null);
+  return readOwnerPaywallSnapshot(() => fetchPairedDiscoverBackend(env, new Request(
+    "https://django.readerpod.internal" + OWNER_PAYWALL_INTERNAL_PATH,
+    { headers: { "X-Worker-Secret": secret } },
+  )));
+}
+
+// Reading receipts are checked against Django's active catalog, not a second
+// policy fetch at the edge. Only routes that present or import content need it.
+function needsOwnerPaywall(method: string, path: string, url: URL): boolean {
+  if (method === "POST") return path === "/v1/extract";
+  return method === "GET" && !isRetiredCatalogRefresh(path, url) &&
+    (path === "/v1/discover/feed" || path.startsWith("/v1/discover/sections/") || path === "/v1/discover/related");
+}
+
+// A mixed batch/tick can contain several policy consumers or none at all.
+function policyForOperation(env: Env) {
+  let pending: ReturnType<typeof loadOwnerPaywallForOperation> | undefined;
+  return async <T>(operation: () => Promise<T>) =>
+    withOwnerPaywallSnapshot(await (pending ??= loadOwnerPaywallForOperation(env)), operation);
 }
 
 const PRODUCT_ACCOUNT_INITIALIZATION = "/v1/users/session/initialize";
@@ -919,10 +954,21 @@ export async function handleLibraryImportWithEdgeSSOT(
     }
   }
 
+  const forward = () => fetchDjangoContainer(
+    env,
+    buildContainerForwardRequest(request, {
+      verifiedApiUserId,
+      workerSecret,
+      attachWorkerSecret,
+      bodyOverride: JSON.stringify(parsedBody),
+    })
+  );
+
   // ADR-0019 SSOT: Pre-extract public imports in-process with Edge Defuddle/Readability/FxTwitter
   // so Django persists canonical cover/image/prose blocks directly without a conflicting BS4 scrape.
   // Zone C private captures (`authorized_web`) bypass Edge pre-extraction completely.
-  if (isPublicHttpUrl && savedVia !== "authorized_web" && !alreadyHasPreextracted) {
+  if (!isPublicHttpUrl || savedVia === "authorized_web" || alreadyHasPreextracted) return forward();
+  return withOwnerPaywallSnapshot(await loadOwnerPaywallForOperation(env), async () => {
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
@@ -1047,8 +1093,8 @@ export async function handleLibraryImportWithEdgeSSOT(
             access_state: accessState,
             fallback_reason:
               extracted.fallback_reason ||
-              (extracted.paywall_policy === "allowlist_handoff"
-                ? "paywall_allowlist_handoff"
+              (extracted.paywall_policy === "owner_paywall"
+                ? "owner_paywall_policy"
                 : null),
             word_count: extracted.quality_signals?.word_count ?? null,
             hero_image_url: extracted.hero_image_url || null,
@@ -1073,17 +1119,8 @@ export async function handleLibraryImportWithEdgeSSOT(
         clearTimeout(timeoutHandle);
       }
     }
-  }
-
-  return fetchDjangoContainer(
-    env,
-    buildContainerForwardRequest(request, {
-      verifiedApiUserId,
-      workerSecret,
-      attachWorkerSecret,
-      bodyOverride: JSON.stringify(parsedBody),
-    })
-  );
+    return forward();
+  });
 }
 
 export function checkEdgeRateLimit(
@@ -4449,9 +4486,6 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.EXTRACTION_BLOCKLIST_EXTRA
         ? { EXTRACTION_BLOCKLIST_EXTRA: env.EXTRACTION_BLOCKLIST_EXTRA }
         : {}),
-      ...(env.PAYWALL_ALLOWLIST_DOMAINS
-        ? { PAYWALL_ALLOWLIST_DOMAINS: env.PAYWALL_ALLOWLIST_DOMAINS }
-        : {}),
       ...(env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: env.TYPESAFE_API_KEY } : {}),
       ...(env.JEV_MODEL ? { JEV_MODEL: env.JEV_MODEL } : {}),
       ...(env.JEV_MONTHLY_BUDGET_USD ? { JEV_MONTHLY_BUDGET_USD: env.JEV_MONTHLY_BUDGET_USD } : {}),
@@ -4516,6 +4550,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (
       endpointPath === "/v1/internal/release-ready" ||
       endpointPath === OWNER_SESSION_PATH ||
+      endpointPath === OWNER_PAYWALL_INTERNAL_PATH ||
       endpointPath === "/v1/library/imports/existing-readable" ||
       endpointPath === "/v1/extended/internal" ||
       endpointPath.startsWith("/v1/extended/internal/")
@@ -4543,7 +4578,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }, { headers: releaseArrivalHeaders(request, env) });
     }
     if (url.pathname === "/v1/ops/canary") {
-      return handleOpsCanary(request, env, ctx);
+      return handleOpsCanary(request, env, ctx, () => loadOwnerPaywallForOperation(env));
     }
     if (request.method === "POST" && url.pathname === "/v1/ops/discover/prewarm") {
       // Discover V2 (2026-12-09, Issues #11 & #14, ADR-0014): Background AI pre-warming is permanently disabled.
@@ -4636,6 +4671,18 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       productSubject = access.userId;
     }
 
+    const ownerPolicy = needsOwnerPaywall(request.method, endpointPath, url) ? await loadOwnerPaywallForOperation(env) : null;
+    return withOwnerPaywallSnapshot(ownerPolicy, () => this.handleAdmittedFetch(
+      request, env, ctx, url, endpointPath, retiredIntegrationPath,
+      verifiedApiUserId, productSubject, observation,
+    ));
+  },
+
+  async handleAdmittedFetch(
+    request: Request, env: Env, ctx: ExecutionContext, url: URL, endpointPath: string,
+    retiredIntegrationPath: boolean, verifiedApiUserId: string | undefined,
+    productSubject: string | undefined, observation?: DiscoverResponseObservation,
+  ): Promise<Response> {
     if (retiredIntegrationPath) return retiredIntegration();
     if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
 
@@ -5400,6 +5447,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    const withPolicy = policyForOperation(env);
     const scheduledDate = new Date(controller.scheduledTime || Date.now());
     const scheduledIso = scheduledDate.toISOString();
     const todayUtc = scheduledIso.slice(0, 10);
@@ -5426,14 +5474,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       // Keep inbox polling independent from acquisition failures.
       let phase: DailyReadingPhase = "start";
       try {
-        await scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; });
+        await scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; }, withPolicy);
       } catch (error) {
         console.error("discover_cycle_failed", phase, dailyReadingFailureCode(error));
       }
     } else if (isDailyDiscoverTick) {
       try {
         if (await isDailyDiscoverRunDue(env, todayUtc)) {
-          await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc });
+          await withPolicy(() => refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc }));
         }
       } catch (error) {
         capturePostHogEvent(
@@ -5483,7 +5531,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // 4. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
       try {
-        await runScheduledSyntheticCanary(controller, env, ctx);
+        await withPolicy(() => runScheduledSyntheticCanary(controller, env, ctx));
       } catch {
         // Canary failures are reported via PostHog; never fail RSS polling cron
       }
@@ -5513,6 +5561,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    const withPolicy = policyForOperation(env);
     const authorDeadline = Date.now() + 900_000;
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
@@ -5534,7 +5583,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         }
       } else if (body?.kind === "discover_cycle" || body?.kind === "discover_publish" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
         try {
-          await runDailyReading(env, message.body as DailyReadingJob, message.attempts);
+          await withPolicy(() => runDailyReading(env, message.body as DailyReadingJob, message.attempts));
           message.ack();
         } catch (error) {
           const reason = error instanceof Error && /^[a-z0-9_]{1,70}$/.test(error.message) ? error.message : "unavailable";
@@ -5545,7 +5594,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           body?.kind === "public_article_recovery") {
         // Operator-only. Avoid replaying a potentially billable call on ambiguous failures.
         try {
-          await runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
+          const run = () => runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
+          if (body.kind === "firecrawl_credit_check") await run();
+          else await withPolicy(run);
         } catch {
           console.warn("firecrawl_operator_failed", body.kind);
         }
@@ -5554,7 +5605,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
         const job = message.body as ManualDiscoverCollectionMessage;
         try {
-          const outcome = await runManualDiscoverCollection(env, job, message.attempts);
+          const outcome = await withPolicy(() => runManualDiscoverCollection(env, job, message.attempts));
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
           message.ack();
         } catch (error) {
@@ -5577,13 +5628,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {
-          if (body.kind === "discover_reading") await runReadingJob(env, message.body as ReadingJob);
+          if (body.kind === "discover_reading") await withPolicy(() => runReadingJob(env, message.body as ReadingJob));
           else if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") {
             const { scope, retryOf } = message.body as JevRefreshMessage;
-            await runJevRefresh(env, message.id, scope, retryOf, message.attempts);
-          } else await runFreeRefresh(env, message.id, message.attempts);
+            await withPolicy(() => runJevRefresh(env, message.id, scope, retryOf, message.attempts));
+          } else await withPolicy(() => runFreeRefresh(env, message.id, message.attempts));
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });

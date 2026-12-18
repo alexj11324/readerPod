@@ -1,14 +1,4 @@
-"""Extraction domain policy: Known Paywalled Publishers, Paywall Allowlist, and Admin Blocklist.
-
-Implements ADR 0004 (Paywall Allowlist Policy):
-- Open/free sites proceed through normal lawful extraction (`Readability -> Exa -> Firecrawl -> Apify`).
-- Curated known paywalled publishers (`KNOWN_PAYWALLED_DOMAINS`) are NOT scraped unless explicitly
-  present in `PAYWALL_ALLOWLIST_DOMAINS` (configurable via env var, defaulting to `nytimes.com`).
-- Non-allowlisted paywalled publishers short-circuit cleanly to `paywall_handoff` without invoking
-  managed scraping providers (Firecrawl, Exa Contents, Apify).
-- Explicit admin blocklist overrides (`EXTRACTION_DOMAIN_BLOCKLIST` / legacy `EXTRACTION_BLOCKLIST_EXTRA`)
-  remain supported and take highest precedence (`DOMAIN_BLOCKLISTED`).
-"""
+"""Apply the approved owner paywall projection and independent extraction safety blocks."""
 
 from __future__ import annotations
 
@@ -18,33 +8,8 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
 
-KNOWN_PAYWALLED_DOMAINS: frozenset[str] = frozenset(
-    {
-        "wsj.com",
-        "washingtonpost.com",
-        "ft.com",
-        "economist.com",
-        "bloomberg.com",
-        "barrons.com",
-        "theathletic.com",
-        "theinformation.com",
-        "newyorker.com",
-        "theatlantic.com",
-        "wired.com",
-        "hbr.org",
-        "stratechery.com",
-        "nytimes.com",
-        "scmp.com",
-        "nikkei.com",
-        "caixin.com",
-    }
-)
+from apps.discovery.metadata_policy import discover_owner_paywall_held
 
-DEFAULT_PAYWALL_ALLOWLIST_DOMAINS: frozenset[str] = frozenset({"nytimes.com"})
-PAYWALL_ALLOWLIST_DOMAINS: tuple[str, ...] = ("nytimes.com",)
-
-# Explicit admin blocklist is empty by default; paywalled publishers are governed by
-# KNOWN_PAYWALLED_DOMAINS + PAYWALL_ALLOWLIST_DOMAINS unless explicitly blocklisted via env.
 DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS: frozenset[str] = frozenset()
 
 PUBLISHER_DISPLAY_NAMES: dict[str, str] = {
@@ -67,8 +32,8 @@ PUBLISHER_DISPLAY_NAMES: dict[str, str] = {
     "caixin.com": "Caixin",
 }
 
-PolicyDecisionKind = Literal["blocklisted", "paywall_handoff", "allowlisted_paywall", "open"]
-PaywallPolicyLabel = Literal["domain_blocklisted", "allowlist_handoff", "allowlisted", "open_web"]
+PolicyDecisionKind = Literal["blocklisted", "paywall_handoff", "open"]
+PaywallPolicyLabel = Literal["domain_blocklisted", "owner_paywall", "open_web"]
 
 
 @dataclass(frozen=True)
@@ -145,21 +110,6 @@ def get_extraction_blocklist_domains(extra_domains: Iterable[str] | None = None)
     return frozenset(domains)
 
 
-def get_paywall_allowlist_domains(allowlist_override: Iterable[str] | None = None) -> frozenset[str]:
-    """Return active paywall allowlist domains (defaults to ``nytimes.com``)."""
-    if allowlist_override is not None:
-        return frozenset(
-            normalized
-            for entry in allowlist_override
-            if (normalized := _normalize_configured_apex(entry))
-        )
-
-    raw = os.environ.get("PAYWALL_ALLOWLIST_DOMAINS")
-    if raw is None:
-        return DEFAULT_PAYWALL_ALLOWLIST_DOMAINS
-    return frozenset(_parse_csv_domains(raw))
-
-
 def is_blocklisted_extraction_domain(
     url_or_host: str,
     extra_domains: Iterable[str] | None = None,
@@ -172,32 +122,14 @@ def is_blocklisted_extraction_domain(
     return _match_domain(host, blocklist) is not None
 
 
-def is_known_paywalled_domain(url_or_host: str) -> bool:
-    """Return True if url_or_host belongs to a curated known paywalled publisher."""
-    host = normalize_domain_or_host(url_or_host)
-    return _match_domain(host, KNOWN_PAYWALLED_DOMAINS) is not None
-
-
-def is_paywall_allowlisted_domain(
-    url_or_host: str,
-    allowlist_override: Iterable[str] | None = None,
-) -> bool:
-    """Return True if url_or_host is explicitly allowlisted for paywalled publisher extraction."""
-    host = normalize_domain_or_host(url_or_host)
-    allowlist = get_paywall_allowlist_domains(allowlist_override=allowlist_override)
-    return _match_domain(host, allowlist) is not None
-
-
 def evaluate_extraction_policy(
     url_or_host: str,
     *,
     extra_blocklist: Iterable[str] | None = None,
-    allowlist_override: Iterable[str] | None = None,
 ) -> ExtractionPolicyDecision:
     """Evaluate the full extraction policy for a URL or hostname."""
     host = normalize_domain_or_host(url_or_host)
-    matched_paywall = _match_domain(host, KNOWN_PAYWALLED_DOMAINS)
-    is_known_paywalled = matched_paywall is not None
+    is_known_paywalled = discover_owner_paywall_held(host)
 
     blocklist = get_extraction_blocklist_domains(extra_domains=extra_blocklist)
     matched_block = _match_domain(host, blocklist)
@@ -214,27 +146,15 @@ def evaluate_extraction_policy(
         )
 
     if is_known_paywalled:
-        allowlist = get_paywall_allowlist_domains(allowlist_override=allowlist_override)
-        if _match_domain(host, allowlist) is not None:
-            return ExtractionPolicyDecision(
-                decision="allowlisted_paywall",
-                domain=host,
-                is_known_paywalled=True,
-                is_paywall_allowlisted=True,
-                is_blocklisted=False,
-                paywall_policy="allowlisted",
-                should_scrape=True,
-                matched_publisher_domain=matched_paywall,
-            )
         return ExtractionPolicyDecision(
             decision="paywall_handoff",
             domain=host,
             is_known_paywalled=True,
             is_paywall_allowlisted=False,
             is_blocklisted=False,
-            paywall_policy="allowlist_handoff",
+            paywall_policy="owner_paywall",
             should_scrape=False,
-            matched_publisher_domain=matched_paywall,
+            matched_publisher_domain=host.removeprefix("www."),
         )
 
     return ExtractionPolicyDecision(

@@ -400,12 +400,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     const originalFetch = globalThis.fetch;
 
     try {
-      globalThis.fetch = async (input, init) => {
+      globalThis.fetch = async input => {
         const url = typeof input === "string" ? input : input.url;
-        if (url === "https://django-sync.internal/v1/authors/upsert") {
-          djangoUpserts.push(JSON.parse(String(init?.body || "{}")));
-          return Response.json({ ok: true });
-        }
         if (url.startsWith("https://news.google.com/rss/search")) {
           return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title></channel></rss>`, {
             status: 200,
@@ -461,7 +457,13 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
 
       const env = {
         CONTENT_BUCKET: bucket,
-        BACKEND_ORIGIN: "https://django-sync.internal",
+        DJANGO_BACKEND: { async __fetch(request) {
+          assert.equal(new URL(request.url).pathname, "/v1/authors/upsert");
+          assert.equal(request.method, "POST");
+          assert.equal(request.headers.get("X-Worker-Secret"), "secret-pagination-test");
+          djangoUpserts.push(await request.json());
+          return Response.json({ ok: true });
+        } },
         WORKER_SHARED_SECRET: "secret-pagination-test",
       };
 
@@ -2108,10 +2110,21 @@ describe("structured x-articles continuation token — bottom-scroll inline cons
   });
 });
 
-it("uses the canonical bibliography for both pagination and Django after a save-time merge", async (t) => {
+it("uses the canonical bibliography for both pagination and Django after a save-time merge", async () => {
   const bucket = createMemoryR2();
   const ctx = createWaitUntilCtx();
-  const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django-sync.internal", WORKER_SHARED_SECRET: "test-only" };
+  const upserts = [];
+  const env = {
+    CONTENT_BUCKET: bucket,
+    DJANGO_BACKEND: { async __fetch(request) {
+      assert.equal(new URL(request.url).pathname, "/v1/authors/upsert");
+      assert.equal(request.method, "POST");
+      assert.equal(request.headers.get("X-Worker-Secret"), "test-only");
+      upserts.push(await request.json());
+      return Response.json({ ok: true });
+    } },
+    WORKER_SHARED_SECRET: "test-only",
+  };
   const now = new Date().toISOString();
   const record = (author_id, domain, index) => ({
     schema_version: 2, author_id, domain, display_name: "Ada Writer", normalized_name: "ada writer",
@@ -2123,19 +2136,13 @@ it("uses the canonical bibliography for both pagination and Django after a save-
   const incoming = record("bbbbbbbb-1111-2222-3333-000000000000", "outlet-a.example", 2);
   incoming.next_archive_urls = ["https://outlet-a.example/author/ada-writer?page=2"];
   await bucket.put(authorRegistryByIdKey(incoming.author_id), JSON.stringify(incoming));
-  const upserts = [];
-  t.mock.method(globalThis, "fetch", async (url, init) => {
-    if (String(url) === "https://django-sync.internal/v1/authors/upsert") {
-      upserts.push(JSON.parse(init.body));
-      return Response.json({ ok: true });
-    }
-    return new Response(null, { status: 404 });
-  });
   const response = await handleAuthorArticlesPage(
     new Request("https://api.readerpod.app/v1/authors/" + incoming.author_id + "/articles?cursor=1&limit=1&kind=all"),
     incoming.author_id, ctx, env, {
       pageFetcher: async () => {
-        await saveAuthorRegistryRecord(env, winner);
+        // Seed the competing cached version without also simulating a second
+        // Django delivery from the seed writer. Pagination owns the one upsert.
+        await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, winner);
         return { articles: [makeSampleArticle(3)], discoveredNextUrls: [], method: "html" };
       },
     });

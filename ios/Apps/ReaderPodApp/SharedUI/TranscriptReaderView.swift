@@ -132,7 +132,7 @@ public struct TranscriptReaderView: View {
 
                     if liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
                         AccessStateBannerView(
-                            accessState: liveItem.accessState,
+                            accessState: liveItem.readerPresentationAccess,
                             fallbackReason: liveItem.fallbackReason,
                             onOpenOriginal: { openOriginalInSafari() }
                         )

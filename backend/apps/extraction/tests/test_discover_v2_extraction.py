@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
+from apps.extraction.security import assert_safe_public_url
 from apps.extraction.service import (
     CloudflareBrowserRunProvider,
     ContentExtractionService,
@@ -244,8 +246,17 @@ def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_brow
     assert paid_stub.calls == []
 
 
-def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_fail() -> None:
+@pytest.mark.parametrize("outcome", ["same", "no_origin", "different_article", "held_origin", "origin_denied"])
+def test_cf_browser_run_fallback_requires_exact_origin_after_free_stages(monkeypatch, outcome) -> None:
     url = "https://dynamic-app.example.org/article"
+    dns_contract = []
+
+    def check_public_url(address, *, resolve_dns):
+        dns_contract.append((address, resolve_dns))
+        # Exercise the provider's DNS guard configuration without doing DNS.
+        return assert_safe_public_url(address, resolve_dns=False)
+
+    monkeypatch.setattr("apps.extraction.service.assert_safe_public_url", check_public_url)
     primary = _StubFetcher(
         {
             url: FetchedDocument(
@@ -265,23 +276,30 @@ def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_
     def browser_handler(request: httpx.Request) -> httpx.Response:
         browser_calls.append(str(request.url))
         assert request.headers.get("authorization") == "Bearer br-tok"
-        return httpx.Response(
-            200,
-            json={
-                "html": (
-                    "<html><head><title>Browser Run Rendered</title></head>"
-                    "<body><article><h1>Browser Run Rendered</h1>"
-                    "<p>" + ("Comprehensive engineering essay rendered dynamically. " * 25) + "</p>"
-                    "</article></body></html>"
-                )
-            },
+        html = (
+            "<html><head><title>Browser Run Rendered</title></head>"
+            "<body><article><h1>Browser Run Rendered</h1>"
+            "<p>" + ("Comprehensive engineering essay rendered dynamically. " * 25) + "</p>"
+            "</article></body></html>"
         )
+        if outcome == "no_origin":
+            return httpx.Response(200, json={"html": html})
+        final_url = {
+            "different_article": "https://dynamic-app.example.org/other",
+            "held_origin": "https://www.ft.com/content/synthetic",
+        }.get(outcome, url)
+        return httpx.Response(200, json={
+            "success": True,
+            "result": html,
+            "meta": {"finalUrl": final_url, "status": 403 if outcome == "origin_denied" else 200},
+        })
 
     br_client = httpx.Client(transport=httpx.MockTransport(browser_handler))
     browser_provider = CloudflareBrowserRunProvider(
         endpoint_url="https://browser-run.internal/render",
         token="br-tok",
         client=br_client,
+        resolve_dns=True,
     )
     paid_stub = _StubFetcher({}, provider_name="firecrawl")
 
@@ -299,5 +317,18 @@ def test_cf_browser_run_fallback_triggers_only_after_direct_and_firecrawl_local_
     assert failing_local.calls == [url]
     assert browser_calls == ["https://browser-run.internal/render"]
     assert paid_stub.calls == []
-    assert res.provider_used == "cf_browser_run"
-    assert res.access_state == "public_full"
+    # The configured DNS requirement applies at both request and resolved response boundaries.
+    assert [enabled for _, enabled in dns_contract[1:]] == ([True] if outcome == "no_origin" else [True, True])
+    if outcome == "same":
+        assert res.provider_used == "cf_browser_run"
+        assert res.access_state == "public_full"
+        assert res.blocks
+    elif outcome == "no_origin":
+        assert res.provider_used != "cf_browser_run"
+        assert res.access_state not in {"public_full", "authorized_full", "paywall_preview"}
+        assert res.paywall_policy == "open_web"
+        assert all("rendered dynamically" not in block.plain_text for block in res.blocks)
+    else:
+        assert res.access_state == "fetch_failed"
+        assert res.fallback_reason == ("publisher_restricted" if outcome == "origin_denied" else "article_identity_conflict")
+        assert res.blocks == []

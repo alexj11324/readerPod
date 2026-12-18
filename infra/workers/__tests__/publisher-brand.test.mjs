@@ -877,7 +877,7 @@ RGB: 226, 18, 33
   });
 
   // 6b. Lazy extract hook + worker.queue() routing for publisher_brand_enrich
-  it("POST /v1/extract seeds Layer 0 theme_color + enqueues publisher_brand_enrich, and worker.queue processes it", async () => {
+  it("POST /v1/extract seeds Layer 0 theme_color + enqueues publisher_brand_enrich, and worker.queue processes it", async t => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
     const ctx = createWaitUntilCtx();
@@ -891,6 +891,11 @@ RGB: 226, 18, 33
       <p>Publishers with strong brand identity reinforce editorial trust with crisp mastheads and restrained accent hues.</p>
     </article></body></html>`;
 
+    // Queue admission needs a test gateway configuration; topic suggestions
+    // remain optional and use this synthetic unavailable reply, never a model.
+    const extractionFetch = t.mock.method(globalThis, "fetch", async () =>
+      new Response(null, { status: 503 })
+    );
     const extractResp = await handleWebExtract(
       new Request("https://api.readerpod.app/v1/extract", {
         method: "POST",
@@ -911,6 +916,12 @@ RGB: 226, 18, 33
     await ctx.flush();
 
     assert.equal(extractResp.status, 200);
+    assert.equal(extractionFetch.mock.callCount(), 1);
+    const [classifier, options] = extractionFetch.mock.calls[0].arguments;
+    assert.equal(new URL(classifier).hostname, "gateway.ai.cloudflare.com");
+    assert.ok(new URL(classifier).pathname.endsWith("/decisions"));
+    assert.equal(options.method, "POST");
+    extractionFetch.mock.restore();
     // Layer 0 seeded immediately into R2
     const seededObj = await bucket.get("publishers/by-domain/typefoundry.example.json");
     assert.ok(seededObj, "Expected Layer 0 publisher brand seed in R2");

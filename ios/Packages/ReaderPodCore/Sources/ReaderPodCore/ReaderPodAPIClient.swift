@@ -366,6 +366,14 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    public func getLibraryItem(itemID: String) async throws -> LibraryItemDTO {
+        try await sendJSON(
+            method: "GET",
+            path: "/library/items/\(Self.escapePathComponent(itemID))",
+            expectedStatuses: [200]
+        )
+    }
+
     public func getArticleContent(
         itemID: String,
         preferMarkdown: Bool = true

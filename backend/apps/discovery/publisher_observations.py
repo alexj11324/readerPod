@@ -87,7 +87,7 @@ def observe_publisher_metadata(
         ],
         display_scope=scope.display_scope,
     ).first()
-    denied = get_extraction_blocklist_domains() | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
+    denied = get_extraction_blocklist_domains() | metadata_policy.current_owner_paywall_domains()
     if (
         not source or not scope.domain or publisher_domain(source.site_domain) != scope.domain
         or public_host(source.feed_url.removesuffix("/")) != scope.domain

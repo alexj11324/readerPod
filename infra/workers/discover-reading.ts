@@ -55,7 +55,7 @@ async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, 
   const firstParty = sourceDomain && firstPartyArticle(url, sourceDomain) ? sourceDomain : undefined;
   if (!firstParty && !reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
   const policy = evaluatePaywallPolicy(url, env);
-  if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
+  if (policy.decision !== "open") return { reason: "policy" };
   const request = (target: string) => fetch(target, {
     redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(10000),
     headers: { Accept: "text/html", "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)" },
@@ -77,13 +77,13 @@ async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, 
   if (res.status !== 200) return { reason: "http_" + res.status };
   if (!/^text\/html\b/i.test(res.headers.get("content-type") || "")) return { reason: "not_html" };
   const html = await readBoundedHtml(res, 2_000_000, 8000);
-  return { html, address: current.href, movedHost: current.hostname !== initial.hostname, requireFreeDeclaration: policy.isKnownPaywalled };
+  return { html, address: current.href, movedHost: current.hostname !== initial.hostname };
 }
 
 async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Promise<ReadingInspection> {
   const page = await fetchReviewedPage(url, env, audit);
   if (page.html === undefined) return { reason: page.reason };
-  return inspectPublicHtml(url, page.html, page.requireFreeDeclaration);
+  return inspectPublicHtml(url, page.html, false);
 }
 
 type RecoveryOrigin =
@@ -104,7 +104,7 @@ export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, optio
     try {
       // Resolve canonical declarations and relative assets at the actual
       // document, then bind the verified result to the unchanged catalog key.
-      const { article } = await inspectPublicHtml(page.address, page.html, page.requireFreeDeclaration);
+      const { article } = await inspectPublicHtml(page.address, page.html, false);
       if (article) return { reason: "public_full", article: { ...article, canonical_url: url } };
     } catch (error) {
       if (!page.movedHost && access.state === "free" && error instanceof PublicArticleShortfall) {

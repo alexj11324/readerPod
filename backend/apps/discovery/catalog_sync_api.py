@@ -50,6 +50,10 @@ from apps.discovery.operating_policy_api import (
 from apps.discovery.operating_policy_api import (
     router as operating_policy_router,
 )
+from apps.discovery.owner_paywall_snapshot import (
+    OwnerPaywallUnavailable,
+    load_current_owner_paywall,
+)
 from apps.discovery.public_metadata import (
     directory_feed_key,
     feed_identity_key,
@@ -1506,3 +1510,28 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             blocked_items=blocked,
         ),
     )
+
+
+
+class OwnerPaywallSnapshotReadSchema(Schema):
+    revision: int
+    domains: list[str]
+
+
+@router.get(
+    "/owner-paywall-snapshot",
+    response={200: OwnerPaywallSnapshotReadSchema, 503: ErrorResponseSchema},
+    auth=worker_secret_auth,
+    include_in_schema=False,
+)
+def read_owner_paywall_snapshot_for_worker(request: Any, response: HttpResponse):
+    response["Cache-Control"] = "private, no-store"
+    try:
+        snapshot = load_current_owner_paywall()
+    except OwnerPaywallUnavailable:
+        return Status(503, ErrorResponseSchema(
+            code="owner_paywall_snapshot_unavailable", message="Owner paywall snapshot unavailable.",
+        ))
+    return Status(200, OwnerPaywallSnapshotReadSchema(
+        revision=snapshot.revision, domains=sorted(snapshot.domains),
+    ))

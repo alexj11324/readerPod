@@ -1461,3 +1461,44 @@ def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, user
         "saved_via"
     ]["enum"]
     assert "file_import" not in import_req_saved_via
+
+
+@pytest.mark.parametrize(
+    ("url", "state", "reason", "expected_state", "expected_reason"),
+    [
+        ("https://www.scmp.com/news/example", "paywall_preview", "paywall_allowlist_handoff",
+         "fetch_failed", "article_public_access_unverified"),
+        ("https://www.wsj.com/articles/example", "paywall_preview", None,
+         "fetch_failed", "article_public_access_unverified"),
+        ("https://www.scmp.com/news/example", "paywall_preview", "publisher_restricted",
+         "fetch_failed", "publisher_restricted"),
+        ("https://www.ft.com/content/example", "paywall_preview", None,
+         "paywall_preview", "owner_paywall_policy"),
+        ("https://www.scmp.com/news/example", "public_full", None, "public_full", None),
+    ],
+)
+def test_saved_article_projects_policy_without_inventing_origin_restriction(
+    url, state, reason, expected_state, expected_reason, monkeypatch,
+):
+    from apps.discovery import metadata_policy
+    from apps.discovery.owner_paywall_snapshot import OwnerPaywallSnapshot
+    from apps.library import api as library_api
+
+    monkeypatch.setattr(metadata_policy, "current_owner_paywall_domains", lambda: frozenset({"ft.com"}))
+    monkeypatch.setattr(library_api, "current_owner_paywall", lambda: OwnerPaywallSnapshot(1, frozenset({"ft.com"})))
+
+    article = CanonicalArticle(
+        canonical_url=url,
+        source_domain=url.split("/")[2],
+        title="Synthetic saved article",
+        access_state=state,
+        fallback_reason=reason,
+        content_json={"blocks": [{"plain_text": "Previously stored bytes."}]},
+    )
+
+    result = library_api._serialize_article(article)
+
+    assert (result.access_state, result.fallback_reason) == (expected_state, expected_reason)
+    assert result.owner_paywall_decision == ("held" if expected_reason == "owner_paywall_policy" else "not_listed")
+    assert (article.access_state, article.fallback_reason) == (state, reason)
+    assert article.content_json == {"blocks": [{"plain_text": "Previously stored bytes."}]}

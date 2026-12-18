@@ -152,7 +152,9 @@ def test_directory_projects_distinct_primary_and_alias_channels_without_n_plus_o
         provenance(member)
     with CaptureQueriesContext(connection) as queries:
         rows = feeds(client)
-    assert len(queries) == 4
+    policy_queries = [q for q in queries if "owner_paywall:current" in q["sql"]]
+    assert len(policy_queries) == 1
+    assert len(queries) - len(policy_queries) == 4
     assert len(rows) == 34
     assert [row["feed_url"] for row in rows] == sorted(row["feed_url"] for row in rows)
     selected = [row for row in rows if row["author_id"] == str(profile.pk)]
@@ -601,7 +603,7 @@ def test_channel_evidence_can_only_tighten_the_author_feed(client):
 
 
 @pytest.mark.parametrize("domain", ["nytimes.com", "wired.com"])
-def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, domain):
+def test_trusted_former_roster_author_feed_is_eligible_for_ordinary_body_acquisition(client, domain):
     profile = author(domain, feed=f"https://{domain}/rss")
     source = provenance(profile)
     assert [row["source_id"] for row in feeds(client)] == [str(source.pk)]
@@ -609,7 +611,12 @@ def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, doma
     assert receive(client, payload(profile, source, item(canonical_url=url))) == {
         "accepted": 1, "skipped": 0,
     }
-    assert client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"] == []
+    readback = client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"]
+    assert [row["canonical_url"] for row in readback] == [url]
+    article = CanonicalArticle.objects.get(canonical_url=url)
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert not article.content_json
+    assert not article.r2_content_key and not article.r2_markdown_key
     rows = client.post(
         READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
     ).json()["items"]

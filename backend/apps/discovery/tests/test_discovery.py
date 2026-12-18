@@ -680,7 +680,8 @@ def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_ra
     sql = [q["sql"].lower() for q in queries.captured_queries]
     assert not any("content_json" in q or "discovery_editorial_pick" in q for q in sql)
     assert any('from "library_item"' in q and '"article_id" in (' in q for q in sql)
-    assert len([q for q in sql if "discovery_recommendation_snapshot" in q]) == 1
+    assert sum("owner_paywall:current" in q for q in sql) == 1
+    assert len([q for q in sql if "discovery_recommendation_snapshot" in q and "owner_paywall:current" not in q]) == 1
     scopes = DiscoverRecommendationSnapshot.objects.filter(user=alice)
     assert scopes.count() == 2
     assert not {"top_picks", "timeless_classics"}.intersection(

@@ -11,7 +11,6 @@ from django.core.management import call_command
 from apps.discovery.catalog_seed import (
     CURATED_CATEGORIES,
     CURATED_SOURCES,
-    CURATED_SOURCES_BY_DOMAIN,
     CURATED_SOURCES_BY_SLUG,
 )
 from apps.discovery.management.commands.sync_discovery_supply import (
@@ -159,7 +158,6 @@ def test_curated_directory_size_uniqueness_and_schema():
         assert not src.domain.startswith(("http://", "https://", "www."))
         assert src.feed_url.startswith(("http://", "https://"))
         assert src.kind in ("publisher", "author", "newsletter")
-        assert src.paywall_tier in ("open", "allowlisted_paywall", "handoff_paywall")
         assert 0.0 < src.quality_weight <= 1.0
         assert src.language
         assert len(src.topics) >= 1
@@ -237,24 +235,12 @@ def test_reseeding_multi_author_publication_detaches_cross_platform_identity_fee
     assert identity.profile_url == "https://substack.com/@jonathanhaidt"
 
 
-def test_curated_paywall_tiers_match_extraction_policy():
+def test_curator_seed_does_not_grant_publisher_paywall_authority():
+    from apps.discovery.metadata_policy import discover_owner_paywall_held
+
     for src in CURATED_SOURCES:
         decision = evaluate_extraction_policy(src.domain)
-        if decision.decision == "paywall_handoff":
-            expected = "handoff_paywall"
-        elif decision.decision == "allowlisted_paywall":
-            expected = "allowlisted_paywall"
-        else:
-            expected = "open"
-        assert src.paywall_tier == expected, (
-            f"{src.slug} ({src.domain}) has paywall_tier={src.paywall_tier}, expected={expected}"
-        )
-
-    assert CURATED_SOURCES_BY_DOMAIN["nytimes.com"].paywall_tier == "allowlisted_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["stratechery.com"].paywall_tier == "handoff_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["newyorker.com"].paywall_tier == "handoff_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["theatlantic.com"].paywall_tier == "handoff_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["aeon.co"].paywall_tier == "open"
+        assert (decision.decision == "paywall_handoff") == discover_owner_paywall_held(src.domain)
 
 
 def test_seed_only_command_is_idempotent():
@@ -701,15 +687,15 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
 
 
 def test_seed_inherits_exact_feed_lifecycle_not_personal_extraction_policy():
-    restricted = [s for s in CURATED_SOURCES if s.paywall_tier != "open"]
-    assert {"nytimes.com", "newyorker.com"} <= {s.domain for s in restricted}
-    seed_curated_sources(sources=restricted)
-    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in restricted])
-    assert rows.count() == len(restricted)
-    assert rows.filter(is_active=True).count() == len(restricted)
+    fixtures = [s for s in CURATED_SOURCES if s.domain in {"nytimes.com", "newyorker.com"}]
+    assert {s.domain for s in fixtures} == {"nytimes.com", "newyorker.com"}
+    seed_curated_sources(sources=fixtures)
+    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in fixtures])
+    assert rows.count() == len(fixtures)
+    assert rows.filter(is_active=True).count() == len(fixtures)
     paused = rows.order_by("pk").first()
     rows.filter(pk=paused.pk).update(is_active=False)
-    seed_curated_sources(sources=restricted)
+    seed_curated_sources(sources=fixtures)
     assert list(rows.filter(is_active=False).values_list("pk", flat=True)) == [paused.pk]
 
 

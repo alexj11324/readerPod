@@ -290,7 +290,7 @@ public struct LibraryRowView: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
 
-                    if item.accessState == .paywallPreview {
+                    if item.hasOwnerPaywallBadge {
                         Spacer(minLength: 4)
                         Image(systemName: "lock.fill")
                             .font(.caption2)

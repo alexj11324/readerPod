@@ -24,6 +24,7 @@ from apps.discovery.models import (
     CatalogItem,
     DiscoverySource,
 )
+from apps.discovery.owner_paywall_snapshot import with_owner_paywall_operation
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
     SUBSTACK_RSS_LAYER,
@@ -33,7 +34,6 @@ from apps.discovery.registry import (
     substack_identity_domains,
 )
 from apps.extraction.security import (
-    KNOWN_PAYWALLED_DOMAINS,
     get_extraction_blocklist_domains,
 )
 from apps.library.models import CanonicalArticle
@@ -267,10 +267,7 @@ def _public_reading_rows(
     full_reading: bool = False,
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
-    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
-    if not metadata:
-        # Existing body gates and the mixed-version Worker remain fail closed.
-        excluded |= KNOWN_PAYWALLED_DOMAINS
+    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.current_owner_paywall_domains()
     manual = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk"), manually_overridden=True)
     substack_rss = AuthorArticle.objects.filter(
         catalog_item_id=OuterRef("pk"), acquisition_layer=SUBSTACK_RSS_LAYER
@@ -391,6 +388,7 @@ def _review_window(
     return page, ReadingCandidatePage(items=items, scanned=len(page), next_cursor=next_cursor)
 
 
+@with_owner_paywall_operation
 def review_inventory_coverage(
     *,
     discovered_through: datetime,
@@ -415,6 +413,7 @@ def review_inventory_coverage(
     return InventoryCoveragePage(scanned=approved.scanned, next_cursor=approved.next_cursor, counts=dict(counts))
 
 
+@with_owner_paywall_operation
 def review_inventory_page(
     *,
     cursor: str = "",
@@ -440,6 +439,7 @@ def review_inventory_page(
     return page
 
 
+@with_owner_paywall_operation
 def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidatePage:
     """Verification and discovery share the same fail-closed eligibility checks."""
     if payload.purpose == "revocations":

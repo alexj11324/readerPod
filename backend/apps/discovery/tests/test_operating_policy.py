@@ -13,7 +13,7 @@ from django.core.management.base import CommandError
 from django.test import Client
 
 from apps.discovery.metadata_policy import (
-    DISCOVER_OWNER_PAYWALL_DOMAINS,
+    current_owner_paywall_domains,
     discover_owner_paywall_held,
 )
 from apps.discovery.models import DiscoverRecommendationSnapshot, DiscoverySource
@@ -508,6 +508,9 @@ def test_malformed_and_conflicting_mutations_rejected_and_durably_audited(
 
 
 def test_source_safety_withdrawn_and_paywall_separation_invariants(api_client):
+    from apps.discovery.tests.test_owner_paywall_snapshot import create_approved_fixture
+
+    approved_row = create_approved_fixture(["held.fixture.example"])
     paywall_file = Path(__file__).resolve().parents[1] / "discover_owner_paywall.json"
     paywall_before = paywall_file.read_text(encoding="utf-8")
 
@@ -555,7 +558,7 @@ def test_source_safety_withdrawn_and_paywall_separation_invariants(api_client):
                 "actor": "ops:alice",
                 "reason": "Attempt redirecting source to paywall-held host",
                 "source_id": str(active_src.id),
-                "feed_url": "https://www.ft.com/rss/home",
+                "feed_url": "https://www.held.fixture.example/rss/home",
             }
         ),
         content_type="application/json",
@@ -608,8 +611,10 @@ def test_source_safety_withdrawn_and_paywall_separation_invariants(api_client):
 
     # #341 separation invariant: paywall overlay file & runtime hold completely unchanged!
     assert paywall_file.read_text(encoding="utf-8") == paywall_before
-    assert DISCOVER_OWNER_PAYWALL_DOMAINS == frozenset({"ft.com"})
-    assert discover_owner_paywall_held("https://www.ft.com/content/123") is True
+    approved_row.refresh_from_db()
+    assert approved_row.payload_json == {"revision": 1, "domains": ["held.fixture.example"]}
+    assert current_owner_paywall_domains() == frozenset({"held.fixture.example"})
+    assert discover_owner_paywall_held("https://www.held.fixture.example/content/123") is True
 
 
 def test_corrupt_stored_policy_fails_closed_without_falling_back_to_defaults(api_client):

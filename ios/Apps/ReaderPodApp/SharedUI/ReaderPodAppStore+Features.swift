@@ -397,7 +397,7 @@ public extension ReaderPodAppStore {
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let newItem = LibraryItemViewModel(
+        var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: item.articleID,
             sourceType: item.sourceType,
@@ -420,7 +420,7 @@ public extension ReaderPodAppStore {
             savedAt: Date(),
             progressLocatorID: item.progressLocatorID,
             progressRatio: item.progressRatio,
-            blocks: item.blocks,
+            blocks: item.suppressesReaderBody ? [] : item.blocks,
             transcriptMetadata: item.transcriptMetadata,
             transcriptSegments: item.transcriptSegments,
             authorID: item.authorID,
@@ -429,6 +429,8 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             contentVersion: item.contentVersion
         )
+        // Preserve only this session's confirmation, never restore it from disk.
+        newItem.ownerPaywallConfirmedInSession = item.hasOwnerPaywallBadge
         items.insert(newItem, at: 0)
         rekeyAnnotations(
             fromItemID: item.id,
@@ -462,7 +464,7 @@ public extension ReaderPodAppStore {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
         }.count
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: item.accessState,
+            accessState: item.readerPresentationAccess,
             bodyCompleteness: item.bodyCompleteness,
             importStatus: item.importStatus,
             proseBlockCount: proseCount,
@@ -478,7 +480,8 @@ public extension ReaderPodAppStore {
             LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
         })
         let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview && (
-            hasLegacyInterstitialBlocks
+            !item.hasOwnerPaywallBadge
+                || hasLegacyInterstitialBlocks
                 || LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
                 || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(item.title)
                 || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
@@ -502,8 +505,7 @@ public extension ReaderPodAppStore {
             }
             let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
             let isPaywall = extracted.accessState == .paywallPreview
-                || extracted.paywallPolicy == "allowlist_handoff"
-                || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+                && extracted.fallbackReason == "owner_paywall_policy"
             let incomingCompleteness: BodyCompleteness = {
                 if isPaywall { return .partial }
                 if extracted.accessState == .fetchFailed { return .empty }
@@ -526,6 +528,7 @@ public extension ReaderPodAppStore {
                 incomingIsPaywall: isPaywall
             )
             if decision.blockedShorterOverwrite {
+                updated.clearOwnerBadgeAfterIncompleteRecheck()
                 return updated
             }
             let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -558,27 +561,15 @@ public extension ReaderPodAppStore {
             } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
                 updated.summary = ""
             }
-            if extracted.accessState == .paywallPreview {
-                let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
-                let existingCleanPreview = updated.blocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                var mergedBlocks = extracted.blocks
-                if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
-                    mergedBlocks.insert(existingCover, at: 0)
-                }
-                let extractedCleanPreview = mergedBlocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
-                    mergedBlocks.append(contentsOf: existingCleanPreview)
-                }
-                updated.blocks = mergedBlocks
-            } else {
-                updated.blocks = extracted.blocks
+            if isPaywall {
+                // Never mix retained saved prose into a publisher handoff preview.
+                updated.accessState = .paywallPreview
+                updated.fallbackReason = "owner_paywall_policy"
+                updated.ownerPaywallConfirmedInSession = true
+                updated.importStatus = "fallback"
+                return updated
             }
+            updated.blocks = extracted.blocks
             ArticleDocumentProjectionCache.shared.cacheExtracted(
                 articleID: updated.articleID,
                 blocks: updated.blocks,
@@ -591,6 +582,7 @@ public extension ReaderPodAppStore {
             persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
             updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
             updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
+            updated.ownerPaywallConfirmedInSession = isPaywall
             updated.bodyCompleteness = decision.nextCompleteness
             updated.contentVersion = decision.nextContentVersion
             updated.importStatus = updated.accessState == .fetchFailed
@@ -622,6 +614,8 @@ public extension ReaderPodAppStore {
             updated.fallbackReason = "unreadable_content"
             updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
             updated.importStatus = "failed"
+        case .failure(.publisherRestricted) where updated.sourceType == .web:
+            updated.recordVerifiedPublisherRestriction()
         case .failure(let error):
             updated.accessState = .fetchFailed
             updated.fallbackReason = error.localizedDescription

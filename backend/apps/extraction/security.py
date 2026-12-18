@@ -5,16 +5,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from apps.extraction.policy import (
     DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS,
-    DEFAULT_PAYWALL_ALLOWLIST_DOMAINS,
-    KNOWN_PAYWALLED_DOMAINS,
-    PAYWALL_ALLOWLIST_DOMAINS,
     ExtractionPolicyDecision,
     evaluate_extraction_policy,
     get_extraction_blocklist_domains,
-    get_paywall_allowlist_domains,
     is_blocklisted_extraction_domain,
-    is_known_paywalled_domain,
-    is_paywall_allowlisted_domain,
 )
 
 TRACKING_PARAMS = {
@@ -163,10 +157,7 @@ def detect_source_type(canonical_url: str) -> str:
 
 __all__ = [
     "DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS",
-    "DEFAULT_PAYWALL_ALLOWLIST_DOMAINS",
     "ExtractionPolicyDecision",
-    "KNOWN_PAYWALLED_DOMAINS",
-    "PAYWALL_ALLOWLIST_DOMAINS",
     "TRACKING_PARAMS",
     "UnsafeURLError",
     "assert_safe_public_url",
@@ -174,8 +165,5 @@ __all__ = [
     "detect_source_type",
     "evaluate_extraction_policy",
     "get_extraction_blocklist_domains",
-    "get_paywall_allowlist_domains",
     "is_blocklisted_extraction_domain",
-    "is_known_paywalled_domain",
-    "is_paywall_allowlisted_domain",
 ]

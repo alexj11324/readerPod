@@ -172,3 +172,7 @@ An authenticated ordinary import must return the existing same-owner public save
 ## Confirm a readable article save (#354)
 
 A successful submission is not proof of a saved article. The existing import receipt may acknowledge work with a 201 and a queued, fallback, or failed item; only a ready item backed by a readable, authorized body is a completed article save. Metadata-only, unsupported, media-only web artifacts, inaccessible storage, and another owner's item do not satisfy this contract. Keep historical items, notes, and independent bookmarks unchanged; do not turn an unsuccessful article save into a new link-only save. For eligible bodies, opening without saving may populate the existing owner-scoped device cache, but must not create a Library item or imply a new entitlement.
+
+## One owner paywall policy (#399)
+
+An off-list article must enter normal Reader extraction. Render a ReaderPod paywall badge only from a positive decision by the owner-approved projection; an origin denial or absent body is unavailable instead. Never bypass origin access.
