@@ -98,6 +98,34 @@ previously unused DerivedData and the same populated CAS, identical inputs, and
 compare the emitted hit/miss diagnostics. Do not count an incremental no-op as a
 cache hit.
 
+### Registered maintenance entry point
+
+`scripts/readerpod-reap-registered.sh ABSOLUTE_REGISTERED_WORKTREE EXPECTED_HEAD`
+is only for an existing maintenance owner that already has permission to reclaim
+that one checkout. Use the registered physical path and the full reviewed Git
+commit ID. The entry point refuses mismatched checkout/HEAD, symlinked or
+modified launch files, and invalid arguments; it never discovers other worktrees.
+It executes only the verified committed wrapper and lifecycle blobs, with Git
+replacement refs disabled, then hands off to the normal `--reap-completed`
+guard. A stale registration returns a refusal; it does not select a newer commit.
+
+The normal guard still owns placement and retention: only completed, quiet
+managed scratch within the registered worktree is eligible. Do not reclaim
+source changes, signed archives, test results, traces, retained evidence, shared
+compiler cache or another worktree. A live, unresolved or interrupted run is
+not a successful reclaim. Registration neither installs nor enables a job.
+
+Reproduce the boundary without a Mac or real build output:
+
+```sh
+bash scripts/test-readerpod-registered-reaper.sh
+```
+
+This disposable Linux test covers one registered invocation, refusal cases and
+the two-script replacement regression. It does not prove Mac scheduling, active
+process detection, or real disk recovery. Platform activation requires separate
+authorization and an observed run on the already approved host.
+
 References: [Apple Xcode build settings](https://developer.apple.com/documentation/xcode/build-settings-reference),
 [Apple Xcode project locations](https://help.apple.com/xcode/mac/current/en.lproj/deva52afe8a4.html),
 [Swift Build's native mapping settings](https://github.com/swiftlang/swift-build/pull/1148).
