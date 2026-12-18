@@ -58,7 +58,7 @@ public final class ReaderPodAppStore {
         #endif
         return accountOnboarding.route(for: LiveServicesManager.productReadLease)
     }
-    public var hasCompletedOnboarding: Bool { onboardingRoute == .completed }
+    public var hasCompletedOnboarding: Bool { onboardingRoute == .completed || onboardingRoute == .offlineCompleted }
     #if DEBUG
     func markOnboardedForPreview() { previewOnboarding = true }
     #endif
@@ -622,10 +622,17 @@ public final class ReaderPodAppStore {
     func resolveOnboarding(for account: LiveServicesManager.ProductReadLease?, completing: Bool = false) async {
         guard let account, !Task.isCancelled, account == LiveServicesManager.productReadLease,
               accountOnboarding.begin(for: account, completing: completing) else { return }
+        let receipt = CloudOnboardingCompletion(service: LiveServicesManager.apiBaseURL.absoluteString,
+                                               subject: account.subject, session: account.session)
+        if !completing && isOfflineMode {
+            accountOnboarding.receive(required: nil, for: account, completing: false, offlineReceipt: receipt.matches())
+            return
+        }
         var request = URLRequest(url: LiveServicesManager.apiBaseURL.appendingPathComponent("users/me/onboarding"))
         request.httpMethod = completing ? "POST" : "GET"
         request.timeoutInterval = 12
         var required: Bool?
+        var offline = false
         do {
             struct Status: Decodable { let required: Bool }
             let (data, response) = try await LiveServicesManager.dataForProductRead(
@@ -634,9 +641,17 @@ public final class ReaderPodAppStore {
             if (response as? HTTPURLResponse)?.statusCode == 200 {
                 required = try JSONDecoder().decode(Status.self, from: data).required
             }
-        } catch { /* An unavailable account is never evidence of a first run. */ }
+        } catch let error as URLError where error.code == .notConnectedToInternet {
+            offline = true
+        } catch { /* A rejection or an unavailable server is not offline proof. */ }
         guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
-        accountOnboarding.receive(required: required, for: account, completing: completing)
+        if required == false {
+            receipt.save()
+        } else if !offline {
+            receipt.revoke()
+        }
+        accountOnboarding.receive(required: required, for: account, completing: completing,
+                                  offlineReceipt: offline && receipt.matches())
     }
 
     public func completeOnboarding() {
@@ -662,6 +677,7 @@ public final class ReaderPodAppStore {
         trialDaysRemaining = 0
         reverseTrialExpiresAt = nil
         accountOnboarding.select(nil)
+        CloudOnboardingCompletion.clear()
         previewOnboarding = nil
         spotlightPreferenceMutationVersion &+= 1
         isSpotlightIndexingEnabled = false
@@ -759,6 +775,7 @@ public final class ReaderPodAppStore {
         isGetStartedDismissed = false
         hasEnabledSaveFromPhone = false
         accountOnboarding.select(nil)
+        CloudOnboardingCompletion.clear()
         previewOnboarding = nil
         subscriptionStatus.switchAccount(to: nil)
         trialDaysRemaining = 0
