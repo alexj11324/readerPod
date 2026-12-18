@@ -161,25 +161,10 @@ public enum ReaderPodSubscriptionCatalog {
     public static let proAnnualPackageID = "$rc_annual"
     public static let proMonthlyPackageID = "$rc_monthly"
 
-    /// Resolves the highest active subscription tier from RevenueCat active entitlement keys
-    /// and/or verified StoreKit product identifiers.
-    public static func resolveTier(
-        activeEntitlementIDs: Set<String>,
-        activeProductIDs: Set<String> = []
-    ) -> SubscriptionTier {
-        let lowerEntitlements = Set(activeEntitlementIDs.map { $0.lowercased() })
-        if lowerEntitlements.contains(proEntitlementID) {
-            return .pro
-        }
-        for pid in activeProductIDs where tier(forProductID: pid) == .pro {
-            return .pro
-        }
-        if lowerEntitlements.contains(plusEntitlementID) {
-            return .plus
-        }
-        for pid in activeProductIDs where tier(forProductID: pid) == .plus {
-            return .plus
-        }
+    /// Resolve access from RevenueCat's exact active entitlement IDs, independently of the product sold.
+    public static func resolveTier(activeEntitlementIDs: Set<String>) -> SubscriptionTier {
+        if activeEntitlementIDs.contains(proEntitlementID) { return .pro }
+        if activeEntitlementIDs.contains(plusEntitlementID) { return .plus }
         return .free
     }
 

@@ -1086,10 +1086,7 @@ public enum LiveServicesManager {
     ) -> SubscriptionVerification? {
         guard info.entitlements.verification == .verified else { return nil }
         let entitlements = info.entitlements.activeInCurrentEnvironment
-        let tier = ReaderPodSubscriptionCatalog.resolveTier(
-            activeEntitlementIDs: Set(entitlements.keys),
-            activeProductIDs: Set(entitlements.values.map(\.productIdentifier))
-        )
+        let tier = ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: Set(entitlements.keys))
         guard tier.isPaid else {
             guard allowingFree, entitlements.isEmpty else { return nil }
             return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
@@ -1097,9 +1094,7 @@ public enum LiveServicesManager {
 
         // Pro products can unlock both "pro" and "plus". By preference use the entitlement for
         // the winning tier, never the period/date of the first unrelated dictionary entry.
-        guard let entitlement = entitlements[tier.rawValue] ?? entitlements.values.first(where: {
-            ReaderPodSubscriptionCatalog.tier(forProductID: $0.productIdentifier) == tier
-        }) else { return nil }
+        guard let entitlement = entitlements[tier.rawValue] else { return nil }
         return SubscriptionVerification(
             tier: tier, checkedAt: info.requestDate, expiresAt: entitlement.expirationDate,
             willRenew: entitlement.willRenew, isIntroductoryTrial: entitlement.periodType == .trial
@@ -1154,23 +1149,18 @@ public enum LiveServicesManager {
         }
     }
 
-    /// Reads verified, non-revoked StoreKit 2 `Transaction.currentEntitlements` for known ReaderPod subscription
-    /// products and resolves the highest active tier (`.free`, `.plus`, or `.pro`).
-    private static func resolveVerifiedStoreKitSubscriptionTier() async -> SubscriptionTier {
-        var verifiedProductIDs: Set<String> = []
+    /// A verified device purchase can justify syncing; only the account's RevenueCat entitlements grant access.
+    private static func hasVerifiedStoreKitSubscription() async -> Bool {
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
                matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
                ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
                transaction.revocationDate == nil
             {
-                verifiedProductIDs.insert(transaction.productID)
+                return true
             }
         }
-        return ReaderPodSubscriptionCatalog.resolveTier(
-            activeEntitlementIDs: [],
-            activeProductIDs: verifiedProductIDs
-        )
+        return false
     }
 
     /// Syncs StoreKit 2 and RevenueCat immediately after Apple's `.offerCodeRedemption` sheet completes,
@@ -1183,11 +1173,11 @@ public enum LiveServicesManager {
         // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2.
         try? await AppStore.sync()
         guard hasSubscriptionIdentity(lease) else { return nil }
-        let storeKitTier = await resolveVerifiedStoreKitSubscriptionTier()
+        let hasStoreSubscription = await hasVerifiedStoreKitSubscription()
         guard hasSubscriptionIdentity(lease) else { return nil }
 
         Purchases.shared.invalidateCustomerInfoCache()
-        if storeKitTier.isPaid, let info = try? await Purchases.shared.syncPurchases(),
+        if hasStoreSubscription, let info = try? await Purchases.shared.syncPurchases(),
            hasSubscriptionIdentity(lease),
            let verified = subscriptionVerification(from: info, allowingFree: false) {
             ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)

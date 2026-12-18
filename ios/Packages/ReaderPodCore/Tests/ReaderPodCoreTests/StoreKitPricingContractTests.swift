@@ -867,28 +867,9 @@ struct StoreKitPricingContractTests {
         #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
         #expect(promoSrc.contains("onActivateTier(resolvedTier)"))
 
-        // 5. Tier resolution distinguishes Plus vs Pro offer code redemptions accurately (including Plus -> Pro upgrade)
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [],
-                activeProductIDs: [ReaderPodSubscriptionCatalog.plusAnnualProductID]
-            ) == .plus
-        )
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [],
-                activeProductIDs: [ReaderPodSubscriptionCatalog.proAnnualProductID]
-            ) == .pro
-        )
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: ["plus"],
-                activeProductIDs: [
-                    ReaderPodSubscriptionCatalog.plusAnnualProductID,
-                    ReaderPodSubscriptionCatalog.proAnnualProductID
-                ]
-            ) == .pro
-        )
+        // An offer code initiates sync; only RevenueCat's resulting entitlement can upgrade Plus to Pro.
+        #expect(ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: ["plus"]) == .plus)
+        #expect(ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: ["plus", "pro"]) == .pro)
     }
 
     @Test func paywallPricingFailsClosedWhenProductsUnavailableAndHidesIneligibleTrials() {
