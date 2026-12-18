@@ -1,6 +1,7 @@
 import Foundation
 import os
 import ReaderPodCore
+import StoreKit
 
 /// Authenticated Edge quota status client consuming `GET /v1/quota/me` via `ResilientHTTPClient`
 /// and mapping HTTP `402`/`429` quota & rate-limit responses into calm, user-safe `EdgeQuotaError`s.
@@ -41,6 +42,7 @@ public struct ReaderPodQuotaClient: Sendable {
             throw QuotaStatusFetchError.invalidEndpoint
         }
 
+        let owner = await LiveServicesManager.productReadLease
         let bearerToken = try await resolveBearerToken()
         if bearerToken == nil && !allowAnonymous {
             throw QuotaStatusFetchError.unauthenticated
@@ -75,13 +77,45 @@ public struct ReaderPodQuotaClient: Sendable {
         }
 
         do {
-            return try QuotaResponseParser.parseQuotaStatusResponse(data: data, response: response)
+            let status = try QuotaResponseParser.parseQuotaStatusResponse(data: data, response: response)
+            if status.isProductionComplimentaryGrant {
+                guard case .verified(let installation) = try await AppTransaction.shared,
+                      installation.environment == .production else { throw URLError(.userAuthenticationRequired) }
+            }
+            guard status.trialClaimAvailable, let owner, bearerToken != nil,
+                  await LiveServicesManager.productReadLease == owner else { return status }
+            return try await claimComplimentaryTrial(status, original: request, owner: owner)
         } catch let fetchError as QuotaStatusFetchError {
             if case .endpointUnavailable = fetchError {
                 Self.logger.debug("Edge /v1/quota/me endpoint is not enabled on this deployment yet.")
             }
             throw fetchError
         }
+    }
+
+    /// Newer gateways may invite a free account to claim its single complimentary trial.
+    /// An Apple-signed app download is available without buying anything. Never request a purchase or receipt refresh.
+    private func claimComplimentaryTrial(
+        _ fallback: UserQuotaStatusDTO, original: URLRequest, owner: LiveServicesManager.ProductReadLease
+    ) async throws -> UserQuotaStatusDTO {
+        guard let endpoint = original.url else { return fallback }
+        let result = try await AppTransaction.shared
+        guard case .verified(let download) = result, download.environment == .production,
+              await LiveServicesManager.productReadLease == owner else { return fallback }
+        var claim = original
+        claim.url = endpoint.deletingLastPathComponent().appendingPathComponent("complimentary-trial")
+        claim.httpMethod = "POST"
+        claim.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        claim.httpBody = try JSONEncoder().encode(["signed_app_transaction": result.jwsRepresentation])
+        let (_, response) = try await httpClient.data(for: claim)
+        if let http = response as? HTTPURLResponse, http.statusCode == 403 || http.statusCode == 404 {
+            return fallback
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 204,
+              await LiveServicesManager.productReadLease == owner else { throw URLError(.cannotLoadFromNetwork) }
+        // An accepted request is not an entitlement. Refresh the same account's provider-projected quota once.
+        let (data, verifiedResponse) = try await httpClient.data(for: original)
+        return try QuotaResponseParser.parseQuotaStatusResponse(data: data, response: verifiedResponse)
     }
 
     /// Maps an HTTP `402` or `429` response from any Edge AI/TTS/translation endpoint into a calm `EdgeQuotaError`.

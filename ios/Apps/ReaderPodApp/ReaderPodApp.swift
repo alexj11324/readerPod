@@ -231,8 +231,8 @@ struct ReaderPodApp: App {
                 await store.refreshSubscriptionStatus()
                 await LiveServicesManager.observeSubscriptionTierUpdates(
                     for: account,
-                    onPaid: { store.applySubscriptionCheck(.verified($0), for: account) },
-                    onPaidEntitlementDisappeared: { await store.refreshSubscriptionStatus(for: account) }
+                    onAccess: { store.applySubscriptionCheck(.verified($0), for: account) },
+                    onAccessDisappeared: { await store.refreshSubscriptionStatus(for: account) }
                 )
             }
             .task {

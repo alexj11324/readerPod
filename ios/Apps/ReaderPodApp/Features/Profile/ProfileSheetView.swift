@@ -64,6 +64,7 @@ public struct ProfileSheetView: View {
     }
 
     private var subscriptionSubtitle: String {
+        if store.hasGrantedPro && store.paidSubscriptionTier != .pro { return "Complimentary Pro" }
         if let verified = store.subscriptionVerification, verified.tier.isPaid {
             return verified.tier.displayName
         }

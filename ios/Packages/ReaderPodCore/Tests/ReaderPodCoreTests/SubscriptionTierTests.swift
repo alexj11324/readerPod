@@ -39,6 +39,24 @@ struct SubscriptionTierTests {
     private typealias Status = AccountSubscriptionStatus<String>
     private let checkTime = Date(timeIntervalSince1970: 1_800_000_000)
 
+    @Test func promotionalProIsNotABilledSubscriptionAndCannotCrossAccounts() {
+        var status = Status()
+        let expiry = checkTime.addingTimeInterval(86_400)
+        let gift = Status.Verification(tier: .free, checkedAt: checkTime,
+                                       complimentaryProGranted: true, complimentaryProExpiresAt: expiry)
+        status.switchAccount(to: "first-session")
+        status.apply(.verified(gift), for: "first-session")
+        #expect(status.verification(at: checkTime)?.hasComplimentaryPro(at: checkTime) == true)
+        #expect(gift.tier == .free && !gift.willRenew && !gift.isIntroductoryTrial)
+        #expect(!gift.hasComplimentaryPro(at: expiry))
+        status.switchAccount(to: "second-session")
+        #expect(status.verification(at: checkTime) == nil)
+
+        let both = Status.Verification(tier: .plus, checkedAt: checkTime, willRenew: true,
+                                       complimentaryProGranted: true, complimentaryProExpiresAt: expiry)
+        #expect(both.tier == .plus && both.willRenew && both.hasComplimentaryPro(at: checkTime))
+    }
+
     @Test func unavailabilityIsNotFreeAndCannotStartCheckout() {
         var status = Status()
         status.switchAccount(to: "account-a.session-1")

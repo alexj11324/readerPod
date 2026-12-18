@@ -84,7 +84,8 @@ public final class ReaderPodAppStore {
 
     /// Preferred tier tab to pre-select when opening the subscription paywall (e.g., `.pro` from Frontier TTS).
     public var paywallPreferredTier: SubscriptionTier = .pro
-    public var isProEntitled: Bool { paidSubscriptionTier.isPaid }
+    public var isProEntitled: Bool { paidSubscriptionTier.isPaid || hasGrantedPro }
+    var hasGrantedPro: Bool { subscriptionVerification?.hasComplimentaryPro() == true }
     /// Days remaining in the user's silent 7-day complimentary reverse trial (0 when expired, inactive, or paid).
     public var trialDaysRemaining: Int = 0
     /// Expiration timestamp of the active silent 7-day complimentary reverse trial (nil when not in reverse trial).
@@ -95,11 +96,11 @@ public final class ReaderPodAppStore {
     }
     /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
     public var hasPlusAccess: Bool {
-        paidSubscriptionTier >= .plus || isReverseTrialActive
+        paidSubscriptionTier >= .plus || isReverseTrialActive || hasGrantedPro
     }
     /// Unlocks Frontier TTS models (Fish Audio, MiMo) — Pro tier or active 7-day complimentary trial.
     public var hasFrontierTTSAccess: Bool {
-        paidSubscriptionTier == .pro || isReverseTrialActive
+        paidSubscriptionTier == .pro || isReverseTrialActive || hasGrantedPro
     }
     /// Effective paid/trial feature access for Discover, Inbox, and Following surfaces.
     public var hasProAccess: Bool {
@@ -120,7 +121,7 @@ public final class ReaderPodAppStore {
     /// A purchase callback may refresh the display, but the callback tier alone is not account proof.
     public func applyPaidSubscriptionTier(_ tier: SubscriptionTier) {
         guard let account = subscriptionAccount,
-              let verified = LiveServicesManager.cachedPaidSubscription(for: account),
+              let verified = LiveServicesManager.cachedSubscriptionAccess(for: account),
               verified.tier == tier else { return }
         applySubscriptionCheck(.verified(verified), for: account)
     }
@@ -143,7 +144,7 @@ public final class ReaderPodAppStore {
         await LiveServicesManager.syncRevenueCatIdentity(userID: account.subject)
         let result = await LiveServicesManager.checkSubscriptionStatus(for: account)
         guard checkID == subscriptionCheckID else { return }
-        if result == .unavailable, let cached = LiveServicesManager.cachedPaidSubscription(for: account) {
+        if result == .unavailable, let cached = LiveServicesManager.cachedSubscriptionAccess(for: account) {
             // A previously confirmed, still-valid paid tier may remain visible during an outage.
             applySubscriptionCheck(.verified(cached), for: account)
         }

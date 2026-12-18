@@ -5,6 +5,17 @@ import Testing
 
 @Suite("Quota Status Decoding & 402/429 Error Mapping")
 struct QuotaErrorMappingTests {
+    @Test func revenueCatGrantIsIndependentOfPaidTierAndLegacyPayloads() throws {
+        let decoder = JSONDecoder()
+        let old = try decoder.decode(UserQuotaStatusDTO.self, from: Data(#"{"effective_tier":"free"}"#.utf8))
+        #expect(!old.trialClaimAvailable && !old.isProductionComplimentaryGrant)
+        let gift = try decoder.decode(UserQuotaStatusDTO.self, from: Data(
+            #"{"effective_tier":"trial","paid_tier":"free","access_source":"complimentary","trial_claim_available":false}"#.utf8
+        ))
+        #expect(gift.tier == .trial && gift.paidTier == .free && gift.isProductionComplimentaryGrant)
+        #expect(!gift.trialClaimAvailable)
+    }
+
     // MARK: - Helpers
 
     private struct MockHTTPTransport: HTTPTransport {

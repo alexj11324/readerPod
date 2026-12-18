@@ -60,7 +60,8 @@ public extension LiveServicesManager {
 
         do {
             let customerInfo = try await Purchases.shared.customerInfo()
-            guard customerInfo.entitlements.active.isEmpty else {
+            guard let account = subscriptionVerification(from: customerInfo, allowingFree: true),
+                  account.tier == .free, !account.hasComplimentaryPro() else {
                 return nil
             }
 

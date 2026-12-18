@@ -972,16 +972,6 @@ public enum LiveServicesManager {
         return false
     }
 
-    /// Resolves the highest active paid subscription tier (`.free`, `.plus`, `.pro`) from RevenueCat `CustomerInfo`.
-    public static func resolvePaidSubscriptionTier(from info: CustomerInfo) -> SubscriptionTier {
-        let activeKeys = Set(info.entitlements.active.keys)
-        let activeProducts = Set(info.entitlements.active.values.map(\.productIdentifier))
-        return ReaderPodSubscriptionCatalog.resolveTier(
-            activeEntitlementIDs: activeKeys,
-            activeProductIDs: activeProducts
-        )
-    }
-
     typealias SubscriptionVerification = AccountSubscriptionStatus<ProductReadLease>.Verification
     typealias SubscriptionCheck = AccountSubscriptionStatus<ProductReadLease>.Check
 
@@ -990,33 +980,35 @@ public enum LiveServicesManager {
             && Purchases.shared.appUserID == lease.subject
     }
 
-    private static func subscriptionVerification(
+    static func subscriptionVerification(
         from info: CustomerInfo, allowingFree: Bool
     ) -> SubscriptionVerification? {
-        // Offline SDK entitlements prove a device's StoreKit purchase, not its ReaderPod account mapping.
-        guard info.entitlements.verification != .verifiedOnDevice,
-              info.entitlements.verification != .failed else { return nil }
-        let tier = resolvePaidSubscriptionTier(from: info)
-        if !tier.isPaid {
-            guard allowingFree, info.entitlements.active.isEmpty else { return nil }
-            return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
+        guard info.entitlements.verification == .verified else { return nil }
+        let active = info.entitlements.activeInCurrentEnvironment
+        // RevenueCat grants never charge or auto-renew. Restore and checkout use only store-backed access.
+        let paid = active.filter { $0.value.store != .promotional }
+        let tier = ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: Set(paid.keys), activeProductIDs: Set(paid.values.map(\.productIdentifier))
+        )
+        let grant = active[ReaderPodSubscriptionCatalog.proEntitlementID].flatMap {
+            $0.store == .promotional ? $0 : nil
         }
-
-        let entitlement = info.entitlements.active.first { entry in
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [entry.key], activeProductIDs: [entry.value.productIdentifier]
-            ) == tier
-        }?.value
+        guard tier.isPaid || (allowingFree && paid.isEmpty) else { return nil }
+        let purchased = paid[tier.rawValue] ?? paid.values.first {
+            ReaderPodSubscriptionCatalog.tier(forProductID: $0.productIdentifier) == tier
+        }
         return SubscriptionVerification(
-            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement?.expirationDate,
-            willRenew: entitlement?.willRenew ?? false, isIntroductoryTrial: entitlement?.periodType == .trial
+            tier: tier, checkedAt: info.requestDate, expiresAt: purchased?.expirationDate,
+            willRenew: purchased?.willRenew ?? false, isIntroductoryTrial: purchased?.periodType == .trial,
+            complimentaryProGranted: grant != nil, complimentaryProExpiresAt: grant?.expirationDate
         )
     }
 
-    static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
+    static func cachedSubscriptionAccess(for lease: ProductReadLease) -> SubscriptionVerification? {
         guard hasSubscriptionIdentity(lease), let info = Purchases.shared.cachedCustomerInfo,
-              hasSubscriptionIdentity(lease) else { return nil }
-        return subscriptionVerification(from: info, allowingFree: false)
+              hasSubscriptionIdentity(lease), let result = subscriptionVerification(from: info, allowingFree: true),
+              result.tier.isPaid || result.hasComplimentaryPro() else { return nil }
+        return result
     }
 
     static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
@@ -1877,21 +1869,21 @@ public enum LiveServicesManager {
 
     static func observeSubscriptionTierUpdates(
         for lease: ProductReadLease,
-        onPaid: @escaping @MainActor (SubscriptionVerification) -> Void,
-        onPaidEntitlementDisappeared: @escaping @MainActor () async -> Void
+        onAccess: @escaping @MainActor (SubscriptionVerification) -> Void,
+        onAccessDisappeared: @escaping @MainActor () async -> Void
     ) async {
         guard hasSubscriptionIdentity(lease) else { return }
-        var hadPaid = cachedPaidSubscription(for: lease) != nil
+        var hadAccess = cachedSubscriptionAccess(for: lease) != nil
         for await _ in Purchases.shared.customerInfoStream {
             guard hasSubscriptionIdentity(lease) else { return }
             // Ignore replayed events; the SDK cache is keyed to the current RC identity.
-            if let current = cachedPaidSubscription(for: lease) {
-                hadPaid = true
-                onPaid(current)
-            } else if hadPaid {
-                // Recheck only the paid-to-absent edge. Cached absence never confirms Free.
-                hadPaid = false
-                await onPaidEntitlementDisappeared()
+            if let current = cachedSubscriptionAccess(for: lease) {
+                hadAccess = true
+                onAccess(current)
+            } else if hadAccess {
+                // Recheck only a positive-to-absent edge (including revocation of a gift). Cached absence never confirms Free.
+                hadAccess = false
+                await onAccessDisappeared()
             }
         }
     }

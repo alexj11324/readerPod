@@ -75,6 +75,9 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
     public let tier: QuotaEffectiveTier
     public let paidTier: SubscriptionTier
     public let trialActive: Bool
+    public let trialClaimAvailable: Bool
+    /// Set only for production grants by the opt-in RevenueCat gateway; never infer a purchase.
+    public let isProductionComplimentaryGrant: Bool
     public let trialStartedAt: Date?
     public let trialExpiresAt: Date?
     public let trialDaysRemaining: Int
@@ -101,6 +104,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         tier: QuotaEffectiveTier,
         paidTier: SubscriptionTier,
         trialActive: Bool,
+        trialClaimAvailable: Bool = false,
+        isProductionComplimentaryGrant: Bool = false,
         trialStartedAt: Date? = nil,
         trialExpiresAt: Date? = nil,
         trialDaysRemaining: Int = 0,
@@ -118,6 +123,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         self.tier = tier
         self.paidTier = paidTier
         self.trialActive = trialActive
+        self.trialClaimAvailable = trialClaimAvailable
+        self.isProductionComplimentaryGrant = isProductionComplimentaryGrant
         self.trialStartedAt = trialStartedAt
         self.trialExpiresAt = trialExpiresAt
         self.trialDaysRemaining = max(0, trialDaysRemaining)
@@ -190,6 +197,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         case effectiveTierCamel = "effectiveTier"
         case paidTierSnake = "paid_tier"
         case paidTierCamel = "paidTier"
+        case trialClaimAvailable = "trial_claim_available"
+        case accessSource = "access_source"
         case trialActiveSnake = "trial_active"
         case trialActiveCamel = "trialActive"
         case trialStartedAtSnake = "trial_started_at"
@@ -328,6 +337,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
             tier: parsedTier,
             paidTier: parsedPaidTier,
             trialActive: trialActive,
+            trialClaimAvailable: try container.decodeIfPresent(Bool.self, forKey: .trialClaimAvailable) ?? false,
+            isProductionComplimentaryGrant: try container.decodeIfPresent(String.self, forKey: .accessSource) == "complimentary",
             trialStartedAt: trialStartedAt,
             trialExpiresAt: trialExpiresAt,
             trialDaysRemaining: trialDaysRemaining,
@@ -349,6 +360,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         try container.encode(tier.rawValue, forKey: .effectiveTierSnake)
         try container.encode(paidTier.rawValue, forKey: .paidTierSnake)
         try container.encode(trialActive, forKey: .trialActiveSnake)
+        if trialClaimAvailable { try container.encode(true, forKey: .trialClaimAvailable) }
+        if isProductionComplimentaryGrant { try container.encode("complimentary", forKey: .accessSource) }
         try container.encodeIfPresent(trialStartedAt?.formatted(.iso8601), forKey: .trialStartedAtSnake)
         try container.encodeIfPresent(trialExpiresAt?.formatted(.iso8601), forKey: .trialExpiresAtSnake)
         try container.encode(trialDaysRemaining, forKey: .trialDaysRemainingSnake)
