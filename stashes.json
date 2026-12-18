@@ -1,0 +1,39 @@
+{
+  "branch": "backup/20261218-0529-stashes",
+  "stashes": [
+    {
+      "name": "main-0",
+      "parent": 1,
+      "original": "17bba94131e5ddc17f4b048146e66977e5ba5155",
+      "archived": "7c2ed7a23cd9905b9a0955963136dde5d501fe53",
+      "base": "77a09de5eb02eb469fecda2bc9bcf334c90f0833",
+      "index": "9341c555f9c08feda482c0299a50c05f3d7620a1",
+      "untracked": "558e87fb87543e499a5c00acf9b61c95a92144f2"
+    },
+    {
+      "name": "docs-0",
+      "parent": 2,
+      "original": "8c37670249c5022887b306a2bd6f406baa4cbef8",
+      "archived": "8c37670249c5022887b306a2bd6f406baa4cbef8",
+      "base": "69efb1a2113b99c5f8bac3103850739ff22e8532",
+      "index": "09e19be7cb8abb228175416f7feee23df0ec1f9b",
+      "untracked": "4e2afa05468c206387966a9861bd92f7def939e5"
+    },
+    {
+      "name": "docs-1",
+      "parent": 3,
+      "original": "570c7d8da27b0420b1fc53b6cecd81659c810ede",
+      "archived": "570c7d8da27b0420b1fc53b6cecd81659c810ede",
+      "base": "155145adefd804fb61dc0fa2d5810d2298f11514",
+      "index": "3637329167e9f1de4c32ca2e60105b120fa22ba7",
+      "untracked": "6cf44bba7d1936db6f8613907338e449c5b672d9"
+    }
+  ],
+  "home_relative_symlinks": [
+    {
+      "stash": "main-0",
+      "path": ".agents/skills/kubai-design-tips",
+      "target_relative_to_home": ".vibedesign-skills/skills/kubai-design-tips"
+    }
+  ]
+}
