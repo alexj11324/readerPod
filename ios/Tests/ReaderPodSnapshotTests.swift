@@ -755,6 +755,31 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertNil(controller.playbackFailure)
     }
 
+    func testSeekingOldArticleSpeechDropsPlaybackBeforeReusingAudio() {
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.activeItem = makeSampleLibraryItem(
+            id: "old-article-speech",
+            canonicalURL: "https://example.com/old-article-speech",
+            sourceDomain: "example.com",
+            title: "Audio from the previous session",
+            authors: [],
+            accessState: .publicFull,
+            blocks: [ContentBlock(locatorID: "p1", position: 0, blockType: "paragraph", plainText: "Old narration.")]
+        )
+        controller.articleSpeechLease = .init(subject: "fixture-previous-owner", session: "fixture-old-session", generation: 0)
+        controller.isPlaying = true
+        controller.elapsedSeconds = 2
+        controller.totalSeconds = 4
+
+        controller.seek(to: 3)
+
+        XCTAssertNil(controller.activeItem)
+        XCTAssertNil(controller.articleSpeechLease)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.elapsedSeconds, 0)
+    }
+
     func testTableBlocksAreSkippedByTTSAndTranslationAndLanguageDetection() {
         let proseBlock = ContentBlock(
             locatorID: "blk_prose_1",

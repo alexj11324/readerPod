@@ -244,6 +244,9 @@ public final class AudioPlayerController: NSObject {
     private let streamingPlayer = StreamingMP3AudioPlayer()
     private var streamingBlockHasStarted: Bool = false
     private var streamingBlockAudioData: Data?
+    // This lease owns the whole article speech session, including decoded and seekable audio.
+    // Individual block/decoder resets do not transfer it to the next authenticated account.
+    var articleSpeechLease: LiveServicesManager.ProductReadLease?
     private var remoteStreamPlayer: AVPlayer?
     private var remoteStreamTimeObserver: Any?
     private var remoteStreamEndTask: Task<Void, Never>?
@@ -355,12 +358,14 @@ public final class AudioPlayerController: NSObject {
         targetLanguage: SupportedLanguage = LanguagePreferences.defaultPreferredLanguage(),
         startingAtLocatorID: String? = nil
     ) {
+        guard keepArticleSpeechInCurrentSession() else { return }
         self.targetLanguage = targetLanguage
         if let mode {
             self.audioMode = mode
         }
         let isSameItem = activeItem?.id == item.id
         if !isSameItem {
+            articleSpeechLease = nil
             cancelAllPrefetches()
             cancelTranscriptGeneration()
             isActiveItemUntranscribable = false
@@ -425,7 +430,8 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func retryPlayback() {
-        guard playbackFailure?.canRetry != false, let item = activeItem else { return }
+        guard keepArticleSpeechInCurrentSession(), playbackFailure?.canRetry != false,
+              let item = activeItem else { return }
         stopVoicePreview()
         wasPlayingBeforePreview = false
         playbackFailure = nil
@@ -445,7 +451,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func togglePlayPause() {
-        guard let item = activeItem else { return }
+        guard keepArticleSpeechInCurrentSession(), let item = activeItem else { return }
         if isPlaying {
             pause()
         } else {
@@ -521,6 +527,7 @@ public final class AudioPlayerController: NSObject {
         sleepTimerOption = .off
         sleepTimerRemainingLabel = nil
         playbackFailure = nil
+        articleSpeechLease = nil
         activeItem = nil
         activeLocatorID = nil
         activeSpokenRange = nil
@@ -820,6 +827,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func seekToLocator(_ locatorID: String) {
+        guard keepArticleSpeechInCurrentSession() else { return }
         if isPlayingRemoteStream {
             guard remoteStreamPlayer != nil else { return }
             if let segment = activeItem?.transcriptSegments.first(where: { $0.locatorID == locatorID }) {
@@ -884,6 +892,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func seek(to targetSeconds: Double) {
+        guard keepArticleSpeechInCurrentSession() else { return }
         if isPlayingRemoteStream {
             guard let streamPlayer = remoteStreamPlayer else { return }
             let maxTime = max(totalSeconds, 1)
@@ -921,7 +930,7 @@ public final class AudioPlayerController: NSObject {
                 rate: playbackRate,
                 startOffset: offsetInBlock,
                 onComplete: { [weak self] _, _ in
-                    guard let self, self.isPlaying, self.currentBlockIndex == seekBlockIdx else { return }
+                    guard let self, self.canFinishArticleSpeechBlock(seekBlockIdx) else { return }
                     self.stopCloudWordTimer()
                     self.advanceAfterBlockFinished()
                 }
@@ -963,6 +972,19 @@ public final class AudioPlayerController: NSObject {
     }
 
     // MARK: - Private Speech & Media Session
+
+    private func keepArticleSpeechInCurrentSession() -> Bool {
+        guard let articleSpeechLease else { return true }
+        guard LiveServicesManager.productReadLease == articleSpeechLease else {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    private func canFinishArticleSpeechBlock(_ index: Int) -> Bool {
+        isPlaying && currentBlockIndex == index && keepArticleSpeechInCurrentSession()
+    }
 
     private func stopLocalAndCloudTTS(shuttingDownEngine: Bool = true) {
         activeSynthTask?.cancel()
@@ -1502,6 +1524,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func speakCurrentBlock() {
+        guard keepArticleSpeechInCurrentSession() else { return }
         guard currentBlockIndex < spokenBlocks.count else {
             isPlaying = false
             stopCloudWordTimer()
@@ -1538,7 +1561,7 @@ public final class AudioPlayerController: NSObject {
                     switch result {
                     case .success(let audio):
                         self.startPlayingBufferedBlock(
-                            audio, lease: prefetch.lease, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
+                            audio, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
                         )
                     case .failure(let quotaError):
                         self.finishCloudTTSFailure(.admission(quotaError))
@@ -1564,7 +1587,6 @@ public final class AudioPlayerController: NSObject {
 
     private func startPlayingBufferedBlock(
         _ mp3Data: Data,
-        lease: LiveServicesManager.ProductReadLease,
         blockIdx: Int,
         voice: TTSVoiceOption,
         language: String,
@@ -1578,8 +1600,7 @@ public final class AudioPlayerController: NSObject {
             rate: playbackRate,
             startOffset: 0,
             onComplete: { [weak self] completedData, actualDuration in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
-                      LiveServicesManager.productReadLease == lease else { return }
+                guard let self, self.canFinishArticleSpeechBlock(blockIdx) else { return }
                 if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
                     self.blockDurations[blockIdx] = actualDuration
                     self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
@@ -1589,8 +1610,7 @@ public final class AudioPlayerController: NSObject {
                 self.advanceAfterBlockFinished()
             },
             onError: { [weak self] error in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
-                      LiveServicesManager.productReadLease == lease else { return }
+                guard let self, self.canFinishArticleSpeechBlock(blockIdx) else { return }
                 Self.logger.warning("Buffered block decode failed for voice \(voice.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 self.startStreamingBlock(text: text, blockIdx: blockIdx, voice: voice, language: language, attempt: 1)
             }
@@ -1614,11 +1634,12 @@ public final class AudioPlayerController: NSObject {
         language: String,
         attempt: Int
     ) {
-        guard isPlaying, currentBlockIndex == blockIdx else { return }
-        guard let expectedLease = LiveServicesManager.productReadLease else {
+        guard isPlaying, currentBlockIndex == blockIdx, keepArticleSpeechInCurrentSession() else { return }
+        guard let expectedLease = articleSpeechLease ?? LiveServicesManager.productReadLease else {
             finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
             return
         }
+        articleSpeechLease = expectedLease
         isBuffering = true
         configureAudioSession()
 
@@ -1666,8 +1687,7 @@ public final class AudioPlayerController: NSObject {
                 self.prefetchUpcomingBlocks(startingAfter: blockIdx, voice: voice, language: language)
             },
             onComplete: { [weak self] completedData, actualDuration in
-                guard let self, self.isPlaying, self.currentBlockIndex == blockIdx,
-                      LiveServicesManager.productReadLease == lease else { return }
+                guard let self, self.canFinishArticleSpeechBlock(blockIdx) else { return }
                 if blockIdx < self.blockDurations.count, actualDuration > 0.5 {
                     self.blockDurations[blockIdx] = actualDuration
                     self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
@@ -1741,7 +1761,7 @@ public final class AudioPlayerController: NSObject {
 
         // Keep one upcoming result until the player consumes it, including explicit quota refusals.
         let targetIdx = blockIdx + 1
-        guard targetIdx < spokenBlocks.count, let lease = LiveServicesManager.productReadLease else { return }
+        guard targetIdx < spokenBlocks.count, let lease = articleSpeechLease else { return }
         let key = "\(targetIdx)::\(voice.id)"
         guard prefetchedAudioTasks[key] == nil else { return }
         let nextText = textToSpeak(for: spokenBlocks[targetIdx])
@@ -1798,7 +1818,7 @@ public final class AudioPlayerController: NSObject {
                 } catch {
                     break
                 }
-                guard let self, self.isPlaying else {
+                guard let self, self.isPlaying, self.keepArticleSpeechInCurrentSession() else {
                     break
                 }
                 if let deadline = self.sleepDeadline {
