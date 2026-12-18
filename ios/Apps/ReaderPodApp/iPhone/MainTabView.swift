@@ -217,6 +217,8 @@ struct SignInSheet: View {
     @Bindable var store: ReaderPodAppStore
     var reauthenticate: Bool = false
     var isRoot: Bool = false
+    var onCancel: (() -> Void)?
+    var onLocalReset: (() -> Void)?
     var onSignedIn: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -228,6 +230,7 @@ struct SignInSheet: View {
     @State private var activeAction: AuthAction? = nil
     @State private var lastFailedAction: AuthAction? = nil
     @State private var alertPresentation: AccountErrorPresentation? = nil
+    @State private var confirmsLocalReset = false
     @State private var measuredContentHeight: CGFloat = 0
     @State private var selectedDetent: PresentationDetent = .height(SignInSheet.defaultCompactSheetHeight)
 
@@ -276,6 +279,17 @@ struct SignInSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, DesignTokens.Spacing.xs)
+
+                    if isRoot, let conflict = store.localAccountConflict {
+                        Text(conflict == .differentAccount
+                             ? "This device’s saved library belongs to a different account. Sign in with that account to keep using it."
+                             : "ReaderPod can’t verify which account owns the saved data on this device.")
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                        Button("Clear Local Copy to Switch Accounts") { confirmsLocalReset = true }
+                            .disabled(isBusy)
+                    }
 
                     if emailFlow == nil {
                         VStack(spacing: DesignTokens.Spacing.sm) {
@@ -440,8 +454,13 @@ struct SignInSheet: View {
             .navigationTitle(reauthenticate ? "Verify Account" : "Sign In")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !isRoot {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                if !isRoot || onCancel != nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            if let onCancel { onCancel() } else { dismiss() }
+                        }
+                        .disabled(isBusy)
+                    }
                 }
             }
         }
@@ -454,6 +473,20 @@ struct SignInSheet: View {
                     selectedDetent = .large
                 }
             }
+        }
+        .confirmationDialog("Clear the local ReaderPod copy?", isPresented: $confirmsLocalReset, titleVisibility: .visible) {
+            Button("Clear Local Copy and Sign Out", role: .destructive) {
+                Task { @MainActor in
+                    await store.signOut()
+                    emailFlow = nil
+                    emailInput = ""
+                    otpCode = ""
+                    onLocalReset?()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This does not delete your online account or synced library. This device’s unsynced data will be lost.")
         }
         .alert(
             alertPresentation?.title ?? "Sign In Failed",
@@ -558,16 +591,17 @@ struct SignInSheet: View {
         }
         activeAction = action
         lastFailedAction = action
+        let needsNewSession = reauthenticate || store.localAccountConflict != nil
         Task { @MainActor in
             defer { activeAction = nil }
             do {
                 switch action {
                 case .apple:
-                    if try await LiveServicesManager.signInWithApple(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithApple(reauthenticate: needsNewSession) { finishSignIn() }
                 case .google:
-                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: reauthenticate) { finishSignIn() }
+                    if try await LiveServicesManager.signInWithGoogle(reauthenticate: needsNewSession) { finishSignIn() }
                 case .sendCode:
-                    emailFlow = try await LiveServicesManager.sendEmailCode(to: trimmedEmail, reauthenticate: reauthenticate)
+                    emailFlow = try await LiveServicesManager.sendEmailCode(to: trimmedEmail, reauthenticate: needsNewSession)
                     otpCode = ""
                     focusedField = .otp
                 case .verifyCode:
@@ -585,6 +619,11 @@ struct SignInSheet: View {
 
     private func finishSignIn() {
         store.completeSignIn()
+        guard store.isAuthenticated else {
+            emailFlow = nil
+            otpCode = ""
+            return
+        }
         onSignedIn()
         if !isRoot { dismiss() }
     }

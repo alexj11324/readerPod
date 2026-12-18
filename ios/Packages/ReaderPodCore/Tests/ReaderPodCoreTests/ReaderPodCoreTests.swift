@@ -487,4 +487,25 @@ struct ReaderPodCoreTests {
             )
         }
     }
+
+    @Test("A different or unproven account cannot reuse a device's saved library")
+    func localLibraryAccountAdmissionDoesNotTransferExistingData() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        func resolve(_ subject: String, owner: String?) throws -> LocalLibraryAccountAdmission {
+            let hasData = try db.hasLocalAccountData()
+            return LocalLibraryAccountAdmission.resolve(subject: subject, owner: owner, hasUnverifiedExistingData: hasData)
+        }
+        #expect(try resolve("account-a", owner: nil) == .claimEmpty)
+        try db.enqueuePendingImport(.init(
+            idempotencyKey: "pending-a", submittedURL: "https://example.invalid/private", savedVia: "share_extension",
+            tags: ["account-a"], note: "unsynced", isFavorite: false, isArchived: false, retryCount: 0
+        ))
+        #expect(try resolve("account-a", owner: "account-a") == .reuse)
+        #expect(try resolve("account-b", owner: "account-a") == .differentAccount)
+        #expect(try resolve("account-b", owner: nil) == .unverifiedExistingData)
+        #expect(try db.fetchPendingImports().first?.tags == ["account-a"])
+
+        try db.wipeAllTables() // An explicit local reset, never a side effect of resolution or reauthentication.
+        #expect(try resolve("account-b", owner: nil) == .claimEmpty)
+    }
 }

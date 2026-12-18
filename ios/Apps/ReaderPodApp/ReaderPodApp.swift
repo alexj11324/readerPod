@@ -27,7 +27,12 @@ struct ReaderPodApp: App {
     @State private var invalidLinkAlertTask: Task<Void, Never>?
     @State private var isSheetContentMounted: Bool = false
     @State private var sheetWatchdogTask: Task<Void, Never>?
-    @State private var signInPresentationTask: Task<Void, Never>?
+    @State private var signInRequest: SignInRequest?
+
+    private struct SignInRequest {
+        let reauthenticate: Bool
+        let returnToProfile: Bool
+    }
     @State private var isSceneActive: Bool = true
 
     private var isShowingInvalidLinkAlert: Binding<Bool> {
@@ -44,7 +49,6 @@ struct ReaderPodApp: App {
         case promoOffer(ResolvedStoreKitPromoOffer)
         case subscriptions
         case addSources(SourceAddRoute)
-        case signIn(reauthenticate: Bool)
 
         var id: String {
             switch self {
@@ -60,8 +64,6 @@ struct ReaderPodApp: App {
                 return "subscriptions"
             case .addSources(let route):
                 return "addSources-\(route.id)"
-            case .signIn(let reauthenticate):
-                return reauthenticate ? "signIn-reauth" : "signIn"
             }
         }
     }
@@ -160,21 +162,45 @@ struct ReaderPodApp: App {
         return store.isAuthenticated && LiveServicesManager.productReadLease != nil
     }
 
+    private var showsProductUI: Bool { signInRequest == nil && mountsProductUI }
+
     var body: some Scene {
         WindowGroup {
             Group {
-                if mountsProductUI {
+                if showsProductUI {
                     rootModalHostView
                 } else {
-                    SignInSheet(store: store, isRoot: true)
-                        .disabled(store.isSigningOut)
+                    SignInSheet(
+                        store: store,
+                        reauthenticate: signInRequest?.reauthenticate == true,
+                        isRoot: true,
+                        onCancel: signInRequest != nil && mountsProductUI ? { finishSignInScreen() } : nil,
+                        onLocalReset: { signInRequest = nil },
+                        onSignedIn: { finishSignInScreen() }
+                    )
+                    .disabled(store.isSigningOut)
                 }
             }
             .preferredColorScheme(preferredAppColorScheme)
-            .onChange(of: LiveServicesManager.productReadLease, initial: true) { _, _ in
+            .onChange(of: LiveServicesManager.clerkSessionLease, initial: true) { _, _ in
                 store.reconcileAuthenticationState()
             }
-            .onChange(of: mountsProductUI) { _, isMounted in
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
+                signInRequest = SignInRequest(
+                    reauthenticate: (note.userInfo?["reauthenticate"] as? Bool) ?? false,
+                    returnToProfile: activeFullScreenCover == .profile
+                )
+            }
+            .onOpenURL { url in
+                // Check the current session on arrival; never queue a signed-out URL for a later account.
+                guard showsProductUI else { return }
+                handleIncomingURL(url)
+            }
+            .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { activity in
+                guard showsProductUI else { return }
+                handleSpotlightUserActivity(activity)
+            }
+            .onChange(of: showsProductUI) { _, isMounted in
                 guard !isMounted else { return }
                 dismissTransientOverlaysForNavigation()
                 store.audioPlayer.stop()
@@ -189,10 +215,16 @@ struct ReaderPodApp: App {
             }
         }
         .commands {
-            if mountsProductUI {
+            if showsProductUI {
                 ReaderPodCommands(store: store)
             }
         }
+    }
+
+    private func finishSignInScreen() {
+        let reopenProfile = signInRequest?.returnToProfile == true
+        signInRequest = nil
+        if reopenProfile { store.isPresentingProfileSheet = true }
     }
 
     @ViewBuilder
@@ -238,11 +270,6 @@ struct ReaderPodApp: App {
                     }
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
-                guard activeFullScreenCover != .profile else { return }
-                let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
-                scheduleSignInPresentation(reauthenticate: reauth)
-            }
             .task {
                 store.growthCoordinator.recordAppLaunch()
                 await LiveServicesManager.syncAuthenticatedIdentity()
@@ -279,12 +306,6 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
-            }
-            .onOpenURL { url in
-                handleIncomingURL(url)
-            }
-            .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
-                handleSpotlightUserActivity(userActivity)
             }
             .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
                 TextField("Enter or paste a URL", text: $saveLinkInput)
@@ -513,10 +534,6 @@ struct ReaderPodApp: App {
                             }
                         case .addSources(let route):
                             AddSourcesView(store: store, initialRoute: route)
-                        case .signIn(let reauthenticate):
-                            SignInSheet(store: store, reauthenticate: reauthenticate) {
-                                activeSheet = nil
-                            }
                         }
                     }
                     .onAppear {
@@ -654,19 +671,6 @@ struct ReaderPodApp: App {
         )
     }
 
-    private func scheduleSignInPresentation(reauthenticate: Bool) {
-        signInPresentationTask?.cancel()
-        signInPresentationTask = Task { @MainActor in
-            if store.isPresentingRootAudioSheet {
-                store.isPresentingRootAudioSheet = false
-                try? await Task.sleep(for: .milliseconds(380))
-            }
-            await waitForUIKitModalSettleIfNeeded()
-            guard !Task.isCancelled, activeFullScreenCover != .profile else { return }
-            presentSheet(.signIn(reauthenticate: reauthenticate))
-        }
-    }
-
     @MainActor
     private func waitForUIKitModalSettleIfNeeded() async {
         #if canImport(UIKit)
@@ -791,7 +795,7 @@ struct ReaderPodApp: App {
                 break
             }
             store.sourceAddCoordinator.dismiss()
-        case .signIn, nil:
+        case nil:
             break
         }
 
@@ -897,7 +901,6 @@ struct ReaderPodApp: App {
 
     private func dismissTransientOverlaysForNavigation() {
         invalidLinkAlertTask?.cancel()
-        signInPresentationTask?.cancel()
         sheetWatchdogTask?.cancel()
         invalidLinkErrorMessage = nil
         isPendingInvalidLinkAlert = false

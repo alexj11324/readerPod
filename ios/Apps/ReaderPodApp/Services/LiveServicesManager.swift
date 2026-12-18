@@ -257,14 +257,26 @@ public enum LiveServicesManager {
     private static var productGeneration: UInt64 = 0
     private static var productSigningOut = false
 
-    // Pin the SDK-owned user and active session before and after token retrieval.
-    // This is the same first-party lease boundary used by the protected native client.
-    static var productReadLease: ProductReadLease? {
+    private static let localAccountOwnerKey = "readerpod.library.localOwner.v1"
+
+    static var localAccountOwner: String? {
+        get { UserDefaults.standard.string(forKey: localAccountOwnerKey) }
+        set { UserDefaults.standard.set(newValue, forKey: localAccountOwnerKey) }
+    }
+
+    static var clerkSessionLease: ProductReadLease? {
         guard !productSigningOut, isClerkConfigured, let session = Clerk.shared.session, session.status == .active,
               session.expireAt > Date(), let user = Clerk.shared.user,
               session.user?.id == user.id, !user.id.isEmpty, !session.id.isEmpty else { return nil }
         return .init(subject: user.id, session: session.id, generation: productGeneration)
     }
+
+    // All native product requests share the same subject binding as the visible local library.
+    static var productReadLease: ProductReadLease? {
+        guard let lease = clerkSessionLease, lease.subject == localAccountOwner else { return nil }
+        return lease
+    }
+
 
     nonisolated static func isFirstPartyAPILocation(_ url: URL) -> Bool {
         ReaderPodProductRequest(baseURL: apiBaseURL).isAPILocation(url)
@@ -680,10 +692,10 @@ public enum LiveServicesManager {
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
     /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
+        guard let userID = productReadLease?.subject else { return }
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
-        guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
             PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(
                 userID: userID,
