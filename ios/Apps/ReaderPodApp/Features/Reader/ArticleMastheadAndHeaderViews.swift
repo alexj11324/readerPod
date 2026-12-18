@@ -504,6 +504,7 @@ struct ArticleReaderHeaderView: View {
     var onToggleTranslate: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
@@ -612,7 +613,10 @@ struct ArticleReaderHeaderView: View {
                 let offersInlineTranslate = onToggleTranslate != nil
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
                 if onTapSummary != nil || offersInlineTranslate {
-                    HStack(spacing: 10) {
+                    let actionLayout = dynamicTypeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(spacing: 10))
+                        : AnyLayout(HStackLayout(spacing: 10))
+                    actionLayout {
                         if let onTapSummary {
                             Button(action: onTapSummary) {
                                 HStack(spacing: 6) {
@@ -620,6 +624,7 @@ struct ArticleReaderHeaderView: View {
                                         .font(.footnote.weight(.semibold))
                                     Text("Summary")
                                         .font(.subheadline.weight(.medium))
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
@@ -633,6 +638,7 @@ struct ArticleReaderHeaderView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
+                            .accessibilityIdentifier("reader.header.summary")
                         }
 
                         if offersInlineTranslate, let onToggleTranslate {
