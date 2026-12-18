@@ -247,7 +247,7 @@ def _extract_entry_body_text(entry: Any) -> str:
         first = content_list[0]
         if isinstance(first, dict) and first.get("value"):
             return _strip_html(str(first["value"]))
-    return _strip_html(str(entry.get("summary") or entry.get("description") or ""))
+    return ""
 
 
 def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> str:
@@ -530,10 +530,9 @@ def ingest_curated_feed(
 
         entry_domain = normalize_domain(urlsplit(canonical_url).hostname or curated.domain)
         body_text = _extract_entry_body_text(entry)
-        clean_summary = body_text[:320]
-        words = len(body_text.split()) if body_text else 0
-        estimated_words = max(words, 900) if words < 150 else words
-        reading_minutes = max(1, round(estimated_words / READING_WPM))
+        clean_summary = (body_text or _strip_html(str(entry.get("summary") or entry.get("description") or "")))[:320]
+        words = len(body_text.split())
+        reading_minutes = max(1, round(words / READING_WPM)) if words else 0
         authors = _normalize_entry_authors(entry, fallback_author=curated.author_name)
         published_at = _extract_entry_published_at(entry)
         cover_image_url = _extract_entry_cover_image(entry)
@@ -550,7 +549,7 @@ def ingest_curated_feed(
                     "published_at": published_at,
                     "detected_language": curated.language or "en",
                     "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
-                    "word_count": estimated_words,
+                    "word_count": words,
                 },
             )
             if article.access_state not in {

@@ -162,7 +162,7 @@ def _upsert_public_catalog_item(
     topics: list[str] | None = None,
     detected_language: str = "en",
     published_at: datetime | None = None,
-    word_count: int = 1125,
+    word_count: int = 0,
     cover_image_url: str | None = None,
     quality_score: float | None = None,
     is_timeless_classic: bool = False,
@@ -222,7 +222,8 @@ def _upsert_public_catalog_item(
             if published_at is not None:
                 article.published_at = published_at
             article.detected_language = detected_language or "en"
-            article.word_count = word_count
+            if word_count:
+                article.word_count = word_count
             article.save(
                 update_fields=[
                     "access_state",
@@ -230,7 +231,7 @@ def _upsert_public_catalog_item(
                     "authors",
                     "published_at",
                     "detected_language",
-                    "word_count",
+                    *(["word_count"] if word_count else []),
                     "updated_at",
                 ]
             )
@@ -421,7 +422,7 @@ def ingest_editorial_seed(
             topics=entry.get("topics", source.default_topics),
             detected_language=entry.get("language", source.language_hint or "en"),
             published_at=entry.get("published_at") or now,
-            word_count=int(entry.get("word_count", 1350)),
+            word_count=int(entry.get("word_count") or 0),
             quality_score=float(entry.get("quality_score", 0.9)),
             is_timeless_classic=is_classic,
         )

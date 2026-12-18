@@ -9,9 +9,16 @@ import {
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   handleDiscoverCatalogPgSyncQueue,
+  itemPayload,
   prepareDiscoverCatalogPgSyncOutbox,
   reconcileDiscoverCatalogPgSync,
 } from "../discover-catalog-sync.ts";
+
+it("never projects a duration or a default as an observed word count", () => {
+  assert.equal(itemPayload({ reading_time_minutes: 5 }).word_count, 0);
+  assert.equal(itemPayload({ word_count: 0, reading_time_minutes: 14 }).word_count, 0);
+  assert.equal(itemPayload({ word_count: 1125 }).word_count, 1125);
+});
 
 function makeMemoryR2Bucket() {
   const store = new Map();

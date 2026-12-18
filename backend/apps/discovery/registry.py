@@ -1436,7 +1436,6 @@ def _bulk_catalog_entries(
             published_at=entry["published_at"],
             detected_language=entry["detected_language"],
             access_state=CanonicalArticle.AccessState.METADATA_ONLY,
-            word_count=entry["reading_time_minutes"] * 225,
         ))
     if missing_articles:
         CanonicalArticle.objects.bulk_create(missing_articles, ignore_conflicts=not append_only, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)

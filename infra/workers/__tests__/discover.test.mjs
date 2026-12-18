@@ -360,6 +360,17 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.deepEqual(insecure, []);
   });
 
+  it("counts content but does not treat a long feed synopsis as the linked article", () => {
+    const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "simon-willison");
+    const body = Array(232).fill("astronomy").join(" ");
+    const feed = JSON.stringify({version: "https://jsonfeed.org/version/1.1", title: "Articles", items: [
+      {id: "a", url: "https://simonwillison.net/first-essay", title: "First essay", summary: body},
+      {id: "b", url: "https://simonwillison.net/second-essay", title: "Second essay", content_text: body},
+    ]});
+    const articles = parseRssOrAtomFeed(feed, source, "2026-12-08T12:00:00Z");
+    assert.deepEqual(articles.map(article => article.word_count), [0, 232]);
+  });
+
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
     const quantaSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
     const simonSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "simon-willison");
@@ -1784,6 +1795,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(xwmItems[0].external_bookmarks, 109685);
     assert.equal(xwmItems[0].content_kind, "x_article");
     assert.equal(xwmItems[0].published_at, null);
+    assert.equal(xwmItems[0].word_count, 0);
     assert.equal(xwmItems[1].title, "$4.6M of YouTube Scripting Knowledge");
     assert.equal(xwmItems[1].external_bookmarks, 2540);
 

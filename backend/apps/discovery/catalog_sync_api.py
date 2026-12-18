@@ -119,7 +119,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
     detected_language: str = "en"
     topics: list[str] = Field(default_factory=list)
     reading_time_minutes: int = 5
-    word_count: int = 1125
+    word_count: int = Field(default=0, ge=0)
     published_at: datetime | None = None
     curation_at: datetime | None = None
     discovered_at: datetime | None = None
@@ -1345,6 +1345,13 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         if item_payload.published_at is not None:
                             catalog_item.published_at = item_payload.published_at
                     if not stale_projection_replay:
+                        if item_payload.word_count > 0:
+                            # Extraction owns known counts. Metadata may only fill a still-unknown count.
+                            CanonicalArticle.objects.filter(
+                                pk=catalog_item.article_id,
+                                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+                                word_count=0,
+                            ).update(word_count=item_payload.word_count)
                         catalog_item.topics = item_payload.topics
                         catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
                         catalog_item.discovered_at = item_payload.discovered_at or now
